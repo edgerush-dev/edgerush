@@ -5,8 +5,8 @@
 //!
 //! Every setting left out has the store's default (`Config::defaults`), and the timings are
 //! checked against each other as the store checks them. The keys' cap is the file's
-//! `keys.max_bytes`, as today's modes have it; how big a copy's part is, and how many bytes of
-//! parts go unanswered, are the service's to fix, not the file's.
+//! `keys.max_bytes`, as today's modes have it; how big a copy's part is, how many bytes of
+//! parts go unanswered, and how fast whole copies go, are the service's to fix, not the file's.
 
 use super::pod::CLIENTS;
 use edgerush_cluster::{Config, ConfigError, NodeId, Time, ms};
@@ -132,7 +132,7 @@ pub fn settings(
         }
         ConfigError::Shards => SettingsError::Shards,
         ConfigError::Cycle => SettingsError::Cycle,
-        ConfigError::PartBytes => SettingsError::Fixed(error),
+        ConfigError::PartBytes | ConfigError::PaceBytes => SettingsError::Fixed(error),
     })?;
     Ok(Some(Settings {
         address,

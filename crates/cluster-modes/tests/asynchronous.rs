@@ -455,6 +455,7 @@ fn a_poll_is_answered_and_marks_nothing_to_copy() {
                 term,
                 assignment,
                 version,
+                senders: 0,
             };
             let _ = pod.receive(to, held, ms(1));
         }

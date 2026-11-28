@@ -148,6 +148,17 @@ pub fn render_store(observed: Observed) -> String {
     let help = "Keys forgotten, their time come: full again, or their window over.";
     scrape.family(name, Kind::Counter, help);
     scrape.sample(name, &[], observed.forgotten);
+    let name = "edgerush_rate_limit_paced_copy_bytes_sent_total";
+    let help = "Bytes, by the store's count, of whole copies and copies in parts sent to \
+                replicas, parts sent again among them: a catch-up shows as a rate held at the \
+                pace, 12 MiB a second, for as long as it lasts.";
+    scrape.family(name, Kind::Counter, help);
+    scrape.sample(name, &[], observed.paced_sent);
+    let name = "edgerush_rate_limit_paced_copy_bytes_taken_total";
+    let help = "Bytes, by the store's count, of whole copies and copies in parts taken in from \
+                owners: held to the pace whoever sends them.";
+    scrape.family(name, Kind::Counter, help);
+    scrape.sample(name, &[], observed.paced_taken);
     render_counted(&mut scrape, &observed.mode);
     let name = "edgerush_rate_limit_peers_skewed";
     let help = "Peers whose wall clocks are off from the pod's past the store's skew warning.";
@@ -315,6 +326,8 @@ mod tests {
             max_key_bytes: Some(1 << 20),
             forgotten: 5,
             evicted: 4,
+            paced_sent: 3_145_728,
+            paced_taken: 1_048_576,
             skewed: 1,
             dropped: Dropped {
                 full: 3,
@@ -337,6 +350,10 @@ mod tests {
             "edgerush_rate_limit_keys_owned 7\n",
             "edgerush_rate_limit_keys_evicted_total 4\n",
             "edgerush_rate_limit_keys_forgotten_total 5\n",
+            "edgerush_rate_limit_paced_copy_bytes_sent_total 3145728\n",
+            "# TYPE edgerush_rate_limit_paced_copy_bytes_sent_total counter\n",
+            "edgerush_rate_limit_paced_copy_bytes_taken_total 1048576\n",
+            "# TYPE edgerush_rate_limit_paced_copy_bytes_taken_total counter\n",
             "edgerush_rate_limit_synchronous_decided_from_copy_total 6\n",
             "edgerush_rate_limit_peers_skewed 1\n",
             "edgerush_rate_limit_messages_dropped_total{why=\"full\"} 3\n",

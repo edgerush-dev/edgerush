@@ -21,7 +21,8 @@
 //!   its shard term, and a pod refuses one older than it knows. A copy too large for one part
 //!   goes a part at a time, each answered, never more than `window_bytes` of them unanswered
 //!   to one replica, so that what either end holds of it stays within a constant however
-//!   large the shard.
+//!   large the shard; and whole copies and repairs go at `pace_bytes` a second, a replica
+//!   sent its share by each owner, so that a catch-up takes a bounded share of either end.
 //! - **Keys.** A key's owner updates it ([`Node::update`]) while it serves the key's shard;
 //!   every pod forgets a key once its time comes, by its own wall clock, and past
 //!   `max_key_bytes` evicts those it may forget soonest.

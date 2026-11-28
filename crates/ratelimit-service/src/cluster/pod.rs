@@ -228,6 +228,11 @@ pub struct Observed {
     pub forgotten: u64,
     /// Keys evicted past the cap.
     pub evicted: u64,
+    /// Bytes of whole copies and copies in parts its store sent, parts sent again among them,
+    /// by the store's count: what the pace holds a catch-up to (#616).
+    pub paced_sent: u64,
+    /// Bytes of whole copies and copies in parts its store took in, by the same count.
+    pub paced_taken: u64,
     /// Peers whose wall clocks are off past `skew_warning` now.
     pub skewed: usize,
     /// What its sending has dropped.
@@ -425,6 +430,8 @@ impl StorePod {
                 max_key_bytes: node.config().max_key_bytes,
                 forgotten: node.forgotten(),
                 evicted: node.evicted(),
+                paced_sent: node.paced_bytes_sent(),
+                paced_taken: node.paced_bytes_taken(),
                 skewed,
                 dropped,
                 mode: counted(pod),
