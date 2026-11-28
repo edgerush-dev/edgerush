@@ -1,12 +1,15 @@
 //! What data takes in memory, worked out from its types' sizes rather than asked of the
 //! allocator: as Linux's C library (glibc) allocates on a 64-bit target, and as std's
-//! B-trees and hashbrown's tables (std's `HashMap` and `HashSet` among them) lay entries out.
+//! B-trees lay entries out.
 //! For counts that follow the memory really taken, kept as the data changes — the
 //! rate-limit keys' caps (06 §8) — where asking the allocator would need `unsafe`.
 //!
 //! A B-tree's entries share its nodes, and how full those are depends on the order entries
 //! came in and went, so an entry's share is an average over the tree's life, not what any
-//! one entry takes. A hash table is one block, counted whole as it grows.
+//! one entry takes. A hash table is one block, counted whole as it grows: hashbrown's say
+//! what they allocate, their `allocation_size()`, to be counted as glibc allocates it
+//! ([`allocation`]); not worked out from their capacity, which falls as keys removed leave
+//! tombstones while the table stays as large.
 
 /// What glibc's `malloc` takes for `bytes`: the request and an 8-byte header, rounded up to
 /// 16, at least 32. Nothing for nothing: Rust allocates nothing for a size of 0. A block
@@ -112,40 +115,6 @@ pub const fn btree_ascending<K, V>(len: usize) -> u64 {
         + (internals as u64).saturating_mul(allocation(internal::<K, V>()))
 }
 
-/// The bytes of a hashbrown table's group of control bytes, read at once: 16 with SSE2 on
-/// x86, 8 elsewhere (NEON on Arm, a word in the generic code).
-const GROUP_WIDTH: usize = if cfg!(all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    target_feature = "sse2"
-)) {
-    16
-} else {
-    8
-};
-
-/// What a hashbrown table of `T` (std's `HashMap` and `HashSet` among them, of `(K, V)` and
-/// `K`) takes with room for `capacity`, as its `capacity()` says: one block, a bucket and a
-/// control byte for each of its buckets and a group of control bytes besides, the buckets
-/// one more than its capacity below 8 and eight-sevenths of it from there, as hashbrown
-/// lays a table out. Nothing for a table that has never held anything. A table grows by
-/// doubling and never shrinks: one left larger by keys since gone holds its room.
-#[must_use]
-pub const fn hash_table<T>(capacity: usize) -> u64 {
-    if capacity == 0 || size_of::<T>() == 0 {
-        return 0;
-    }
-    let buckets = if capacity < 8 {
-        capacity + 1
-    } else {
-        capacity / 7 * 8
-    };
-    let control_align = larger(align_of::<T>(), GROUP_WIDTH);
-    let control = size_of::<T>()
-        .saturating_mul(buckets)
-        .next_multiple_of(control_align);
-    allocation(control.saturating_add(buckets + GROUP_WIDTH))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,21 +181,5 @@ mod tests {
                 "{len} entries"
             );
         }
-    }
-
-    /// Against tables of 8 and 16 bytes an entry as hashbrown lays them out: 4 buckets, then
-    /// 8, 16 and so on, each with 16 bytes of control besides on x86.
-    #[test]
-    #[cfg(target_arch = "x86_64")]
-    fn a_hash_table_is_its_buckets_and_control_bytes() {
-        assert_eq!(hash_table::<u64>(0), 0);
-        assert_eq!(hash_table::<u64>(3), allocation(4 * 8 + 4 + 16));
-        assert_eq!(hash_table::<u64>(7), allocation(8 * 8 + 8 + 16));
-        assert_eq!(hash_table::<u64>(14), allocation(16 * 8 + 16 + 16));
-        assert_eq!(hash_table::<[u64; 2]>(28), allocation(32 * 16 + 32 + 16));
-        assert_eq!(
-            hash_table::<[u64; 9]>(917_504),
-            allocation(1_048_576 * 73 + 16)
-        );
     }
 }

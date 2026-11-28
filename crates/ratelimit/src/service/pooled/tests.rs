@@ -12,7 +12,7 @@ use crate::service::{
     longest,
 };
 use proptest::prelude::*;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU64;
 
 const MS: u64 = 1_000_000;
@@ -41,6 +41,11 @@ fn view() -> View {
 
 fn participant() -> Participant<FixedState, Pods> {
     Participant::new(7, CYCLE, Pods::one(), FixedState::default()).unwrap()
+}
+
+/// What a key kept of `key` takes beside the tables: its entry and its block.
+fn kept_bytes(key: &[u8]) -> u64 {
+    Participant::<FixedState, Pods>::key_bytes(key)
 }
 
 /// The participant and its pod, a worker's handles to the entries it was given, and the
@@ -1068,29 +1073,6 @@ fn a_worker_finds_the_pods_entry_without_asking() {
     assert!(registry.find(key, contract(50, 10)).is_none(), "evicted");
 }
 
-/// What a table counts from its capacity alone ([`hash_table`]) is what hashbrown allocates
-/// for it, at every size it grows through: the registry's and the workers' sets are std's,
-/// which say their capacity and not their size.
-#[test]
-fn a_tables_count_from_its_capacity_is_what_hashbrown_allocates() {
-    let mut handles: hashbrown::HashTable<u64> = hashbrown::HashTable::new();
-    let mut tracked: hashbrown::HashTable<[u64; 9]> = hashbrown::HashTable::new();
-    for n in 0..5_000_u64 {
-        assert_eq!(
-            hash_table::<u64>(handles.capacity()),
-            allocation(handles.allocation_size()),
-            "{n} of 8 bytes"
-        );
-        assert_eq!(
-            hash_table::<[u64; 9]>(tracked.capacity()),
-            allocation(tracked.allocation_size()),
-            "{n} of 72 bytes"
-        );
-        handles.insert_unique(n, n, |held| *held);
-        tracked.insert_unique(n, [n; 9], |held| held[0]);
-    }
-}
-
 /// The handles to a key's entry count as their tables are allocated: the registry's shard
 /// and a worker's set as each grows, a worker's given back when its handles go — so that a
 /// process's cap bounds its workers' handles too, and counts only those of workers that
@@ -1101,24 +1083,21 @@ fn handles_count_as_their_tables_are_allocated() {
     let c = contract(100, 10);
     participant.ensure(b"k", c, 0);
     let registry = participant.registry();
-    let shard = hash_table::<Handle>(3);
-    assert_eq!(
-        registry.tables(),
-        shard,
-        "one shard's table, of four buckets"
+    let shard = allocation(
+        registry.shards[registry.index(b"k")]
+            .read()
+            .unwrap()
+            .allocation_size(),
     );
+    assert_eq!(registry.tables(), shard, "one shard's table");
     let own = participant.keys.bytes();
     assert_eq!(participant.tables(), own + shard);
-    assert_eq!(participant.holding(), entry_bytes(b"k") + own + shard);
+    assert_eq!(participant.holding(), kept_bytes(b"k") + own + shard);
     let before = participant.holding();
     let entry = participant.entries(&[(b"k", c)]).remove(0);
     let mut handles = Handles::new(Arc::clone(&registry), FixedState::default());
     handles.replace(Handle::new(Arc::clone(&entry)));
-    assert_eq!(
-        participant.holding(),
-        before + hash_table::<Handle>(3),
-        "a worker met it"
-    );
+    assert_eq!(participant.holding(), before + shard, "a worker met it");
     assert!(Arc::ptr_eq(handles.get(b"k").unwrap().entry(), &entry));
     assert!(handles.get(b"kez").is_none());
     for at in 0..200 {
@@ -1126,11 +1105,11 @@ fn handles_count_as_their_tables_are_allocated() {
         handles.replace(Handle::new(Arc::new(Entry::new(key, c, CYCLE, 0))));
     }
     assert_eq!(handles.len(), 201);
-    // Each part's table counted from its capacity, as it grew.
+    // Each part's table counted as it is allocated, as it grew.
     let grown: u64 = handles
         .parts
         .iter()
-        .map(|part| hash_table::<Handle>(part.capacity()))
+        .map(|part| allocation(part.allocation_size()))
         .sum();
     assert!(
         handles.parts.iter().all(|part| part.len() < 201),
@@ -1146,6 +1125,42 @@ fn handles_count_as_their_tables_are_allocated() {
     drop(handles);
     assert_eq!(participant.holding(), before, "given back as they go");
     assert_eq!(size_of::<Handle>(), size_of::<usize>(), "a pointer, no key");
+}
+
+/// A registry's shard counts what its table allocates however its keys turn over. A key
+/// removed may leave a tombstone, which takes from the room a table's capacity says, and
+/// once that room is gone the table clears its tombstones in place, no larger: counted
+/// from its capacity, each clearing was counted as growth again, without end, and a
+/// participant at its cap kept fewer keys the longer they turned over (#613).
+#[test]
+fn a_registrys_tables_count_what_they_allocate_as_keys_turn_over() {
+    let participant = participant();
+    let registry = participant.registry();
+    let c = contract(100, 10);
+    // Keys of one shard, each new, so that one table holds them all and none takes back
+    // its own tombstone.
+    let shard = registry.index(b"k0");
+    let entries: Vec<Arc<Entry>> = (0..)
+        .map(|n: u64| format!("k{n}").into_bytes().into_boxed_slice())
+        .filter(|key| registry.index(key) == shard)
+        .take(1_100)
+        .map(|key| Arc::new(Entry::new(key, c, CYCLE, 0)))
+        .collect();
+    for entry in &entries[..100] {
+        registry.insert(Arc::clone(entry));
+    }
+    let filled = registry.tables();
+    // A hundred held throughout, the oldest let go of as each new one comes.
+    for (leaving, coming) in entries.iter().zip(&entries[100..]) {
+        registry.remove(leaving);
+        registry.insert(Arc::clone(coming));
+    }
+    // Its tombstones may make it double once, at its fullest; no more.
+    assert!(
+        registry.tables() <= 2 * filled,
+        "{} counted, {filled} filled",
+        registry.tables()
+    );
 }
 
 /// With one exchange in flight to a pod, nothing more goes to it until that one is
@@ -1761,15 +1776,22 @@ fn keys_chosen_to_share_a_shard_spread_under_another_processs_hash() {
     assert!(shards.len() > 180, "{} shards", shards.len());
 }
 
-/// A key's slot in the participant's table takes 72 bytes routed by today's pods, 88 by the
+/// What the participant keeps of a key takes 72 bytes routed by today's pods, 88 by the
 /// store's, whose pod ids are twice as long and which keeps the second half of its 128-bit
-/// key, the table holding up to twice the room its keys take: the batches it has not seen
-/// acknowledged, which between cycles it almost never has, kept apart behind a pointer, and
-/// when its copy was last heard of in eight bytes.
+/// key: the batches it has not seen acknowledged, which between cycles it almost never has,
+/// kept apart behind a pointer, and when its copy was last heard of in eight bytes. It is a
+/// block of its own, counted as glibc allocates it, and the key's slot in its table a
+/// pointer to it, the table holding up to three times the room its keys take (#613).
 #[test]
 fn a_keys_slot_is_small() {
     assert_eq!(size_of::<Tracked<PodId, ()>>(), 72);
     assert_eq!(size_of::<Tracked<u64, u64>>(), 88);
+    assert_eq!(Keys::<FixedState, PodId, ()>::KEY_BYTES, 80);
+    assert_eq!(
+        size_of::<Box<Tracked<PodId, ()>>>(),
+        size_of::<usize>(),
+        "a slot is a pointer"
+    );
 }
 
 /// When a key's copy was last heard of, kept in eight bytes, reads back as it was set:
@@ -2266,7 +2288,7 @@ fn entries_evicted_and_still_held_are_not_evicted_for_again() {
     }
     participant.on_cycle(CYCLE);
     let _ = participant.take_outgoing();
-    let each = entry_bytes(b"k0");
+    let each = kept_bytes(b"k0");
     let tables = participant.tables();
     participant.set_capacity(tables + 7 * each);
     participant.on_cycle(2 * CYCLE);
@@ -3130,7 +3152,7 @@ fn a_participant_past_its_capacity_evicts_the_least_recently_used() {
         participant.on_cycle(now);
         settle(&mut participant, &mut pod, now);
     }
-    let each = entry_bytes(&keys[0]);
+    let each = kept_bytes(&keys[0]);
     // The tables keep their room whatever is evicted: a cap whose nine tenths hold them and
     // two keys and a half. None counted as made lately, which would leave room for all five,
     // made within the span.
@@ -3182,7 +3204,7 @@ fn a_participant_evicting_from_a_sample_takes_the_least_recently_used_and_about_
         cutoff::stride(participant.key_count()) > 1,
         "read from a sample"
     );
-    let each = entry_bytes(&name(0));
+    let each = kept_bytes(&name(0));
     let room = keys / 2;
     participant.set_capacity((participant.tables() + room * each + each / 2) * 10 / 9);
     participant.on_cycle(20 * MS);
