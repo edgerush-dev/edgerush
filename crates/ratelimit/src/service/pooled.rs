@@ -43,11 +43,11 @@ use super::{
 use crate::chunked::{self, MinHeap};
 use crate::cutoff::{self, Count, First, Lately, Places};
 use crate::local::HANDLE_PARTS;
-use edgerush_memory::{allocation, arc, hash_table};
+use edgerush_memory::{allocation, arc};
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry as Slot;
 use keys::Keys;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 use std::sync::{Arc, RwLock};
 use sync::{AtomicBool, AtomicU32, AtomicU64, AtomicU128, Ordering};
@@ -110,8 +110,12 @@ impl Default for Levers {
 /// some 16 µs for a million keys, half a millisecond for 30 million.
 const SHARDS: usize = 4_096;
 
-/// One shard of a [`Registry`]: its entries by key.
-type Shard = RwLock<HashSet<Handle>>;
+/// The bits of a hash below a [`Registry`]'s shard's: a shard's table places a key by the
+/// hash's low bits and tags it with its top seven.
+const SHARD_SHIFT: u32 = 32;
+
+/// One shard of a [`Registry`]: its entries by key's hash.
+type Shard = RwLock<HashTable<Handle>>;
 
 /// A handle to an entry, found in a set by the entry's key: a set of them is a map from
 /// keys to entries with no copy of any key.
@@ -182,7 +186,7 @@ impl<S: BuildHasher> Registry<S> {
     fn new(hasher: S) -> Self {
         Self {
             hasher,
-            shards: (0..SHARDS).map(|_| RwLock::new(HashSet::new())).collect(),
+            shards: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
             scan: AtomicBool::new(false),
             terms: RwLock::new(HashMap::new()),
             tables: AtomicU64::new(0),
@@ -197,41 +201,63 @@ impl<S: BuildHasher> Registry<S> {
         self.tables.load(Ordering::Relaxed)
     }
 
-    /// Holds `handle` in `shard`, one of its own under its lock, counting what its table
-    /// grows by.
-    #[expect(
-        clippy::mutable_key_type,
-        reason = "a handle hashes and compares by its entry's key, which never changes"
-    )]
-    fn replace_in(&self, shard: &mut HashSet<Handle>, handle: Handle) {
-        let before = hash_table::<Handle>(shard.capacity());
-        shard.replace(handle);
-        let after = hash_table::<Handle>(shard.capacity());
-        if after > before {
-            self.tables.fetch_add(after - before, Ordering::Relaxed);
+    /// Holds `handle`, its key's hash `hash`, in `shard`, one of its own under its lock,
+    /// counting what its table grows by: as it is allocated, not from its capacity, which
+    /// falls as keys removed leave tombstones and rises again as the table clears them in
+    /// place, no larger (#613).
+    fn replace_in(&self, shard: &mut HashTable<Handle>, hash: u64, handle: Handle) {
+        let hasher = &self.hasher;
+        let before = allocation(shard.allocation_size());
+        match shard.entry(
+            hash,
+            |held| held.0.key == handle.0.key,
+            |held| hasher.hash_one(&*held.0.key),
+        ) {
+            Slot::Occupied(mut held) => *held.get_mut() = handle,
+            Slot::Vacant(room) => {
+                room.insert(handle);
+            }
+        }
+        // A table only grows: never less than it was.
+        let grown = allocation(shard.allocation_size()) - before;
+        if grown > 0 {
+            self.tables.fetch_add(grown, Ordering::Relaxed);
         }
     }
 
-    /// The shard of `key`, by number.
-    fn index(&self, key: &[u8]) -> usize {
-        // Less than the shard count, which fits in a `usize`.
-        (self.hasher.hash_one(key) % SHARDS as u64) as usize
+    /// The hash of `key`, which chooses its shard by bits its shard's table does not place
+    /// by.
+    fn hash(&self, key: &[u8]) -> u64 {
+        self.hasher.hash_one(key)
     }
 
-    fn shard(&self, key: &[u8]) -> &Shard {
-        // `index` is always less than the shard count.
-        &self.shards[self.index(key)]
+    /// The shard of a key of `hash`, by number.
+    fn index_of(hash: u64) -> usize {
+        // Truncated to the bits a shard takes, which fit any `usize`.
+        (hash >> SHARD_SHIFT) as usize % SHARDS
+    }
+
+    /// The shard of `key`, by number.
+    #[cfg(test)]
+    fn index(&self, key: &[u8]) -> usize {
+        Self::index_of(self.hash(key))
+    }
+
+    fn shard(&self, hash: u64) -> &Shard {
+        // `index_of` is always less than the shard count.
+        &self.shards[Self::index_of(hash)]
     }
 
     /// The live entry of `key` under `contract`, if the participant has made one.
     #[must_use]
     pub fn find(&self, key: &[u8], contract: Contract) -> Option<Arc<Entry>> {
+        let hash = self.hash(key);
         let shard = self
-            .shard(key)
+            .shard(hash)
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         shard
-            .get(key)
+            .find(hash, |held| *held.0.key == *key)
             .map(Handle::entry)
             .filter(|entry| entry.terms.contract == contract && !entry.snapshot().closed)
             .cloned()
@@ -251,11 +277,14 @@ impl<S: BuildHasher> Registry<S> {
         cycle: u64,
         now: u64,
     ) -> Option<(Arc<Entry>, bool)> {
+        let hash = self.hash(key);
         let mut shard = self
-            .shard(key)
+            .shard(hash)
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(held) = shard.get(key).map(Handle::entry)
+        if let Some(held) = shard
+            .find(hash, |held| *held.0.key == *key)
+            .map(Handle::entry)
             && !held.snapshot().closed
         {
             return (held.terms.contract == contract).then(|| (Arc::clone(held), false));
@@ -265,7 +294,7 @@ impl<S: BuildHasher> Registry<S> {
             self.terms(contract, cycle),
             now,
         ));
-        self.replace_in(&mut shard, Handle(Arc::clone(&entry)));
+        self.replace_in(&mut shard, hash, Handle(Arc::clone(&entry)));
         Some((entry, true))
     }
 
@@ -303,24 +332,23 @@ impl<S: BuildHasher> Registry<S> {
     }
 
     fn insert(&self, entry: Arc<Entry>) {
+        let hash = self.hash(&entry.key);
         let mut shard = self
-            .shard(&entry.key)
+            .shard(hash)
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.replace_in(&mut shard, Handle(entry));
+        self.replace_in(&mut shard, hash, Handle(entry));
     }
 
     /// Removes `entry`, if it is still the one held for its key.
     fn remove(&self, entry: &Arc<Entry>) {
+        let hash = self.hash(&entry.key);
         let mut shard = self
-            .shard(&entry.key)
+            .shard(hash)
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if shard
-            .get(&*entry.key)
-            .is_some_and(|held| Arc::ptr_eq(&held.0, entry))
-        {
-            shard.remove(&*entry.key);
+        if let Ok(held) = shard.find_entry(hash, |held| Arc::ptr_eq(&held.0, entry)) {
+            held.remove();
         }
     }
 }
