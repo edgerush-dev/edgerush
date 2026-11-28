@@ -48,6 +48,13 @@ pub struct Config {
     /// large copy so that replicas stay current; but none to a replica still taking its whole
     /// copy of the shard, which could not follow it, until that copy is in.
     pub window_bytes: u64,
+    /// The most bytes of whole copies and repairs, by the same count, a pod sends a second,
+    /// and takes in a second from all its owners together: an owner sends each replica its
+    /// share, this over the owners that replica says it is taking copies from, or over those
+    /// its table names, until it says. So that a catch-up takes at most a set share of either
+    /// end's store, however long it then lasts, and asks and copies of what changed keep the
+    /// rest (#616). Copies of what changed and handoffs go outside it, as outside the window.
+    pub pace_bytes: u64,
     /// How far a peer's wall clock may be off from a pod's before the pod warns of it: nothing
     /// corrects for skew, and copies carry wall-clock times taken to agree.
     pub skew_warning: Time,
@@ -66,14 +73,17 @@ pub enum ConfigError {
     Cycle,
     /// Parts of nothing.
     PartBytes,
+    /// A pace of nothing.
+    PaceBytes,
 }
 
 impl Config {
     /// The defaults: heartbeats every 100 ms, a pod stopping after 400 ms without a majority
     /// and taken out after 600 ms, elections spread over 200 ms, copies every 10 ms, 256 shards
     /// with two replicas each, forming waiting 5 s on a pod holding the latest table, no cap
-    /// on keys, copies in parts of 1 MiB, 2 MiB of them unanswered at most, and a warning of a
-    /// peer's wall clock 250 ms off.
+    /// on keys, copies in parts of 1 MiB, 2 MiB of them unanswered at most, at 12 MiB a second
+    /// (a third of a store's thread on the laptop it was measured on, #616), and a warning of
+    /// a peer's wall clock 250 ms off.
     #[must_use]
     pub const fn defaults() -> Self {
         Self {
@@ -88,6 +98,7 @@ impl Config {
             max_key_bytes: None,
             part_bytes: 1 << 20,
             window_bytes: 2 << 20,
+            pace_bytes: 12 << 20,
             skew_warning: ms(250),
         }
     }
@@ -116,6 +127,9 @@ impl Config {
         if self.part_bytes == 0 {
             return Err(ConfigError::PartBytes);
         }
+        if self.pace_bytes == 0 {
+            return Err(ConfigError::PaceBytes);
+        }
         Ok(())
     }
 }
@@ -138,5 +152,8 @@ mod tests {
         config.shards = 256;
         config.part_bytes = 0;
         assert_eq!(config.check(), Err(ConfigError::PartBytes));
+        config.part_bytes = 1;
+        config.pace_bytes = 0;
+        assert_eq!(config.check(), Err(ConfigError::PaceBytes));
     }
 }

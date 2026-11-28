@@ -95,6 +95,8 @@ pub struct Shape {
     pub part_bytes: u64,
     /// The most of whole copies and repairs unanswered to one pod: small, for copies paced.
     pub window_bytes: u64,
+    /// The bytes of whole copies and repairs a pod sends and takes in a second.
+    pub pace_bytes: u64,
 }
 
 impl Shape {
@@ -115,6 +117,7 @@ impl Shape {
             replicas: 2,
             part_bytes: Config::defaults().part_bytes,
             window_bytes: Config::defaults().window_bytes,
+            pace_bytes: Config::defaults().pace_bytes,
         }
     }
 }
@@ -128,6 +131,7 @@ pub fn cluster(seed: u64, shape: Shape) -> (World, Vec<NodeId>) {
     config.replicas = shape.replicas;
     config.part_bytes = shape.part_bytes;
     config.window_bytes = shape.window_bytes;
+    config.pace_bytes = shape.pace_bytes;
     let mut world = World::new(seed, config);
     world.set_forwarding(shape.forwarding);
     world.set_forwarder_decides(shape.forwarder_decides);
@@ -678,6 +682,7 @@ pub fn multi_key(seed: u64, shape: Shape, multi: crate::client::Multi, trouble: 
     config.replicas = shape.replicas;
     config.part_bytes = shape.part_bytes;
     config.window_bytes = shape.window_bytes;
+    config.pace_bytes = shape.pace_bytes;
     let mut world = World::new(seed, config);
     world.set_forwarding(shape.forwarding);
     world.set_forwarder_decides(shape.forwarder_decides);

@@ -443,6 +443,10 @@ pub struct Replicated {
     /// The last copy held without a gap.
     #[prost(uint64, tag = "4")]
     pub version: u64,
+    /// How many owners it is taking whole copies or copies in parts from; 0 for none, or a
+    /// pod that does not say.
+    #[prost(uint32, tag = "5")]
+    pub senders: u32,
 }
 
 /// A replica's answer to a part of a copy in more than one.
@@ -466,6 +470,10 @@ pub struct Took {
     /// The copy the copy follows; none for all the shard holds.
     #[prost(uint64, optional, tag = "6")]
     pub after: Option<u64>,
+    /// How many owners it is taking whole copies or copies in parts from; 0 for none, or a
+    /// pod that does not say.
+    #[prost(uint32, tag = "7")]
+    pub senders: u32,
 }
 
 /// A replica's word that it holds nothing of a shard.
@@ -931,11 +939,13 @@ pub fn wire<V: Value>(from: NodeId, message: Message<V>) -> Outgoing<V::Wire> {
             term,
             assignment,
             version,
+            senders,
         } => peer(Control::Replicated(Replicated {
             shard: u32::from(shard),
             term,
             assignment,
             version,
+            senders,
         })),
         Message::Heartbeat {
             term,
@@ -1029,6 +1039,7 @@ pub fn wire<V: Value>(from: NodeId, message: Message<V>) -> Outgoing<V::Wire> {
             after,
             version,
             part,
+            senders,
         } => peer(Control::Took(Took {
             shard: u32::from(shard),
             term,
@@ -1036,6 +1047,7 @@ pub fn wire<V: Value>(from: NodeId, message: Message<V>) -> Outgoing<V::Wire> {
             version,
             part,
             after,
+            senders,
         })),
         Message::Lacking { shard, term } => peer(Control::Lacking(Lacking {
             shard: u32::from(shard),
@@ -1175,6 +1187,7 @@ pub fn from_peer<V: Value>(sent: ToPeer<V::Wire>) -> Result<(NodeId, Message<V>)
             after: took.after,
             version: took.version,
             part: took.part,
+            senders: took.senders,
         },
         Control::Lacking(lacking) => Message::Lacking {
             shard: shard_id(lacking.shard)?,
@@ -1202,6 +1215,7 @@ pub fn from_peer<V: Value>(sent: ToPeer<V::Wire>) -> Result<(NodeId, Message<V>)
             term: answer.term,
             assignment: answer.assignment,
             version: answer.version,
+            senders: answer.senders,
         },
     };
     Ok((sent.from, message))
@@ -2056,29 +2070,33 @@ mod tests {
                         }
                     }
                 ),
-            (any::<ShardId>(), any::<(u64, u64, u64)>()).prop_map(
-                |(shard, (term, assignment, version))| Message::Replicated {
+            (any::<ShardId>(), any::<(u64, u64, u64)>(), any::<u32>()).prop_map(
+                |(shard, (term, assignment, version), senders)| Message::Replicated {
                     shard,
                     term,
                     assignment,
                     version,
+                    senders,
                 }
             ),
             (
                 any::<ShardId>(),
                 any::<(u64, u64, Option<u64>, u64)>(),
-                any::<u32>()
+                any::<(u32, u32)>()
             )
-                .prop_map(|(shard, (term, assignment, after, version), part)| {
-                    Message::Took {
-                        shard,
-                        term,
-                        assignment,
-                        after,
-                        version,
-                        part,
+                .prop_map(
+                    |(shard, (term, assignment, after, version), (part, senders))| {
+                        Message::Took {
+                            shard,
+                            term,
+                            assignment,
+                            after,
+                            version,
+                            part,
+                            senders,
+                        }
                     }
-                }),
+                ),
             (any::<ShardId>(), any::<u64>())
                 .prop_map(|(shard, term)| Message::Lacking { shard, term }),
             (

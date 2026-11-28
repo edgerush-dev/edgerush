@@ -513,6 +513,7 @@ fn a_rolling_windows_copy_carries_only_the_slots_changed() {
                 term,
                 assignment,
                 version,
+                senders: 0,
             };
             let _ = node.receive(to, held, ms(1));
         }

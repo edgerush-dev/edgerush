@@ -272,6 +272,66 @@ fn a_pod_replaced_is_copied_whole_shards_no_faster_than_their_answers() {
     }
 }
 
+/// Whole copies go at the pace, whoever sends them (#616): a pod replaced, every shard copied
+/// whole to it by the two left, takes them in no faster than the pace, give or take the first
+/// part each owner sends at once and a cycle's lateness made up, and near it, not at a crawl;
+/// so the catch-up takes the time the pace gives it. 256 shards of 200 keys, ~2.5 MB, at
+/// 512 KiB a second: some five seconds.
+#[test]
+fn a_pod_replaced_takes_in_its_copies_no_faster_than_the_pace() {
+    let replaced = Shape {
+        preload: 200,
+        clients: 0,
+        part_bytes: 16 << 10,
+        window_bytes: 32 << 10,
+        pace_bytes: 512 << 10,
+        ..Shape::defaults()
+    };
+    let keys = 200 * usize::from(replaced.shards);
+    for seed in SEEDS {
+        let (mut world, _) = scenario::cluster(seed, replaced);
+        let leader = world.leader().unwrap();
+        world.crash(leader);
+        let elected = world.run_while_not(ms(1_500), |world| world.leader().is_some());
+        assert!(elected.is_some(), "seed {seed}: no leader");
+        world.run_for(ms(1_000));
+        world.stats.most_taken_a_second = 0;
+        let new = world.add_pod();
+        let started = world.now();
+        let whole = |world: &World| {
+            world.settled()
+                && world
+                    .alive()
+                    .all(|pod| world.node(pod).is_some_and(|node| node.key_count() == keys))
+        };
+        assert!(
+            world.run_while_not(ms(60_000), whole).is_some(),
+            "seed {seed}: {new} never in, every key held by every pod"
+        );
+        let took = world.now() - started;
+        let most = world.stats.most_taken_a_second;
+        let bound = replaced.pace_bytes + 2 * replaced.part_bytes + replaced.pace_bytes / 50;
+        assert!(
+            most <= bound,
+            "seed {seed}: {most} bytes taken in a second, past {bound}"
+        );
+        assert!(
+            most >= replaced.pace_bytes * 3 / 4,
+            "seed {seed}: {most} bytes taken in a second at most: a crawl"
+        );
+        assert!(
+            took >= ms(4_000),
+            "seed {seed}: in after {} ms",
+            took / ms(1)
+        );
+        assert!(
+            world.stats.violations.is_empty(),
+            "{:?}",
+            world.stats.violations
+        );
+    }
+}
+
 /// Past `max_key_bytes`, every pod evicts down within it, owned keys and copies alike, and an
 /// owner's evictions reach its replicas: no replica keeps a key its owner evicted, so one
 /// promoted when the owner crashes brings none of them back at their old counts.

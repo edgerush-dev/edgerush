@@ -11,7 +11,7 @@ use edgerush_cluster::{
 use edgerush_cluster_modes::{Message, Value};
 use edgerush_cluster_synchronous::Rule;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 mod asynchronous;
 mod both;
@@ -244,6 +244,9 @@ pub struct Stats {
     /// time. A pod's tick that built a megabyte for each of many replicas froze its thread for
     /// longer than an election waits (#610).
     pub most_copied_at_once: u64,
+    /// The most bytes of whole copies and copies in parts any pod took in within one second,
+    /// by the store's count: never much past `pace_bytes`, whoever sends them (#616).
+    pub most_taken_a_second: u64,
     /// Requests counted more than once: a second answer "counted" sent a client for one.
     pub counted_twice: u64,
     /// Requests a client sent that could not reach their pod.
@@ -394,6 +397,9 @@ pub struct World {
     pub api_lag: Time,
     /// Pods the control plane judges gone while they run: Terminating on a node not ready.
     judged_gone: BTreeSet<NodeId>,
+    /// For each pod, what it had taken in of whole copies and copies in parts after each of
+    /// its steps of the last second, and when.
+    taken: BTreeMap<NodeId, VecDeque<(Time, u64)>>,
 }
 
 impl World {
@@ -447,6 +453,7 @@ impl World {
             control_down: false,
             api_lag: ms(1_000),
             judged_gone: BTreeSet::new(),
+            taken: BTreeMap::new(),
         };
         world.schedule(0, Event::ControlTick);
         world
@@ -1102,6 +1109,19 @@ impl World {
         if let Some(pod) = self.pods.get(&id) {
             let unanswered = pod.node.store().most_unanswered_bytes();
             self.stats.most_unanswered = self.stats.most_unanswered.max(unanswered);
+            let taken = pod.node.store().paced_bytes_taken();
+            let seen = self.taken.entry(id).or_default();
+            seen.push_back((self.now, taken));
+            while seen
+                .front()
+                .is_some_and(|(at, _)| self.now.saturating_sub(*at) > ms(1_000))
+            {
+                seen.pop_front();
+            }
+            let within = seen
+                .front()
+                .map_or(0, |(_, then)| taken.saturating_sub(*then));
+            self.stats.most_taken_a_second = self.stats.most_taken_a_second.max(within);
         }
         self.check(id);
     }

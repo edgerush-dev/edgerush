@@ -271,6 +271,24 @@ pub struct Node<V> {
     taking: BTreeMap<(ShardId, NodeId), Taking>,
     /// As owner: each copy going to a replica part by part, by the replica and the shard.
     sending: BTreeMap<(NodeId, ShardId), Sending>,
+    /// As owner: when the pace lets the next part of a whole copy or a repair go, to any
+    /// replica and to each: every part sent pushes both on by the time its bytes take, in all
+    /// at `pace_bytes` and to its replica at that replica's share of it (#616).
+    paced_until: Time,
+    paced_to: BTreeMap<NodeId, Time>,
+    /// As owner: how many owners each replica last said it is taking copies from, the share
+    /// of the pace it sends it.
+    senders_said: BTreeMap<NodeId, u32>,
+    /// As replica: when it last took a part of a whole copy or a copy in parts from each
+    /// owner, so that it says how many are sending it copies.
+    copies_from: BTreeMap<NodeId, Time>,
+    /// For each pod, the owners its committed table names of the shards it holds or takes
+    /// copies of, under the table numbered so: what a share is made of until a replica says.
+    owners_copying: (Stamp, Arc<BTreeMap<NodeId, u64>>),
+    /// The bytes of whole copies and copies in parts it has sent, parts sent again among them,
+    /// and taken in, by the store's count.
+    paced_sent: u64,
+    paced_taken: u64,
     /// As taker: each owner's last changes of a shard coming in parts, by the shard and that
     /// owner: their shard term and the number of the part that comes next in turn.
     handing_in: BTreeMap<(ShardId, NodeId), (u64, u32)>,
@@ -357,6 +375,13 @@ impl<V: Held> Node<V> {
             copied_under: BTreeMap::new(),
             taking: BTreeMap::new(),
             sending: BTreeMap::new(),
+            paced_until: 0,
+            paced_to: BTreeMap::new(),
+            senders_said: BTreeMap::new(),
+            copies_from: BTreeMap::new(),
+            owners_copying: ((0, 0), Arc::new(BTreeMap::new())),
+            paced_sent: 0,
+            paced_taken: 0,
             handing_in: BTreeMap::new(),
             announced: BTreeMap::new(),
             awaiting: BTreeMap::new(),
@@ -403,6 +428,20 @@ impl<V: Held> Node<V> {
     #[must_use]
     pub fn key_bytes(&self) -> u64 {
         self.data.bytes()
+    }
+
+    /// The bytes of whole copies and copies in parts it has sent, as owner, parts sent again
+    /// among them, by the store's count: what the pace holds to `pace_bytes` a second.
+    #[must_use]
+    pub const fn paced_bytes_sent(&self) -> u64 {
+        self.paced_sent
+    }
+
+    /// The bytes of whole copies and copies in parts it has taken in, as replica, by the
+    /// store's count: what its owners' shares of the pace hold to `pace_bytes` a second.
+    #[must_use]
+    pub const fn paced_bytes_taken(&self) -> u64 {
+        self.paced_taken
     }
 
     /// The keys it holds of each kind, and about the bytes they take, as
@@ -1662,14 +1701,22 @@ impl<V: Held> Node<V> {
 
     /// Sends the parts of copies going that their answers make room for — at most
     /// `window_bytes` unanswered to any one replica, across its shards, in shard order — and
-    /// again, from the first, those unanswered for [`PART_AGAIN`] cycles, each over the keys it
-    /// was.
+    /// that the pace lets go: a part once the parts before it have had the time their bytes
+    /// take at `pace_bytes`, and to its replica at its share (#616). And again, from the first,
+    /// those unanswered for [`PART_AGAIN`] cycles, each over the keys it was, the pace pushed
+    /// on by them as by any part, though they go at once.
     fn pace(&mut self, now: Time, out: &mut Outbox<V>) {
         let again = self.config.cycle.saturating_mul(PART_AGAIN);
         let most = self.config.part_bytes;
         let window = self.config.window_bytes;
+        let (rate, slack) = (self.config.pace_bytes, self.config.cycle);
         let mut unanswered = self.unanswered();
+        let shares = self.shares();
+        // A replica's pace that has run out is as none.
+        self.paced_to
+            .retain(|_, until| *until > now.saturating_sub(slack));
         for ((replica, shard), sending) in &mut self.sending {
+            let share = shares.get(replica).copied().unwrap_or(1);
             let held = self.data.shard(*shard);
             let keys = sending.keys.as_ref();
             if !sending.sent.is_empty() && now.saturating_sub(sending.at) >= again {
@@ -1682,10 +1729,18 @@ impl<V: Held> Node<V> {
                     };
                     let part = (sent.part, sent.more);
                     out.push((*replica, sending.part(*shard, part, entries, dropped)));
+                    self.paced_sent = self.paced_sent.saturating_add(sent.bytes);
+                    paced(&mut self.paced_until, now, sent.bytes, (rate, 1), slack);
+                    let to = self.paced_to.entry(*replica).or_insert(0);
+                    paced(to, now, sent.bytes, (rate, share), slack);
                 }
             }
             let going = unanswered.entry(*replica).or_default();
-            while !sending.ended && (*going == 0 || going.saturating_add(most) <= window) {
+            while !sending.ended
+                && (*going == 0 || going.saturating_add(most) <= window)
+                && self.paced_until <= now
+                && self.paced_to.get(replica).is_none_or(|until| *until <= now)
+            {
                 let (entries, dropped, to) =
                     cut_range(held, keys, sending.reached, None, Some(most));
                 let bytes = part_bytes(&entries, &dropped);
@@ -1706,8 +1761,81 @@ impl<V: Held> Node<V> {
                 sending.next = part.saturating_add(1);
                 sending.ended = !more;
                 *going = going.saturating_add(bytes);
+                self.paced_sent = self.paced_sent.saturating_add(bytes);
+                paced(&mut self.paced_until, now, bytes, (rate, 1), slack);
+                let to = self.paced_to.entry(*replica).or_insert(0);
+                paced(to, now, bytes, (rate, share), slack);
             }
         }
+    }
+
+    /// What it shares its pace to each replica it is copying to by: the owners that replica
+    /// last said it is taking copies from, or, until it says, the owners its table names of
+    /// the shards it holds or takes copies of; at least 1.
+    fn shares(&mut self) -> BTreeMap<NodeId, u64> {
+        let owners = self.owners_copying();
+        let mut shares = BTreeMap::new();
+        for (replica, _) in self.sending.keys() {
+            if shares.contains_key(replica) {
+                continue;
+            }
+            let said = self.senders_said.get(replica).copied().unwrap_or(0);
+            let share = if said > 0 {
+                u64::from(said)
+            } else {
+                owners.get(replica).copied().unwrap_or(1)
+            };
+            shares.insert(*replica, share.max(1));
+        }
+        shares
+    }
+
+    /// For each pod, the owners its committed table names of the shards it holds or takes
+    /// copies of: worked out once a table.
+    fn owners_copying(&mut self) -> Arc<BTreeMap<NodeId, u64>> {
+        let stamp = self.committed_stamp();
+        if self.owners_copying.0 != stamp {
+            let mut pairs = BTreeSet::new();
+            if let Some(table) = &self.committed {
+                for (index, entry) in table.shards.iter().enumerate() {
+                    let (Some(owner), Ok(shard)) = (entry.owner, ShardId::try_from(index)) else {
+                        continue;
+                    };
+                    for replica in copies_to(table, shard) {
+                        pairs.insert((replica, owner));
+                    }
+                }
+            }
+            let mut owners: BTreeMap<NodeId, u64> = BTreeMap::new();
+            for (replica, _) in pairs {
+                *owners.entry(replica).or_default() += 1;
+            }
+            self.owners_copying = (stamp, Arc::new(owners));
+        }
+        Arc::clone(&self.owners_copying.1)
+    }
+
+    /// How many owners it is taking whole copies or copies in parts from, as its answers say:
+    /// those it took a part of one from within the slowest gap between one owner's parts at
+    /// its share, `part_bytes` × the owners its table names / `pace_bytes`, so that an owner
+    /// sending slowly is never left out; 0 for none.
+    fn senders(&mut self, now: Time) -> u32 {
+        if self.copies_from.is_empty() {
+            return 0;
+        }
+        let owners = self
+            .owners_copying()
+            .get(&self.id)
+            .copied()
+            .unwrap_or(1)
+            .max(1);
+        let gap =
+            u128::from(self.config.part_bytes) * u128::from(owners) * u128::from(SECOND_NANOS)
+                / u128::from(self.config.pace_bytes.max(1));
+        let gap = Time::try_from(gap).unwrap_or(Time::MAX);
+        self.copies_from
+            .retain(|_, at| now.saturating_sub(*at) <= gap);
+        u32::try_from(self.copies_from.len()).unwrap_or(u32::MAX)
     }
 
     /// The bytes of copies going it has unanswered to each replica, by the store's count.
@@ -1736,6 +1864,7 @@ impl<V: Held> Node<V> {
         (term, assignment, after, version): CopyName,
         part: u32,
         next: Option<u32>,
+        senders: u32,
     ) -> Option<Message<V>> {
         next.filter(|next| part < *next).map(|next| Message::Took {
             shard,
@@ -1744,7 +1873,18 @@ impl<V: Held> Node<V> {
             after,
             version,
             part: next.saturating_sub(1),
+            senders,
         })
+    }
+
+    /// Keeps what `replica` says of how many owners send it copies: its share of the pace
+    /// from then; 0, from a pod saying none or not saying, leaves it to the table.
+    fn said_senders(&mut self, replica: NodeId, senders: u32) {
+        if senders > 0 {
+            self.senders_said.insert(replica, senders);
+        } else {
+            self.senders_said.remove(&replica);
+        }
     }
 
     /// The assignment of `replica` to `shard`, a new one if it has none.
@@ -2178,6 +2318,15 @@ impl<V: Held> Node<V> {
                 let taking = (shard, from);
                 let copy = (term, assignment, after, version);
                 let alone = part == 0 && !more;
+                // A whole copy or a copy in parts is paced at its owner: it says how many send
+                // it them. A repair of one part cannot be told from a copy of what changed.
+                if after.is_none() || !alone {
+                    self.copies_from.insert(from, now);
+                    self.paced_taken = self
+                        .paced_taken
+                        .saturating_add(part_bytes(&entries, &dropped));
+                }
+                let senders = self.senders(now);
                 // A first part starts the copy, unless it is the first of the copy it is taking,
                 // sent again: the parts after it it has answered for, and its owner sends on
                 // from them.
@@ -2201,7 +2350,8 @@ impl<V: Held> Node<V> {
                     .map(|taken| taken.next);
                 if !alone && next != Some(part) {
                     out.extend(
-                        Self::answer_again(shard, copy, part, next).map(|took| (from, took)),
+                        Self::answer_again(shard, copy, part, next, senders)
+                            .map(|took| (from, took)),
                     );
                     return out;
                 }
@@ -2272,6 +2422,7 @@ impl<V: Held> Node<V> {
                             after,
                             version,
                             part,
+                            senders,
                         },
                     ));
                 }
@@ -2301,6 +2452,7 @@ impl<V: Held> Node<V> {
                             term,
                             assignment,
                             version: held,
+                            senders,
                         },
                     ));
                 }
@@ -2310,7 +2462,9 @@ impl<V: Held> Node<V> {
                 term,
                 assignment,
                 version,
+                senders,
             } => {
+                self.said_senders(from, senders);
                 let owner = self.committed.as_ref().and_then(|table| {
                     table
                         .shards
@@ -2364,7 +2518,9 @@ impl<V: Held> Node<V> {
                 after,
                 version,
                 part,
+                senders,
             } => {
+                self.said_senders(from, senders);
                 if let Some(sending) = self.sending.get_mut(&(from, shard))
                     && (
                         sending.term,
@@ -2791,6 +2947,20 @@ fn cut_range<V: Held>(
     (entries, dropped, last)
 }
 
+/// A nanosecond's worth of a second, for rates.
+const SECOND_NANOS: u64 = 1_000_000_000;
+
+/// Pushes `until` on by the time `bytes` take at `rate` bytes a second shared `share` ways:
+/// from where it was, so that a part sent late, as the pace is looked at once a cycle or as
+/// answers come, does not slow the rest, but from no further back than `slack` before `now`,
+/// so that a pace idle a while does not let a burst go.
+fn paced(until: &mut Time, now: Time, bytes: u64, (rate, share): (u64, u64), slack: Time) {
+    let took =
+        u128::from(bytes) * u128::from(share) * u128::from(SECOND_NANOS) / u128::from(rate.max(1));
+    let took = Time::try_from(took).unwrap_or(Time::MAX);
+    *until = (*until).max(now.saturating_sub(slack)).saturating_add(took);
+}
+
 /// What a part carrying `entries` and `dropped` takes by the store's count, a key dropped
 /// counting as the bytes of its number.
 fn part_bytes<V: Held>(entries: &[(Key, Kept<V>)], dropped: &[Key]) -> u64 {
@@ -3130,9 +3300,12 @@ mod tests {
             .collect()
     }
 
+    /// Four shards, and copies unpaced, so that a test's copies go as fast as their answers
+    /// let them however little time passes; the pace's own tests set one.
     fn config() -> Config {
         let mut config = Config::defaults();
         config.shards = 4;
+        config.pace_bytes = u64::MAX;
         config
     }
 
@@ -3280,6 +3453,7 @@ mod tests {
                     term,
                     assignment,
                     version,
+                    senders: 0,
                 };
                 let _ = node.receive(replica, held, ms(1));
             }
@@ -4297,6 +4471,281 @@ mod tests {
         assert_eq!(replica.count(added), Some(4));
     }
 
+    /// The bytes of a part of a whole copy or of a copy in parts, by the store's count: none
+    /// for any other message.
+    fn paced_part(message: &Message<Counts>) -> Option<u64> {
+        match message {
+            Message::Replicate {
+                after,
+                part,
+                more,
+                entries,
+                dropped,
+                ..
+            } if after.is_none() || *part > 0 || *more => Some(part_bytes(entries, dropped)),
+            _ => None,
+        }
+    }
+
+    /// Pod 1 owning its share of `shards` shards of 12 keys each among `members`, its whole
+    /// copies three keys a part, at most two unanswered, paced at `parts` parts a second; each
+    /// other member holding the table: what 1 sent once it had it, and a part's bytes.
+    fn paced_owner(members: &[NodeId], shards: u16, parts: u64) -> (Node, Vec<Node>, Outbox, u64) {
+        let mut config = config();
+        config.shards = shards;
+        config.part_bytes = 3 * Kept::new(Counts::of(1)).bytes();
+        config.window_bytes = 2 * config.part_bytes;
+        config.pace_bytes = parts.saturating_mul(config.part_bytes);
+        let first = table::first(&named(members), shards, 2, 1);
+        let peers = |id: NodeId| -> Vec<NodeId> {
+            members
+                .iter()
+                .copied()
+                .filter(|member| *member != id)
+                .collect()
+        };
+        let mut owner = Node::new(1, address(1), config, peers(1));
+        let owned: Vec<ShardId> = first.owned_by(1).collect();
+        for shard in owned {
+            for key in (0..).filter(|key| shard_of(*key, shards) == shard).take(12) {
+                owner.load(key, Counts::of(1));
+            }
+        }
+        let mut replicas = Vec::new();
+        for id in peers(1) {
+            let mut replica = Node::new(id, address(id), config, peers(id));
+            let reply = Message::TableReply {
+                table: first.clone(),
+            };
+            let _ = replica.receive(1, reply, ms(1));
+            replicas.push(replica);
+        }
+        let sent = owner.receive(2, Message::TableReply { table: first }, ms(1));
+        (owner, replicas, sent, config.part_bytes)
+    }
+
+    /// Runs `owner` for `millis` milliseconds from 2 ms, ticking each, what it sends each of
+    /// `replicas` passed at once and their answers back, each saying the number of owners
+    /// `say` gives for its replica in place of its own count, if any: the bytes of whole
+    /// copies it sent each replica.
+    fn run_paced(
+        owner: &mut Node,
+        replicas: &mut [Node],
+        sent: Outbox,
+        millis: u64,
+        say: impl Fn(NodeId) -> Option<u32>,
+    ) -> BTreeMap<NodeId, u64> {
+        let mut bytes: BTreeMap<NodeId, u64> = BTreeMap::new();
+        let mut going: std::collections::VecDeque<(NodeId, Message<Counts>)> = sent.into();
+        for at in 0..millis {
+            let now = ms(2 + at);
+            going.extend(owner.tick(now));
+            while let Some((to, message)) = going.pop_front() {
+                let Some(replica) = replicas.iter_mut().find(|replica| replica.id() == to) else {
+                    continue;
+                };
+                if let Some(part) = paced_part(&message) {
+                    *bytes.entry(to).or_default() += part;
+                }
+                for (back, mut answer) in replica.receive(1, message, now) {
+                    if back != 1 {
+                        continue;
+                    }
+                    if let (
+                        Some(said),
+                        Message::Took { senders, .. } | Message::Replicated { senders, .. },
+                    ) = (say(to), &mut answer)
+                    {
+                        *senders = said;
+                    }
+                    going.extend(owner.receive(to, answer, now));
+                }
+            }
+        }
+        bytes
+    }
+
+    /// Whole copies go at the pace, however fast their answers come: at 40 parts a second, 20
+    /// parts' worth in half a second, give or take a part either way, where unpaced every part
+    /// goes at once; and what it sent is what it counts sent (#616).
+    #[test]
+    fn whole_copies_go_at_the_pace() {
+        let (mut owner, mut replicas, sent, part) = paced_owner(&[1, 2], 16, 40);
+        let bytes = run_paced(&mut owner, &mut replicas, sent, 500, |_| None);
+        let to_2 = bytes.get(&2).copied().unwrap_or(0);
+        assert!(
+            (19 * part..=21 * part).contains(&to_2),
+            "{} parts' worth in 500 ms",
+            to_2 / part
+        );
+        assert_eq!(owner.paced_bytes_sent(), to_2);
+        assert_eq!(replicas[0].paced_bytes_taken(), to_2);
+        let (mut owner, mut replicas, sent, part) = paced_owner(&[1, 2], 16, u64::MAX / 64);
+        let all = 12 * u64::try_from(owned_by_1(&owner).len()).unwrap() / 3 * part;
+        assert!(all > 30 * part, "too few to copy: {}", all / part);
+        let bytes = run_paced(&mut owner, &mut replicas, sent, 2, |_| None);
+        assert_eq!(bytes.get(&2).copied(), Some(all), "unpaced, all at once");
+    }
+
+    /// An owner sends a replica its share of the pace: the pace over the owners the replica
+    /// says send it copies, four here, so 10 parts a second of 40, where it says itself one.
+    #[test]
+    fn a_replica_is_sent_the_pace_over_the_owners_it_says_send_it() {
+        let (mut owner, mut replicas, sent, part) = paced_owner(&[1, 2], 16, 40);
+        let bytes = run_paced(&mut owner, &mut replicas, sent, 500, |_| Some(4));
+        let to_2 = bytes.get(&2).copied().unwrap_or(0);
+        // The first part goes before any answer, at the share the table gives: all of it.
+        assert!(
+            (5 * part..=7 * part).contains(&to_2),
+            "{} parts' worth in 500 ms",
+            to_2 / part
+        );
+    }
+
+    /// Until a replica says how many owners send it copies, or while it says none, its share
+    /// is the pace over the owners its table names of its shards (#616); and an owner sends no
+    /// more than the pace in all, however its replicas share it: 2, its shards' owners 1 and
+    /// 3, gets half the pace; 3, saying it is sent by 1 alone, the rest.
+    #[test]
+    fn until_a_replica_says_its_share_is_over_its_shards_owners_and_the_pace_holds_in_all() {
+        let (mut owner, mut replicas, sent, part) = paced_owner(&[1, 2, 3], 24, 40);
+        let bytes = run_paced(&mut owner, &mut replicas, sent, 500, |to| {
+            (to == 2).then_some(0)
+        });
+        let (to_2, to_3) = (
+            bytes.get(&2).copied().unwrap_or(0),
+            bytes.get(&3).copied().unwrap_or(0),
+        );
+        assert!(
+            (9 * part..=11 * part).contains(&to_2),
+            "{} parts' worth to 2 in 500 ms",
+            to_2 / part
+        );
+        assert!(
+            (19 * part..=21 * part).contains(&(to_2 + to_3)),
+            "{} parts' worth in all in 500 ms",
+            (to_2 + to_3) / part
+        );
+    }
+
+    /// Parts sent again count against the pace as any part, though they go at once: two parts
+    /// unanswered for 250 ms, lost on the way while all else gets through, go again, counted
+    /// sent, the pace pushed on by them.
+    #[test]
+    fn parts_sent_again_count_against_the_pace() {
+        let (mut owner, mut replicas, sent, part) = paced_owner(&[1, 2], 16, 40);
+        let mut sent_at = Vec::new();
+        let mut going: std::collections::VecDeque<(NodeId, Message<Counts>)> = sent.into();
+        for at in 1..450 {
+            let now = ms(at);
+            if at > 1 {
+                going.extend(owner.tick(now));
+            }
+            while let Some((to, message)) = going.pop_front() {
+                if let Some(bytes) = paced_part(&message) {
+                    sent_at.push((at, bytes));
+                    continue;
+                }
+                if to == 2 {
+                    for (back, answer) in replicas[0].receive(1, message, now) {
+                        if back == 1 {
+                            going.extend(owner.receive(2, answer, now));
+                        }
+                    }
+                }
+            }
+        }
+        let all = sent_at.iter().map(|(_, bytes)| bytes).sum::<u64>();
+        assert_eq!(
+            all,
+            4 * part,
+            "two parts, then the same two again: {sent_at:?}"
+        );
+        let again_at = sent_at[2].0;
+        assert_eq!(sent_at[3].0, again_at, "both again at once: {sent_at:?}");
+        assert_eq!(owner.paced_bytes_sent(), 4 * part);
+        // Two parts' time, 25 ms each, from no further back than a cycle before they went.
+        assert!(
+            owner.paced_until >= ms(again_at) - ms(10) + ms(50),
+            "pushed on by the parts sent again: {sent_at:?}"
+        );
+    }
+
+    /// A replica says, in its answers, how many owners send it whole copies or copies in parts:
+    /// those it took a part of one from within the slowest gap between one owner's parts at
+    /// its share, `part_bytes` × its shards' owners (2 here) / the pace (100 parts a second):
+    /// 20 ms. A copy of what changed counts no sender; what it took in of the rest is counted
+    /// taken (#616).
+    #[test]
+    fn a_replica_says_how_many_owners_send_it_copies() {
+        let mut config = config();
+        config.part_bytes = Kept::new(Counts::of(1)).bytes();
+        config.pace_bytes = 100 * config.part_bytes;
+        let table = table::first(&named(&[1, 2, 3]), 4, 2, 1);
+        let shard_of_owner = |owner| {
+            (0..4)
+                .find(|shard| table.owner(*shard) == Some(owner))
+                .unwrap()
+        };
+        let (of_1, of_3) = (shard_of_owner(1), shard_of_owner(3));
+        let mut replica = Node::new(2, address(2), config, [1, 3]);
+        let _ = replica.receive(
+            1,
+            Message::TableReply {
+                table: table.clone(),
+            },
+            ms(1),
+        );
+        let key_of = |shard| (0..).find(|key| shard_of(*key, 4) == shard).unwrap();
+        let part = |shard, after: Option<u64>, number: u32, more: bool| Message::Replicate {
+            shard,
+            term: table.shards[usize::from(shard)].term,
+            assignment: 1,
+            after,
+            version: 1,
+            under: (0, 0),
+            entries: vec![(key_of(shard), Kept::new(Counts::of(u64::from(number) + 1)))],
+            dropped: Vec::new(),
+            part: number,
+            more,
+        };
+        let said = |out: &Outbox| -> Vec<u32> {
+            out.iter()
+                .filter_map(|(_, message)| match message {
+                    Message::Took { senders, .. } | Message::Replicated { senders, .. } => {
+                        Some(*senders)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            said(&replica.receive(1, part(of_1, None, 0, true), ms(10))),
+            [1]
+        );
+        assert_eq!(
+            said(&replica.receive(3, part(of_3, None, 0, true), ms(11))),
+            [2]
+        );
+        assert_eq!(
+            said(&replica.receive(1, part(of_1, None, 1, true), ms(31))),
+            [2],
+            "within 20 ms"
+        );
+        assert_eq!(
+            said(&replica.receive(1, part(of_1, None, 2, true), ms(32))),
+            [1],
+            "3 left out"
+        );
+        let changes = part(of_3, Some(1), 0, false);
+        assert_eq!(
+            said(&replica.receive(3, changes, ms(33))),
+            [1],
+            "a copy of changes"
+        );
+        assert_eq!(replica.paced_bytes_taken(), 4 * config.part_bytes);
+    }
+
     /// A part lost on the way holds up its copy, which is not sent whole again: 250 ms on, the
     /// parts unanswered go again, each over the keys it covered — a key of the part lost grown
     /// meanwhile past what a part cut afresh would take with it — and the copies go on to their
@@ -4525,6 +4974,7 @@ mod tests {
             after,
             version,
             part,
+            senders: 0,
         };
         let unanswered = |owner: &Node| -> Vec<u32> {
             owner
@@ -4956,6 +5406,7 @@ mod tests {
             term: 1,
             assignment,
             version,
+            senders: 0,
         };
         let _ = node.receive(3, caught_up, ms(9));
         let out = node.tick(ms(30));
@@ -5270,6 +5721,7 @@ mod tests {
                             term,
                             assignment,
                             version,
+                            senders: 0,
                         };
                         answers.push((now + trip, answer));
                     }
@@ -5322,6 +5774,7 @@ mod tests {
                 term: *term,
                 assignment: *assignment,
                 version: *version,
+                senders: 0,
             }),
             _ => None,
         };
@@ -5447,6 +5900,7 @@ mod tests {
             term: 1,
             assignment: owner.assignments.get(&(shard, 3)).copied().unwrap_or(0),
             version: owner.versions.get(&shard).copied().unwrap_or(1),
+            senders: 0,
         };
         let _ = owner.receive(3, caught_up, ms(9));
         let told: Vec<Time> = (10..600)
@@ -5546,6 +6000,7 @@ mod tests {
             term,
             assignment,
             version,
+            senders: 0,
         };
         let _ = node.receive(3, said, ms(5));
         let hands_on = |out: &Outbox| {
@@ -5649,6 +6104,7 @@ mod tests {
             term: 1,
             assignment,
             version,
+            senders: 0,
         };
         let _ = owner.receive(2, said(version), ms(2));
         let _ = owner.receive(2, said(0), ms(3));
@@ -5675,6 +6131,7 @@ mod tests {
             term: 1,
             assignment,
             version,
+            senders: 0,
         };
         let _ = owner.receive(2, said(version), ms(2));
         let key = (0..).find(|key| shard_of(*key, 4) == shard).unwrap_or(0);
@@ -5737,6 +6194,7 @@ mod tests {
             term: 1,
             assignment,
             version,
+            senders: 0,
         };
         let _ = owner.receive(2, held, ms(100));
         let following = (1..30).any(|at| {
@@ -5777,6 +6235,7 @@ mod tests {
             term: 1,
             assignment,
             version,
+            senders: 0,
         };
         let _ = owner.receive(2, held, ms(1_005));
         let mut repaired = BTreeSet::new();
@@ -5810,6 +6269,7 @@ mod tests {
             term: 1,
             assignment,
             version,
+            senders: 0,
         };
         let _ = owner.receive(2, held, ms(2));
         let key = (0..).find(|key| shard_of(*key, 4) == shard).unwrap_or(0);
@@ -5857,6 +6317,7 @@ mod tests {
             term: 1,
             assignment,
             version,
+            senders: 0,
         };
         let _ = owner.receive(2, held, ms(2));
         // A shard of more keys than ever go unanswered, so that it is never sent whole again.
@@ -6166,6 +6627,7 @@ mod tests {
                 term: 1,
                 assignment,
                 version,
+                senders: 0,
             };
             let _ = owner.receive(2, held, ms(2));
             let key = (0..).find(|key| shard_of(*key, 4) == shard).unwrap_or(0);
@@ -6271,6 +6733,7 @@ mod tests {
                 term,
                 assignment,
                 version,
+                senders: 0,
             },
             ms(4),
         );
@@ -6396,6 +6859,7 @@ mod tests {
             term: 1,
             assignment,
             version,
+            senders: 0,
         };
         let _ = owner.receive(2, said, ms(2));
         let _ = owner.receive(2, Message::Lacking { shard, term: 1 }, ms(3));
