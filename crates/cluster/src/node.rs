@@ -1485,18 +1485,29 @@ impl<V: Held> Node<V> {
                     .as_ref()
                     .and_then(|before| before.shards.get(index))
                     .and_then(|before| before.owner.map(|owner| (owner, before.term)));
+                let moved = self.awaiting.contains_key(&id)
+                    || self.handed_in.get(&id) == Some(&shard.term)
+                    || self.handed_behind.contains_key(&id);
+                // At a failover a replica holding just the copy it held goes on, so it must
+                // hold no keys past that copy, which the replica would lack; at a move the old
+                // owner names every key changed since each replica answered, so keys it took
+                // past its copy are sent on with them.
                 let base = owner_before.and_then(|(owner, term)| {
-                    self.holding(id, self.id, shard.term)
-                        .filter(|(from, held, _)| (*from, *held) == (owner, term))
+                    let held = if moved {
+                        self.have
+                            .get(&id)
+                            .map(|(from, held, _, version)| (*from, *held, *version))
+                            .filter(|(_, _, version)| *version > 0)
+                    } else {
+                        self.holding(id, self.id, shard.term)
+                    };
+                    held.filter(|(from, held, _)| (*from, *held) == (owner, term))
                 });
                 if let Some((from, term, version)) = base {
                     waits = true;
                     self.versions.insert(id, version);
                     self.taken_from.insert(id, (from, term, version));
                     self.took_at.insert(id, now);
-                    let moved = self.awaiting.contains_key(&id)
-                        || self.handed_in.get(&id) == Some(&shard.term)
-                        || self.handed_behind.contains_key(&id);
                     let (least, most) = if moved {
                         (u64::MAX, u64::MAX)
                     } else {
@@ -5350,6 +5361,82 @@ mod tests {
             told(&out, 1, shard),
             (vec![None], Vec::new()),
             "saying less: whole"
+        );
+    }
+
+    /// Keys taken past its copy, from a copy of what changed that did not follow it, keep a
+    /// new owner at a failover from going on from any replica, which would lack them: it copies
+    /// whole at once. At a move they do not: the old owner names every key changed since each
+    /// replica answered, so the taker still goes on from where each holds the shard (#616: under
+    /// steady writes a pod caught up by repairs took such copies, and copied every shard moved
+    /// back to it whole).
+    #[test]
+    fn keys_past_its_copy_keep_a_new_owner_from_going_on_at_a_failover_alone() {
+        let past = |node: &mut Node, shard: ShardId, key: Key| {
+            let late = Message::Replicate {
+                shard,
+                term: 1,
+                assignment: 1,
+                after: Some(9),
+                version: 10,
+                under: node.committed_stamp(),
+                entries: vec![(key, Kept::new(Counts::of(4)))],
+                dropped: Vec::new(),
+                part: 0,
+                more: false,
+            };
+            let _ = node.receive(1, late, ms(2));
+        };
+        let (mut node, shard, key) = holding_from_1(3);
+        past(&mut node, shard, key);
+        let table = node.committed().cloned().unwrap();
+        let failed = failed_over(&table, shard, 2, &[3]);
+        let out = node.receive(1, Message::TableReply { table: failed }, ms(3));
+        assert_eq!(told(&out, 3, shard), (vec![None], Vec::new()), "a failover");
+        let (mut node, shard, key) = holding_from_1(3);
+        past(&mut node, shard, key);
+        let table = node.committed().cloned().unwrap();
+        let mut moving = table.clone();
+        moving.version = 2;
+        moving.moves = vec![(shard, 2, moving.stamp())];
+        let _ = node.receive(
+            1,
+            Message::TableReply {
+                table: moving.clone(),
+            },
+            ms(3),
+        );
+        let Some(mut moved) = table::moved(&moving, shard, 2) else {
+            panic!("not moved");
+        };
+        moved.version = 3;
+        let term = moved.shards[usize::from(shard)].term;
+        let out = node.receive(1, Message::TableReply { table: moved }, ms(4));
+        assert_eq!(
+            told(&out, 3, shard),
+            (Vec::new(), Vec::new()),
+            "a move: at once"
+        );
+        let last = Message::Handoff {
+            shard,
+            term,
+            entries: Vec::new(),
+            dropped: Vec::new(),
+            part: 0,
+            more: false,
+            behind: vec![(3, 3, vec![key])],
+        };
+        let _ = node.receive(1, last, ms(5));
+        let word = Message::Lacking {
+            shard,
+            term,
+            held: Some((1, 1, 3)),
+        };
+        let out = node.receive(3, word, ms(6));
+        assert_eq!(
+            told(&out, 3, shard),
+            (Vec::new(), vec![3]),
+            "a move: goes on"
         );
     }
 
