@@ -141,7 +141,8 @@ struct Sending {
     ended: bool,
     /// Its parts unanswered, in order.
     sent: Vec<Sent>,
-    /// When a part of it was last answered, or it was last sent again.
+    /// When a part of it went with none unanswered, a part of it was last answered, or it was
+    /// last sent again: what its parts' wait for an answer is timed from.
     at: Time,
 }
 
@@ -1977,6 +1978,12 @@ impl<V: Held> Node<V> {
                     *replica,
                     sending.part(*shard, (part, more), entries, dropped),
                 ));
+                // A part going with none unanswered starts the wait for its answer: a copy that
+                // waited its turn behind others, its first part going long after it was made,
+                // is not sent again at once (#616).
+                if sending.sent.is_empty() {
+                    sending.at = now;
+                }
                 sending.sent.push(Sent {
                     part,
                     after: sending.reached,
@@ -4856,6 +4863,16 @@ mod tests {
     /// copies three keys a part, at most two unanswered, paced at `parts` parts a second; each
     /// other member holding the table: what 1 sent once it had it, and a part's bytes.
     fn paced_owner(members: &[NodeId], shards: u16, parts: u64) -> (Node, Vec<Node>, Outbox, u64) {
+        paced_owner_of(members, shards, 12, parts)
+    }
+
+    /// As [`paced_owner`], each shard holding `per` keys.
+    fn paced_owner_of(
+        members: &[NodeId],
+        shards: u16,
+        per: usize,
+        parts: u64,
+    ) -> (Node, Vec<Node>, Outbox, u64) {
         let mut config = config();
         config.shards = shards;
         config.part_bytes = 3 * Kept::new(Counts::of(1)).bytes();
@@ -4872,7 +4889,10 @@ mod tests {
         let mut owner = Node::new(1, address(1), config, peers(1));
         let owned: Vec<ShardId> = first.owned_by(1).collect();
         for shard in owned {
-            for key in (0..).filter(|key| shard_of(*key, shards) == shard).take(12) {
+            for key in (0..)
+                .filter(|key| shard_of(*key, shards) == shard)
+                .take(per)
+            {
                 owner.load(key, Counts::of(1));
             }
         }
@@ -5034,6 +5054,56 @@ mod tests {
             owner.paced_until >= ms(again_at) - ms(10) + ms(50),
             "pushed on by the parts sent again: {sent_at:?}"
         );
+    }
+
+    /// A copy that waited its turn at the pace is not sent again as soon as its first part goes:
+    /// a part unanswered is sent again 250 ms after it went, not after its copy was made (#616:
+    /// at the pace a replaced pod's copies waited seconds for their turn, each then sent twice,
+    /// its pod taking in twice what it held).
+    #[test]
+    fn a_copy_waiting_its_turn_is_sent_again_only_once_its_part_has_waited() {
+        // Copies of one part each, 20 parts a second: the second goes about 50 ms on, after its
+        // copy was made with the first's, and none is answered.
+        let (mut owner, mut replicas, sent, _) = paced_owner_of(&[1, 2], 16, 3, 20);
+        let mut first: BTreeMap<ShardId, Time> = BTreeMap::new();
+        let mut again: Vec<(ShardId, Time)> = Vec::new();
+        let mut going: std::collections::VecDeque<(NodeId, Message<Counts>)> = sent.into();
+        for at in 1..700 {
+            let now = ms(at);
+            if at > 1 {
+                going.extend(owner.tick(now));
+            }
+            while let Some((to, message)) = going.pop_front() {
+                if let Message::Replicate {
+                    shard, after: None, ..
+                } = &message
+                {
+                    if first.contains_key(shard) {
+                        again.push((*shard, now));
+                    } else {
+                        first.insert(*shard, now);
+                    }
+                    continue;
+                }
+                if to == 2 {
+                    for (back, answer) in replicas[0].receive(1, message, now) {
+                        if back == 1 {
+                            going.extend(owner.receive(2, answer, now));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(first.len() >= 2, "too few copies went: {first:?}");
+        assert!(!again.is_empty(), "none sent again");
+        for (shard, at) in &again {
+            let went = first[shard];
+            assert!(
+                at.saturating_sub(went) >= ms(250),
+                "shard {shard} sent again {} ms after it went: {first:?} {again:?}",
+                at.saturating_sub(went) / ms(1)
+            );
+        }
     }
 
     /// A replica says, in its answers, how many owners send it whole copies or copies in parts:
