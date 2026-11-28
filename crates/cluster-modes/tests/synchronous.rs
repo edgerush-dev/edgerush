@@ -596,6 +596,7 @@ fn a_rolling_windows_copy_carries_only_the_slots_changed() {
         dropped: Vec::new(),
         part: 0,
         more: false,
+        behind: Vec::new(),
     };
     let _ = node.receive(1, last, ms(41));
     let whole: Outbox = (42..=55).flat_map(|at| node.tick(ms(at))).collect();

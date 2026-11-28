@@ -97,6 +97,24 @@ struct Taking {
     done: bool,
 }
 
+/// A move's word of one other replica: it, the copy it said it holds every one up to, and the
+/// keys changed since that it has not said it holds (#616).
+type Behind = (NodeId, u64, Vec<Key>);
+
+/// A replica a new owner may go on from: one holding the shard from `from` under shard term
+/// `term`, as far as a copy from `least` to `most`, is told it holds the new owner's copy
+/// `as_version`, and sent `keys` and what changed since as a repair (#616). A move's replicas
+/// wait for the old owner's word of them, `least` the most there is until it comes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GoOn {
+    from: NodeId,
+    term: u64,
+    least: u64,
+    most: u64,
+    keys: BTreeSet<Key>,
+    as_version: u64,
+}
+
 /// What names a copy: its shard term, the replica's assignment, the copy it follows and its
 /// number. A repair takes the number of the copy of changes before it, so the copy it follows
 /// tells the two apart: a part of one is never answered, nor its answer counted, as the other's.
@@ -289,6 +307,24 @@ pub struct Node<V> {
     /// and taken in, by the store's count.
     paced_sent: u64,
     paced_taken: u64,
+    /// As an owner that took a shard from another it held it from: each replica it may go on
+    /// from where that replica holds the shard, rather than copy it whole, once it says so
+    /// (#616).
+    going_on: BTreeMap<(ShardId, NodeId), GoOn>,
+    /// When it took up each such shard, or a move's word of its replicas came: a replica that
+    /// says nothing that long after is copied whole.
+    took_at: BTreeMap<ShardId, Time>,
+    /// For each such shard, the owner it held it from, that owner's shard term, and the copy it
+    /// held every one up to: where it took it up.
+    taken_from: BTreeMap<ShardId, (NodeId, u64, u64)>,
+    /// As a taker: a move's word of the other replicas, from its last changes, come before the
+    /// table naming it the owner.
+    handed_behind: BTreeMap<ShardId, (NodeId, Vec<Behind>)>,
+    /// As replica: the shards it took keys of from a copy that did not follow what it holds,
+    /// with that copy's number where it came from the owner it holds the shard from, none
+    /// where it came from another: what it holds goes past what it says it holds, until it
+    /// holds as far, or a whole copy.
+    beyond: BTreeMap<ShardId, Option<u64>>,
     /// As taker: each owner's last changes of a shard coming in parts, by the shard and that
     /// owner: their shard term and the number of the part that comes next in turn.
     handing_in: BTreeMap<(ShardId, NodeId), (u64, u32)>,
@@ -382,6 +418,11 @@ impl<V: Held> Node<V> {
             owners_copying: ((0, 0), Arc::new(BTreeMap::new())),
             paced_sent: 0,
             paced_taken: 0,
+            going_on: BTreeMap::new(),
+            took_at: BTreeMap::new(),
+            taken_from: BTreeMap::new(),
+            handed_behind: BTreeMap::new(),
+            beyond: BTreeMap::new(),
             handing_in: BTreeMap::new(),
             announced: BTreeMap::new(),
             awaiting: BTreeMap::new(),
@@ -1417,15 +1458,21 @@ impl<V: Held> Node<V> {
             }
             if !mine {
                 self.announced.remove(&id);
+                self.going_on.retain(|(shard, _), _| *shard != id);
+                self.took_at.remove(&id);
+                self.taken_from.remove(&id);
                 continue;
             }
-            // A replica new to this shard is sent all it holds; taking the shard, every replica
-            // is, its copies numbered afresh.
+            // A replica new to this shard is sent all it holds. Taking the shard, every replica
+            // is, its copies numbered afresh; but taking it from an owner it held it from, it
+            // numbers them on from where it held it, and may go on from where each replica
+            // holds it, once that one says, or a move's old owner says of it (#616).
             let had: Option<Vec<NodeId>> = before
                 .as_ref()
                 .and_then(|before| before.shards.get(index))
                 .filter(|before| before.owner == Some(self.id))
                 .map(|before| before.replicas.clone());
+            let mut waits = false;
             if had.is_none() {
                 self.versions.insert(id, 1);
                 self.acked.retain(|(shard, _), _| *shard != id);
@@ -1433,18 +1480,82 @@ impl<V: Held> Node<V> {
                 self.unacked.retain(|(shard, _), _| *shard != id);
                 self.round_trips.retain(|(shard, _), _| *shard != id);
                 self.sending.retain(|(_, shard), _| *shard != id);
+                self.going_on.retain(|(shard, _), _| *shard != id);
+                let owner_before = before
+                    .as_ref()
+                    .and_then(|before| before.shards.get(index))
+                    .and_then(|before| before.owner.map(|owner| (owner, before.term)));
+                let base = owner_before.and_then(|(owner, term)| {
+                    self.holding(id, self.id, shard.term)
+                        .filter(|(from, held, _)| (*from, *held) == (owner, term))
+                });
+                if let Some((from, term, version)) = base {
+                    waits = true;
+                    self.versions.insert(id, version);
+                    self.taken_from.insert(id, (from, term, version));
+                    self.took_at.insert(id, now);
+                    let moved = self.awaiting.contains_key(&id)
+                        || self.handed_in.get(&id) == Some(&shard.term)
+                        || self.handed_behind.contains_key(&id);
+                    let (least, most) = if moved {
+                        (u64::MAX, u64::MAX)
+                    } else {
+                        (version, version)
+                    };
+                    // Only a replica that held the shard before, as owner or replica, may hold
+                    // anything to go on from: one new to it is copied whole at once.
+                    let held_before: Vec<NodeId> = before
+                        .as_ref()
+                        .and_then(|before| before.shards.get(index))
+                        .map(|before| {
+                            before
+                                .owner
+                                .into_iter()
+                                .chain(before.replicas.iter().copied())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for replica in &shard.replicas {
+                        let assignment = self.assign(id, *replica);
+                        if !held_before.contains(replica) {
+                            let copy = Sending::new(
+                                (shard.term, assignment),
+                                None,
+                                version,
+                                table.stamp(),
+                                None,
+                            );
+                            self.start(*replica, id, copy, now, out);
+                            continue;
+                        }
+                        let go_on = GoOn {
+                            from,
+                            term,
+                            least,
+                            most,
+                            keys: BTreeSet::new(),
+                            as_version: version,
+                        };
+                        self.going_on.insert((id, *replica), go_on);
+                    }
+                    if let Some((sender, behind)) = self.handed_behind.remove(&id) {
+                        self.go_on_after_handoff(id, sender, behind, now);
+                    }
+                }
             }
-            let version = self.versions.get(&id).copied().unwrap_or(1);
-            let had = had.unwrap_or_default();
-            for replica in shard
-                .replicas
-                .iter()
-                .filter(|replica| !had.contains(replica))
-            {
-                let assignment = self.assign(id, *replica);
-                let copy =
-                    Sending::new((shard.term, assignment), None, version, table.stamp(), None);
-                self.start(*replica, id, copy, now, out);
+            if !waits {
+                let version = self.versions.get(&id).copied().unwrap_or(1);
+                let had = had.unwrap_or_default();
+                for replica in shard
+                    .replicas
+                    .iter()
+                    .filter(|replica| !had.contains(replica))
+                {
+                    let assignment = self.assign(id, *replica);
+                    let copy =
+                        Sending::new((shard.term, assignment), None, version, table.stamp(), None);
+                    self.start(*replica, id, copy, now, out);
+                }
             }
         }
         let still = |(shard, replica): &(ShardId, NodeId)| {
@@ -1556,8 +1667,10 @@ impl<V: Held> Node<V> {
                     .sending
                     .get(&(*replica, shard))
                     .is_some_and(|sending| sending.after.is_none());
+                // Nor to a replica it may go on from, which could not follow it until told to.
+                let going_on = self.going_on.contains_key(&(shard, *replica));
                 if alone {
-                    if taking_whole {
+                    if taking_whole || going_on {
                         continue;
                     }
                     let copy = Message::Replicate {
@@ -1573,7 +1686,7 @@ impl<V: Held> Node<V> {
                         more: false,
                     };
                     out.push((*replica, copy));
-                } else if !self.sending.contains_key(&(*replica, shard)) {
+                } else if !self.sending.contains_key(&(*replica, shard)) && !going_on {
                     // Changes of many parts go as a whole copy of many does, a few parts at a
                     // time, so that it has one copy of many parts going to a replica of a shard
                     // at most. With one going, they wait in `unacked` for the repair after it,
@@ -1603,6 +1716,15 @@ impl<V: Held> Node<V> {
             let version = self.versions.get(&shard).copied().unwrap_or(1);
             for replica in &copies_to(&table, shard) {
                 let copy = (shard, *replica);
+                // A replica it may go on from waits for its word a while (#616).
+                if self.going_on.contains_key(&copy) {
+                    let since = self.took_at.get(&shard).copied().unwrap_or(0);
+                    let wait = self.config.heartbeat.saturating_mul(WORD_WAIT);
+                    if now.saturating_sub(since) < wait {
+                        continue;
+                    }
+                    self.going_on.remove(&copy);
+                }
                 if self.acked.get(&copy).copied().unwrap_or(0) >= version {
                     self.behind.remove(&copy);
                     continue;
@@ -1662,10 +1784,104 @@ impl<V: Held> Node<V> {
                     Message::Lacking {
                         shard,
                         term: entry.term,
+                        held: self.holding(shard, owner, entry.term),
                     },
                 ));
             }
         }
+    }
+
+    /// What it holds of `shard` from an owner other than `owner` under `term`, that a new
+    /// owner may go on from: that owner, its shard term and the copy it holds every one up to;
+    /// none for nothing, or for keys it took past that copy (#616).
+    fn holding(&self, shard: ShardId, owner: NodeId, term: u64) -> Option<(NodeId, u64, u64)> {
+        let (from, held, _, version) = *self.have.get(&shard)?;
+        if (from, held) == (owner, term) || version == 0 {
+            return None;
+        }
+        match self.beyond.get(&shard) {
+            Some(None) => None,
+            Some(Some(past)) if *past > version => None,
+            _ => Some((from, held, version)),
+        }
+    }
+
+    /// As owner: what `replica` says it holds of `shard`, taken from another, `held`: told to
+    /// go on from there where it may, else copied whole at once; a move's replicas wait for the
+    /// old owner's word of them (#616).
+    fn word_of(
+        &mut self,
+        replica: NodeId,
+        (shard, term): (ShardId, u64),
+        held: Option<(NodeId, u64, u64)>,
+        now: Time,
+        out: &mut Outbox<V>,
+    ) {
+        let Some(go_on) = self.going_on.get(&(shard, replica)) else {
+            return;
+        };
+        let fits = held.filter(|(from, had, version)| {
+            (*from, *had) == (go_on.from, go_on.term)
+                && (go_on.least..=go_on.most).contains(version)
+        });
+        let (waits, version) = (go_on.least == u64::MAX, go_on.as_version);
+        if let Some(holding) = fits {
+            let assignment = self.assignment(shard, replica);
+            let told = Message::Continue {
+                shard,
+                term,
+                assignment,
+                version,
+                holding,
+            };
+            out.push((replica, told));
+        } else if !waits {
+            self.going_on.remove(&(shard, replica));
+            let assignment = self.assignment(shard, replica);
+            let version = self.versions.get(&shard).copied().unwrap_or(1);
+            let copy = Sending::new(
+                (term, assignment),
+                None,
+                version,
+                self.committed_stamp(),
+                None,
+            );
+            self.start(replica, shard, copy, now, out);
+        }
+    }
+
+    /// A move's last changes in from `sender`: each other replica they name, it may go on from
+    /// where that replica said it holds the shard, the keys changed since sent it as a repair;
+    /// any other is copied whole, once it says what it holds or after a while (#616).
+    fn go_on_after_handoff(
+        &mut self,
+        shard: ShardId,
+        sender: NodeId,
+        behind: Vec<Behind>,
+        now: Time,
+    ) {
+        let Some((from, term, version)) = self.taken_from.get(&shard).copied() else {
+            return;
+        };
+        if from != sender {
+            return;
+        }
+        self.going_on.retain(|(held, _), _| *held != shard);
+        for (replica, said, keys) in behind {
+            if replica == self.id || !self.assignments.contains_key(&(shard, replica)) {
+                continue;
+            }
+            let go_on = GoOn {
+                from,
+                term,
+                least: said,
+                most: u64::MAX,
+                keys: keys.into_iter().collect(),
+                as_version: version,
+            };
+            self.going_on.insert((shard, replica), go_on);
+        }
+        self.took_at.insert(shard, now);
     }
 
     /// A new assignment of `replica` to `shard`: nothing it said before counts.
@@ -2104,6 +2320,44 @@ impl<V: Held> Node<V> {
                     .copied()
                     .collect();
                 let (entries, dropped) = self.split(shard, keys.into_iter());
+                // Each other replica as far as it said it holds the shard, with what changed
+                // since, so that the taker may go on from there; this pod, a replica from now,
+                // holds all it had, its copies last numbered so (#616).
+                let numbered = self.versions.get(&shard).copied().unwrap_or(1);
+                let dirty: Vec<Key> = self
+                    .dirty
+                    .get(&shard)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                let behind: Vec<Behind> = entry
+                    .replicas
+                    .iter()
+                    .copied()
+                    .filter(|replica| *replica != to)
+                    .filter_map(|replica| {
+                        if replica == self.id {
+                            return Some((replica, numbered, Vec::new()));
+                        }
+                        let acked = self.acked.get(&(shard, replica)).copied().unwrap_or(0);
+                        (acked > 0).then(|| {
+                            let mut keys: BTreeSet<Key> = self
+                                .unacked
+                                .get(&(shard, replica))
+                                .into_iter()
+                                .flat_map(Unacked::all)
+                                .copied()
+                                .collect();
+                            keys.extend(dirty.iter().copied());
+                            (replica, acked, keys.into_iter().collect())
+                        })
+                    })
+                    .collect();
+                if let Some(old) = before.shards.get(usize::from(shard)) {
+                    self.have.insert(shard, (self.id, old.term, 0, numbered));
+                    self.beyond.remove(&shard);
+                }
                 let last = Message::Handoff {
                     shard,
                     term: entry.term,
@@ -2111,6 +2365,7 @@ impl<V: Held> Node<V> {
                     dropped,
                     part: 0,
                     more: false,
+                    behind,
                 };
                 send_in_parts(out, to, last, self.config.part_bytes);
             } else if to == self.id && self.handed_in.get(&shard) != Some(&entry.term) {
@@ -2412,6 +2667,18 @@ impl<V: Held> Node<V> {
                     self.taking.remove(&taking);
                     return out;
                 }
+                // Keys taken from a copy that does not follow what it holds go past it: it says
+                // it holds nothing a new owner may go on from until it holds that copy, or a
+                // whole one (#616).
+                if replace {
+                    self.beyond.remove(&shard);
+                } else if !follows {
+                    let past = have
+                        .filter(|(owner, had, _, _)| (*owner, *had) == (from, term))
+                        .map(|_| version);
+                    let mark = self.beyond.entry(shard).or_insert(Some(0));
+                    *mark = mark.zip(past).map(|(was, now)| was.max(now));
+                }
                 if !alone {
                     out.push((
                         from,
@@ -2509,6 +2776,66 @@ impl<V: Held> Node<V> {
                         self.sending.remove(&(from, shard));
                         self.pace(now, &mut out);
                     }
+                    // A replica told to go on, saying it holds what it was told: sent what
+                    // changed since as a repair (#616).
+                    let told = self
+                        .going_on
+                        .get(&(shard, from))
+                        .is_some_and(|go_on| go_on.as_version == version);
+                    if told && let Some(go_on) = self.going_on.remove(&(shard, from)) {
+                        let mut keys = go_on.keys;
+                        keys.extend(
+                            self.unacked
+                                .get(&(shard, from))
+                                .into_iter()
+                                .flat_map(Unacked::all)
+                                .copied(),
+                        );
+                        let latest = self.versions.get(&shard).copied().unwrap_or(1);
+                        if !keys.is_empty() || latest > version {
+                            let under = self.committed_stamp();
+                            let copy = Sending::new(
+                                (term, assignment),
+                                Some(version),
+                                latest,
+                                under,
+                                Some(keys),
+                            );
+                            self.start(from, shard, copy, now, &mut out);
+                        }
+                    }
+                }
+            }
+            Message::Continue {
+                shard,
+                term,
+                assignment,
+                version,
+                holding,
+            } => {
+                // Told by the shard's owner to go on from what it holds: it holds it as that
+                // owner's copy, and says so, that what changed since is sent it (#616).
+                let named = self
+                    .committed
+                    .as_ref()
+                    .and_then(|table| table.shards.get(usize::from(shard)))
+                    .is_some_and(|entry| {
+                        entry.owner == Some(from)
+                            && entry.term == term
+                            && entry.replicas.contains(&self.id)
+                    });
+                if named && self.holding(shard, from, term) == Some(holding) {
+                    self.have.insert(shard, (from, term, assignment, version));
+                    self.beyond.remove(&shard);
+                    let senders = self.senders(now);
+                    let held = Message::Replicated {
+                        shard,
+                        term,
+                        assignment,
+                        version,
+                        senders,
+                    };
+                    out.push((from, held));
                 }
             }
             Message::Took {
@@ -2544,7 +2871,7 @@ impl<V: Held> Node<V> {
                     }
                 }
             }
-            Message::Lacking { shard, term } => {
+            Message::Lacking { shard, term, held } => {
                 let replica = self.committed.as_ref().is_some_and(|table| {
                     table.shards.get(usize::from(shard)).is_some_and(|entry| {
                         entry.owner == Some(self.id)
@@ -2552,6 +2879,9 @@ impl<V: Held> Node<V> {
                             && entry.replicas.contains(&from)
                     })
                 });
+                if replica {
+                    self.word_of(from, (shard, term), held, now, &mut out);
+                }
                 let copy = (shard, from);
                 if replica && self.acked.get(&copy).is_some_and(|acked| *acked > 0) {
                     // Whatever it said before, it holds nothing now: its repair is all the
@@ -2567,6 +2897,7 @@ impl<V: Held> Node<V> {
                 dropped,
                 part,
                 more,
+                behind,
             } => {
                 // The old owner's last changes: served from now, or as soon as the table names
                 // this pod the owner, if they come first; once their last part is in, with
@@ -2584,6 +2915,17 @@ impl<V: Held> Node<V> {
                 if taken && in_turn && !more {
                     self.awaiting.remove(&shard);
                     self.handed_in.insert(shard, term);
+                    // The old owner's word of the other replicas: gone on from where each holds
+                    // the shard, once this pod owns it (#616).
+                    let owns = self
+                        .committed
+                        .as_ref()
+                        .is_some_and(|table| table.owner(shard) == Some(self.id));
+                    if owns {
+                        self.go_on_after_handoff(shard, from, behind, now);
+                    } else {
+                        self.handed_behind.insert(shard, (from, behind));
+                    }
                 }
             }
             // Kept by every voter, not the leader alone: the leader may change before it acts.
@@ -2882,14 +3224,21 @@ fn send_in_parts<V: Held>(out: &mut Outbox<V>, to: NodeId, message: Message<V>, 
             term,
             entries,
             dropped,
+            mut behind,
             ..
         } => {
             let parts = cut(entries, dropped, most);
             let count = parts.len();
             for (index, (entries, dropped)) in parts.into_iter().enumerate() {
+                let behind = if index + 1 < count {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut behind)
+                };
                 out.push((
                     to,
                     Message::Handoff {
+                        behind,
                         shard,
                         term,
                         entries,
@@ -3239,6 +3588,10 @@ const CAUGHT_UP: usize = 4;
 /// How many copy cycles an owner waits for a replica to say it has caught up before it sends it
 /// all the shard holds: 50 ms at the defaults.
 const REPAIR_AFTER: Time = 5;
+
+/// How many heartbeats an owner that took a shard waits for a replica's word of what it holds,
+/// said every heartbeat, before it copies the shard to it whole (#616).
+const WORD_WAIT: Time = 3;
 
 /// How many copy cycles an owner waits for a part's answer before it sends the parts of the copy
 /// unanswered again: 250 ms at the defaults. A part of 1 MiB takes 84 ms to send at 100 Mbit/s,
@@ -4226,6 +4579,7 @@ mod tests {
             dropped: Vec::new(),
             part: 0,
             more: false,
+            behind: Vec::new(),
         };
         let mut parts = Vec::new();
         send_in_parts(&mut parts, 2, last, 1);
@@ -4744,6 +5098,266 @@ mod tests {
             "a copy of changes"
         );
         assert_eq!(replica.paced_bytes_taken(), 4 * config.part_bytes);
+    }
+
+    /// Pod 2 holding shard `shard`'s whole copy from its owner, pod 1, numbered `version`, the
+    /// shard's one key `key` at a count of 1.
+    fn holding_from_1(version: u64) -> (Node, ShardId, Key) {
+        let mut node = member();
+        let table = node.committed().cloned().unwrap();
+        let shard = (0..4).find(|shard| table.owner(*shard) == Some(1)).unwrap();
+        let key = key_in(shard);
+        let whole = Message::Replicate {
+            shard,
+            term: table.shards[usize::from(shard)].term,
+            assignment: 1,
+            after: None,
+            version,
+            under: node.committed_stamp(),
+            entries: vec![(key, Kept::new(Counts::of(1)))],
+            dropped: Vec::new(),
+            part: 0,
+            more: false,
+        };
+        let _ = node.receive(1, whole, ms(2));
+        (node, shard, key)
+    }
+
+    /// `table` with `shard` owned by `owner`, copied to `replicas`, under its next shard term,
+    /// numbered on.
+    fn failed_over(table: &Table, shard: ShardId, owner: NodeId, replicas: &[NodeId]) -> Table {
+        let mut failed = table.clone();
+        let entry = &mut failed.shards[usize::from(shard)];
+        entry.owner = Some(owner);
+        entry.replicas = replicas.to_vec();
+        entry.term += 1;
+        failed.version += 1;
+        failed
+    }
+
+    /// What `out` tells `to` of `shard`: whole copies' and repairs' first parts, by what they
+    /// follow, and the words to go on.
+    fn told(out: &Outbox, to: NodeId, shard: ShardId) -> (Vec<Option<u64>>, Vec<u64>) {
+        let mut copies = Vec::new();
+        let mut go_on = Vec::new();
+        for (sent_to, message) in out {
+            match message {
+                Message::Replicate {
+                    shard: copied,
+                    after,
+                    part: 0,
+                    ..
+                } if *sent_to == to && *copied == shard => copies.push(*after),
+                Message::Continue {
+                    shard: told,
+                    version,
+                    ..
+                } if *sent_to == to && *told == shard => go_on.push(*version),
+                _ => {}
+            }
+        }
+        (copies, go_on)
+    }
+
+    /// A replica says what it holds of a shard from the owner before the table's, that the new
+    /// owner may go on from: told to go on, it holds the shard as that owner's copy and says so,
+    /// and says it lacks nothing more; past what it held, by a copy that did not follow it, it
+    /// says it holds nothing to go on from (#616).
+    #[test]
+    fn a_replica_says_what_it_holds_and_goes_on_when_told() {
+        let (mut node, shard, _) = holding_from_1(3);
+        let table = node.committed().cloned().unwrap();
+        let failed = failed_over(&table, shard, 3, &[2]);
+        let term = failed.shards[usize::from(shard)].term;
+        let _ = node.receive(3, Message::TableReply { table: failed }, ms(3));
+        let said = |out: &Outbox| -> Vec<Option<(NodeId, u64, u64)>> {
+            out.iter()
+                .filter_map(|(to, message)| match message {
+                    Message::Lacking {
+                        shard: lacked,
+                        held,
+                        ..
+                    } if *to == 3 && *lacked == shard => Some(*held),
+                    _ => None,
+                })
+                .collect()
+        };
+        let out = node.tick(ms(200));
+        assert_eq!(said(&out), [Some((1, 1, 3))], "{out:?}");
+        let go_on = Message::Continue {
+            shard,
+            term,
+            assignment: 7,
+            version: 3,
+            holding: (1, 1, 3),
+        };
+        let out = node.receive(3, go_on, ms(201));
+        assert!(
+            out.iter().any(|(to, message)| *to == 3
+                && matches!(
+                    message,
+                    Message::Replicated {
+                        version: 3,
+                        assignment: 7,
+                        ..
+                    }
+                )),
+            "{out:?}"
+        );
+        assert_eq!(node.have.get(&shard), Some(&(3, term, 7, 3)));
+        assert_eq!(said(&node.tick(ms(400))), Vec::new(), "lacking still");
+        // A copy past what it holds, not following it: nothing to go on from.
+        let (mut node, shard, key) = holding_from_1(3);
+        let late = Message::Replicate {
+            shard,
+            term: 1,
+            assignment: 1,
+            after: Some(9),
+            version: 10,
+            under: node.committed_stamp(),
+            entries: vec![(key, Kept::new(Counts::of(4)))],
+            dropped: Vec::new(),
+            part: 0,
+            more: false,
+        };
+        let _ = node.receive(1, late, ms(3));
+        let failed = failed_over(&node.committed().cloned().unwrap(), shard, 3, &[2]);
+        let _ = node.receive(3, Message::TableReply { table: failed }, ms(4));
+        assert_eq!(said(&node.tick(ms(200))), [None], "past what it held");
+    }
+
+    /// An owner that took a shard at a failover, from the owner it held it from, copies it
+    /// whole at once only to a replica new to it: one saying it holds the same copy is told to go on from it,
+    /// numbered as the new owner held it; one saying another, or nothing, is copied whole at
+    /// once; one saying nothing for three heartbeats is copied whole then (#616).
+    #[test]
+    fn a_new_owner_goes_on_from_a_replica_holding_what_it_held() {
+        for (held, goes_on) in [
+            (Some((1, 1, 3)), true),
+            (Some((1, 1, 2)), false),
+            (Some((9, 1, 3)), false),
+            (None, false),
+        ] {
+            let (mut node, shard, _) = holding_from_1(3);
+            let table = node.committed().cloned().unwrap();
+            let failed = failed_over(&table, shard, 2, &[3]);
+            let term = failed.shards[usize::from(shard)].term;
+            let out = node.receive(1, Message::TableReply { table: failed }, ms(3));
+            assert_eq!(told(&out, 3, shard), (Vec::new(), Vec::new()), "at once");
+            let word = Message::Lacking { shard, term, held };
+            let out = node.receive(3, word, ms(4));
+            let expected = if goes_on {
+                (Vec::new(), vec![3])
+            } else {
+                (vec![None], Vec::new())
+            };
+            assert_eq!(told(&out, 3, shard), expected, "said {held:?}");
+        }
+        // A replica new to the shard holds nothing to go on from: copied whole at once.
+        let (mut node, shard, _) = holding_from_1(3);
+        let table = node.committed().cloned().unwrap();
+        let failed = failed_over(&table, shard, 2, &[3, 4]);
+        let out = node.receive(1, Message::TableReply { table: failed }, ms(3));
+        assert_eq!(told(&out, 4, shard), (vec![None], Vec::new()), "new to it");
+        assert_eq!(
+            told(&out, 3, shard),
+            (Vec::new(), Vec::new()),
+            "held it before"
+        );
+        let (mut node, shard, _) = holding_from_1(3);
+        let table = node.committed().cloned().unwrap();
+        let failed = failed_over(&table, shard, 2, &[3]);
+        let _ = node.receive(1, Message::TableReply { table: failed }, ms(3));
+        let early: Outbox = (4..250).flat_map(|at| node.tick(ms(at))).collect();
+        assert_eq!(
+            told(&early, 3, shard).0,
+            Vec::new(),
+            "copied whole while it might say"
+        );
+        let late: Outbox = (250..500).flat_map(|at| node.tick(ms(at))).collect();
+        assert_eq!(told(&late, 3, shard).0, [None], "never copied whole");
+    }
+
+    /// A move's taker, once the owner, waits for the old owner's word of its replicas: then a
+    /// replica saying it holds the old owner's copy from what that owner said it held on is
+    /// told to go on, and repaired over the keys it had not said it held; one saying less is
+    /// copied whole (#616).
+    #[test]
+    fn a_moves_taker_goes_on_from_what_the_old_owner_said_of_each_replica() {
+        let (mut node, shard, key) = holding_from_1(3);
+        let table = node.committed().cloned().unwrap();
+        let mut moving = table.clone();
+        moving.version = 2;
+        moving.moves = vec![(shard, 2, moving.stamp())];
+        let _ = node.receive(
+            1,
+            Message::TableReply {
+                table: moving.clone(),
+            },
+            ms(3),
+        );
+        let Some(mut moved) = table::moved(&moving, shard, 2) else {
+            panic!("not moved");
+        };
+        moved.version = 3;
+        let term = moved.shards[usize::from(shard)].term;
+        let replicas = moved.shards[usize::from(shard)].replicas.clone();
+        assert!(
+            replicas.contains(&1) && replicas.contains(&3),
+            "{replicas:?}"
+        );
+        let out = node.receive(1, Message::TableReply { table: moved }, ms(4));
+        assert_eq!(told(&out, 3, shard), (Vec::new(), Vec::new()), "at once");
+        let word = |held| Message::Lacking { shard, term, held };
+        let out = node.receive(3, word(Some((1, 1, 3))), ms(5));
+        assert_eq!(
+            told(&out, 3, shard),
+            (Vec::new(), Vec::new()),
+            "before the word"
+        );
+        let other = key_in_also(shard, key);
+        let last = Message::Handoff {
+            shard,
+            term,
+            entries: vec![(other, Kept::new(Counts::of(5)))],
+            dropped: Vec::new(),
+            part: 0,
+            more: false,
+            behind: vec![(3, 2, vec![other]), (1, 4, Vec::new())],
+        };
+        let _ = node.receive(1, last, ms(6));
+        let out = node.receive(3, word(Some((1, 1, 3))), ms(7));
+        assert_eq!(told(&out, 3, shard), (Vec::new(), vec![3]));
+        let assignment = node.assignments.get(&(shard, 3)).copied().unwrap();
+        let held = Message::Replicated {
+            shard,
+            term,
+            assignment,
+            version: 3,
+            senders: 0,
+        };
+        let out = node.receive(3, held, ms(8));
+        let repaired = out.iter().any(|(to, message)| {
+            *to == 3
+                && matches!(message, Message::Replicate { after: Some(3), entries, .. }
+                    if entries.iter().any(|(named, _)| *named == other))
+        });
+        assert!(repaired, "not repaired over what it lacked: {out:?}");
+        let out = node.receive(1, word(Some((1, 1, 4))), ms(9));
+        assert_eq!(told(&out, 1, shard), (Vec::new(), vec![3]), "the old owner");
+        let out = node.receive(1, word(Some((1, 1, 2))), ms(10));
+        assert_eq!(
+            told(&out, 1, shard),
+            (vec![None], Vec::new()),
+            "saying less: whole"
+        );
+    }
+
+    /// A key of `shard` other than `key`.
+    fn key_in_also(shard: ShardId, key: Key) -> Key {
+        (0..)
+            .find(|other| shard_of(*other, 4) == shard && *other != key)
+            .unwrap()
     }
 
     /// A part lost on the way holds up its copy, which is not sent whole again: 250 ms on, the
@@ -5539,6 +6153,7 @@ mod tests {
             dropped: Vec::new(),
             part: 0,
             more: false,
+            behind: Vec::new(),
         };
         let _ = node.receive(1, last, ms(5));
         assert!(
@@ -5566,6 +6181,7 @@ mod tests {
             dropped: Vec::new(),
             part: 0,
             more: false,
+            behind: Vec::new(),
         };
         let _ = early.receive(1, last, ms(3));
         let _ = early.receive(1, Message::TableReply { table: moved }, ms(4));
@@ -5593,6 +6209,7 @@ mod tests {
             dropped: Vec::new(),
             part: 0,
             more: false,
+            behind: Vec::new(),
         };
         let _ = behind.receive(1, last, ms(2));
         for (at, table) in [(3, between), (4, asking), (5, handed)] {
@@ -5639,6 +6256,7 @@ mod tests {
             dropped: Vec::new(),
             part: 0,
             more: false,
+            behind: Vec::new(),
         };
         let _ = node.receive(1, last, ms(2));
         let _ = node.receive(1, Message::TableReply { table: asking }, ms(3));
@@ -6018,6 +6636,7 @@ mod tests {
             dropped: Vec::new(),
             part: 0,
             more: false,
+            behind: Vec::new(),
         };
         let _ = node.receive(1, last, ms(20));
         lease(&mut node, ms(21));
@@ -6862,7 +7481,15 @@ mod tests {
             senders: 0,
         };
         let _ = owner.receive(2, said, ms(2));
-        let _ = owner.receive(2, Message::Lacking { shard, term: 1 }, ms(3));
+        let _ = owner.receive(
+            2,
+            Message::Lacking {
+                shard,
+                term: 1,
+                held: None,
+            },
+            ms(3),
+        );
         let again = (1..40).any(|at| {
             owner.tick(ms(3 + at * 5)).iter().any(|(to, message)| {
                 *to == 2
