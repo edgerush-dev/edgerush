@@ -254,7 +254,7 @@ pub struct Node<V> {
     /// Keys new to it, made by an update or a copy, since its last cycle: as many more as it
     /// may evict at its next, past its cap, so that eviction keeps up with them.
     made: u64,
-    /// Whether it is evicting, past its cap and not yet down to nine tenths of it.
+    /// Whether it is evicting: past its cap after its last cycle's evictions.
     evicting: bool,
     /// Keys it changed as owner since its last copies.
     dirty: BTreeMap<ShardId, BTreeSet<Key>>,
@@ -2173,8 +2173,10 @@ impl<V: Held> Node<V> {
     }
 
     /// Past `max_key_bytes`, evicts keys, owned or copies, those it may forget soonest first,
-    /// by the second — as EdgeRush's pods evict the keys whose buckets are full soonest — down
-    /// to nine tenths, so that its memory stays within the cap. Of the keys due in one second,
+    /// by the second — as EdgeRush's pods evict the keys whose buckets are full soonest — back
+    /// to just under the cap, as Redis does, so that its memory stays within it and it keeps as
+    /// many keys as the cap holds: at its cap a pod evicts each cycle about the keys made (#616).
+    /// Of the keys due in one second,
     /// a shard's go before the next shard's. At most [`PER_CYCLE`] a cycle, and as many more
     /// as keys were made since the last: the rest at the cycles after, so that a cycle stays
     /// short however far over the cap it is, and eviction keeps up with keys made at any rate.
@@ -2187,19 +2189,14 @@ impl<V: Held> Node<V> {
         let Some(cap) = self.config.max_key_bytes else {
             return;
         };
-        let goal = cap / 10 * 9;
-        self.evicting = if self.evicting {
-            self.data.bytes() > goal
-        } else {
-            self.data.bytes() > cap
-        };
+        self.evicting = self.data.bytes() > cap;
         if !self.evicting {
             return;
         }
         let table = self.committed.as_deref();
         let most = (PER_CYCLE as u64).saturating_add(made);
         let mut evicted = 0;
-        while evicted < most && self.data.bytes() > goal {
+        while evicted < most && self.data.bytes() > cap {
             let Some((shard, key, kept)) = self.data.pop_soonest(Time::MAX) else {
                 break;
             };
@@ -2210,7 +2207,7 @@ impl<V: Held> Node<V> {
             self.evicted_by_kind[kept.kind()] += 1;
         }
         self.evicted += evicted;
-        self.evicting = self.data.bytes() > goal;
+        self.evicting = self.data.bytes() > cap;
     }
 
     /// Of `keys` of `shard`, those it holds, with their values, and those it no longer holds,
@@ -3802,7 +3799,7 @@ mod tests {
     #[test]
     fn an_owners_eviction_goes_to_its_replicas_as_a_deletion() {
         // Three keys against a cap of two and a half, as in the test below: one evicted
-        // brings them to two, under nine tenths of it.
+        // brings them to two, under the cap.
         let mut capped = config();
         capped.max_key_bytes = Some(one_key() * 5 / 2);
         let mut node = Node::new(1, address(1), capped, [2, 3]);
@@ -3850,7 +3847,7 @@ mod tests {
     }
 
     /// Past its cap, at its sweep, a pod evicts the keys it may forget soonest first, copies
-    /// among them, down to nine tenths of the cap.
+    /// among them, back to just under the cap.
     #[test]
     fn past_its_cap_a_pod_evicts_the_keys_it_may_forget_soonest() {
         let mut capped = config();
@@ -3882,7 +3879,7 @@ mod tests {
         };
         let _ = node.receive(1, copy, ms(2));
         // Three keys, their own bytes and their places in the schedule, against a cap of two
-        // and a half: one evicted brings them to two, under nine tenths of it.
+        // and a half: one evicted brings them to two, under the cap.
         let _ = node.tick(ms(3));
         assert_eq!(node.keys_of(0), [keys[0], keys[2]].into_iter().collect());
         assert_eq!(node.evicted(), 1);
@@ -3922,7 +3919,7 @@ mod tests {
     fn past_its_cap_the_soonest_goes_first_across_shards() {
         let mut capped = config();
         // Three keys against a cap of two and a half: one evicted brings them to two, under
-        // nine tenths of it.
+        // the cap.
         capped.max_key_bytes = Some(one_key() * 5 / 2);
         let mut node = member_under(capped);
         let first: Vec<Key> = (0..).filter(|key| shard_of(*key, 4) == 0).take(2).collect();
@@ -3959,7 +3956,7 @@ mod tests {
     fn past_its_cap_a_key_never_forgotten_goes_last() {
         let mut capped = config();
         // Three keys against a cap of one and a half: two evicted bring them to one, under
-        // nine tenths of it.
+        // the cap.
         capped.max_key_bytes = Some(one_key() * 3 / 2);
         let mut node = member_under(capped);
         let keys: Vec<Key> = (0..).filter(|key| shard_of(*key, 4) == 0).take(3).collect();
@@ -4056,16 +4053,15 @@ mod tests {
     }
 
     /// Far past its cap, a pod evicts at most [`PER_CYCLE`] a cycle, and carries on at the
-    /// cycles after down to nine tenths of the cap, though under the cap itself by then.
+    /// cycles after back to just under the cap, no further (#616).
     #[test]
-    fn far_past_its_cap_a_pod_evicts_a_bounded_number_a_cycle_down_to_nine_tenths() {
+    fn far_past_its_cap_a_pod_evicts_a_bounded_number_a_cycle_back_to_just_under_it() {
         let mut capped = config();
-        // 12,000 keys against a cap of 11,875: down to nine tenths of it, 10,687 keys, is
-        // 1,313 evicted, the 1,024 of the first cycle bringing it under the cap but not to the
-        // goal.
+        // 13,000 keys against a cap of 11,875: 1,125 over, the first cycle's 1,024 leaving 101
+        // for the next, then none.
         capped.max_key_bytes = Some(11_875 * one_key());
         let mut node = member_under(capped);
-        holding(&mut node, 4, 12_000, |key| {
+        holding(&mut node, 4, 13_000, |key| {
             ms(60_000 + key as u64 % 1_000 * 1_000)
         });
         let evicted: Vec<u64> = [2, 12, 22]
@@ -4075,10 +4071,15 @@ mod tests {
                 node.evicted()
             })
             .collect();
-        assert_eq!(evicted, [1_024, 1_313, 1_313]);
+        assert_eq!(evicted, [1_024, 1_125, 1_125]);
         assert!(
-            node.key_bytes() <= 11_875 * one_key() * 9 / 10,
+            node.key_bytes() <= 11_875 * one_key(),
             "{}",
+            node.key_bytes()
+        );
+        assert!(
+            node.key_bytes() > 11_874 * one_key(),
+            "further than just under the cap: {}",
             node.key_bytes()
         );
         assert_agrees(&node);
@@ -4136,8 +4137,8 @@ mod tests {
     #[test]
     fn past_its_cap_keys_made_add_as_many_to_what_a_cycle_evicts() {
         let mut capped = config();
-        // 20,000 keys against a cap of 10,000: 11,000 to evict, down to nine tenths of it,
-        // more than two cycles' worth.
+        // 20,000 keys against a cap of 10,000: 10,000 to evict, back to just under it, more
+        // than two cycles' worth.
         capped.max_key_bytes = Some(10_000 * one_key());
         let mut node = member_under(capped);
         let mut ahead = Vec::new();
