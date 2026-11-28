@@ -43,6 +43,11 @@ fn participant() -> Participant<FixedState, Pods> {
     Participant::new(7, CYCLE, Pods::one(), FixedState::default()).unwrap()
 }
 
+/// What a key kept of `key` takes beside the tables: its entry and its block.
+fn kept_bytes(key: &[u8]) -> u64 {
+    Participant::<FixedState, Pods>::key_bytes(key)
+}
+
 /// The participant and its pod, a worker's handles to the entries it was given, and the
 /// pod's answers not yet delivered: each with its exchange and its place among the answers
 /// the pod gave.
@@ -1087,7 +1092,7 @@ fn handles_count_as_their_tables_are_allocated() {
     assert_eq!(registry.tables(), shard, "one shard's table");
     let own = participant.keys.bytes();
     assert_eq!(participant.tables(), own + shard);
-    assert_eq!(participant.holding(), entry_bytes(b"k") + own + shard);
+    assert_eq!(participant.holding(), kept_bytes(b"k") + own + shard);
     let before = participant.holding();
     let entry = participant.entries(&[(b"k", c)]).remove(0);
     let mut handles = Handles::new(Arc::clone(&registry), FixedState::default());
@@ -1771,15 +1776,22 @@ fn keys_chosen_to_share_a_shard_spread_under_another_processs_hash() {
     assert!(shards.len() > 180, "{} shards", shards.len());
 }
 
-/// A key's slot in the participant's table takes 72 bytes routed by today's pods, 88 by the
+/// What the participant keeps of a key takes 72 bytes routed by today's pods, 88 by the
 /// store's, whose pod ids are twice as long and which keeps the second half of its 128-bit
-/// key, the table holding up to twice the room its keys take: the batches it has not seen
-/// acknowledged, which between cycles it almost never has, kept apart behind a pointer, and
-/// when its copy was last heard of in eight bytes.
+/// key: the batches it has not seen acknowledged, which between cycles it almost never has,
+/// kept apart behind a pointer, and when its copy was last heard of in eight bytes. It is a
+/// block of its own, counted as glibc allocates it, and the key's slot in its table a
+/// pointer to it, the table holding up to three times the room its keys take (#613).
 #[test]
 fn a_keys_slot_is_small() {
     assert_eq!(size_of::<Tracked<PodId, ()>>(), 72);
     assert_eq!(size_of::<Tracked<u64, u64>>(), 88);
+    assert_eq!(Keys::<FixedState, PodId, ()>::KEY_BYTES, 80);
+    assert_eq!(
+        size_of::<Box<Tracked<PodId, ()>>>(),
+        size_of::<usize>(),
+        "a slot is a pointer"
+    );
 }
 
 /// When a key's copy was last heard of, kept in eight bytes, reads back as it was set:
@@ -2276,7 +2288,7 @@ fn entries_evicted_and_still_held_are_not_evicted_for_again() {
     }
     participant.on_cycle(CYCLE);
     let _ = participant.take_outgoing();
-    let each = entry_bytes(b"k0");
+    let each = kept_bytes(b"k0");
     let tables = participant.tables();
     participant.set_capacity(tables + 7 * each);
     participant.on_cycle(2 * CYCLE);
@@ -3140,7 +3152,7 @@ fn a_participant_past_its_capacity_evicts_the_least_recently_used() {
         participant.on_cycle(now);
         settle(&mut participant, &mut pod, now);
     }
-    let each = entry_bytes(&keys[0]);
+    let each = kept_bytes(&keys[0]);
     // The tables keep their room whatever is evicted: a cap whose nine tenths hold them and
     // two keys and a half. None counted as made lately, which would leave room for all five,
     // made within the span.
@@ -3192,7 +3204,7 @@ fn a_participant_evicting_from_a_sample_takes_the_least_recently_used_and_about_
         cutoff::stride(participant.key_count()) > 1,
         "read from a sample"
     );
-    let each = entry_bytes(&name(0));
+    let each = kept_bytes(&name(0));
     let room = keys / 2;
     participant.set_capacity((participant.tables() + room * each + each / 2) * 10 / 9);
     participant.on_cycle(20 * MS);

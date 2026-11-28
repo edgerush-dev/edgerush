@@ -1049,8 +1049,9 @@ fn idle_at(entry: &Entry) -> u64 {
 /// What an entry of `key` takes in memory, the block holding its counts and the one holding
 /// its key as glibc allocates them, with its eviction time: what a participant counts a key
 /// as taking beside the tables it is in, its own and its registry's and workers' handles',
-/// counted as allocated ([`Participant::tables`]); and all that is left of a key no longer
-/// kept while that time keeps its entry, scheduled.
+/// counted as allocated ([`Participant::tables`]), and beside the block of what it keeps of
+/// the key while it keeps it; and all that is left of a key no longer kept while that time
+/// keeps its entry, scheduled.
 #[must_use]
 pub fn entry_bytes(key: &[u8]) -> u64 {
     arc::<Entry>() + allocation(key.len()) + size_of::<Due>() as u64
@@ -1096,7 +1097,7 @@ pub struct Participant<S, R: Routing> {
     /// How long an exchange may go unanswered before it is taken as failed.
     exchange_timeout: u64,
     capacity: u64,
-    /// The bytes of the keys it keeps.
+    /// The bytes of the keys it keeps, each its entry and its block ([`Self::key_bytes`]).
     holding: u64,
     /// The entries no longer kept — replaced, evicted or idle — while anything else may hold
     /// them, their eviction time or a worker's handles: kept until nothing does, so that they
@@ -1104,9 +1105,8 @@ pub struct Participant<S, R: Routing> {
     gone: chunked::List<Arc<Entry>>,
     /// Their bytes, as [`entry_bytes`] counts them.
     gone_held: u64,
-    /// The bytes of every entry let go of, all told: with those kept, the bytes of every
-    /// entry made.
-    let_go: u64,
+    /// The bytes of every entry made, all told.
+    made: u64,
     /// The bytes of entries made lately, which eviction leaves room for.
     lately: Lately,
     /// Scheduled, how many eviction times, in `evictions`, are of entries no longer kept,
@@ -1386,7 +1386,7 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             holding: 0,
             gone: chunked::List::new(),
             gone_held: 0,
-            let_go: 0,
+            made: 0,
             lately: Lately::default(),
             stale: 0,
             evicted: 0,
@@ -1624,6 +1624,12 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         self.track(entry);
     }
 
+    /// What a key it keeps takes beside its tables: its entry ([`entry_bytes`]), and the block
+    /// of what it keeps of the key, which its table's slot points to (#613).
+    fn key_bytes(key: &[u8]) -> u64 {
+        entry_bytes(key) + Keys::<S, R::Pod, R::Key>::KEY_BYTES
+    }
+
     /// Takes `entry`, no longer kept and its eviction time, if any, still scheduled, off what it
     /// holds and onto what it has let go of, counted there until nothing else holds it.
     fn let_go(&mut self, entry: Arc<Entry>) {
@@ -1635,10 +1641,8 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
 
     /// The same for an entry no eviction time holds.
     fn let_go_unscheduled(&mut self, entry: Arc<Entry>) {
-        let bytes = entry_bytes(&entry.key);
-        self.holding = self.holding.saturating_sub(bytes);
-        self.gone_held += bytes;
-        self.let_go += bytes;
+        self.holding = self.holding.saturating_sub(Self::key_bytes(&entry.key));
+        self.gone_held += entry_bytes(&entry.key);
         self.gone.push(entry);
     }
 
@@ -1697,7 +1701,8 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             left_out: false,
         };
         self.registry.insert(Arc::clone(&tracked.entry));
-        self.holding += entry_bytes(&tracked.entry.key);
+        self.holding += Self::key_bytes(&tracked.entry.key);
+        self.made += entry_bytes(&tracked.entry.key);
         if self.scheduled {
             let at = idle_at(&tracked.entry);
             self.evictions.push(Due {
@@ -1818,20 +1823,20 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         if self.scheduled {
             self.evict_due(now);
         } else {
-            let mut moved = 0;
+            let (mut taken, mut moved) = (0, 0);
             let (registry, gone) = (&self.registry, &mut self.gone);
             self.keys.retain(|tracked| {
                 let evict = tracked.idle(now) && close_if_quiet(tracked);
                 if evict {
                     registry.remove(&tracked.entry);
+                    taken += Self::key_bytes(&tracked.entry.key);
                     moved += entry_bytes(&tracked.entry.key);
                     gone.push(Arc::clone(&tracked.entry));
                 }
                 !evict
             });
-            self.holding = self.holding.saturating_sub(moved);
+            self.holding = self.holding.saturating_sub(taken);
             self.gone_held += moved;
-            self.let_go += moved;
         }
         self.release();
         // Entries no longer kept that their eviction times hold go first once what is held
@@ -1845,7 +1850,7 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         // those let go of. Those still held count in `holding()` but not here: evicting more
         // frees none of them sooner, and counted here each cycle would evict another tenth
         // while they wait (#602).
-        let lately = self.lately.at(now, self.holding + self.let_go);
+        let lately = self.lately.at(now, self.made);
         let kept = self.holding + self.tables() + lately;
         if kept <= self.capacity {
             return;
@@ -1871,6 +1876,7 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         let age = |tracked: &Tracked<R::Pod, R::Key>| {
             now.saturating_sub(tracked.entry.last_request.load(Ordering::Relaxed))
         };
+        let bytes = |tracked: &Tracked<R::Pod, R::Key>| Self::key_bytes(&tracked.entry.key);
         let stride = cutoff::stride(self.keys.len());
         let mut span = Places::default();
         for tracked in self.keys.sampled(stride) {
@@ -1878,14 +1884,13 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         }
         let mut count = Count::new(First::Greatest, span, stride);
         for tracked in self.keys.sampled(stride) {
-            count.add(age(tracked), entry_bytes(&tracked.entry.key));
+            count.add(age(tracked), bytes(tracked));
         }
         let mut stop = count.stop(needed);
         let (registry, gone, forgiven) = (&self.registry, &mut self.gone, &mut self.forgiven);
-        let (mut moved, mut evicted) = (0, 0);
+        let (mut taken, mut moved, mut evicted) = (0, 0, 0);
         self.keys.retain(|tracked| {
-            let bytes = entry_bytes(&tracked.entry.key);
-            if !stop.takes(age(tracked), bytes) {
+            if !stop.takes(age(tracked), bytes(tracked)) {
                 return true;
             }
             let unreported = close(&tracked.entry).unreported;
@@ -1898,13 +1903,13 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             *forgiven += unreported + tracked.unsent + unseen;
             registry.remove(&tracked.entry);
             gone.push(Arc::clone(&tracked.entry));
-            moved += bytes;
+            taken += bytes(tracked);
+            moved += entry_bytes(&tracked.entry.key);
             evicted += 1;
             false
         });
-        self.holding = self.holding.saturating_sub(moved);
+        self.holding = self.holding.saturating_sub(taken);
         self.gone_held += moved;
-        self.let_go += moved;
         self.evicted += evicted;
         if self.scheduled {
             self.stale += evicted;

@@ -7,6 +7,11 @@
 //! the old and the new both held while it moves its keys, so one table of every key steps up
 //! by half again its size at once, past a cap the moment before within it (#602). Shards grow
 //! one at a time, each by a little.
+//!
+//! What it keeps of a key is a block of its own, a table's slot a pointer to it: a table more
+//! than half full doubles once the tombstones of keys gone have taken the rest of its room,
+//! so as keys turn over the tables end up a third full, which with the 72 bytes kept of a key
+//! in each slot took more than the keys' entries, and a cap held a third fewer keys (#613).
 
 use super::Tracked;
 use edgerush_memory::allocation;
@@ -29,10 +34,13 @@ pub(super) const SHARDS: usize = 4_096;
 /// it with its top seven.
 const SHARD_SHIFT: u32 = 32;
 
+/// One of the tables of [`Keys`]: what it keeps of each key, a block of its own.
+type Shard<P, K> = HashTable<Box<Tracked<P, K>>>;
+
 /// The keys, by hash.
 pub(super) struct Keys<S, P, K> {
     hasher: S,
-    shards: Box<[HashTable<Tracked<P, K>>]>,
+    shards: Box<[Shard<P, K>]>,
     len: usize,
     /// What the shards' tables take, as glibc allocates them: kept as they grow, which they
     /// do only as keys come in, never shrinking as keys go.
@@ -40,6 +48,10 @@ pub(super) struct Keys<S, P, K> {
 }
 
 impl<S: BuildHasher, P, K> Keys<S, P, K> {
+    /// What the block kept of a key takes, as glibc allocates it: counted with the key, not
+    /// its table.
+    pub(super) const KEY_BYTES: u64 = allocation(size_of::<Tracked<P, K>>());
+
     /// None yet, hashed by `hasher`.
     pub(super) fn new(hasher: S) -> Self {
         Self {
@@ -63,20 +75,26 @@ impl<S: BuildHasher, P, K> Keys<S, P, K> {
 
     pub(super) fn get(&self, key: &[u8]) -> Option<&Tracked<P, K>> {
         let hash = self.hash(key);
-        self.shards[Self::shard(hash)].find(hash, |tracked| *tracked.entry.key == *key)
+        self.shards[Self::shard(hash)]
+            .find(hash, |tracked| *tracked.entry.key == *key)
+            .map(|tracked| &**tracked)
     }
 
     pub(super) fn get_mut(&mut self, key: &[u8]) -> Option<&mut Tracked<P, K>> {
         let hash = self.hash(key);
-        self.shards[Self::shard(hash)].find_mut(hash, |tracked| *tracked.entry.key == *key)
+        self.shards[Self::shard(hash)]
+            .find_mut(hash, |tracked| *tracked.entry.key == *key)
+            .map(|tracked| &mut **tracked)
     }
 
     /// The key of `hash`, by the hash alone.
     pub(super) fn by_hash_mut(&mut self, hash: u64) -> Option<&mut Tracked<P, K>> {
         let hasher = &self.hasher;
-        self.shards[Self::shard(hash)].find_mut(hash, |tracked| {
-            self::hash(hasher, &tracked.entry.key) == hash
-        })
+        self.shards[Self::shard(hash)]
+            .find_mut(hash, |tracked| {
+                self::hash(hasher, &tracked.entry.key) == hash
+            })
+            .map(|tracked| &mut **tracked)
     }
 
     pub(super) fn remove(&mut self, key: &[u8]) -> Option<Tracked<P, K>> {
@@ -85,7 +103,7 @@ impl<S: BuildHasher, P, K> Keys<S, P, K> {
             .find_entry(hash, |tracked| *tracked.entry.key == *key)
             .ok()?;
         self.len -= 1;
-        Some(found.remove().0)
+        Some(*found.remove().0)
     }
 
     /// Keeps `tracked`, in place of what it held for the key if anything, counting what its
@@ -100,9 +118,9 @@ impl<S: BuildHasher, P, K> Keys<S, P, K> {
             |held| held.entry.key == tracked.entry.key,
             |held| self::hash(hasher, &held.entry.key),
         ) {
-            Entry::Occupied(mut held) => *held.get_mut() = tracked,
+            Entry::Occupied(mut held) => **held.get_mut() = tracked,
             Entry::Vacant(vacant) => {
-                vacant.insert(tracked);
+                vacant.insert(Box::new(tracked));
                 self.len += 1;
             }
         }
@@ -121,7 +139,7 @@ impl<S: BuildHasher, P, K> Keys<S, P, K> {
 
     /// Its shards, for the tests.
     #[cfg(test)]
-    pub(super) fn shards(&self) -> &[HashTable<Tracked<P, K>>] {
+    pub(super) fn shards(&self) -> &[Shard<P, K>] {
         &self.shards
     }
 
@@ -135,6 +153,7 @@ impl<S: BuildHasher, P, K> Keys<S, P, K> {
             .step_by(stride)
             .filter(|shard| !shard.is_empty())
             .flat_map(HashTable::iter)
+            .map(|tracked| &**tracked)
     }
 
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Tracked<P, K>> {
@@ -142,6 +161,7 @@ impl<S: BuildHasher, P, K> Keys<S, P, K> {
             .iter_mut()
             .filter(|shard| !shard.is_empty())
             .flat_map(HashTable::iter_mut)
+            .map(|tracked| &mut **tracked)
     }
 
     /// Each key with its hash.
@@ -151,16 +171,77 @@ impl<S: BuildHasher, P, K> Keys<S, P, K> {
             .iter_mut()
             .filter(|shard| !shard.is_empty())
             .flat_map(HashTable::iter_mut)
-            .map(move |tracked| (hash(hasher, &tracked.entry.key), tracked))
+            .map(move |tracked| (hash(hasher, &tracked.entry.key), &mut **tracked))
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&mut Tracked<P, K>) -> bool) {
         for shard in &mut self.shards {
             if !shard.is_empty() {
                 let before = shard.len();
-                shard.retain(&mut keep);
+                shard.retain(|tracked| keep(tracked));
                 self.len -= before - shard.len();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Entry, Heard, Tracked, Unacknowledged};
+    use super::*;
+    use crate::service::{Contract, FixedState, PodId};
+    use std::collections::VecDeque;
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    type Held = Keys<FixedState, PodId, ()>;
+
+    fn tracked(name: &[u8]) -> Tracked<PodId, ()> {
+        let n = |n| NonZeroU64::new(n).unwrap();
+        let contract = Contract {
+            limit: n(100),
+            window: n(1_000_000_000),
+            burst: n(10),
+        };
+        Tracked {
+            entry: Arc::new(Entry::new(name.into(), contract, 10_000_000, 0)),
+            owner: None,
+            routed: (),
+            sent: 0,
+            seen: 0,
+            unacknowledged: Unacknowledged::default(),
+            unsent: 0,
+            unsent_since: 0,
+            heard: Heard::default(),
+            queued: false,
+            left_out: false,
+        }
+    }
+
+    /// A shard kept at a few hundred keys as they turn over, each new, doubles once the
+    /// tombstones of keys gone have taken the rest of its room, and ends up a third full:
+    /// its table's share of a key stays small beside the key's own block of 80 bytes,
+    /// where the 72 bytes kept of a key in each of its slots made it more than 200 (#613).
+    #[test]
+    fn a_shard_of_keys_turning_over_takes_little_beside_its_keys() {
+        let mut keys = Held::new(FixedState::default());
+        let shard = Held::shard(keys.hash(b"k0"));
+        let names: Vec<Vec<u8>> = (0_u64..)
+            .map(|n| format!("k{n}").into_bytes())
+            .filter(|name| Held::shard(keys.hash(name)) == shard)
+            .take(2_000)
+            .collect();
+        let mut held = VecDeque::new();
+        for name in &names {
+            if held.len() == 350 {
+                let oldest: &Vec<u8> = held.pop_front().unwrap();
+                assert!(keys.remove(oldest).is_some());
+            }
+            keys.insert(tracked(name));
+            held.push_back(name);
+        }
+        assert_eq!(keys.len(), 350);
+        let each = keys.bytes() / 350;
+        assert!(each <= 40, "{each} bytes of table a key");
     }
 }
