@@ -11,6 +11,7 @@
 use edgerush_cluster::{Key, ShardId, ms};
 use edgerush_cluster_sim::scenario::{self, Shape};
 use edgerush_cluster_sim::world::{Link, World};
+use std::collections::BTreeSet;
 
 const SEEDS: std::ops::RangeInclusive<u64> = 1..=5;
 
@@ -323,6 +324,62 @@ fn a_pod_replaced_takes_in_its_copies_no_faster_than_the_pace() {
             took >= ms(4_000),
             "seed {seed}: in after {} ms",
             took / ms(1)
+        );
+        assert!(
+            world.stats.violations.is_empty(),
+            "{:?}",
+            world.stats.violations
+        );
+    }
+}
+
+/// A pod replaced is the only one copied whole (#616): at the failover and at each move back
+/// to it, the pods holding its shards go on from where they hold them, under clients' load, so
+/// whole copies go to the new pod alone, about one a shard, where every replica of every shard
+/// changing owner was copied whole; and once all is quiet every pod holds what each key's owner
+/// holds, neither less nor more, and the same keys.
+#[test]
+fn a_pod_replaced_is_the_only_one_copied_whole() {
+    let replaced = Shape {
+        preload: 50,
+        ..Shape::defaults()
+    };
+    let shards = u64::from(replaced.shards);
+    for seed in SEEDS {
+        let (mut world, pods) = scenario::cluster(seed, replaced);
+        world.run_for(ms(1_000));
+        let leader = world.leader().unwrap();
+        let gone = pods.iter().copied().find(|pod| *pod != leader).unwrap();
+        let before = world.stats.whole_copies;
+        world.crash(gone);
+        world.run_for(ms(3_000));
+        let failover = world.stats.whole_copies - before;
+        let new = world.add_pod();
+        assert!(
+            world.run_while_not(ms(60_000), World::settled).is_some(),
+            "seed {seed}: {new} never settled in"
+        );
+        world.stop_clients();
+        world.run_for(ms(2_000));
+        let whole = world.stats.whole_copies - before;
+        assert_eq!(failover, 0, "seed {seed}: copied whole at the failover");
+        assert!(
+            (shards..=shards + shards / 16).contains(&whole),
+            "seed {seed}: {whole} whole copies for {shards} shards"
+        );
+        assert_eq!(
+            world.copies_apart(),
+            0,
+            "seed {seed}: copies apart from their owner's"
+        );
+        let counts: BTreeSet<usize> = world
+            .alive()
+            .filter_map(|pod| world.node(pod).map(|node| node.key_count()))
+            .collect();
+        assert_eq!(
+            counts.len(),
+            1,
+            "seed {seed}: pods holding other keys: {counts:?}"
         );
         assert!(
             world.stats.violations.is_empty(),

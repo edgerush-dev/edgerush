@@ -52,7 +52,8 @@ impl Lane {
             Some(
                 StoreMessage::Replicated { .. }
                 | StoreMessage::Took { .. }
-                | StoreMessage::Lacking { .. },
+                | StoreMessage::Lacking { .. }
+                | StoreMessage::Continue { .. },
             )
             | None => Self::Rest,
             Some(_) => Self::Coordination,
@@ -247,6 +248,9 @@ pub struct Stats {
     /// The most bytes of whole copies and copies in parts any pod took in within one second,
     /// by the store's count: never much past `pace_bytes`, whoever sends them (#616).
     pub most_taken_a_second: u64,
+    /// Whole copies sent, each counted once, at its first part: to a pod new to a shard, or to
+    /// one holding it that its owner could not go on from (#616).
+    pub whole_copies: u64,
     /// Requests counted more than once: a second answer "counted" sent a client for one.
     pub counted_twice: u64,
     /// Requests a client sent that could not reach their pod.
@@ -1093,6 +1097,14 @@ impl World {
         let mut copied: BTreeMap<NodeId, u64> = BTreeMap::new();
         for (to, message) in &out {
             if let Some(StoreMessage::Replicate {
+                after: None,
+                part: 0,
+                ..
+            }) = both::as_store(message)
+            {
+                self.stats.whole_copies += 1;
+            }
+            if let Some(StoreMessage::Replicate {
                 entries, dropped, ..
             }) = both::as_store(message)
             {
@@ -1375,7 +1387,8 @@ const fn store_kind<V>(message: &StoreMessage<V>) -> &'static str {
         StoreMessage::Replicate { .. }
         | StoreMessage::Replicated { .. }
         | StoreMessage::Took { .. }
-        | StoreMessage::Lacking { .. } => "replicate",
+        | StoreMessage::Lacking { .. }
+        | StoreMessage::Continue { .. } => "replicate",
         StoreMessage::Handoff { .. }
         | StoreMessage::CaughtUp { .. }
         | StoreMessage::HandedOff { .. } => "handoff",

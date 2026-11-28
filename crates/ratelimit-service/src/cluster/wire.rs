@@ -485,6 +485,60 @@ pub struct Lacking {
     /// Its term.
     #[prost(uint64, tag = "2")]
     pub term: u64,
+    /// What it holds of the shard from an owner before, that a new owner may go on from; none
+    /// for nothing, or from a pod that does not say.
+    #[prost(message, optional, tag = "3")]
+    pub held: Option<Holding>,
+}
+
+/// What a replica holds of a shard from an owner: that owner, its shard term, and the copy it
+/// holds every one up to.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct Holding {
+    /// The owner.
+    #[prost(uint64, tag = "1")]
+    pub owner: u64,
+    /// Its shard term.
+    #[prost(uint64, tag = "2")]
+    pub term: u64,
+    /// The copy held every one up to.
+    #[prost(uint64, tag = "3")]
+    pub version: u64,
+}
+
+/// A move's word of one other replica: the copy it said it holds every one up to, and the keys
+/// changed since that it has not said it holds.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct Behind {
+    /// The replica.
+    #[prost(uint64, tag = "1")]
+    pub replica: u64,
+    /// The copy it said it holds every one up to.
+    #[prost(uint64, tag = "2")]
+    pub version: u64,
+    /// The keys, two words a key, its lower half first.
+    #[prost(fixed64, repeated, tag = "3")]
+    pub keys: Vec<u64>,
+}
+
+/// An owner's word to a replica to go on from what it holds.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct Continue {
+    /// The shard.
+    #[prost(uint32, tag = "1")]
+    pub shard: u32,
+    /// Its term.
+    #[prost(uint64, tag = "2")]
+    pub term: u64,
+    /// The replica's assignment.
+    #[prost(uint64, tag = "3")]
+    pub assignment: u64,
+    /// The new owner's number for the copy it holds.
+    #[prost(uint64, tag = "4")]
+    pub version: u64,
+    /// What it said it holds.
+    #[prost(message, optional, tag = "5")]
+    pub holding: Option<Holding>,
 }
 
 /// A shard handed on, everything its owner holds.
@@ -508,6 +562,9 @@ pub struct Handoff<W: prost::Message + Default + Debug> {
     /// Whether more parts follow.
     #[prost(bool, tag = "6")]
     pub more: bool,
+    /// On the last part, the old owner's word of each other replica.
+    #[prost(message, repeated, tag = "7")]
+    pub behind: Vec<Behind>,
 }
 
 /// An owner's word to a taker that it has caught up.
@@ -617,6 +674,9 @@ pub enum Control<W: prost::Message + Default + Debug> {
     /// The owner's answers to them, relayed back.
     #[prost(message, tag = "27")]
     Relayed(asynchronous::Relayed),
+    /// An owner's word to a replica to go on from what it holds.
+    #[prost(message, tag = "28")]
+    Continue(Continue),
 }
 
 /// The synchronous mode's request under one key.
@@ -843,7 +903,7 @@ pub struct ToPeer<W: prost::Message + Default + Debug> {
     /// What it is.
     #[prost(
         oneof = "Control",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28"
     )]
     pub message: Option<Control<W>>,
 }
@@ -1049,9 +1109,23 @@ pub fn wire<V: Value>(from: NodeId, message: Message<V>) -> Outgoing<V::Wire> {
             after,
             senders,
         })),
-        Message::Lacking { shard, term } => peer(Control::Lacking(Lacking {
+        Message::Lacking { shard, term, held } => peer(Control::Lacking(Lacking {
             shard: u32::from(shard),
             term,
+            held: held.map(holding_to_wire),
+        })),
+        Message::Continue {
+            shard,
+            term,
+            assignment,
+            version,
+            holding,
+        } => peer(Control::Continue(Continue {
+            shard: u32::from(shard),
+            term,
+            assignment,
+            version,
+            holding: Some(holding_to_wire(holding)),
         })),
         Message::Handoff {
             shard,
@@ -1060,6 +1134,7 @@ pub fn wire<V: Value>(from: NodeId, message: Message<V>) -> Outgoing<V::Wire> {
             dropped,
             part,
             more,
+            behind,
         } => coordinate(Control::Handoff(Handoff {
             shard: u32::from(shard),
             term,
@@ -1067,6 +1142,14 @@ pub fn wire<V: Value>(from: NodeId, message: Message<V>) -> Outgoing<V::Wire> {
             dropped: keys_to_wire(dropped),
             part,
             more,
+            behind: behind
+                .into_iter()
+                .map(|(replica, version, keys)| Behind {
+                    replica,
+                    version,
+                    keys: keys_to_wire(keys),
+                })
+                .collect(),
         })),
         Message::CaughtUp {
             shard,
@@ -1192,6 +1275,14 @@ pub fn from_peer<V: Value>(sent: ToPeer<V::Wire>) -> Result<(NodeId, Message<V>)
         Control::Lacking(lacking) => Message::Lacking {
             shard: shard_id(lacking.shard)?,
             term: lacking.term,
+            held: lacking.held.map(holding_from),
+        },
+        Control::Continue(told) => Message::Continue {
+            shard: shard_id(told.shard)?,
+            term: told.term,
+            assignment: told.assignment,
+            version: told.version,
+            holding: holding_from(told.holding.ok_or(Invalid::Missing)?),
         },
         Control::Handoff(handoff) => Message::Handoff {
             shard: shard_id(handoff.shard)?,
@@ -1200,6 +1291,11 @@ pub fn from_peer<V: Value>(sent: ToPeer<V::Wire>) -> Result<(NodeId, Message<V>)
             dropped: keys_from_wire(handoff.dropped)?,
             part: handoff.part,
             more: handoff.more,
+            behind: handoff
+                .behind
+                .into_iter()
+                .map(|behind| Ok((behind.replica, behind.version, keys_from_wire(behind.keys)?)))
+                .collect::<Result<_, Invalid>>()?,
         },
         Control::CaughtUp(caught) => Message::CaughtUp {
             shard: shard_id(caught.shard)?,
@@ -1519,6 +1615,20 @@ fn answer_from(answer: Answer) -> Result<SyncAnswer, Invalid> {
 
 const fn stamp((term, version): StoreStamp) -> Stamp {
     Stamp { term, version }
+}
+
+/// What a replica holds, on the wire.
+const fn holding_to_wire((owner, term, version): (u64, u64, u64)) -> Holding {
+    Holding {
+        owner,
+        term,
+        version,
+    }
+}
+
+/// What a replica holds, from the wire.
+const fn holding_from(holding: Holding) -> (u64, u64, u64) {
+    (holding.owner, holding.term, holding.version)
 }
 
 fn stamp_from(stamp: Option<Stamp>) -> Result<StoreStamp, Invalid> {
@@ -2097,16 +2207,42 @@ mod tests {
                         }
                     }
                 ),
-            (any::<ShardId>(), any::<u64>())
-                .prop_map(|(shard, term)| Message::Lacking { shard, term }),
+            (
+                any::<ShardId>(),
+                any::<u64>(),
+                any::<Option<(u64, u64, u64)>>()
+            )
+                .prop_map(|(shard, term, held)| Message::Lacking { shard, term, held }),
+            (
+                any::<ShardId>(),
+                any::<(u64, u64, u64)>(),
+                any::<(u64, u64, u64)>()
+            )
+                .prop_map(|(shard, (term, assignment, version), holding)| {
+                    Message::Continue {
+                        shard,
+                        term,
+                        assignment,
+                        version,
+                        holding,
+                    }
+                }),
             (
                 any::<ShardId>(),
                 any::<u64>(),
                 entries(),
                 prop::collection::vec(any::<Key>(), 0..4),
                 any::<(u32, bool)>(),
+                prop::collection::vec(
+                    (
+                        any::<u64>(),
+                        any::<u64>(),
+                        prop::collection::vec(any::<Key>(), 0..3)
+                    ),
+                    0..3,
+                ),
             )
-                .prop_map(|(shard, term, entries, dropped, (part, more))| {
+                .prop_map(|(shard, term, entries, dropped, (part, more), behind)| {
                     Message::Handoff {
                         shard,
                         term,
@@ -2114,6 +2250,7 @@ mod tests {
                         dropped,
                         part,
                         more,
+                        behind,
                     }
                 }),
             (any::<ShardId>(), stamps())
@@ -2354,12 +2491,16 @@ mod tests {
         }
 
         /// What the store coordinates by goes on the coordination stream, and nothing else:
-        /// copies' answers, takings and lacks wait on the stream apart from it (#618).
+        /// copies' answers, takings, lacks and the word to go on from what a replica holds
+        /// wait on the stream apart from it (#618, #616).
         #[test]
         fn coordination_alone_goes_on_the_coordination_stream(message in message()) {
             let rest = matches!(
                 message,
-                Message::Replicated { .. } | Message::Took { .. } | Message::Lacking { .. }
+                Message::Replicated { .. }
+                    | Message::Took { .. }
+                    | Message::Lacking { .. }
+                    | Message::Continue { .. }
             );
             let copy = matches!(message, Message::Replicate { .. });
             prop_assert_eq!(
@@ -2423,6 +2564,7 @@ mod tests {
             message: Some(Control::Lacking(Lacking {
                 shard: past,
                 term: 1,
+                held: None,
             })),
         };
         assert_eq!(from_peer::<SyncValue>(lacking), Err(Invalid::Shard));
@@ -2453,6 +2595,7 @@ mod tests {
             message: Some(Control::Lacking(Lacking {
                 shard: past - 1,
                 term: 1,
+                held: None,
             })),
         };
         assert_eq!(
@@ -2461,7 +2604,8 @@ mod tests {
                 1,
                 Message::Lacking {
                     shard: ShardId::MAX,
-                    term: 1
+                    term: 1,
+                    held: None,
                 }
             ))
         );
@@ -2508,6 +2652,7 @@ mod tests {
                 dropped: Vec::new(),
                 part: 0,
                 more: false,
+                behind: Vec::new(),
             })),
         };
         assert_eq!(from_peer::<SyncValue>(handoff(None)), Err(Invalid::Missing));

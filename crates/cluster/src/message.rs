@@ -206,6 +206,10 @@ pub enum Message<V> {
         shard: ShardId,
         /// Its term, as the replica knows it.
         term: u64,
+        /// What it holds of the shard from an owner before this one, that a new owner may go
+        /// on from rather than copy it whole: that owner, the shard term then, and the copy it
+        /// holds every one up to; none for nothing, or for keys taken past that copy (#616).
+        held: Option<(NodeId, u64, u64)>,
     },
     /// An owner handing `shard` on stops answering for it and sends everything it holds. One
     /// part of it, as a [`Message::Replicate`] is.
@@ -223,6 +227,26 @@ pub enum Message<V> {
         /// Whether more parts follow: the changes are in only once the last is, with every
         /// part before it.
         more: bool,
+        /// On the last part, each other replica of the shard the old owner had heard from:
+        /// the copy it said it holds every one up to, and the keys changed since that it has
+        /// not said it holds, so that the taker, once the owner, may go on from where each
+        /// holds the shard rather than copy it whole (#616).
+        behind: Vec<(NodeId, u64, Vec<Key>)>,
+    },
+    /// From an owner that took `shard` to a replica that holds it from the owner before as
+    /// far as the new owner may go on from: it holds the shard, from now, as this owner's copy
+    /// `version` under `assignment`, and is sent what changed since as a repair (#616).
+    Continue {
+        /// The shard.
+        shard: ShardId,
+        /// Its term.
+        term: u64,
+        /// The replica's assignment to the shard, by the new owner's number for it.
+        assignment: u64,
+        /// The new owner's number for the copy the replica holds.
+        version: u64,
+        /// What the replica said it holds, that the new owner goes on from.
+        holding: (NodeId, u64, u64),
     },
     /// From an owner to the taker of `shard`: it has caught up on the move planned from table
     /// `from`; it tells the leader so itself, which only a taker alive can.

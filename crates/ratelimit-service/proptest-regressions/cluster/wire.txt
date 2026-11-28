@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 944d4237de022610add964c1377a6d8293f73656303c83e22ac6982a4e865a8c # shrinks to from = 0, message = Continue { shard: 0, term: 0, assignment: 0, version: 0, holding: (0, 0, 0) }
+cc 77045b9913899d6bec2b968fbf37764d74e5b5c013b5277aea4d0044d2094078 # shrinks to from = 0, message = Store(Continue { shard: 0, term: 0, assignment: 0, version: 0, holding: (0, 0, 0) })
+cc 8907d3fa1604638d23e8aaddf467177aff6e9c0c9d8ea66feee4edeb448f72af # shrinks to message = Continue { shard: 0, term: 0, assignment: 0, version: 0, holding: (0, 0, 0) }

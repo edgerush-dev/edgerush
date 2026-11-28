@@ -211,6 +211,41 @@ impl World {
             placed += 1;
         }
     }
+    /// Copies apart from their owner's: over every key asked under, each live replica of its
+    /// shard holding other than the owner does for it, less or more (#616: a replica gone on
+    /// from what it held rather than copied whole must end where a whole copy would leave it).
+    #[must_use]
+    pub fn copies_apart(&self) -> u64 {
+        let Some(table) = self.table() else {
+            return 0;
+        };
+        let shards = self.config.shards;
+        let net = |pod: NodeId, key: Key| {
+            self.node(pod)
+                .and_then(|node| {
+                    node.value(key)
+                        .and_then(synchronous_of)
+                        .map(|value| value.net())
+                })
+                .unwrap_or(0)
+        };
+        self.asked
+            .iter()
+            .map(|key| {
+                let shard = edgerush_cluster::table::shard_of(*key, shards);
+                let Some(entry) = table.shards.get(usize::from(shard)) else {
+                    return 0;
+                };
+                let held = entry.owner.map_or(0, |owner| net(owner, *key));
+                entry
+                    .replicas
+                    .iter()
+                    .filter(|replica| self.is_alive(**replica) && net(**replica, *key) != held)
+                    .count() as u64
+            })
+            .sum()
+    }
+
     /// Copies behind their owner: over every key asked under, each live replica of its shard
     /// holding less for it than the owner does.
     #[must_use]
