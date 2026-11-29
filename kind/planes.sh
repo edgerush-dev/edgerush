@@ -509,6 +509,54 @@ out=$(k create --dry-run=server -f - <<<"$(service '  externalIPs: [192.0.2.10]'
     || fail "a Service with externalIPs is refused from the cluster's admin: $out"
 pass "a Service with externalIPs is admitted from another"
 
+# The control plane's forming (06 §4): its service's pods read in its own namespace alone,
+# never written.
+can() { k auth can-i "$@" 2>/dev/null || true; }
+for verb in list watch; do
+    [ "$(can "$verb" pods -n edge "${as_control_plane[@]}")" = yes ] \
+        || fail "the control plane may not $verb its namespace's pods"
+done
+[ "$(can create pods -n edge "${as_control_plane[@]}")" = no ] \
+    || fail "the control plane may create pods"
+[ "$(can list pods -n default "${as_control_plane[@]}")" = no ] \
+    || fail "the control plane may list the pods of a namespace not its own"
+pass "the control plane lists and watches its own namespace's pods alone"
+# Its naming applied to its ControlPlane's status as it applies it: server-side, under a
+# field manager of its own, as of the version the ControlPlane was read at, so that of two
+# replicas that both think they lead the second is refused; and dropped by an apply without
+# it, the bundle another manager applied beside it left.
+k apply -f - <<<"$(control_plane payments)" >/dev/null
+apply_status() {
+    local version=""
+    [ -n "$3" ] && version=", resourceVersion: \"$3\""
+    printf 'apiVersion: gateway.edgerush.dev/v1alpha1\nkind: ControlPlane\nmetadata: { name: payments, namespace: edge%s }\nstatus: %s\n' \
+        "$version" "$2" \
+        | k apply --server-side --force-conflicts --subresource=status --field-manager "$1" -f - 2>&1
+}
+out=$(apply_status edgerush-controller '{ authority: { bundle: a-bundle } }' "") \
+    || fail "the bundle is refused: $out"
+read_at=$(k get controlplane -n edge payments -o jsonpath='{.metadata.resourceVersion}')
+first='{ rateLimiting: { naming: { generation: 1, latest: { term: 0, version: 0 }, named: [{ member: "7", address: "10.0.0.7:7000" }] } } }'
+second='{ rateLimiting: { naming: { generation: 1, latest: { term: 0, version: 0 }, named: [{ member: "8", address: "10.0.0.8:7000" }] } } }'
+out=$(apply_status edgerush-controller-forming "$first" "$read_at") \
+    || fail "a naming applied as of the ControlPlane's version is refused: $out"
+pass "a naming applied as of the ControlPlane's version is kept"
+out=$(apply_status edgerush-controller-forming "$second" "$read_at") \
+    && fail "a naming applied as of a version the ControlPlane has moved past is admitted"
+[[ $out == *"the object has been modified"* ]] \
+    || fail "a naming applied as of a version moved past is refused, but not as a conflict: $out"
+[ "$(k get controlplane -n edge payments -o jsonpath='{.status.rateLimiting.naming.named[0].member}')" = 7 ] \
+    || fail "a naming refused replaced the one kept"
+pass "a naming applied as of a version the ControlPlane has moved past is refused, the one kept left"
+out=$(apply_status edgerush-controller-forming '{}' "") \
+    || fail "an apply without the naming is refused: $out"
+[ -z "$(k get controlplane -n edge payments -o jsonpath='{.status.rateLimiting.naming}')" ] \
+    || fail "an apply without the naming does not drop it"
+[ "$(k get controlplane -n edge payments -o jsonpath='{.status.authority.bundle}')" = a-bundle ] \
+    || fail "the bundle is dropped with the naming"
+pass "an apply without the naming drops it, the bundle beside it kept"
+k delete controlplane -n edge payments >/dev/null
+
 # The policy beyond its own namespace. Namespace team-gateway holds a DataPlane generated
 # for one of its Gateways, and the role the operator binds there for it, to the same
 # ServiceAccount.

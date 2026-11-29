@@ -417,8 +417,7 @@ fn after_first_of(
             Some(1),
             Ok(()),
             &Made::Applied,
-            workload,
-            available > 0,
+            &[(workload, available > 0)],
             &[],
             &time(0),
         )
@@ -1166,8 +1165,7 @@ async fn gateway_apis_crds_installed_later_have_what_was_left_out_made() {
             Some(1),
             Ok(()),
             &Made::Pending(programmed_message(&asked, DATA_PLANE)),
-            "edgerush-proxy-web",
-            true,
+            &[("edgerush-proxy-web", true)],
             &[],
             &time(10),
         )),
@@ -1605,8 +1603,7 @@ async fn a_webhook_waits_for_its_authority_s_bundle_then_is_registered_with_it()
         Some(1),
         Ok(()),
         &Made::Pending(programmed_message(&asked, CONTROL_PLANE)),
-        "edgerush-controller-edge",
-        true,
+        &[("edgerush-controller-edge", true)],
         &[],
         &time(10),
     ));
@@ -2529,6 +2526,50 @@ async fn a_rate_limiting_service_no_longer_declared_is_deleted_whole_and_the_res
         "/api/v1/namespaces/edge/serviceaccounts/edgerush-controller-edge",
     ] {
         assert!(applied.contains(path), "{path} not applied: {applied:?}");
+    }
+}
+
+/// A ControlPlane declaring a rate-limiting service is programmed only once a replica of the
+/// service's Deployment is available as well as its controller's: a pod of it is ready only
+/// once its cluster is formed and it serves (05 §1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_control_plane_is_programmed_once_its_rate_limiting_service_has_a_replica() {
+    let declared = published(declaring_service(), BUNDLE);
+    for (service, programmed, message) in [
+        (
+            0,
+            ("Programmed", "False", "Pending"),
+            "Made; no replica of Deployment edgerush-ratelimit-edge is available yet.",
+        ),
+        (
+            1,
+            ("Programmed", "True", "Programmed"),
+            "Made, and a replica of each of Deployments edgerush-controller-edge and \
+             edgerush-ratelimit-edge is available.",
+        ),
+    ] {
+        let (fake, api) = cluster(|_, _| None).await;
+        let mut seen = made_then(&declared, &BTreeSet::new(), &declared, None);
+        for child in &mut seen.children {
+            if child.kind == "Deployment" {
+                child.available = Some(if child.name == "edgerush-ratelimit-edge" {
+                    service
+                } else {
+                    1
+                });
+            }
+        }
+        let said = Said::default();
+        let mut operator = Operator::new(install());
+        let _done = operator.step(&api, &seen, &time(10), &said.say()).await;
+        let asked = fake.seen();
+        assert_eq!(
+            status_written(&asked, CONTROL_PLANE),
+            conditions_of(&[("Accepted", "True", "Accepted"), programmed]),
+            "{:?}",
+            said.0
+        );
+        assert_eq!(programmed_message(&asked, CONTROL_PLANE), message);
     }
 }
 

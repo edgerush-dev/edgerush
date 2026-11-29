@@ -114,6 +114,17 @@ impl Authority {
         }
     }
 
+    /// Goes on from `naming`, kept by another — a second replica of the control plane that
+    /// also thought it led, and kept its naming first — in place of its own: as
+    /// [`restart`](Self::restart) leaves it, in a life of its own past every one it had, so
+    /// that answers to its questions before count for nothing.
+    pub fn resume(&mut self, naming: Naming) {
+        self.restart();
+        self.generation = naming.generation;
+        self.named = naming.named;
+        self.latest = naming.latest;
+    }
+
     /// What it is to keep where it outlives the control plane, written before anyone is told
     /// of a naming: its last.
     #[must_use]
@@ -698,5 +709,68 @@ mod tests {
             &[(&[4, 5, 6], (0, 0), &[])],
         );
         assert_eq!(authority.generation(), 2);
+    }
+
+    /// Resumed in place from a naming another kept — a second replica that thought it led
+    /// named first — it goes on from that one alone: in a life of its own, so that answers to
+    /// its own questions before count for nothing, waiting on that formation, never naming its
+    /// generation again.
+    #[test]
+    fn resumed_in_place_it_goes_on_from_the_naming_kept_alone() {
+        let mut authority = Authority::new(&Config::defaults());
+        let _ = run(
+            &mut authority,
+            1,
+            4,
+            &[1, 2, 3],
+            &[(&[1, 2, 3], (0, 0), &[])],
+        );
+        let before: Outbox = authority.tick(ms(400), &running(&[1, 2, 3]));
+        let kept = Naming {
+            generation: 2,
+            named: running(&[4, 5, 6]),
+            latest: (0, 0),
+        };
+        authority.resume(kept.clone());
+        assert_eq!(authority.naming(), kept);
+        // Late answers to a question it asked before, numbered past any it has asked since:
+        // each pod with a table of generation 2 whose voting set is gone, which, taken in,
+        // would have it name generation 3.
+        let pods = [4, 5, 6];
+        let gone = (first_term(2), 1);
+        for beat in 5..30 {
+            let _: Outbox = authority.tick(ms(100 * beat), &running(&pods));
+            for (_, message) in &before {
+                if let Message::Probe { life, .. } = message {
+                    for pod in pods {
+                        authority.receive::<Counts>(
+                            pod,
+                            Message::Report {
+                                life: *life,
+                                round: 1_000 + beat,
+                                committed: gone,
+                                voting: vec![1, 2, 3],
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(authority.generation(), 2, "took answers to its life before");
+        let out = run(&mut authority, 30, 60, &pods, &[(&pods, (0, 0), &[])]);
+        assert_eq!(
+            authority.generation(),
+            2,
+            "named while the one kept may form"
+        );
+        assert!(
+            named(&out)
+                .iter()
+                .all(|(to, generation, voters)| *generation == 2
+                    && pods.contains(to)
+                    && *voters == pods.to_vec()),
+            "told other than the naming kept: {:?}",
+            named(&out)
+        );
     }
 }

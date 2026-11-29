@@ -524,10 +524,43 @@ impl ApiServer {
         name: &str,
         status: &impl serde::Serialize,
     ) -> Result<(), ApiError> {
+        self.apply_status_of::<K>(manager, namespace, name, None, status)
+            .await
+    }
+
+    /// Applies `status` as [`ApiServer::apply_status`] does, as of `version`, the
+    /// `resourceVersion` the object was read at: applied only while the object is still at
+    /// that version, so that what it was decided from is what it changes.
+    ///
+    /// # Errors
+    ///
+    /// An [`ApiError`]: [`ApiError::is_conflict`] where the object has moved past that
+    /// version, nothing applied.
+    pub async fn apply_status_at<K: Kind>(
+        &self,
+        manager: &str,
+        namespace: &str,
+        name: &str,
+        version: &str,
+        status: &impl serde::Serialize,
+    ) -> Result<(), ApiError> {
+        self.apply_status_of::<K>(manager, namespace, name, Some(version), status)
+            .await
+    }
+
+    /// Applies `status`, as of `version` where there is one.
+    async fn apply_status_of<K: Kind>(
+        &self,
+        manager: &str,
+        namespace: &str,
+        name: &str,
+        version: Option<&str>,
+        status: &impl serde::Serialize,
+    ) -> Result<(), ApiError> {
         let mut path = object_path::<K>(namespace, name)?;
         path.push_str("/status");
         manager_into(&mut path, manager);
-        let body = status_object::<K>(namespace, name, None, status)?;
+        let body = status_object::<K>(namespace, name, version, status)?;
         let deadline = Instant::now() + self.timing.answer;
         // What it answers, the object as it now is, is not needed.
         let _object = self
@@ -587,7 +620,7 @@ impl ApiServer {
         let mut path = kind::collection::<K>(scope)?;
         path.push_str("?labelSelector=");
         let mut selector = kind::selector(labels);
-        if let Scope::Labelled(more) = scope {
+        if let Scope::Labelled(more) | Scope::LabelledIn(_, more) = scope {
             selector.push(',');
             selector.push_str(more);
         }
@@ -933,7 +966,7 @@ fn fields_into<K: Kind>(scope: &Scope, query: &mut String) {
 
 /// The label selector of a labelled `scope`, written into a query.
 fn labels_into(scope: &Scope, query: &mut String) {
-    if let Scope::Labelled(selector) = scope {
+    if let Scope::Labelled(selector) | Scope::LabelledIn(_, selector) = scope {
         query.push_str("&labelSelector=");
         encode_into(query, selector);
     }

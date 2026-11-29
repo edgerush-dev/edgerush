@@ -26,7 +26,7 @@ use k8s_openapi::api::admissionregistration::v1::ValidatingWebhookConfiguration;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::coordination::v1::Lease;
-use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service, ServiceAccount};
+use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Pod, Secret, Service, ServiceAccount};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::events::v1::Event;
 use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
@@ -204,6 +204,10 @@ impl Kind for ServiceAccount {
     const NAMESPACED: bool = true;
 }
 
+impl Kind for Pod {
+    const NAMESPACED: bool = true;
+}
+
 impl Kind for Deployment {
     const NAMESPACED: bool = true;
 
@@ -274,6 +278,10 @@ pub enum Scope {
     /// ([05 §2](../../../docs/05-operator.md)); by [`Scope::selected`], the Namespaces of a
     /// watch scope's selector ([04 §1](../../../docs/04-control-plane.md)).
     Labelled(String),
+    /// The objects of a namespace, the first, that a label selector, the second, matches:
+    /// by [`Scope::labelled_in`], those of a workload in the namespace it may read, such as
+    /// the rate-limiting service's pods its control plane forms (06 §4).
+    LabelledIn(String, String),
 }
 
 impl Scope {
@@ -300,6 +308,25 @@ impl Scope {
             return Err(ApiError::NoLabels);
         }
         Ok(Self::Labelled(selector(labels)))
+    }
+
+    /// The objects of namespace `namespace` carrying each of `labels`.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Namespace`] for a name no namespace can have; [`ApiError::NoLabels`] for
+    /// no labels, which would be every object there.
+    pub fn labelled_in(
+        namespace: &str,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<Self, ApiError> {
+        if !is_namespace(namespace) {
+            return Err(ApiError::Namespace(namespace.to_owned()));
+        }
+        if labels.is_empty() {
+            return Err(ApiError::NoLabels);
+        }
+        Ok(Self::LabelledIn(namespace.to_owned(), selector(labels)))
     }
 
     /// Every object in the cluster that `selector` matches, written as the API server reads
@@ -374,7 +401,7 @@ pub(crate) fn collection<K: Kind>(scope: &Scope) -> Result<String, ApiError> {
             }
             Ok(format!("{group}/{}", K::URL_PATH_SEGMENT))
         }
-        Scope::Namespace(namespace) => {
+        Scope::Namespace(namespace) | Scope::LabelledIn(namespace, _) => {
             if !K::NAMESPACED {
                 return Err(ApiError::NotNamespaced(K::KIND));
             }

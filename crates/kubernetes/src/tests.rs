@@ -7,7 +7,7 @@ use edgerush_gateway_api::reference_grant::ReferenceGrant;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::coordination::v1::Lease;
-use k8s_openapi::api::core::v1::{Namespace, Secret, Service};
+use k8s_openapi::api::core::v1::{Namespace, Pod, Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
 use k8s_openapi::api::rbac::v1::RoleBinding;
@@ -93,6 +93,48 @@ async fn a_labelled_scope_is_listed_and_watched_over_the_cluster_by_its_labels()
     );
     // No labels would be every object.
     assert_eq!(Scope::labelled(&BTreeMap::new()), Err(ApiError::NoLabels));
+}
+
+/// A namespace's objects carrying labels are asked for in that namespace by those labels:
+/// what may be read there alone, as a control plane its rate-limiting service's pods.
+#[tokio::test]
+async fn a_namespace_labelled_scope_is_asked_for_there_by_its_labels() {
+    let none =
+        r#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"5"},"items":[]}"#;
+    let fake = Fake::start(&["127.0.0.1"], move |_| answer(200, none)).await;
+    let client = fake.client(&token("labelled-in", "secret"), Timing::default());
+    let labels = BTreeMap::from([
+        (
+            "app.kubernetes.io/component".to_owned(),
+            "ratelimit".to_owned(),
+        ),
+        (
+            "gateway.edgerush.dev/control-plane".to_owned(),
+            "edge".to_owned(),
+        ),
+    ]);
+    let pods = Scope::labelled_in("edge", &labels).unwrap();
+    client.list::<Pod>(&pods, None).await.unwrap();
+    drop(client.watch::<Pod>(&pods, "5").await);
+    let paths: Vec<String> = fake.seen().into_iter().map(|seen| seen.path).collect();
+    let selector = "labelSelector=app.kubernetes.io%2Fcomponent%3Dratelimit%2Cgateway.edgerush.dev%2Fcontrol-plane%3Dedge";
+    assert_eq!(
+        paths,
+        [
+            format!("/api/v1/namespaces/edge/pods?limit=500&{selector}"),
+            format!(
+                "/api/v1/namespaces/edge/pods?watch=true&allowWatchBookmarks=true&timeoutSeconds=300&{selector}&resourceVersion=5"
+            ),
+        ]
+    );
+    assert_eq!(
+        Scope::labelled_in("edge", &BTreeMap::new()),
+        Err(ApiError::NoLabels)
+    );
+    assert_eq!(
+        Scope::labelled_in("Edge", &labels),
+        Err(ApiError::Namespace("Edge".to_owned()))
+    );
 }
 
 #[tokio::test]
@@ -1217,6 +1259,51 @@ async fn a_status_is_applied_by_its_manager_in_a_namespace_or_the_cluster() {
         })
     );
     assert_eq!(bodies[1]["metadata"], serde_json::json!({ "name": "edge" }));
+}
+
+/// A status applied as of a version sends that version, for the API server to refuse the
+/// apply with a conflict where the object has moved past it.
+#[tokio::test]
+async fn a_status_applied_as_of_a_version_is_refused_once_the_object_has_moved_on() {
+    let fake = Fake::start_by_method(&["127.0.0.1"], |method, path| match (method, path) {
+        (
+            "PATCH",
+            "/apis/gateway.networking.k8s.io/v1/namespaces/edge/gateways/edge/status?fieldManager=edgerush-control-plane&force=true",
+        ) => answer(200, "{}"),
+        (
+            "PATCH",
+            "/apis/gateway.networking.k8s.io/v1/namespaces/edge/gateways/moved/status?fieldManager=edgerush-control-plane&force=true",
+        ) => refusal(409, "the object has been modified"),
+        _ => refusal(404, "not found"),
+    })
+    .await;
+    let client = fake.client(&token("apply-status-at", "secret"), Timing::default());
+    let status = serde_json::json!({ "conditions": [{ "type": "Accepted", "status": "True" }] });
+    client
+        .apply_status_at::<Gateway>("edgerush-control-plane", "edge", "edge", "41", &status)
+        .await
+        .unwrap();
+    let moved = client
+        .apply_status_at::<Gateway>("edgerush-control-plane", "edge", "moved", "41", &status)
+        .await
+        .unwrap_err();
+    assert!(moved.is_conflict(), "{moved:?}");
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 2);
+    let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
+    assert_eq!(
+        seen[0].content_type.as_deref(),
+        Some("application/apply-patch+yaml")
+    );
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "name": "edge", "namespace": "edge", "resourceVersion": "41" },
+            "status": status,
+        })
+    );
 }
 
 #[tokio::test]

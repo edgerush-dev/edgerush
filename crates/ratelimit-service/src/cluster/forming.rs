@@ -1,16 +1,11 @@
-//! Forming the cluster before Kubernetes (question 5): the store's `Authority` run against
-//! pods at addresses it is given, as the controller will run it against the pods the API shows,
-//! its naming kept in a file of its own. Test tooling, for the bench's example program and the
-//! socket tests (`examples/form.rs`); from stage 7 the controller plays this part, its naming
-//! kept in the resource's status.
+//! Forming the cluster: the store's `Authority` run against pods at addresses it is given.
+//! [`Formation`] decides and [`Asker`] asks. The controller runs them against the pods the API
+//! shows, its naming kept in the ControlPlane's status; [`Forming`] runs them against addresses
+//! given, its naming kept in a file of its own: test tooling, for the bench's example program
+//! and the socket tests (`examples/form.rs`).
 //!
-//! An address runs a member from that member's first answer until the address refuses
-//! connections, its process gone, or answers as another member, restarted. One that answers
-//! nothing but does not refuse — cut off, or hung — still runs, as a pod cut off stays in the
-//! API, and the `Authority` waits on it as it does on any pod running.
-//!
-//! A naming is written to the file before any pod is told of it: one sent and not kept could be
-//! named again, under the same generation, to other pods.
+//! A naming is kept before any pod is told of it: one sent and not kept could be named again,
+//! under the same generation, to other pods.
 
 use super::link::Dial;
 use super::pod::{TICK, ask};
@@ -142,65 +137,83 @@ fn parse(text: &str) -> Result<Naming, usize> {
 }
 
 /// What came back of asking an address.
-enum Heard {
+#[derive(Debug)]
+pub enum Heard {
     /// An answer from the member there, and what it said, if anything.
     Answer {
+        /// The address asked.
         address: String,
+        /// The member that answered.
         from: NodeId,
+        /// Its answer.
         message: Option<Message<Value>>,
     },
     /// No answer, the address refusing connections: its process gone.
-    Refused { address: String },
+    Refused {
+        /// The address asked.
+        address: String,
+    },
     /// No answer, the address not refusing: cut off, or slow.
-    Silent { address: String },
+    Silent {
+        /// The address asked.
+        address: String,
+    },
 }
 
-/// The control plane's part in forming, against pods at the addresses it is given.
-pub struct Forming {
+/// Messages, each with the address it is sent to.
+pub type Sent = Vec<(String, Message<Value>)>;
+
+/// What one tick of a [`Formation`] says to do.
+#[derive(Debug, Default)]
+pub struct Tick {
+    /// What to send now.
+    pub send: Sent,
+    /// A naming to keep where it outlives the control plane, before anyone is told of it:
+    /// what the `Authority` said with it is held until [`Formation::kept`] says it is kept.
+    pub keep: Option<Naming>,
+}
+
+/// The control plane's part in forming, as decided, against pods at the addresses it is
+/// given: the `Authority`, and the member each address runs, from that member's first answer
+/// until the address refuses connections, its process gone, answers as another member,
+/// restarted, or is no longer given. One refusing runs none, whether its process is gone or
+/// not listening yet, as a pod just started: it holds no counts, and is not waited on, so that
+/// one that never comes up cannot keep the cluster from forming; it is asked again each
+/// heartbeat, and joins once it answers (06 §4). One that answers nothing but does not refuse — cut off,
+/// or hung — still runs, as a pod cut off stays in the API, and the `Authority` waits on it as
+/// it does on any pod running. Keeping a naming, and sending, are the caller's.
+pub struct Formation {
     authority: Authority,
-    file: PathBuf,
-    /// The generation last kept in the file.
+    /// The generation last kept.
     kept: u64,
     heartbeat: Time,
     /// The member each address runs, from its first answer.
     members: BTreeMap<String, NodeId>,
-    clients: BTreeMap<String, Client>,
-    /// How it dials the pods: plain, unless told otherwise.
-    dial: Dial,
     /// Addresses with no member yet, being asked who they are, and when each was last asked.
     asking: BTreeSet<String>,
     asked: BTreeMap<String, Time>,
+    /// What the `Authority` said with a naming not yet kept, sent once it is.
+    held: Option<Sent>,
 }
 
-impl Forming {
-    /// For pods started with `config`, its naming kept in the file at `file`: resumed from it if
-    /// there is one, as the control plane restarted.
-    ///
-    /// # Errors
-    ///
-    /// When the file cannot be read, or holds no naming.
-    pub fn new(config: &Config, file: PathBuf) -> Result<Self, FormingError> {
-        let authority = match read(&file)? {
+impl Formation {
+    /// For pods started with `config`, resumed from `naming` where one was kept, as the control
+    /// plane restarted.
+    #[must_use]
+    pub fn new(config: &Config, naming: Option<Naming>) -> Self {
+        let authority = match naming {
             Some(naming) => Authority::resumed(config, naming),
             None => Authority::new(config),
         };
-        Ok(Self {
+        Self {
             kept: authority.generation(),
             authority,
-            file,
             heartbeat: config.heartbeat,
             members: BTreeMap::new(),
-            clients: BTreeMap::new(),
-            dial: Dial::Plain,
             asking: BTreeSet::new(),
             asked: BTreeMap::new(),
-        })
-    }
-
-    /// The same, dialling the pods as `dial` says: with TLS, as a pod, for pods served so.
-    #[must_use]
-    pub fn dialling(self, dial: Dial) -> Self {
-        Self { dial, ..self }
+            held: None,
+        }
     }
 
     /// The generation last named, 0 for none.
@@ -209,37 +222,18 @@ impl Forming {
         self.authority.generation()
     }
 
-    /// Forms the cluster of the pods at `addresses`, as the API would show them running, for as
-    /// long as it is left to: every [`TICK`], asking each address with no member yet who it is,
-    /// and doing as the `Authority` says.
-    ///
-    /// # Errors
-    ///
-    /// When a naming cannot be kept in the file: nothing is told of it, and forming stops.
-    pub async fn run(mut self, addresses: Vec<String>) -> Result<(), FormingError> {
-        let started = Instant::now();
-        let (heard, mut hearing) = mpsc::unbounded_channel();
-        let mut ticks = tokio::time::interval(TICK);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = ticks.tick() => {
-                    let now = Time::try_from(started.elapsed().as_nanos()).unwrap_or(Time::MAX);
-                    self.tick(now, &addresses, &heard)?;
-                }
-                Some(news) = hearing.recv() => self.hear(news),
-            }
-        }
-    }
-
-    /// One tick at `now`: who each new address runs asked, the `Authority` ticked with the pods
-    /// running, a new naming kept, then what it says sent.
-    fn tick(
-        &mut self,
-        now: Time,
-        addresses: &[String],
-        heard: &mpsc::UnboundedSender<Heard>,
-    ) -> Result<(), FormingError> {
+    /// One tick at `now`, `addresses` those of the pods running: who each new address runs
+    /// asked, and the `Authority` ticked with the pods running. A new naming is handed back to
+    /// keep, and again at each tick until it is, the `Authority` not ticked meanwhile.
+    pub fn tick(&mut self, now: Time, addresses: &[String]) -> Tick {
+        let given: BTreeSet<&str> = addresses.iter().map(String::as_str).collect();
+        // An address no longer given runs nothing: one given again, as a pod's IP reused, is
+        // asked afresh who it runs.
+        self.members
+            .retain(|address, _| given.contains(address.as_str()));
+        self.asked
+            .retain(|address, _| given.contains(address.as_str()));
+        let mut send = Sent::new();
         for address in addresses {
             let due = self
                 .asked
@@ -250,71 +244,54 @@ impl Forming {
                 self.asked.insert(address.clone(), now);
                 // Any probe names the member that answers it; what it reports is of no life of
                 // the `Authority`'s, and is not handed to it.
-                self.send(address, Message::Probe { life: 0, round: 0 }, heard);
+                send.push((address.clone(), Message::Probe { life: 0, round: 0 }));
             }
+        }
+        if self.held.is_some() {
+            return Tick {
+                send,
+                keep: Some(self.authority.naming()),
+            };
         }
         let running: BTreeMap<NodeId, String> = self
             .members
             .iter()
             .map(|(address, member)| (*member, address.clone()))
             .collect();
-        let out = self.authority.tick::<Value>(now, &running);
-        if self.authority.generation() != self.kept {
-            write(&self.file, &self.authority.naming())?;
-            self.kept = self.authority.generation();
-        }
-        for (to, message) in out {
-            if let Some(address) = running.get(&to) {
-                self.send(address, message, heard);
+        let said: Sent = self
+            .authority
+            .tick::<Value>(now, &running)
+            .into_iter()
+            .filter_map(|(to, message)| running.get(&to).map(|address| (address.clone(), message)))
+            .collect();
+        if self.authority.generation() == self.kept {
+            send.extend(said);
+            Tick { send, keep: None }
+        } else {
+            self.held = Some(said);
+            Tick {
+                send,
+                keep: Some(self.authority.naming()),
             }
         }
-        Ok(())
     }
 
-    /// Asks the address `address` `message`, what comes of it to be heard.
-    fn send(
-        &mut self,
-        address: &str,
-        message: Message<Value>,
-        heard: &mpsc::UnboundedSender<Heard>,
-    ) {
-        let client = match self.clients.get(address) {
-            Some(client) => client.clone(),
-            None => match match &self.dial {
-                Dial::Plain => Client::new(address),
-                Dial::Secured(tls) => Client::secured(address, tls.clone()),
-            } {
-                Ok(client) => {
-                    self.clients.insert(address.to_owned(), client.clone());
-                    client
-                }
-                Err(_) => {
-                    let _ended = heard.send(Heard::Refused {
-                        address: address.to_owned(),
-                    });
-                    return;
-                }
-            },
-        };
-        let (address, heard) = (address.to_owned(), heard.clone());
-        tokio::spawn(async move {
-            let news = match ask::<Value>(&client, message).await {
-                Ok((from, message)) => Heard::Answer {
-                    address,
-                    from,
-                    message,
-                },
-                Err(Error::Status(_) | Error::Address(_)) if refuses(&address).await => {
-                    Heard::Refused { address }
-                }
-                Err(_) => Heard::Silent { address },
-            };
-            let _ended = heard.send(news);
-        });
+    /// The naming last handed back is kept: what the `Authority` said with it, to send.
+    pub fn kept(&mut self) -> Sent {
+        self.kept = self.authority.generation();
+        self.held.take().unwrap_or_default()
+    }
+
+    /// Goes on from `naming`, kept by another, in place of any naming of its own, which is told
+    /// to no one: as [`Authority::resume`].
+    pub fn resume(&mut self, naming: Naming) {
+        self.authority.resume(naming);
+        self.kept = self.authority.generation();
+        self.held = None;
     }
 
     /// Takes in what came of asking an address.
-    fn hear(&mut self, news: Heard) {
+    pub fn hear(&mut self, news: Heard) {
         match news {
             Heard::Answer {
                 address,
@@ -342,6 +319,160 @@ impl Forming {
     }
 }
 
+/// Asks the pods at their addresses what the control plane would, each answer, or the want of
+/// one, heard in turn.
+pub struct Asker {
+    clients: BTreeMap<String, Client>,
+    /// How it dials the pods.
+    dial: Dial,
+    heard: mpsc::UnboundedSender<Heard>,
+    hearing: mpsc::UnboundedReceiver<Heard>,
+}
+
+impl Asker {
+    /// Dialling the pods as `dial` says.
+    #[must_use]
+    pub fn new(dial: Dial) -> Self {
+        let (heard, hearing) = mpsc::unbounded_channel();
+        Self {
+            clients: BTreeMap::new(),
+            dial,
+            heard,
+            hearing,
+        }
+    }
+
+    /// Asks each address what `sent` has for it.
+    pub fn send(&mut self, sent: Sent) {
+        for (address, message) in sent {
+            self.ask(&address, message);
+        }
+    }
+
+    /// Lets go of its connection to each address but those of `addresses`.
+    pub fn keep_only(&mut self, addresses: &[String]) {
+        let given: BTreeSet<&str> = addresses.iter().map(String::as_str).collect();
+        self.clients
+            .retain(|address, _| given.contains(address.as_str()));
+    }
+
+    /// What came of the next question, in the order they come; cancel-safe.
+    pub async fn heard(&mut self) -> Heard {
+        match self.hearing.recv().await {
+            Some(news) => news,
+            // It holds a sender itself, so the channel never closes.
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Asks the address `address` `message`, what comes of it to be heard.
+    fn ask(&mut self, address: &str, message: Message<Value>) {
+        let client = match self.clients.get(address) {
+            Some(client) => client.clone(),
+            None => match match &self.dial {
+                Dial::Plain => Client::new(address),
+                Dial::Secured(tls) => Client::secured(address, tls.clone()),
+            } {
+                Ok(client) => {
+                    self.clients.insert(address.to_owned(), client.clone());
+                    client
+                }
+                Err(_) => {
+                    let _ended = self.heard.send(Heard::Refused {
+                        address: address.to_owned(),
+                    });
+                    return;
+                }
+            },
+        };
+        let (address, heard) = (address.to_owned(), self.heard.clone());
+        tokio::spawn(async move {
+            let news = match ask::<Value>(&client, message).await {
+                Ok((from, message)) => Heard::Answer {
+                    address,
+                    from,
+                    message,
+                },
+                Err(Error::Status(_) | Error::Address(_)) if refuses(&address).await => {
+                    Heard::Refused { address }
+                }
+                Err(_) => Heard::Silent { address },
+            };
+            let _ended = heard.send(news);
+        });
+    }
+}
+
+/// The control plane's part in forming, against pods at the addresses it is given, its naming
+/// kept in a file of its own.
+pub struct Forming {
+    formation: Formation,
+    file: PathBuf,
+    /// How it dials the pods: plain, unless told otherwise.
+    dial: Dial,
+}
+
+impl Forming {
+    /// For pods started with `config`, its naming kept in the file at `file`: resumed from it if
+    /// there is one, as the control plane restarted.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read, or holds no naming.
+    pub fn new(config: &Config, file: PathBuf) -> Result<Self, FormingError> {
+        Ok(Self {
+            formation: Formation::new(config, read(&file)?),
+            file,
+            dial: Dial::Plain,
+        })
+    }
+
+    /// The same, dialling the pods as `dial` says: with TLS, as a pod, for pods served so.
+    #[must_use]
+    pub fn dialling(self, dial: Dial) -> Self {
+        Self { dial, ..self }
+    }
+
+    /// The generation last named, 0 for none.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.formation.generation()
+    }
+
+    /// Forms the cluster of the pods at `addresses`, as the API would show them running, for as
+    /// long as it is left to: every [`TICK`], asking each address with no member yet who it is,
+    /// and doing as the `Authority` says, a new naming kept in the file before it is told.
+    ///
+    /// # Errors
+    ///
+    /// When a naming cannot be kept in the file: nothing is told of it, and forming stops.
+    pub async fn run(self, addresses: Vec<String>) -> Result<(), FormingError> {
+        let Self {
+            mut formation,
+            file,
+            dial,
+        } = self;
+        let mut asker = Asker::new(dial);
+        let started = Instant::now();
+        let mut ticks = tokio::time::interval(TICK);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = ticks.tick() => {
+                    let now = Time::try_from(started.elapsed().as_nanos()).unwrap_or(Time::MAX);
+                    let tick = formation.tick(now, &addresses);
+                    asker.send(tick.send);
+                    if let Some(naming) = tick.keep {
+                        write(&file, &naming)?;
+                        asker.send(formation.kept());
+                    }
+                }
+                news = asker.heard() => formation.hear(news),
+            }
+        }
+    }
+}
+
 /// How long a refusal is waited for: on Windows a connection to a port nothing listens on is
 /// refused only after its tries over some two seconds, where Linux refuses at once.
 const REFUSED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
@@ -357,6 +488,209 @@ async fn refuses(address: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use edgerush_cluster::ms;
+
+    /// Three pods' addresses, and the member each runs.
+    fn pods() -> (Vec<String>, BTreeMap<String, NodeId>) {
+        let addresses: Vec<String> = (1..=3).map(|at| format!("10.0.0.{at}:7000")).collect();
+        let members = addresses
+            .iter()
+            .zip(1..)
+            .map(|(address, member)| (address.clone(), member))
+            .collect();
+        (addresses, members)
+    }
+
+    /// Each message of `sent` to an address of `members` answered by the member there: a
+    /// question with no table applied, a naming with nothing.
+    fn answer(formation: &mut Formation, sent: &Sent, members: &BTreeMap<String, NodeId>) {
+        for (address, message) in sent {
+            let Some(from) = members.get(address) else {
+                continue;
+            };
+            let message = match message {
+                Message::Probe { life, round } => Some(Message::Report {
+                    life: *life,
+                    round: *round,
+                    committed: (0, 0),
+                    voting: vec![],
+                }),
+                _ => None,
+            };
+            formation.hear(Heard::Answer {
+                address: address.clone(),
+                from: *from,
+                message,
+            });
+        }
+    }
+
+    /// The namings in `sent`: to which address, of which generation, naming which members.
+    fn namings(sent: &Sent) -> Vec<(String, u64, Vec<NodeId>)> {
+        sent.iter()
+            .filter_map(|(address, message)| match message {
+                Message::Form {
+                    generation, voters, ..
+                } => Some((
+                    address.clone(),
+                    *generation,
+                    voters.keys().copied().collect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Ticks once a heartbeat from heartbeat `from` until a naming is handed back to keep,
+    /// every pod answering: that naming, and the heartbeat after.
+    fn until_named(
+        formation: &mut Formation,
+        from: u64,
+        addresses: &[String],
+        members: &BTreeMap<String, NodeId>,
+    ) -> (Naming, u64) {
+        for beat in from..from + 50 {
+            let tick = formation.tick(ms(100 * beat), addresses);
+            assert!(namings(&tick.send).is_empty(), "told before it was kept");
+            if let Some(naming) = tick.keep {
+                return (naming, beat + 1);
+            }
+            answer(formation, &tick.send, members);
+        }
+        panic!("never named");
+    }
+
+    /// A naming is handed back to keep, and again at each tick until it is, no pod told of it
+    /// meanwhile; once kept, each pod named is told.
+    #[test]
+    fn a_naming_is_told_only_once_it_is_kept() {
+        let (addresses, members) = pods();
+        let mut formation = Formation::new(&Config::defaults(), None);
+        let (naming, next) = until_named(&mut formation, 1, &addresses, &members);
+        assert_eq!(naming.generation, 1);
+        assert_eq!(naming.named.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+        for beat in next..next + 10 {
+            let tick = formation.tick(ms(100 * beat), &addresses);
+            assert_eq!(tick.keep.as_ref(), Some(&naming), "not handed back again");
+            assert!(namings(&tick.send).is_empty(), "told before it was kept");
+            answer(&mut formation, &tick.send, &members);
+        }
+        let told = namings(&formation.kept());
+        assert_eq!(
+            told.iter()
+                .map(|(address, _, _)| address.clone())
+                .collect::<Vec<_>>(),
+            addresses
+        );
+        assert!(
+            told.iter()
+                .all(|(_, generation, named)| *generation == 1 && *named == [1, 2, 3])
+        );
+        let tick = formation.tick(ms(100 * (next + 10)), &addresses);
+        assert_eq!(tick.keep, None);
+    }
+
+    /// Its naming not kept — another replica kept one first — and resumed from that one in its
+    /// place, it tells no pod of its own, and goes on from the other's.
+    #[test]
+    fn a_naming_resumed_from_another_in_its_place_is_never_told() {
+        let (addresses, members) = pods();
+        let mut formation = Formation::new(&Config::defaults(), None);
+        let (_, next) = until_named(&mut formation, 1, &addresses, &members);
+        let theirs = Naming {
+            generation: 1,
+            named: [(1, addresses[0].clone()), (2, addresses[1].clone())].into(),
+            latest: (0, 0),
+        };
+        formation.resume(theirs);
+        let mut told = Vec::new();
+        for beat in next..next + 20 {
+            let tick = formation.tick(ms(100 * beat), &addresses);
+            assert_eq!(tick.keep, None, "named while the one kept may form");
+            told.extend(namings(&tick.send));
+            answer(&mut formation, &tick.send, &members);
+        }
+        assert!(!told.is_empty());
+        assert!(
+            told.iter()
+                .all(|(_, generation, named)| *generation == 1 && *named == [1, 2]),
+            "told other than the naming kept: {told:?}"
+        );
+    }
+
+    /// An address refusing connections, its pod not listening yet, runs no member and is not
+    /// waited on: those answering are named without it; it is asked again, and once it
+    /// answers it runs a member, not named, to join the cluster formed.
+    #[test]
+    fn an_address_refusing_connections_is_not_waited_on() {
+        let (addresses, members) = pods();
+        let mut formation = Formation::new(&Config::defaults(), None);
+        let up: BTreeMap<String, NodeId> = members
+            .iter()
+            .filter(|(address, _)| **address != addresses[2])
+            .map(|(address, member)| (address.clone(), *member))
+            .collect();
+        let mut asked_again = 0;
+        let naming = (1..50)
+            .find_map(|beat| {
+                let tick = formation.tick(ms(100 * beat), &addresses);
+                for (address, _) in &tick.send {
+                    if *address == addresses[2] {
+                        asked_again += 1;
+                        formation.hear(Heard::Refused {
+                            address: address.clone(),
+                        });
+                    }
+                }
+                answer(&mut formation, &tick.send, &up);
+                tick.keep
+            })
+            .expect("waited on the address refusing");
+        assert_eq!(naming.named.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        assert!(asked_again > 1, "asked once only");
+        let _ = formation.kept();
+        let tick = formation.tick(ms(100 * 60), &addresses);
+        answer(&mut formation, &tick.send, &members);
+        let tick = formation.tick(ms(100 * 61), &addresses);
+        assert!(
+            tick.send
+                .iter()
+                .any(|(address, message)| *address == addresses[2]
+                    && matches!(message, Message::Probe { round, .. } if *round > 0)),
+            "not asked as a member once it answers: {:?}",
+            tick.send
+        );
+        assert_eq!(formation.generation(), 1, "named again for it");
+    }
+
+    /// An address no longer given runs nothing, and is asked nothing; given again, as a pod's
+    /// IP reused, it is asked afresh who it runs.
+    #[test]
+    fn an_address_no_longer_given_runs_nothing() {
+        let (addresses, members) = pods();
+        let mut formation = Formation::new(&Config::defaults(), None);
+        let (_, next) = until_named(&mut formation, 1, &addresses, &members);
+        let _ = formation.kept();
+        let two = &addresses[..2];
+        for beat in next..next + 10 {
+            let tick = formation.tick(ms(100 * beat), two);
+            assert!(
+                tick.send.iter().all(|(address, _)| two.contains(address)),
+                "asked an address not given: {:?}",
+                tick.send
+            );
+            answer(&mut formation, &tick.send, &members);
+        }
+        let tick = formation.tick(ms(100 * (next + 10)), &addresses);
+        assert!(
+            tick.send
+                .iter()
+                .any(|(address, message)| *address == addresses[2]
+                    && *message == Message::Probe { life: 0, round: 0 }),
+            "not asked who it runs: {:?}",
+            tick.send
+        );
+    }
 
     fn naming() -> Naming {
         Naming {

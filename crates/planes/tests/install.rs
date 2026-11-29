@@ -167,6 +167,39 @@ fn the_control_plane_reads_rate_limit_policies_and_writes_their_status_alone() {
 }
 
 #[test]
+fn the_control_plane_reads_the_pods_of_its_own_namespace_alone() {
+    // Its rate-limiting service's pods, which its leader forms into a cluster (06 §4), are in
+    // its own namespace: listed and watched there, through the role bound there alone, and
+    // never written.
+    let roles: Vec<ClusterRole> = serde_saphyr::from_multiple(&read("roles.yaml")).unwrap();
+    let mut granted = Vec::new();
+    for role in roles {
+        let name = role.metadata.name.unwrap_or_default();
+        for rule in role.rules.unwrap_or_default() {
+            for resource in rule.resources.unwrap_or_default() {
+                if resource == "pods" || resource.starts_with("pods/") {
+                    granted.push((
+                        name.clone(),
+                        rule.api_groups.clone().unwrap_or_default(),
+                        resource,
+                        rule.verbs.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        granted,
+        [(
+            "edgerush-control-plane-own".to_owned(),
+            vec![String::new()],
+            "pods".to_owned(),
+            vec!["list".to_owned(), "watch".to_owned()],
+        )]
+    );
+}
+
+#[test]
 fn the_control_plane_writes_events_where_it_reads_what_they_tell_of() {
     // Created, and their series refreshed by a merge patch, never read back (04 §6): where
     // it reads the Ingresses, Services and RateLimitPolicies told of, the watch scope, and

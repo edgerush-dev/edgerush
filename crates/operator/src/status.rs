@@ -27,15 +27,15 @@ pub enum Made {
 }
 
 /// The conditions of a resource at `generation`, judged `accepted`, `made` so far, whose
-/// workload, Deployment `workload`, has a replica available or not; each keeping the time
-/// of `existing`'s of its type where its status is the same, else `now`.
+/// workloads, each a Deployment, have a replica available or not, as `workloads` says: its
+/// own, and a ControlPlane's rate-limiting service where it declares one (05 §1). Each keeps
+/// the time of `existing`'s of its type where its status is the same, else `now`.
 #[must_use]
 pub fn conditions(
     generation: Option<i64>,
     accepted: Result<(), &Refused>,
     made: &Made,
-    workload: &str,
-    available: bool,
+    workloads: &[(&str, bool)],
     existing: &[Condition],
     now: &Time,
 ) -> Vec<Condition> {
@@ -76,20 +76,47 @@ pub fn conditions(
             format!("Not the operator's, so left alone: {}.", names.join(", ")),
         ),
         (Ok(()), Made::Refused(why)) => condition(PROGRAMMED, false, "ApplyRefused", why.clone()),
-        (Ok(()), Made::Applied) if available => condition(
-            PROGRAMMED,
-            true,
-            "Programmed",
-            format!("Made, and a replica of Deployment {workload} is available."),
-        ),
-        (Ok(()), Made::Applied) => condition(
-            PROGRAMMED,
-            false,
-            "Pending",
-            format!("Made; no replica of Deployment {workload} is available yet."),
-        ),
+        (Ok(()), Made::Applied) => {
+            let waiting: Vec<&str> = workloads
+                .iter()
+                .filter(|(_, available)| !available)
+                .map(|(workload, _)| *workload)
+                .collect();
+            if waiting.is_empty() {
+                let all: Vec<&str> = workloads.iter().map(|(workload, _)| *workload).collect();
+                let each = if all.len() > 1 { "each of " } else { "" };
+                condition(
+                    PROGRAMMED,
+                    true,
+                    "Programmed",
+                    format!(
+                        "Made, and a replica of {each}{} is available.",
+                        deployments(&all)
+                    ),
+                )
+            } else {
+                condition(
+                    PROGRAMMED,
+                    false,
+                    "Pending",
+                    format!(
+                        "Made; no replica of {} is available yet.",
+                        deployments(&waiting)
+                    ),
+                )
+            }
+        }
     };
     vec![accepted_condition, programmed]
+}
+
+/// `names` as said, each a Deployment: `Deployment a`, `Deployments a and b`.
+fn deployments(names: &[&str]) -> String {
+    match names {
+        [] => "no Deployment".to_owned(),
+        [one] => format!("Deployment {one}"),
+        [first @ .., last] => format!("Deployments {} and {last}", first.join(", ")),
+    }
 }
 
 /// Whether `wanted` says anything `existing` does not: a condition of a type it lacks, or

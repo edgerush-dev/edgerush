@@ -68,6 +68,7 @@ pub mod admission;
 pub mod data_plane;
 pub mod events;
 pub mod expiry;
+pub mod forming;
 mod gateway_status;
 pub mod issuing;
 pub mod own_pods;
@@ -1591,6 +1592,9 @@ fn followed<K: Kind>(part: &Scope) -> String {
             format!("{} in the cluster", K::URL_PATH_SEGMENT)
         }
         Scope::Labelled(labels) => format!("{} labelled {labels}", K::URL_PATH_SEGMENT),
+        Scope::LabelledIn(namespace, labels) => {
+            format!("{} in {namespace} labelled {labels}", K::URL_PATH_SEGMENT)
+        }
     }
 }
 
@@ -2632,7 +2636,9 @@ fn watched(scope: &[Scope]) -> Option<Vec<String>> {
     scope
         .iter()
         .map(|part| match part {
-            Scope::Namespace(namespace) => Some(namespace.clone()),
+            Scope::Namespace(namespace) | Scope::LabelledIn(namespace, _) => {
+                Some(namespace.clone())
+            }
             Scope::Cluster | Scope::Named(_) | Scope::Labelled(_) => None,
         })
         .collect()
