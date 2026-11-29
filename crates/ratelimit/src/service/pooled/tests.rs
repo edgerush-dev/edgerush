@@ -808,17 +808,15 @@ fn answers_that_do_not_say_when_are_taken_as_they_come() {
     );
 }
 
-/// Answers whose batch was made long before they came — a lost packet waiting for TCP to
-/// send it again — are taken as of a cycle before they came, not as of then: the trip's
-/// refill counted no further than a cycle.
-#[test]
-fn answers_held_up_are_taken_as_of_no_more_than_a_cycle_before() {
-    let mut participant = participant();
+/// Answers at a participant of cycle `cycle`, their batch made `held` before they came: the
+/// copy's arrival they leave, and the one taken as of `back` before they came.
+fn taken_back(cycle: u64, held: u64, back: u64) -> (u64, u64) {
     let key: &[u8] = b"k";
     let c = contract(100, 10);
+    let now = 50 * INTERVAL;
+    let mut participant = Participant::new(7, cycle, Pods::one(), FixedState::default()).unwrap();
     participant.ensure(key, c, 0);
     let entry = participant.entries(&[(key, c)]).remove(0);
-    let now = 50 * INTERVAL;
     participant.on_answers(
         Answers {
             from: 0,
@@ -831,15 +829,37 @@ fn answers_held_up_are_taken_as_of_no_more_than_a_cycle_before() {
             view: None,
             life: 0,
             number: 0,
-            made: 20 * INTERVAL,
+            made: now - held,
         },
         now,
     );
     let bucket = entry.terms.bucket;
-    assert_eq!(
+    (
         entry.snapshot().arrival,
-        bucket.units(now - CYCLE) + 5 * 65_536
-    );
+        bucket.units(now - back) + 5 * 65_536,
+    )
+}
+
+/// Answers whose batch was made long before they came — a lost packet waiting for TCP to
+/// send it again — are taken as of no further back than a cycle or 20 ms, whichever is
+/// longer, not as of then: the trip's refill counted no further.
+#[test]
+fn answers_held_up_are_taken_as_of_no_more_than_a_cycle_or_20_ms_before() {
+    let (arrival, twenty_back) = taken_back(CYCLE, 30 * INTERVAL, 20 * MS);
+    assert_eq!(arrival, twenty_back, "at a cycle of 10 ms");
+    let (arrival, cycle_back) = taken_back(50 * MS, 30 * INTERVAL, 50 * MS);
+    assert_eq!(arrival, cycle_back, "at a cycle of 50 ms");
+}
+
+/// At a cycle shorter than the round trip, answers are taken as of when their batch was made
+/// as far back as 20 ms before they came, not a cycle (#56): a trip of 15 ms over a cycle of
+/// 1 ms cancels out whole, and one held up for 30 ms counts 20 ms.
+#[test]
+fn answers_at_a_short_cycle_are_taken_back_as_far_as_20_ms() {
+    let (arrival, whole) = taken_back(MS, 15 * MS, 15 * MS);
+    assert_eq!(arrival, whole, "a trip of 15 ms");
+    let (arrival, twenty_back) = taken_back(MS, 30 * MS, 20 * MS);
+    assert_eq!(arrival, twenty_back, "a trip held up for 30 ms");
 }
 
 /// A client at exactly its rate is admitted, however long its hits take to reach the owner
@@ -877,13 +897,27 @@ fn decided_over_round_trips(
     there: u64,
     back: u64,
 ) -> Vec<Option<bool>> {
-    let mut participant = one_in_flight();
-    let mut pod = pod(1);
+    decided_over_round_trips_at(CYCLE, c, times, there, back)
+}
+
+/// As [`decided_over_round_trips`], the participant's and its pod's cycle `cycle`.
+fn decided_over_round_trips_at(
+    cycle: u64,
+    c: Contract,
+    times: &[u64],
+    there: u64,
+    back: u64,
+) -> Vec<Option<bool>> {
+    let mut participant = Participant::new(7, cycle, Pods::one(), FixedState::default()).unwrap();
+    participant.set_one_in_flight(true);
+    participant.set_levers(Levers { poll_quiet: false });
+    let mut pod: Owner = Owner::new(0, cycle);
+    pod.set_life(1);
     let key: &[u8] = b"k";
     let mut decided = vec![None; times.len()];
     // In order of arrival, each taking as long: exchange, answers, and when.
     let mut answers: VecDeque<(u64, u64, Answers)> = VecDeque::new();
-    let mut next_cycle = CYCLE;
+    let mut next_cycle = cycle;
     let last = times.last().copied().unwrap_or(0);
     let mut at = 0;
     loop {
@@ -902,11 +936,11 @@ fn decided_over_round_trips(
             let (_, exchange, answer) = answers.pop_front().unwrap();
             participant.on_answers_to(exchange, answer, now);
         } else {
-            if next_cycle > last + 4 * CYCLE && at == times.len() && answers.is_empty() {
+            if next_cycle > last + 4 * cycle && at == times.len() && answers.is_empty() {
                 return decided;
             }
             participant.on_cycle(now);
-            next_cycle += CYCLE;
+            next_cycle += cycle;
         }
         for (_, exchange, batch) in participant.take_exchanges() {
             let answer = pod.on_batch(batch, now + there);
@@ -951,6 +985,59 @@ proptest! {
             .collect();
         prop_assert!(refused.is_empty(), "refused {:?} of {:?}", refused, times);
     }
+
+    /// The same at cycles shorter than the round trip, up to 20 ms of it, buckets holding
+    /// the two cycles of their rate config insists on (#56): answers are taken back as far as
+    /// 20 ms, not a cycle, and the copy loses none of the trip.
+    #[test]
+    fn what_a_plain_bucket_admits_a_participant_admits_over_round_trips_past_its_cycle(
+        cycle in prop::sample::select(vec![MS, 2 * MS, 5 * MS]),
+        limit in 1u64..200,
+        units in prop::sample::select(vec![
+            16u64, 20, 25, 32, 40, 50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 625, 800,
+        ]),
+        burst in 1u64..12,
+        gaps in prop::collection::vec(prop_oneof![2 => Just(1u64), 1 => 0u64..3, 1 => 0u64..40], 1..80),
+        jitter in prop::collection::vec(0u64..1_000_000, 80),
+        there in 0u64..10_000_000, back in 0u64..10_000_000,
+    ) {
+        use crate::reference::Model as _;
+        // Units that divide a millisecond, so that a cycle is a whole number of them.
+        let interval = units * 65_536;
+        prop_assume!(burst * interval >= 2 * cycle);
+        let n = |n| NonZeroU64::new(n).unwrap();
+        let c = Contract { limit: n(limit), window: n(limit * interval), burst: n(burst) };
+        let mut plain = c.bucket();
+        let mut times = Vec::new();
+        let mut now = 0;
+        for (gap, jitter) in gaps.iter().zip(&jitter) {
+            now += gap * interval + if *gap > 2 { *jitter } else { 0 };
+            if plain.decide(now) {
+                times.push(now);
+            }
+        }
+        let decided = decided_over_round_trips_at(cycle, c, &times, there, back);
+        let refused: Vec<(u64, Option<bool>)> = times
+            .iter()
+            .zip(&decided)
+            .filter(|(_, admitted)| **admitted != Some(true))
+            .map(|(at, admitted)| (*at, *admitted))
+            .collect();
+        prop_assert!(refused.is_empty(), "refused {:?} of {:?}", refused, times);
+    }
+}
+
+/// A client at exactly its rate, a bucket of one, over a round trip of 9.3 ms against a
+/// cycle of 1 ms: every request admitted. With answers taken back no further than a cycle,
+/// the copy came out 8.3 ms behind the owner at each answer, and the client, its bucket
+/// with no room to take that up, was refused every other request (#56).
+#[test]
+fn a_client_at_its_rate_is_admitted_over_a_round_trip_longer_than_the_cycle() {
+    let c = contract(1, 1);
+    let times: Vec<u64> = (1..=100).map(|i| i * INTERVAL).collect();
+    let decided = decided_over_round_trips_at(MS, c, &times, 4_442_824, 4_864_117);
+    let refused = decided.iter().filter(|d| **d != Some(true)).count();
+    assert_eq!(refused, 0, "{decided:?}");
 }
 
 /// A request under two keys is charged on both or neither: the second without room
