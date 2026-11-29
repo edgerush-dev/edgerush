@@ -232,6 +232,17 @@ fn exchanges(hub: &crate::ratelimit::Hub) -> u64 {
         .unwrap_or_else(|| panic!("no exchanges counted: {stats}"))
 }
 
+/// `hub`'s measure `name` of its exchanges with the pod at `address`.
+fn pod_measure(hub: &crate::ratelimit::Hub, name: &str, address: &str) -> u64 {
+    let stats = hub.render_stats();
+    let prefix = format!("edgerush_rate_limit_hub_pod_{name}{{pod=\"{address}\"}} ");
+    stats
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("no {prefix}: {stats}"))
+}
+
 /// Until `hub` has been told the store's table, which it names its pods by.
 async fn told_the_table(hub: &crate::ratelimit::Hub) {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -550,6 +561,14 @@ async fn scheduled_a_workers_admission_reaches_the_service() {
             ] {
                 assert!(stats.contains(line), "{line}{stats}");
             }
+            let answered: u64 = stats
+                .lines()
+                .filter(|line| {
+                    line.starts_with("edgerush_rate_limit_hub_pod_exchanges_answered_total{")
+                })
+                .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                .sum();
+            assert!(answered > 0, "no answer counted: {stats}");
             limiter.stop();
         })
         .await;
@@ -754,6 +773,16 @@ async fn a_data_plane_cut_off_from_an_owner_reaches_it_through_a_replica() {
             format!("edgerush_rate_limit_hub_pod_unanswered{{pod=\"{address}\"}} {unanswered}\n");
         assert!(stats.contains(&line), "{line}{stats}");
     }
+    // The owner's exchanges go unanswered for their timeout, none answered.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pod_measure(&first, "exchanges_timed_out_total", owner_at) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "no exchange with the owner timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(pod_measure(&first, "exchanges_answered_total", owner_at), 0);
     // Each spends what it may, having heard the other's, through a replica: fewer than the
     // nine its copy alone would let through, which is what each spends if it never hears
     // (measured: five each, and nine each with relayed answers not taken as the owner's).
