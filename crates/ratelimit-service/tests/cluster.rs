@@ -81,6 +81,11 @@ const ANSWERED: Duration = Duration::from_secs(1);
 /// not counted, as the mode has it (15 ms), and a few ticks more.
 const GATHERED: Duration = Duration::from_millis(15 + 4 * 5);
 
+/// How many times a test asks a request under several keys answered not counted, as a client
+/// would ask it again: the pod gathering it gives up after 15 ms, which one round trip between
+/// pods can take on a loaded machine, though a quiet one takes a few.
+const GATHER_TRIES: u64 = 3;
+
 /// Fewer shards than the store's default, for tests that read every one.
 const SHARDS: u16 = 16;
 
@@ -760,6 +765,37 @@ async fn held_at(pod: &StorePod, key: Key) -> Option<u64> {
         .flatten()
 }
 
+/// Waits, for at most [`ANSWERED`], for pod `gathering`, which gathered a request under
+/// `keys`, to have every part and give-back answered, and then for each key to be held once at
+/// its owner: a part counted again, asked again while its first answer was only late, and the
+/// parts of a try answered not counted, it gives back. Fails the test with what is left if
+/// they do not settle.
+async fn held_once(cluster: &Cluster, gathering: NodeId, keys: &[(NodeId, Key)]) {
+    // The gathering pod read first: once it has every answer, each owner has counted and
+    // given back all it will.
+    let left = || async {
+        let outstanding = cluster
+            .pod(gathering)
+            .with_pod(|pod, _| (pod.parts_kept(), pod.giving_back()))
+            .await;
+        let mut held = Vec::new();
+        for (owner, key) in keys {
+            held.push((*key, held_at(cluster.pod(*owner), *key).await));
+        }
+        (outstanding, held)
+    };
+    let settled = within(ANSWERED, || async {
+        let (outstanding, held) = left().await;
+        (outstanding == Some((0, 0)) && held.iter().all(|(_, held)| *held == Some(1))).then_some(())
+    })
+    .await;
+    let (outstanding, held) = left().await;
+    assert!(
+        settled.is_some(),
+        "not held once: parts and give-backs outstanding {outstanding:?}, held {held:?}"
+    );
+}
+
 /// Whether every one of `ids` has committed a table whose every shard is owned by one of
 /// them.
 async fn owned_by(cluster: &Cluster, ids: &BTreeSet<NodeId>) -> Option<()> {
@@ -1140,7 +1176,8 @@ async fn a_request_past_its_limit_is_refused_with_how_long_to_wait() {
 }
 
 /// A request under several keys is gathered by the pod it reaches, each part counted at its
-/// key's owner, and answered counted.
+/// key's owner, and answered counted: asked again, as a client would, should the pod give up
+/// waiting, and each key held once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_under_several_keys_is_gathered_and_counted_at_each_owner() {
     let _alone = ALONE.write().await;
@@ -1150,20 +1187,26 @@ async fn a_request_under_several_keys_is_gathered_and_counted_at_each_owner() {
         .map(|owner| (owner, key_owned_by(&table, owner)))
         .collect();
     let mut client = cluster.pod(1).client().await.unwrap();
-    let gather = ModeMessage::Gather {
-        client: client.id(),
-        id: 1,
-        keys: keys.iter().map(|(_, key)| *key).collect(),
-    };
-    assert!(client.ask(BothMessage::Synchronous(gather)).await);
-    let answer = answered(&mut client, 1, ANSWERED).await;
-    assert_eq!(answer, Some(Answer::Counted(0)));
-    // Once, or twice should a part's first answer have been only late, the gathering pod
-    // asking it again after 3 ms: the store keeps no request numbers.
-    for (owner, key) in keys {
-        let held = held_at(cluster.pod(owner), key).await;
-        assert!(matches!(held, Some(1 | 2)), "key {key}: {held:?}");
+    let mut answers = Vec::new();
+    for id in 1..=GATHER_TRIES {
+        let gather = ModeMessage::Gather {
+            client: client.id(),
+            id,
+            keys: keys.iter().map(|(_, key)| *key).collect(),
+        };
+        assert!(client.ask(BothMessage::Synchronous(gather)).await);
+        let answer = answered(&mut client, id, ANSWERED).await;
+        answers.push(answer.clone());
+        if answer != Some(Answer::NotServing) {
+            break;
+        }
     }
+    assert_eq!(
+        answers.last(),
+        Some(&Some(Answer::Counted(0))),
+        "{answers:?}"
+    );
+    held_once(&cluster, 1, &keys).await;
 }
 
 /// A request under several keys, one part's owner crashed: answered not counted once the pod
@@ -1233,7 +1276,7 @@ async fn an_owner_cut_off_answers_not_serving() {
 }
 
 /// A data plane's stream is told the pod's table as it opens, and answered by its own numbers:
-/// a request counted at its owner, and one under several keys gathered.
+/// a request counted at its owner, and one under several keys gathered, each key held once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_data_planes_stream_is_told_the_table_and_answered_by_number() {
     let _alone = ALONE.write().await;
@@ -1257,22 +1300,26 @@ async fn a_data_planes_stream_is_told_the_table_and_answered_by_number() {
     let others: Vec<(NodeId, Key)> = (2..=3)
         .map(|owner| (owner, key_owned_by(&table, owner)))
         .collect();
-    let gather = ModeMessage::Gather {
-        client: 0,
-        id: 8,
-        keys: others.iter().map(|(_, key)| *key).collect(),
-    };
-    stream.up.send(asking(gather).unwrap()).await.unwrap();
-    assert_eq!(
-        told_answer(&mut stream, 8, ANSWERED).await,
-        Some(Answer::Counted(0))
-    );
-    // Once, or twice should a part's first answer have been only late, the gathering pod
-    // asking it again after 3 ms: the store keeps no request numbers.
-    for (owner, key) in others {
-        let held = held_at(cluster.pod(owner), key).await;
-        assert!(matches!(held, Some(1 | 2)), "key {key}: {held:?}");
+    let mut answers = Vec::new();
+    for id in 8..8 + GATHER_TRIES {
+        let gather = ModeMessage::Gather {
+            client: 0,
+            id,
+            keys: others.iter().map(|(_, key)| *key).collect(),
+        };
+        stream.up.send(asking(gather).unwrap()).await.unwrap();
+        let answer = told_answer(&mut stream, id, ANSWERED).await;
+        answers.push(answer.clone());
+        if answer != Some(Answer::NotServing) {
+            break;
+        }
     }
+    assert_eq!(
+        answers.last(),
+        Some(&Some(Answer::Counted(0))),
+        "{answers:?}"
+    );
+    held_once(&cluster, 1, &others).await;
 }
 
 /// A data plane's check is answered on its stream by its number, each in turn, and counts
