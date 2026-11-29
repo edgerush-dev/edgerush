@@ -257,15 +257,24 @@ pub struct Decided {
     pub refused_by: Box<[(usize, u64)]>,
 }
 
+/// How far back before they came answers may be taken as of, whatever the cycle: longer
+/// than a round trip within a cluster or between its zones, and well short of TCP's 200 ms
+/// before it sends a lost packet again. Taken back no further than a cycle shorter than the
+/// round trip, every answer would leave the copy short of the trip's refill, and refuse
+/// clients within their rate (06 §4).
+const TAKEN_BACK_AT_LEAST: u64 = 20_000_000;
+
 /// When answers that came at `now` are taken as of, their batch made at
 /// `made`: then, so that the batch's trip there cancels out, but no further back than a
-/// `cycle` — a trip held up longer, a lost packet waiting for TCP to send it again, would
-/// be refill the copy never had — and as of `now` from a pod that does not say when.
+/// `cycle` or [`TAKEN_BACK_AT_LEAST`], whichever is longer — a trip held up longer, a lost
+/// packet waiting for TCP to send it again, would be refill the copy never had — and as of
+/// `now` from a pod that does not say when.
 fn taken_as_of(made: u64, cycle: u64, now: u64) -> u64 {
     if made == 0 {
         return now;
     }
-    made.min(now).max(now.saturating_sub(cycle))
+    made.min(now)
+        .max(now.saturating_sub(cycle.max(TAKEN_BACK_AT_LEAST)))
 }
 
 /// A batch a data plane sent and has not yet seen applied.

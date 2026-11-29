@@ -70,9 +70,10 @@ pub(super) struct Answers {
     /// The batch's [`Batch::made`], said back: the data plane takes the buckets as of then.
     /// The pod charged the batch's hits as late as the batch took to reach it, and the
     /// buckets read later by as much: taken as of when the batch was made, the two cancel,
-    /// with no clock shared; but no further back than a cycle before the answers came, as a
-    /// trip held up longer — a lost packet waiting for TCP to send it again — would be
-    /// counted as refill the copy never had. 0 is a pod that does not say it back, charging
+    /// with no clock shared; but no further back than a cycle or 20 ms, whichever is longer,
+    /// before the answers came, as a trip held up longer — a lost packet waiting for TCP to
+    /// send it again — would be counted as refill the copy never had. 0 is a pod that does
+    /// not say it back, charging
     /// hits as they arrive: its buckets are taken as of when the answers came.
     pub(super) made: u64,
 }
@@ -606,8 +607,7 @@ mod tests {
         /// bucket holds two cycles of its rate or more, as config insists, and a round trip
         /// fits in a cycle. A bucket that refills faster refuses a client within its rate: a
         /// copy answered full charges hits that waited from the answer's batch rather than from
-        /// when they came (issue #54); so does a cycle shorter than the round trip, whose
-        /// answers are taken as of a cycle before they come (issue #56).
+        /// when they came (issue #54).
         #[test]
         fn what_a_plain_bucket_admits_a_data_plane_admits_over_round_trips(
             limit in 1u64..200, interval in 1u64..50, burst in 1u64..12,
