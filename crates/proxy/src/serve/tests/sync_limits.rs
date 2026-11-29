@@ -384,7 +384,9 @@ async fn serving_at(
 }
 
 /// The same behind `relay`, its pod's only way in: the checking thread's connection first,
-/// connection 0, so that the workers' are counted from 1.
+/// connection 0, so that the workers' are counted from 1. Connection 0 is the one its first
+/// check was answered on: a check that timed out while its stream was opening, as one may
+/// under load, left a connection before it, which counts for nothing.
 async fn serving_behind(
     config: &Config,
     workers: usize,
@@ -395,11 +397,18 @@ async fn serving_behind(
     Vec<SocketAddr>,
 ) {
     let proxy = started(config, workers);
+    let answered = format!(
+        r#"edgerush_rate_limit_pod_checks_total{{pod="{}",outcome="answered"}}"#,
+        relay.address
+    );
     let deadline = Instant::now() + Duration::from_secs(5);
-    while relay.accepted() == 0 {
+    while metric(&proxy.metrics(), &answered) < Some(1) {
         assert!(Instant::now() < deadline, "never checked");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // Before any request only the checks connect, one connection at a time: the last one
+    // accepted is the one answered on.
+    relay.count_from_last();
     workers_of(proxy, workers).await
 }
 
@@ -1150,6 +1159,9 @@ struct GatedRelay {
     ended: Arc<std::sync::Mutex<Vec<usize>>>,
     /// Raised at each forgetting: a connection accepted before counts for nothing after.
     epoch: Arc<AtomicUsize>,
+    /// The place, among those accepted since the last forgetting, of the connection counted
+    /// as 0: those before it count for nothing.
+    first: AtomicUsize,
 }
 
 impl GatedRelay {
@@ -1229,6 +1241,7 @@ impl GatedRelay {
             accepted,
             ended,
             epoch,
+            first: AtomicUsize::new(0),
         }
     }
 
@@ -1243,7 +1256,21 @@ impl GatedRelay {
         gates.clear();
         self.cuts.lock().unwrap().clear();
         self.accepted.store(0, Ordering::Relaxed);
+        self.first.store(0, Ordering::Relaxed);
         self.ended.lock().unwrap().clear();
+    }
+
+    /// Counts the last connection it accepted as 0, and those after it from 1: those before
+    /// it count for nothing.
+    fn count_from_last(&self) {
+        let accepted = self.accepted.load(Ordering::Relaxed);
+        self.first
+            .store(accepted.saturating_sub(1), Ordering::Relaxed);
+    }
+
+    /// The place among all those accepted since the last forgetting of the `nth` counted.
+    fn place(&self, nth: usize) -> usize {
+        self.first.load(Ordering::Relaxed) + nth
     }
 
     /// Shuts every gate, and those of connections accepted from now on: `to` as an owner that
@@ -1265,21 +1292,24 @@ impl GatedRelay {
 
     /// Cuts the `nth` connection accepted, from 0, both ways.
     fn cut(&self, nth: usize) {
-        self.cuts.lock().unwrap()[nth].send_replace(true);
+        self.cuts.lock().unwrap()[self.place(nth)].send_replace(true);
     }
 
     /// Opens or shuts the gate of the `nth` connection accepted, from 0.
     fn gate(&self, nth: usize, open: bool) {
-        self.gates.lock().unwrap()[nth].send_replace(open);
+        self.gates.lock().unwrap()[self.place(nth)].send_replace(open);
     }
 
+    /// How many connections it accepted, as counted.
     fn accepted(&self) -> usize {
-        self.accepted.load(Ordering::Relaxed)
+        self.accepted
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.first.load(Ordering::Relaxed))
     }
 
     /// Whether the `nth` connection accepted has ended.
     fn has_ended(&self, nth: usize) -> bool {
-        self.ended.lock().unwrap().contains(&nth)
+        self.ended.lock().unwrap().contains(&self.place(nth))
     }
 }
 
