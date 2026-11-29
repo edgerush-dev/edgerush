@@ -38,14 +38,15 @@ spec:
 ---
 # Beyond its own namespace a control plane writes only what is its own (docs/05 §2): a
 # DataPlane generated for a Gateway lives in the Gateway's namespace, and its control
-# plane writes its Service and identity Secret there, under a role its team, able to act
+# plane writes its Service, identity Secret and key secret there, under a role its team, able to act
 # as its ServiceAccount, holds too. So outside the ServiceAccount's own namespace a Service
 # or Secret is created, changed or deleted by it only where the object, and the one it
 # replaces, carries its ControlPlane's labels: the control plane's name, as its
 # ServiceAccount is named edgerush-controller-<controlplane>, and the namespace that
 # ServiceAccount is in. And what it writes is shaped as the control plane writes it, and
 # nothing else: a Secret a data plane's identity, kubernetes.io/tls, named
-# edgerush-proxy-<dataplane>-identity, never a ServiceAccount's token, which Kubernetes
+# edgerush-proxy-<dataplane>-identity, or its key secret, Opaque, immutable and named
+# edgerush-proxy-<dataplane>-key-secret, never a ServiceAccount's token, which Kubernetes
 # would fill for any ServiceAccount of the namespace; a Service the data plane's,
 # edgerush-proxy-<dataplane>, never ExternalName, selecting that data plane's pods alone,
 # by the labels the operator gives them, never another workload of the namespace. A team
@@ -91,6 +92,10 @@ spec:
         (request.resource.resource == 'secrets' &&
         has(object.type) && object.type == 'kubernetes.io/tls' &&
         object.metadata.name.startsWith('edgerush-proxy-') && object.metadata.name.endsWith('-identity')) ||
+        (request.resource.resource == 'secrets' &&
+        has(object.type) && object.type == 'Opaque' &&
+        has(object.immutable) && object.immutable &&
+        object.metadata.name.startsWith('edgerush-proxy-') && object.metadata.name.endsWith('-key-secret')) ||
         (request.resource.resource == 'services' &&
         (!has(object.spec.type) || object.spec.type != 'ExternalName') &&
         has(object.spec.selector) &&
@@ -104,7 +109,7 @@ spec:
       message: outside its own namespace, an EdgeRush control plane writes only a Service or Secret labelled with its ControlPlane's name and namespace
       reason: Forbidden
     - expression: variables.shapedAsItsOwn
-      message: outside its own namespace, an EdgeRush control plane writes only a data plane's identity Secret, kubernetes.io/tls and named edgerush-proxy-<dataplane>-identity, or its Service, edgerush-proxy-<dataplane>, selecting that data plane's pods alone
+      message: outside its own namespace, an EdgeRush control plane writes only a data plane's identity Secret, kubernetes.io/tls and named edgerush-proxy-<dataplane>-identity, its key secret, Opaque, immutable and named edgerush-proxy-<dataplane>-key-secret, or its Service, edgerush-proxy-<dataplane>, selecting that data plane's pods alone
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

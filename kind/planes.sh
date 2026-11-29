@@ -52,10 +52,11 @@
 #   - a Service holding externalIPs is refused written as a control plane's ServiceAccount,
 #     and admitted written by another; one without them is admitted from either;
 #   - beyond its own namespace, under the role bound there for a generated DataPlane, a
-#     control plane's ServiceAccount writes a data plane's identity Secret and Service
-#     labelled with its ControlPlane's name and namespace, and is refused one unlabelled,
-#     one labelled as another's, another's Secret relabelled as its own, and, labelled as
-#     its own, a ServiceAccount's token, an opaque Secret or one of another name, and a
+#     control plane's ServiceAccount writes a data plane's identity Secret, key secret and
+#     Service labelled with its ControlPlane's name and namespace, and is refused one
+#     unlabelled, one labelled as another's, another's Secret relabelled as its own, and,
+#     labelled as its own, a ServiceAccount's token, an opaque Secret of an identity's name
+#     or one of another name, a key secret that is not immutable or not opaque, and a
 #     Service selecting another workload or nothing, named for other pods, or ExternalName;
 #     in its own namespace, and for anyone else, the policy leaves them alone;
 #   - a DataPlane naming a Gateway, or a ControlPlane of another namespace, is refused
@@ -564,6 +565,19 @@ type: kubernetes.io/service-account-token"
 beyond "an opaque Secret labelled as its own" "$(labelled Secret "$identity_secret" team-gateway "$ours" 'type: Opaque
 stringData: { a: b }')"
 beyond "a Secret of another name labelled as its own" "$(labelled Secret probe team-gateway "$ours" "$identity")"
+# A data plane's key secret, shaped as the control plane writes one: opaque and immutable.
+key_secret="type: Opaque
+immutable: true
+stringData: { key-secret: 0123456789abcdef0123456789abcdef }"
+key_secret_secret=edgerush-proxy-web-payments-key-secret
+beyond "a key secret labelled as its own that is not immutable" "$(labelled Secret "$key_secret_secret" team-gateway "$ours" 'type: Opaque
+stringData: { key-secret: 0123456789abcdef0123456789abcdef }')"
+beyond "a key secret labelled as its own of a certificate's type" "$(labelled Secret "$key_secret_secret" team-gateway "$ours" "$identity")"
+beyond "a key secret not labelled as its own" "$(labelled Secret "$key_secret_secret" team-gateway 'a: b' "$key_secret")"
+out=$(k "${as_control_plane[@]}" create --dry-run=server -f - \
+    <<<"$(labelled Secret "$key_secret_secret" team-gateway "$ours" "$key_secret")" 2>&1) \
+    || fail "the data plane's key secret, labelled as its own, is refused beyond its namespace: $out"
+pass "the data plane's key secret, labelled as its own, is admitted beyond its namespace"
 beyond "a Service not labelled as its own" "$(labelled Service edgerush-proxy-web-payments team-gateway 'a: b' "$(selecting web-payments)")"
 # Labelled as its own, but selecting another workload of team-gateway's, of no selector,
 # of another data plane's name, or an ExternalName.

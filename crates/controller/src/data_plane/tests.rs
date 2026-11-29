@@ -34,6 +34,7 @@ fn own() -> Own {
         namespace: "edge".to_owned(),
         cluster_domain: "cluster.example".to_owned(),
         system_authorities: vec!["SYSTEM".to_owned()],
+        sharing: None,
     }
 }
 
@@ -264,8 +265,7 @@ fn a_data_planes_rate_limiting_is_its_planes() {
 "),
         Some(PlaneRateLimiting {
             mode: PlaneRateLimitMode::Off,
-            max_key_bytes: None,
-            global: Vec::new(),
+            ..PlaneRateLimiting::default()
         })
     );
     let stated = of("  rateLimiting:
@@ -300,6 +300,7 @@ fn a_data_planes_rate_limiting_is_its_planes() {
             mode: PlaneRateLimitMode::Local,
             max_key_bytes: Some(1_048_576),
             global: limits.limits,
+            ..PlaneRateLimiting::default()
         })
     );
 }
@@ -379,19 +380,30 @@ fn a_rate_limiting_value_the_data_plane_cannot_take_is_said_by_its_field() {
     };
     assert_eq!(
         unusable("{ mode: Off }"),
-        "DataPlane edge/web: rateLimiting.mode: `Off` is not Disabled or Local"
+        "DataPlane edge/web: rateLimiting.mode: `Off` is not Disabled, Local, Synchronous or Asynchronous"
     );
-    // The schema takes the modes that share counts before the control plane serves them.
+    // The modes that share counts, held to what their schema holds them to.
+    assert_eq!(
+        unusable("{ mode: Synchronous }"),
+        "DataPlane edge/web: rateLimiting.synchronous: the Synchronous mode needs it"
+    );
+    assert_eq!(
+        unusable(
+            "{ mode: Synchronous, synchronous: { timeoutMs: 20, whenUnreachable: Retry, \
+             healthCheck: { intervalMs: 100, timeoutMs: 1000, misses: 3 } } }"
+        ),
+        "DataPlane edge/web: rateLimiting.synchronous.whenUnreachable: `Retry` is not Allow, Deny or Local"
+    );
     assert_eq!(
         unusable(
             "{ mode: Synchronous, synchronous: { timeoutMs: 20, whenUnreachable: Allow, \
-             healthCheck: { intervalMs: 100, timeoutMs: 1000, misses: 3 } } }"
+             healthCheck: { intervalMs: 100, timeoutMs: 0, misses: 3 } } }"
         ),
-        "DataPlane edge/web: rateLimiting.mode: `Synchronous` is not served yet"
+        "DataPlane edge/web: rateLimiting.synchronous.healthCheck.timeoutMs: 0 is out of range"
     );
     assert_eq!(
-        unusable("{ mode: Asynchronous }"),
-        "DataPlane edge/web: rateLimiting.mode: `Asynchronous` is not served yet"
+        unusable("{ mode: Asynchronous, asynchronous: { cycleMs: 0 } }"),
+        "DataPlane edge/web: rateLimiting.asynchronous.cycleMs: 0 is out of range"
     );
     assert_eq!(
         unusable("{ mode: Local, maxKeyBytes: 0 }"),
@@ -802,4 +814,240 @@ fn one_waiting_on_the_operator_is_served_as_the_leader_accepted_it() {
         Some(&settings(&web(1, BOTH, ""), &own()).unwrap())
     );
     assert_eq!(leaders(None, &own()), Planes::new());
+}
+
+/// A DataPlane `web` of `edge`, accepted, of rate-limiting `rate_limiting`.
+fn sharing_web(rate_limiting: &str) -> DataPlane {
+    web(
+        1,
+        &format!(
+            "  ingress: {{ httpPort: 80, httpsPort: 443 }}\n  rateLimiting: {rate_limiting}\n"
+        ),
+        &accepted("True", 1),
+    )
+}
+
+const SYNCHRONOUS: &str = "{ mode: Synchronous, synchronous: { timeoutMs: 20, whenUnreachable: Local, healthCheck: { intervalMs: 100, timeoutMs: 1000, misses: 3 } } }";
+
+/// The control plane's own, its ControlPlane declaring the service as `declared` says and
+/// `web`'s Secrets holding `held`; with them its certificate.
+fn sharing_own(declared: Option<bool>, held: Option<crate::issuing::Held>) -> Own {
+    let planes = held
+        .into_iter()
+        .map(|held| (("edge".to_owned(), "web".to_owned()), held))
+        .collect();
+    Own {
+        sharing: Some(Arc::new(Sharing { declared, planes })),
+        ..own()
+    }
+}
+
+/// `web`'s certificate, as the control plane's authority signs it, and its key secret.
+fn held() -> crate::issuing::Held {
+    use edgerush_certificates::authority::{Authority, Leaf};
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    let authority = Authority::make("edge", now).unwrap();
+    let identity = authority
+        .issue(
+            &Leaf {
+                common_name: "edgerush-proxy-web".to_owned(),
+                dns: Vec::new(),
+                spiffe_id: "spiffe://edge.cluster.example/ns/edge/sa/edgerush-proxy-web".to_owned(),
+            },
+            now,
+        )
+        .unwrap();
+    crate::issuing::Held {
+        identity: Some(identity),
+        key_secret: KeySecret::Held("0123456789abcdef0123456789abcdef".to_owned()),
+    }
+}
+
+/// Where its ControlPlane declares the service, a DataPlane that shares counts is given it:
+/// the ClusterIP Service it first asks, its key secret, and TLS to the pods by its own
+/// certificate, checked for the pods' ID against its bundle (05 §2); and its config, made
+/// of that, is one a data plane takes.
+#[test]
+fn a_data_plane_sharing_counts_is_given_its_control_planes_service() {
+    let held = held();
+    let identity = held.identity.clone().unwrap();
+    let own = sharing_own(Some(true), Some(held));
+    let plane = settings(&sharing_web(SYNCHRONOUS), &own).unwrap().plane;
+    let limiting = plane.rate_limiting.clone().unwrap();
+    assert_eq!(limiting.mode, PlaneRateLimitMode::Synchronous);
+    assert_eq!(
+        limiting.service,
+        Some(RateLimitService {
+            addresses: vec!["edgerush-ratelimit-edge.edge.svc.cluster.example:7000".to_owned()],
+            cycle_ms: None,
+            poll_quiet_keys: None,
+            schedule_keys: None,
+            tls: Some(RateLimitServiceTls {
+                authorities: vec![identity.bundle.clone()],
+                pod_id: "spiffe://edge.cluster.example/ns/edge/sa/edgerush-ratelimit-edge"
+                    .to_owned(),
+                certificate: "edge/edgerush-proxy-web-identity".to_owned(),
+            }),
+            key_secret: Some("0123456789abcdef0123456789abcdef".to_owned()),
+        })
+    );
+    assert_eq!(
+        limiting.synchronous,
+        Some(RateLimitSynchronous {
+            timeout_ms: 20,
+            when_unreachable: WhenUnreachable::Local,
+            timeouts_before_reconnect: Some(2),
+            health_check: RateLimitHealthCheck {
+                interval_ms: 100,
+                timeout_ms: 1000,
+                misses: 3,
+            },
+        })
+    );
+    assert_eq!(
+        limiting.certificate,
+        Some(Certificate {
+            chain: identity.certificate.clone(),
+            key: identity.key.clone(),
+        })
+    );
+    // The config made of it holds the certificate its TLS names, and a data plane takes it.
+    let translation =
+        edgerush_translate::translate(&plane, &edgerush_translate::Cluster::default());
+    let config = translation.config;
+    assert_eq!(
+        config.certificates.get("edge/edgerush-proxy-web-identity"),
+        limiting.certificate.as_ref()
+    );
+    edgerush_config::compile(&config).unwrap();
+    // The asynchronous mode's levers, as its DataPlane states them.
+    let service = settings(
+        &sharing_web("{ mode: Asynchronous, asynchronous: { cycleMs: 20, pollQuietKeys: true, scheduleKeys: false } }"),
+        &own,
+    )
+    .unwrap()
+    .plane
+    .rate_limiting
+    .unwrap()
+    .service
+    .unwrap();
+    assert_eq!(
+        (
+            service.cycle_ms,
+            service.poll_quiet_keys,
+            service.schedule_keys
+        ),
+        (Some(20), Some(true), Some(false))
+    );
+    assert!(service.tls.is_some() && service.key_secret.is_some());
+}
+
+/// Under a ControlPlane declaring no service, it is served as Local, its config without
+/// `service`, so that its data planes start afresh with a service declared later (05 §2).
+#[test]
+fn under_a_control_plane_declaring_no_service_it_is_served_as_local() {
+    for rate_limiting in [SYNCHRONOUS, "{ mode: Asynchronous }"] {
+        let limiting = settings(&sharing_web(rate_limiting), &sharing_own(Some(false), None))
+            .unwrap()
+            .plane
+            .rate_limiting
+            .unwrap();
+        assert_eq!(limiting.mode, PlaneRateLimitMode::Local, "{rate_limiting}");
+        assert_eq!(
+            (
+                &limiting.service,
+                &limiting.synchronous,
+                &limiting.certificate
+            ),
+            (&None, &None, &None)
+        );
+        // Its cap stated, as any mode's that keeps keys.
+        assert_eq!(limiting.max_key_bytes, Some(256 * 1024 * 1024));
+    }
+    // Another mode is left as it is, whatever the ControlPlane declares.
+    for declared in [None, Some(false), Some(true)] {
+        let limiting = settings(
+            &sharing_web("{ mode: Local }"),
+            &sharing_own(declared, None),
+        )
+        .unwrap()
+        .plane
+        .rate_limiting
+        .unwrap();
+        assert_eq!(limiting.mode, PlaneRateLimitMode::Local);
+        assert_eq!(limiting.service, None);
+    }
+}
+
+/// What it waits on is said, and the DataPlane last accepted is served meanwhile; of none,
+/// it is not served until then.
+#[test]
+fn a_data_plane_sharing_counts_waits_on_what_its_service_needs() {
+    let waits = |own: &Own| match settings(&sharing_web(SYNCHRONOUS), own) {
+        Err(Unserved::Sharing(unshared)) => unshared.to_string(),
+        other => panic!("{other:?}"),
+    };
+    let unsigned = Own {
+        sharing: None,
+        ..own()
+    };
+    assert_eq!(
+        waits(&unsigned),
+        "DataPlane edge/web: a mode that shares counts needs the control plane to sign certificates, which it does not here"
+    );
+    assert_eq!(
+        waits(&sharing_own(None, Some(held()))),
+        "DataPlane edge/web: whether its ControlPlane declares a rate-limiting service is not known yet"
+    );
+    assert_eq!(
+        waits(&sharing_own(Some(true), None)),
+        "DataPlane edge/web: its Secrets are not read yet"
+    );
+    let without = |identity: bool, key_secret: KeySecret| {
+        let mut held = held();
+        if !identity {
+            held.identity = None;
+        }
+        held.key_secret = key_secret;
+        waits(&sharing_own(Some(true), Some(held)))
+    };
+    assert_eq!(
+        without(
+            false,
+            KeySecret::Held("0123456789abcdef0123456789abcdef".to_owned())
+        ),
+        "DataPlane edge/web: its certificate, Secret edge/edgerush-proxy-web-identity, is not written yet"
+    );
+    assert_eq!(
+        without(true, KeySecret::Missing),
+        "DataPlane edge/web: its key secret, Secret edge/edgerush-proxy-web-key-secret, is not made yet"
+    );
+    assert_eq!(
+        without(true, KeySecret::Unreadable),
+        "DataPlane edge/web: its key secret, Secret edge/edgerush-proxy-web-key-secret, holds no 32 hex digits under `key-secret`, and is never written again: delete it for one to be made afresh"
+    );
+    // Its last accepted served meanwhile; of none, nothing.
+    let mut chooser = Chooser::default();
+    let waiting = sharing_own(Some(true), None);
+    let choice = chooser.next(&[sharing_web(SYNCHRONOUS)], &waiting);
+    assert!(choice.served.is_empty());
+    assert_eq!(
+        choice.told(),
+        ["DataPlane edge/web: its Secrets are not read yet; it is not served until then"]
+    );
+    let ready = sharing_own(Some(true), Some(held()));
+    let served = chooser.next(&[sharing_web(SYNCHRONOUS)], &ready).served;
+    assert_eq!(served.len(), 1);
+    let choice = chooser.next(&[sharing_web(SYNCHRONOUS)], &waiting);
+    assert_eq!(choice.served, served);
+    assert_eq!(
+        choice.told(),
+        ["DataPlane edge/web: its Secrets are not read yet; the DataPlane last accepted is served"]
+    );
 }

@@ -328,6 +328,33 @@ async fn run_as(
     leads: bool,
     done: impl Fn(&[String], &Fake, &Option<Written>) -> bool,
 ) -> (Fake, Vec<String>, Option<Written>) {
+    let (fake, said, own, _) = run_sharing(
+        name,
+        kind,
+        (secrets, planes, Vec::new()),
+        leads,
+        |said, fake, own, _| done(said, fake, own),
+    )
+    .await;
+    (fake, said, own)
+}
+
+/// What [`run_sharing`] lists: Secrets, DataPlanes and ControlPlanes.
+type Listing = (
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+);
+
+/// [`run_as`], its namespace's ControlPlanes listed too, until `done` holds of what was
+/// handed on for the configs that share counts as well; and that too.
+async fn run_sharing(
+    name: &str,
+    kind: Kind,
+    (secrets, planes, control_planes): Listing,
+    leads: bool,
+    done: impl Fn(&[String], &Fake, &Option<Written>, &Sharing) -> bool,
+) -> (Fake, Vec<String>, Option<Written>, Arc<Sharing>) {
     let fake = Fake::start_by_method(&["127.0.0.1"], move |method, path| {
         if path.contains("watch=true") {
             return open();
@@ -361,6 +388,13 @@ async fn run_as(
             {
                 page("DataPlane", &of(&planes, "shop"))
             }
+            ("GET", path)
+                if path.starts_with(
+                    "/apis/gateway.edgerush.dev/v1alpha1/namespaces/edge/controlplanes?",
+                ) =>
+            {
+                page("ControlPlane", &control_planes)
+            }
             ("POST" | "PUT", _) => answer(201, "{}"),
             ("PATCH", path) if path.starts_with(STATUS) => answer(200, "{}"),
             _ => answer(500, ""),
@@ -370,6 +404,7 @@ async fn run_as(
     let api = fake.client(&token(name, "secret"), Timing::default());
     let lines: Rc<RefCell<Vec<String>>> = Rc::default();
     let (own, mut held) = watch::channel(None);
+    let (sharing_out, mut shared) = watch::channel(Arc::new(Sharing::default()));
     let (_lead, leading) = watch::channel(leads);
     let local = tokio::task::LocalSet::new();
     let heard = Rc::clone(&lines);
@@ -380,21 +415,27 @@ async fn run_as(
                 issuer(kind),
                 Some(leading),
                 own,
+                sharing_out,
                 move |line| heard.borrow_mut().push(line.to_owned()),
             ));
             tokio::time::timeout(Duration::from_secs(10), async {
-                while !done(&lines.borrow(), &fake, &held.borrow_and_update().clone()) {
+                while !done(
+                    &lines.borrow(),
+                    &fake,
+                    &held.borrow_and_update().clone(),
+                    &shared.borrow_and_update(),
+                ) {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
             .await
             .unwrap_or_else(|_| panic!("never done: {:?}", lines.borrow()));
             issuing.abort();
-            held.borrow().clone()
+            (held.borrow().clone(), Arc::clone(&shared.borrow()))
         })
         .await;
     let said = lines.borrow().clone();
-    (fake, said, owned)
+    (fake, said, owned.0, owned.1)
 }
 
 fn json<T: serde::Serialize>(value: &T) -> serde_json::Value {
@@ -740,4 +781,398 @@ async fn a_replaced_provided_authority_is_remembered_from_its_workloads_secrets(
     let rewritten = written(&rewritten).unwrap();
     assert_eq!(rewritten.bundle, both);
     assert!(new.signed(&rewritten, now));
+}
+
+/// ControlPlane `payments` of `edge`, at generation 2, declaring the rate-limiting service
+/// or not, the operator's `Accepted` of status `accepted` as of `observed`, if any.
+fn control_plane(service: bool, accepted: Option<(&str, i64)>) -> serde_json::Value {
+    let mut spec = serde_json::json!({});
+    if service {
+        spec = serde_json::json!({ "rateLimiting": { "service": {} } });
+    }
+    let mut object = serde_json::json!({
+        "apiVersion": "gateway.edgerush.dev/v1alpha1",
+        "kind": "ControlPlane",
+        "metadata": { "name": "payments", "namespace": "edge", "generation": 2, "uid": "uid-payments" },
+        "spec": spec,
+    });
+    if let Some((status, observed)) = accepted {
+        object["status"] = serde_json::json!({ "conditions": [{ "type": "Accepted", "status": status, "reason": "R", "message": "", "lastTransitionTime": "2026-11-13T10:00:00Z", "observedGeneration": observed }] });
+    }
+    object
+}
+
+fn read_control_plane(value: serde_json::Value) -> ControlPlane {
+    serde_json::from_value(value).unwrap()
+}
+
+/// DataPlane `name` of `edge`, of ControlPlane `payments`, accepted, of rate-limiting mode
+/// `mode` if any.
+fn plane_json(name: &str, mode: Option<&str>) -> serde_json::Value {
+    let mut spec = serde_json::json!({ "controlPlaneRef": { "name": "payments" }, "ingress": { "httpPort": 80, "httpsPort": 443 } });
+    if let Some(mode) = mode {
+        spec["rateLimiting"] = serde_json::json!({ "mode": mode });
+    }
+    serde_json::json!({
+        "metadata": { "name": name, "namespace": "edge", "generation": 1, "uid": format!("uid-{name}") },
+        "spec": spec,
+        "status": { "conditions": [{ "type": "Accepted", "status": "True", "reason": "R", "message": "", "lastTransitionTime": "2026-11-13T10:00:00Z", "observedGeneration": 1 }] },
+    })
+}
+
+#[test]
+fn the_services_certificate_names_both_services_and_carries_its_service_accounts_id() {
+    let leaf = issuer(Kind::Made).service_leaf();
+    assert_eq!(leaf.common_name, "edgerush-ratelimit-payments");
+    assert_eq!(
+        leaf.dns,
+        [
+            "edgerush-ratelimit-payments-peers.edge.svc",
+            "edgerush-ratelimit-payments-peers.edge.svc.cluster.local",
+            "edgerush-ratelimit-payments.edge.svc",
+            "edgerush-ratelimit-payments.edge.svc.cluster.local",
+        ]
+    );
+    assert_eq!(
+        leaf.spiffe_id,
+        "spiffe://payments.cluster.local/ns/edge/sa/edgerush-ratelimit-payments"
+    );
+}
+
+#[test]
+fn only_the_synchronous_and_asynchronous_modes_share_counts() {
+    for (mode, shares) in [
+        (None, false),
+        (Some("Disabled"), false),
+        (Some("Local"), false),
+        (Some("Synchronous"), true),
+        (Some("Asynchronous"), true),
+    ] {
+        let data_plane: DataPlane = serde_json::from_value(plane_json("web", mode)).unwrap();
+        assert_eq!(shares_counts(&data_plane), shares, "{mode:?}");
+    }
+}
+
+#[test]
+fn a_key_secret_is_kept_immutable_owned_by_its_data_plane_and_read_back() {
+    let issuer = issuer(Kind::Made);
+    let data_plane = data_plane("web", "payments", Some("True"));
+    let value = "0123456789abcdef0123456789ABCDEF";
+    let object = key_secret_object(
+        &issuer,
+        "edgerush-proxy-web-key-secret",
+        "edge",
+        value,
+        owner(&data_plane),
+    );
+    assert_eq!(object.type_.as_deref(), Some("Opaque"));
+    assert_eq!(object.immutable, Some(true));
+    assert_eq!(object.metadata.labels, Some(issuer.labels()));
+    let owners = object.metadata.owner_references.clone().unwrap();
+    assert_eq!(
+        (owners[0].kind.as_str(), owners[0].uid.as_str()),
+        ("DataPlane", "uid-web")
+    );
+    assert_eq!(
+        key_secret_of(Some(&object)),
+        KeySecret::Held(value.to_owned())
+    );
+    // Never shown, whatever prints it.
+    assert_eq!(
+        format!("{:?}", key_secret_of(Some(&object))),
+        "Held(not shown)"
+    );
+    assert_eq!(key_secret_of(None), KeySecret::Missing);
+    for held in [
+        "0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdeg",
+        "",
+    ] {
+        let unreadable = key_secret_object(&issuer, "k", "edge", held, None);
+        assert_eq!(
+            key_secret_of(Some(&unreadable)),
+            KeySecret::Unreadable,
+            "{held}"
+        );
+    }
+    let mut empty = object;
+    empty.data = None;
+    assert_eq!(key_secret_of(Some(&empty)), KeySecret::Unreadable);
+}
+
+/// The service is there once the operator accepted the generation declaring it, as it makes
+/// it of that generation; what was found before is kept while a generation waits or is
+/// refused, and nothing is known until one is accepted.
+#[test]
+fn the_service_is_declared_as_of_the_generation_the_operator_accepted() {
+    let issuer = issuer(Kind::Made);
+    let of = |service: bool, accepted: Option<(&str, i64)>| {
+        vec![read_control_plane(control_plane(service, accepted))]
+    };
+    for last in [None, Some(false), Some(true)] {
+        assert_eq!(
+            declared(&issuer, &of(true, Some(("True", 2))), last),
+            Some(true)
+        );
+        assert_eq!(
+            declared(&issuer, &of(false, Some(("True", 2))), last),
+            Some(false)
+        );
+        // Of an earlier generation, refused, or not looked at.
+        assert_eq!(declared(&issuer, &of(true, Some(("True", 1))), last), last);
+        assert_eq!(declared(&issuer, &of(true, Some(("False", 2))), last), last);
+        assert_eq!(declared(&issuer, &of(true, None), last), last);
+        // Gone, or another's.
+        assert_eq!(declared(&issuer, &[], last), Some(false));
+        let mut other = read_control_plane(control_plane(true, Some(("True", 2))));
+        other.metadata.name = Some("orders".to_owned());
+        assert_eq!(declared(&issuer, &[other], last), Some(false));
+    }
+}
+
+#[test]
+fn what_sharing_holds_is_each_kept_data_planes_certificate_and_key_secret() {
+    let issuer = issuer(Kind::Made);
+    let authority = Authority::make("payments", now()).unwrap();
+    let identity = authority
+        .issue(&issuer.data_plane_leaf("edge", "web"), now())
+        .unwrap();
+    let web = data_plane("web", "payments", Some("True"));
+    let api = data_plane("api", "payments", Some("True"));
+    let mut elsewhere = data_plane("shop", "payments", Some("True"));
+    elsewhere.metadata.namespace = Some("shop".to_owned());
+    let secrets = [
+        secret(
+            &issuer,
+            "edgerush-proxy-web-identity",
+            "edge",
+            &identity,
+            None,
+            None,
+        ),
+        key_secret_object(
+            &issuer,
+            "edgerush-proxy-web-key-secret",
+            "edge",
+            "0123456789abcdef0123456789abcdef",
+            None,
+        ),
+    ];
+    let shared = sharing(
+        &[&web, &api, &elsewhere],
+        &secrets,
+        |namespace| namespace == "edge",
+        Some(true),
+    );
+    assert_eq!(shared.declared, Some(true));
+    // That of a namespace whose Secrets are not listed yet is not taken for missing.
+    assert_eq!(
+        shared.planes.keys().collect::<Vec<_>>(),
+        [
+            &("edge".to_owned(), "api".to_owned()),
+            &("edge".to_owned(), "web".to_owned())
+        ]
+    );
+    let held = &shared.planes[&("edge".to_owned(), "web".to_owned())];
+    assert_eq!(held.identity.as_ref(), Some(&identity));
+    assert_eq!(
+        held.key_secret,
+        KeySecret::Held("0123456789abcdef0123456789abcdef".to_owned())
+    );
+    let none = &shared.planes[&("edge".to_owned(), "api".to_owned())];
+    assert_eq!(
+        (&none.identity, &none.key_secret),
+        (&None, &KeySecret::Missing)
+    );
+}
+
+/// The Secrets `fake` was asked to create, each as written.
+fn posted_secrets(fake: &Fake) -> Vec<Secret> {
+    fake.seen()
+        .into_iter()
+        .filter(|seen| seen.method == "POST")
+        .map(|seen| serde_json::from_str(&seen.body).unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_leader_writes_the_services_certificate_while_its_control_plane_declares_it() {
+    let authority = Authority::make("payments", now()).unwrap();
+    let stored = secret(
+        &issuer(Kind::Made),
+        "edgerush-controller-payments-authority",
+        "edge",
+        &authority.written(),
+        None,
+        Some("2".to_owned()),
+    );
+    let written_said = |said: &[String]| {
+        said.iter().any(|line| {
+            line == "certificate of the rate-limiting service of ControlPlane edge/payments written, Secret edgerush-ratelimit-payments-identity"
+        })
+    };
+    let (fake, said, _, shared) = run_sharing(
+        "issuing-service",
+        Kind::Made,
+        (
+            vec![json(&stored)],
+            Vec::new(),
+            vec![control_plane(true, Some(("True", 2)))],
+        ),
+        true,
+        |said, _, _, _| written_said(said),
+    )
+    .await;
+    assert_eq!(shared.declared, Some(true));
+    let posted = posted_secrets(&fake);
+    let [service] = posted.as_slice() else {
+        panic!("{said:?}");
+    };
+    assert_eq!(
+        (
+            service.metadata.namespace.as_deref(),
+            service.metadata.name.as_deref()
+        ),
+        (Some("edge"), Some("edgerush-ratelimit-payments-identity"))
+    );
+    let owners = service.metadata.owner_references.clone().unwrap();
+    assert_eq!(
+        (owners[0].kind.as_str(), owners[0].uid.as_str()),
+        ("ControlPlane", "uid-payments")
+    );
+    let issued = written(service).unwrap();
+    assert!(authority.trusts(&issued, now()));
+    let identity = Identity::read(&edgerush_config::Certificate {
+        chain: issued.certificate.clone(),
+        key: issued.key.clone(),
+    })
+    .unwrap();
+    assert!(identity.covers("edgerush-ratelimit-payments-peers.edge.svc"));
+    assert!(identity.covers("edgerush-ratelimit-payments.edge.svc.cluster.local"));
+    assert_eq!(
+        id_of(&identity.leaf).as_deref(),
+        Some("spiffe://payments.cluster.local/ns/edge/sa/edgerush-ratelimit-payments")
+    );
+    // Declaring none, none is written, though the DataPlane's is, which shows the loop got
+    // that far; and a follower writes none at all.
+    for (control_plane, leads) in [
+        (control_plane(false, Some(("True", 2))), true),
+        (control_plane(true, Some(("True", 2))), false),
+    ] {
+        let (fake, said, _, shared) = run_sharing(
+            "issuing-service-none",
+            Kind::Made,
+            (
+                vec![json(&stored)],
+                vec![plane_json("web", None)],
+                vec![control_plane],
+            ),
+            leads,
+            |said, _, own, shared| {
+                !shared.planes.is_empty()
+                    && own.is_some()
+                    && (!leads
+                        || said
+                            .iter()
+                            .any(|line| line.contains("DataPlane edge/web written")))
+            },
+        )
+        .await;
+        assert!(!written_said(&said), "{said:?}");
+        assert!(
+            posted_secrets(&fake).iter().all(|posted| {
+                posted.metadata.name.as_deref() != Some("edgerush-ratelimit-payments-identity")
+            }),
+            "{said:?}"
+        );
+        assert_eq!(shared.declared, Some(!leads), "{said:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_leader_makes_a_key_secret_once_for_each_data_plane_that_shares_counts() {
+    let made = |said: &[String]| {
+        said.iter()
+            .filter(|line| line.contains("key secret of DataPlane"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let planes = vec![
+        plane_json("web", Some("Synchronous")),
+        plane_json("api", Some("Local")),
+        plane_json("batch", Some("Asynchronous")),
+    ];
+    let (fake, said, _, _) = run_sharing(
+        "issuing-key-secrets",
+        Kind::Made,
+        (Vec::new(), planes, Vec::new()),
+        true,
+        |said, _, _, _| made(said).len() == 2,
+    )
+    .await;
+    assert_eq!(
+        made(&said),
+        [
+            "key secret of DataPlane edge/batch made, Secret edgerush-proxy-batch-key-secret",
+            "key secret of DataPlane edge/web made, Secret edgerush-proxy-web-key-secret",
+        ]
+    );
+    let mut drawn = Vec::new();
+    for posted in posted_secrets(&fake)
+        .iter()
+        .filter(|posted| posted.type_.as_deref() == Some("Opaque"))
+    {
+        let name = posted.metadata.name.clone().unwrap();
+        let data_plane = name
+            .strip_prefix("edgerush-proxy-")
+            .and_then(|rest| rest.strip_suffix("-key-secret"))
+            .unwrap()
+            .to_owned();
+        assert_eq!(posted.immutable, Some(true));
+        let owners = posted.metadata.owner_references.clone().unwrap();
+        assert_eq!(
+            (owners[0].kind.as_str(), owners[0].uid.clone()),
+            ("DataPlane", format!("uid-{data_plane}"))
+        );
+        let KeySecret::Held(value) = key_secret_of(Some(posted)) else {
+            panic!("{name}: no key secret");
+        };
+        drawn.push(value);
+    }
+    assert_eq!(drawn.len(), 2);
+    assert_ne!(drawn[0], drawn[1]);
+    // One there is never written again, but read for the configs; and a follower makes
+    // none.
+    let kept = key_secret_object(
+        &issuer(Kind::Made),
+        "edgerush-proxy-web-key-secret",
+        "edge",
+        "0123456789abcdef0123456789abcdef",
+        None,
+    );
+    for leads in [true, false] {
+        let (fake, said, _, shared) = run_sharing(
+            "issuing-key-secret-kept",
+            Kind::Made,
+            (
+                vec![json(&kept)],
+                vec![plane_json("web", Some("Synchronous"))],
+                Vec::new(),
+            ),
+            leads,
+            |_, _, _, shared| !shared.planes.is_empty(),
+        )
+        .await;
+        assert!(made(&said).is_empty(), "{said:?}");
+        assert!(
+            posted_secrets(&fake)
+                .iter()
+                .all(|posted| posted.type_.as_deref() != Some("Opaque")),
+            "{said:?}"
+        );
+        assert_eq!(
+            shared.planes[&("edge".to_owned(), "web".to_owned())].key_secret,
+            KeySecret::Held("0123456789abcdef0123456789abcdef".to_owned())
+        );
+    }
 }

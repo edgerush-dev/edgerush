@@ -188,8 +188,7 @@ fn limits_of(
                 .map_err(|(field, why)| format!("limits[{}].{field}: {why}", limit.name))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let alone = Config {
-        rate_limiting: Some(limiting.written()),
+    let mut alone = Config {
         limits: Some(Limits {
             global: Global::default(),
             limits: limits.clone(),
@@ -204,6 +203,7 @@ fn limits_of(
             &[],
         )
     };
+    limiting.write_into(&mut alone);
     compile(&alone).map_err(|problems| {
         problems
             .iter()
@@ -226,8 +226,7 @@ pub fn policy_refused_alone(spec: &RateLimitPolicySpec) -> Option<Problem> {
     // model, or a bucket of too short a refill, for what it runs.
     let alone = PlaneRateLimiting {
         mode: PlaneRateLimitMode::Off,
-        max_key_bytes: None,
-        global: Vec::new(),
+        ..PlaneRateLimiting::default()
     };
     limits_of(&alone, spec).err().map(Problem::Refused)
 }

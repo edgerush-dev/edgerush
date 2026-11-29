@@ -321,3 +321,18 @@ fn what_cannot_be_an_authority_is_refused_with_why() {
         Some(ReadError::NotAnAuthority)
     );
 }
+
+/// 128 bits as the config takes them, drawn afresh each time: two DataPlanes never share
+/// one (05 §2).
+#[test]
+fn a_key_secret_is_32_hex_digits_drawn_at_random() {
+    let first = key_secret().unwrap();
+    assert_eq!(first.len(), 32);
+    assert!(
+        first
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{first}"
+    );
+    assert_ne!(key_secret().unwrap(), first);
+}

@@ -93,10 +93,14 @@ impl Kind for RoleBinding {
     const NAMESPACED: bool = true;
 }
 
-/// A Secret's keys a certificate is read from: those alone are kept. `ca.crt` is the
-/// authorities a Secret of cert-manager's shape names, which the control plane's own
-/// authority and its workloads' certificates are kept with (05 §2).
-const CERTIFICATE_KEYS: [&str; 3] = ["tls.crt", "tls.key", "ca.crt"];
+/// The key a DataPlane's key secret is kept under in its Secret, which the control plane
+/// makes (05 §2).
+pub const KEY_SECRET: &str = "key-secret";
+
+/// A Secret's keys that are kept: those a certificate is read from, and a DataPlane's key
+/// secret. `ca.crt` is the authorities a Secret of cert-manager's shape names, which the
+/// control plane's own authority and its workloads' certificates are kept with (05 §2).
+const KEPT_KEYS: [&str; 4] = ["tls.crt", "tls.key", "ca.crt", KEY_SECRET];
 
 impl Kind for Secret {
     const NAMESPACED: bool = true;
@@ -111,8 +115,8 @@ impl Kind for Secret {
     const FIELDS: Option<&'static str> =
         Some("type!=helm.sh/release.v1,type!=kubernetes.io/service-account-token");
 
-    /// Only a certificate, its key and its authorities are kept, and of the metadata only
-    /// what names the Secret: its annotations are dropped with the rest, kubectl's record of
+    /// Only a certificate, its key and its authorities are kept, and a DataPlane's key
+    /// secret, its 32 hex digits; and of the metadata only what names the Secret: its annotations are dropped with the rest, kubectl's record of
     /// what it applied among them, which holds the whole Secret again.
     fn trim(&mut self) {
         let metadata = self.metadata_mut();
@@ -121,7 +125,7 @@ impl Kind for Secret {
         metadata.labels = None;
         self.string_data = None;
         if let Some(data) = self.data.as_mut() {
-            data.retain(|key, _| CERTIFICATE_KEYS.contains(&key.as_str()));
+            data.retain(|key, _| KEPT_KEYS.contains(&key.as_str()));
         }
     }
 }
