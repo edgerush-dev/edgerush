@@ -77,8 +77,8 @@ change takes over without dropping a request.
   writes each data plane's Service. One control plane serves several data planes, each
   translated on its own. A Gateway written alone, of a class a `ControlPlane` made, gets a
   `DataPlane` of its own (Gateway-first), within what the class's `PlatformDefaults` allow.
-  A `DataPlane`'s rate limiting is off or local in a cluster; the rate-limiting service is
-  not deployed there yet.
+  A `ControlPlane` that declares its rate-limiting service (`rateLimiting.service`) has it
+  deployed and formed, and its `DataPlane`s of either shared mode count through it.
 - **`edgerush controller`**, the control plane for its data planes: one from a settings
   file, or every `DataPlane` that names its `ControlPlane`, each translated on its own. It follows
   IngressClasses, Ingresses, Services and Secrets and translates them each time they
@@ -113,11 +113,11 @@ change takes over without dropping a request.
   extended features that pass are listed in each GatewayClass's `supportedFeatures`: only
   those are claimed.
 - Tested end to end in kind: the operator (`kind/operator.sh`), each route kind and the
-  control plane gone and back (`kind/stream.sh`).
+  control plane gone and back (`kind/stream.sh`), and counts shared across data-plane pods
+  through the rate-limiting service (`kind/ratelimit.sh`).
 
-**Not yet:** published images; the rate-limiting service deployed in a cluster, and
-`RateLimitPolicy` (being built); GATEWAY-UDP's conformance; ingress-nginx's annotations;
-authentication; CORS.
+**Not yet:** published images; `RateLimitPolicy` (being built); GATEWAY-UDP's
+conformance; ingress-nginx's annotations; authentication; CORS.
 
 ## Trying it
 
