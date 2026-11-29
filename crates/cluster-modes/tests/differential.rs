@@ -16,7 +16,7 @@ use edgerush_cluster::{Config, Kept, Key, Message as StoreMessage, Node, NodeId,
 use edgerush_cluster_asynchronous::{self as asynchronous, Batch, Entry};
 use edgerush_cluster_modes::{Kind, Message, Pod, Value};
 use edgerush_cluster_synchronous::{self as synchronous, Answer, Rule};
-use edgerush_memory::btree_entry;
+use edgerush_memory::mimalloc::btree_entry;
 use edgerush_ratelimit::service::{Contract, Report};
 use proptest::prelude::*;
 use std::num::NonZeroU64;

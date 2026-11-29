@@ -8,7 +8,7 @@
 
 use crate::reference::{BucketState, TokenBucket};
 use crate::service::{Contract, MOST_UNACKNOWLEDGED, PlaneId, RECORD_KEPT};
-use edgerush_memory::{allocation, vec};
+use edgerush_memory::mimalloc::{allocation, vec};
 
 /// A key's state as its owner holds it, and every replica a copy of it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -276,7 +276,7 @@ impl Value {
 
     /// What it holds in memory beside its own size: its records' list, with the room it was
     /// grown to, and each record's batches waiting, their list and its room behind a
-    /// pointer, in the blocks glibc allocates them in.
+    /// pointer, in the blocks mimalloc, the service's allocator, allocates them in.
     #[must_use]
     pub fn heap_bytes(&self) -> u64 {
         let waiting: u64 = self
@@ -403,7 +403,10 @@ impl Record {
     /// What its batches waiting take on the heap: none while none wait.
     fn heap_bytes(&self) -> u64 {
         self.waiting.as_ref().map_or(0, |waiting| {
-            allocation(size_of::<Vec<(u64, Tally)>>()) + vec::<(u64, Tally)>(waiting.capacity())
+            allocation(
+                size_of::<Vec<(u64, Tally)>>(),
+                align_of::<Vec<(u64, Tally)>>(),
+            ) + vec::<(u64, Tally)>(waiting.capacity())
         })
     }
 
@@ -877,25 +880,25 @@ mod tests {
     }
 
     /// What a value holds on the heap is its records' list, with the room it was grown to, and
-    /// each record's batches waiting behind their pointer, as glibc allocates them: room for
-    /// one record at first, then twice the room each time it fills.
+    /// each record's batches waiting behind their pointer, as mimalloc allocates them: room
+    /// for one record at first, then twice the room each time it fills.
     #[test]
     fn a_value_counts_its_records_and_batches_waiting_on_the_heap() {
-        let record = size_of::<(PlaneId, Record)>();
+        type Entry = (PlaneId, Record);
         assert_eq!(
-            allocation(record),
-            48,
-            "32 bytes and a header, rounded to 16"
+            (size_of::<Entry>(), vec::<Entry>(1)),
+            (32, 32),
+            "32 bytes, a class of its own"
         );
         let mut value = Value::default();
         apply(&mut value, 1, contract(), Report::Poll, CYCLE, 0);
         assert_eq!(value.heap_bytes(), 0, "a poll leaves no record");
         apply(&mut value, 1, contract(), hits(1, 1, 0), CYCLE, 0);
-        assert_eq!(value.heap_bytes(), allocation(record));
+        assert_eq!(value.heap_bytes(), vec::<Entry>(1));
         apply(&mut value, 2, contract(), hits(1, 1, 0), CYCLE, 0);
-        assert_eq!(value.heap_bytes(), allocation(2 * record));
+        assert_eq!(value.heap_bytes(), vec::<Entry>(2));
         apply(&mut value, 3, contract(), hits(1, 1, 0), CYCLE, 0);
-        assert_eq!(value.heap_bytes(), allocation(4 * record), "room for four");
+        assert_eq!(value.heap_bytes(), vec::<Entry>(4), "room for four");
         apply(&mut value, 1, contract(), hits(3, 1, 1), CYCLE, 0);
         let room = value
             .planes
@@ -907,9 +910,9 @@ mod tests {
             .capacity();
         assert_eq!(
             value.heap_bytes(),
-            allocation(4 * record)
-                + allocation(size_of::<Vec<(u64, Tally)>>())
-                + allocation(room * size_of::<(u64, Tally)>()),
+            vec::<Entry>(4)
+                + allocation(size_of::<Vec<(u64, Tally)>>(), 8)
+                + vec::<(u64, Tally)>(room),
             "a batch waiting: its list behind a pointer, and the list's room"
         );
     }

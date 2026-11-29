@@ -4,7 +4,7 @@
 //! finding the keys due costs as many steps as there are keys due.
 
 use crate::{Held, KINDS, Kept, Key, ShardId, Time};
-use edgerush_memory::btree_entry;
+use edgerush_memory::mimalloc::btree_entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A second, in nanoseconds: what a key's time to be forgotten is rounded up to.
@@ -400,11 +400,12 @@ mod tests {
     }
 
     /// A key counts its share of the store's maps — of its shard's keys, an entry of 16 bytes
-    /// and 32 in a node of 560 bytes as glibc allocates it, and of the schedule, 32 bytes in
-    /// one of 384, each node seven entries on average — and what its value holds on the heap.
+    /// and 32 in a node of 640 bytes as mimalloc allocates it, and of the schedule, 32 bytes
+    /// in one of 384, each node seven entries on average — and what its value holds on the
+    /// heap.
     #[test]
     fn a_key_counts_its_share_of_the_maps_and_its_values_heap() {
-        assert_eq!(entry_bytes::<Counts>(), 560 / 7 + 384 / 7);
+        assert_eq!(entry_bytes::<Counts>(), 640 / 7 + 384 / 7);
         let mut keys = Keys::default();
         keys.insert(0, 1, kept(1, ms(1_000)));
         let one_part = Counts::of(1).heap_bytes();
@@ -412,7 +413,7 @@ mod tests {
         keys.change(0, 1, |kept| kept.value.add(5));
         assert_eq!(
             keys.bytes(),
-            entry_bytes::<Counts>() + edgerush_memory::btree_ascending::<u64, u64>(2)
+            entry_bytes::<Counts>() + edgerush_memory::mimalloc::btree_ascending::<u64, u64>(2)
         );
         keys.insert(0, 2, kept(1, ms(1_000)));
         assert_eq!(keys.bytes(), 2 * entry_bytes::<Counts>() + 2 * one_part);

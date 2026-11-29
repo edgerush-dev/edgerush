@@ -10,7 +10,7 @@
 
 use super::Key;
 use super::sync::Arc;
-use edgerush_memory::allocation;
+use edgerush_memory::glibc::allocation;
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
 use std::hash::BuildHasher;

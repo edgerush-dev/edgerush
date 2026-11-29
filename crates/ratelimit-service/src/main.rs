@@ -83,6 +83,22 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tonic::server::NamedService;
 
+/// The pod's allocator: mimalloc, not the system's, as the data plane's is (02 §). A pod
+/// letting go of its shards frees their keys about four times as fast as under glibc, for
+/// 7-8% less CPU at the same load (#618). It marks none of its memory for transparent huge
+/// pages (the crate's `no_thp`), and the pod turns them off for itself as it starts
+/// ([`huge_pages_off`]).
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Transparent huge pages off for the whole process, whatever the node gives (#618). A fault
+/// in memory that may take a huge page has the kernel compact memory first to find one, on
+/// the faulting thread: under mimalloc with them on, pods waited up to 137 ms on it.
+#[cfg(target_os = "linux")]
+fn huge_pages_off() -> std::io::Result<()> {
+    rustix::thread::disable_transparent_huge_pages(true).map_err(std::io::Error::from)
+}
+
 /// How often the certificate files are read again, to take in a Secret replaced.
 const REREAD: Duration = Duration::from_secs(1);
 
@@ -160,6 +176,12 @@ fn run(args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Before its keys take their memory. A kernel without the switch leaves them as the node
+    // has them: said, not refused.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = huge_pages_off() {
+        eprintln!("edgerush-ratelimit-service: warning: transparent huge pages left on: {error}");
+    }
     // Before a file is opened, its config and its runtime's own among them, as the data
     // plane does: under containerd 2.x the soft limit is 1,024, for every data plane's
     // connection, the other pods', and the scrape's. Said only where it could not be raised,
@@ -421,6 +443,20 @@ mod tests {
             Some(hard) => assert_eq!(now.current, Some(hard)),
             None => assert!(now.current >= Some(1 << 20), "{now:?}"),
         }
+    }
+
+    /// It turns transparent huge pages off for its process as it starts, before its config
+    /// file is read, whatever the process had (#618).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn it_turns_huge_pages_off_as_it_starts() {
+        use rustix::thread::{disable_transparent_huge_pages, transparent_huge_pages_are_disabled};
+        disable_transparent_huge_pages(false).unwrap();
+        assert_eq!(transparent_huge_pages_are_disabled(), Ok(false));
+        let missing = std::env::temp_dir().join("edgerush-no-such-service.yaml");
+        let args = ["--config".to_owned(), missing.display().to_string()];
+        assert_eq!(run(args.into_iter()), ExitCode::from(2));
+        assert_eq!(transparent_huge_pages_are_disabled(), Ok(true));
     }
 
     #[test]

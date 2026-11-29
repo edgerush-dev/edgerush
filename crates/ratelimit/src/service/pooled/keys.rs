@@ -14,7 +14,7 @@
 //! in each slot took more than the keys' entries, and a cap held a third fewer keys (#613).
 
 use super::Tracked;
-use edgerush_memory::allocation;
+use edgerush_memory::glibc::allocation;
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
 use std::hash::{BuildHasher, Hasher};

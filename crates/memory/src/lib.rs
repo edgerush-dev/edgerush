@@ -1,41 +1,21 @@
 //! What data takes in memory, worked out from its types' sizes rather than asked of the
-//! allocator: as Linux's C library (glibc) allocates on a 64-bit target, and as std's
-//! B-trees lay entries out.
+//! allocator, as each of EdgeRush's two allocators allocates on a 64-bit target: Linux's C
+//! library, glibc, for the data plane and every process but one ([`glibc`]), and mimalloc
+//! for the rate-limiting service's pods ([`mimalloc`]); and as std's B-trees lay entries out.
 //! For counts that follow the memory really taken, kept as the data changes — the
-//! rate-limit keys' caps (06 §8) — where asking the allocator would need `unsafe`.
+//! rate-limit keys' caps (06 §8) — where asking the allocator would need `unsafe`. Code
+//! counts by the allocator of the process it runs in: the data plane's by glibc's, the
+//! service store's by mimalloc's.
 //!
 //! A B-tree's entries share its nodes, and how full those are depends on the order entries
 //! came in and went, so an entry's share is an average over the tree's life, not what any
 //! one entry takes. A hash table is one block, counted whole as it grows: hashbrown's say
-//! what they allocate, their `allocation_size()`, to be counted as glibc allocates it
-//! ([`allocation`]); not worked out from their capacity, which falls as keys removed leave
-//! tombstones while the table stays as large.
+//! what they allocate, their `allocation_size()`, to be counted as the allocator allocates
+//! it; not worked out from their capacity, which falls as keys removed leave tombstones
+//! while the table stays as large.
 
-/// What glibc's `malloc` takes for `bytes`: the request and an 8-byte header, rounded up to
-/// 16, at least 32. Nothing for nothing: Rust allocates nothing for a size of 0. A block
-/// past glibc's mmap threshold (128 KiB at first) is rounded to pages instead, a difference
-/// too small against such a block to count.
-#[must_use]
-pub const fn allocation(bytes: usize) -> u64 {
-    if bytes == 0 {
-        return 0;
-    }
-    let chunk = bytes.saturating_add(8 + 15) & !15;
-    // Widening: a `usize` fits in a `u64` on every target EdgeRush builds for.
-    (if chunk < 32 { 32 } else { chunk }) as u64
-}
-
-/// What a `Vec<T>` with room for `capacity` takes beside itself: one block.
-#[must_use]
-pub const fn vec<T>(capacity: usize) -> u64 {
-    allocation(capacity.saturating_mul(size_of::<T>()))
-}
-
-/// What an `Arc<T>` takes beside itself: one block, its two counts and `T`.
-#[must_use]
-pub const fn arc<T>() -> u64 {
-    allocation(2 * size_of::<usize>() + size_of::<T>())
-}
+pub mod glibc;
+pub mod mimalloc;
 
 /// The most entries a std B-tree node holds.
 const NODE_ENTRIES: usize = 11;
@@ -79,21 +59,14 @@ const fn internal<K, V>() -> usize {
         .next_multiple_of(node_align::<K, V>())
 }
 
-/// What an entry of a `BTreeMap<K, V>` (or a `BTreeSet<K>`, `V` being `()`) takes: its share
-/// of the nodes, keys coming in no order.
-#[must_use]
-pub const fn btree_entry<K, V>() -> u64 {
-    allocation(leaf::<K, V>()) / ENTRIES_PER_NODE
-}
-
-/// What a whole `BTreeMap<K, V>` of `len` entries takes, its keys coming in rising order, as
-/// a rolling window's slots do: a full node splits leaving six in the older half, and the
-/// newer fills again, so that every node but the newest of a level holds six. Exact for a
-/// tree so made; one whose oldest go as its newest come stays within a node of it.
-#[must_use]
-pub const fn btree_ascending<K, V>(len: usize) -> u64 {
+/// The leaves and internal nodes of a `BTreeMap` of `len` entries, its keys coming in
+/// rising order, as a rolling window's slots do: a full node splits leaving six in the older
+/// half, and the newer fills again, so that every node but the newest of a level holds six.
+/// Exact for a tree so made; one whose oldest go as its newest come stays within a node of
+/// it.
+const fn ascending_nodes(len: usize) -> (u64, u64) {
     if len == 0 {
-        return 0;
+        return (0, 0);
     }
     let leaves = if len <= NODE_ENTRIES {
         1
@@ -111,8 +84,7 @@ pub const fn btree_ascending<K, V>(len: usize) -> u64 {
         below = level;
     }
     // Widening: counts of nodes fit in a `u64`.
-    (leaves as u64).saturating_mul(allocation(leaf::<K, V>()))
-        + (internals as u64).saturating_mul(allocation(internal::<K, V>()))
+    (leaves as u64, internals as u64)
 }
 
 #[cfg(test)]
@@ -120,66 +92,28 @@ mod tests {
     use super::*;
 
     /// A value of the store's keys' size and alignment: 112 bytes, aligned to 16.
-    type Value112 = [u128; 7];
+    pub(crate) type Value112 = [u128; 7];
 
-    #[test]
-    fn an_allocation_is_its_request_and_header_rounded_to_16_at_least_32() {
-        assert_eq!(allocation(0), 0);
-        assert_eq!(allocation(1), 32);
-        assert_eq!(allocation(24), 32);
-        assert_eq!(allocation(25), 48);
-        assert_eq!(allocation(40), 48);
-        assert_eq!(allocation(41), 64);
-        assert_eq!(allocation(1_424), 1_440);
-    }
-
-    #[test]
-    fn containers_take_their_blocks() {
-        assert_eq!(vec::<u64>(0), 0);
-        assert_eq!(vec::<(u64, [u64; 3])>(1), 48);
-        assert_eq!(vec::<(u64, [u64; 3])>(2), 80);
-        assert_eq!(arc::<[u64; 6]>(), 64 + 16);
-    }
-
-    /// std's nodes as glibc allocates them, read from a counting allocator: a leaf of 11 keys
-    /// of 16 bytes and values of 112, 1,424 bytes, 1,440 allocated; one of `u64` keys and
-    /// values of two, 280 and 288; its internal node 384.
+    /// std's nodes, read from a counting allocator: a leaf of 11 keys of 16 bytes and values
+    /// of 112, 1,424 bytes; one of `u64` keys and values of two, 280, its internal node 376.
     #[test]
     fn nodes_are_sized_as_std_lays_them_out() {
         assert_eq!(leaf::<u128, Value112>(), 1_424);
         assert_eq!(leaf::<u64, (u64, u64)>(), 280);
-        assert_eq!(allocation(internal::<u64, (u64, u64)>()), 384);
+        assert_eq!(internal::<u64, (u64, u64)>(), 376);
         assert_eq!(leaf::<(u64, u128), ()>(), 368);
-        assert_eq!(btree_entry::<u128, Value112>(), 1_440 / 7);
-        assert_eq!(btree_entry::<(u64, u128), ()>(), 384 / 7);
     }
 
-    /// Against what a counting allocator found std's B-tree take, keys inserted rising.
+    /// A tree of rising keys fills its nodes six to a node, but the newest.
     #[test]
-    fn a_tree_made_in_order_takes_what_std_allocates() {
-        let measured = [
-            (1, 288),
-            (11, 288),
-            (12, 960),
-            (18, 960),
-            (19, 1_248),
-            (30, 1_536),
-            (60, 2_688),
-            (78, 3_552),
-            (84, 3_840),
-            (90, 4_896),
-            (100, 5_184),
-            (200, 9_984),
-            (500, 24_672),
-            (1_000, 50_400),
-        ];
-        assert_eq!(btree_ascending::<u64, (u64, u64)>(0), 0);
-        for (len, bytes) in measured {
-            assert_eq!(
-                btree_ascending::<u64, (u64, u64)>(len),
-                bytes,
-                "{len} entries"
-            );
-        }
+    fn a_tree_made_in_order_has_six_entries_a_node() {
+        assert_eq!(ascending_nodes(0), (0, 0));
+        assert_eq!(ascending_nodes(1), (1, 0));
+        assert_eq!(ascending_nodes(11), (1, 0));
+        assert_eq!(ascending_nodes(12), (2, 1));
+        assert_eq!(ascending_nodes(18), (2, 1));
+        assert_eq!(ascending_nodes(19), (3, 1));
+        assert_eq!(ascending_nodes(84), (12, 1));
+        assert_eq!(ascending_nodes(90), (13, 3));
     }
 }

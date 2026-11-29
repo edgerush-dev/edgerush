@@ -54,7 +54,9 @@ impl Held for Value {
     /// count or a bucket, kept in place.
     fn heap_bytes(&self) -> u64 {
         match self {
-            Self::Slots(slots) => edgerush_memory::btree_ascending::<u64, (u64, u64)>(slots.len()),
+            Self::Slots(slots) => {
+                edgerush_memory::mimalloc::btree_ascending::<u64, (u64, u64)>(slots.len())
+            }
             Self::Count { .. } | Self::Bucket { .. } => 0,
         }
     }
@@ -453,13 +455,15 @@ mod tests {
         assert_eq!(slots(0).heap_bytes(), 0);
         assert_eq!(
             slots(1).heap_bytes(),
-            288,
-            "a node of eleven, as glibc allocates it"
+            320,
+            "a node of eleven, as mimalloc allocates it"
         );
         for n in [11, 12, 60, MOST_SLOTS] {
             assert_eq!(
                 slots(n).heap_bytes(),
-                edgerush_memory::btree_ascending::<u64, (u64, u64)>(usize::try_from(n).unwrap()),
+                edgerush_memory::mimalloc::btree_ascending::<u64, (u64, u64)>(
+                    usize::try_from(n).unwrap()
+                ),
                 "{n} slots"
             );
         }
