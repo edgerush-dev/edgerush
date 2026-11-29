@@ -75,7 +75,7 @@ async fn held_pods(
     for ((id, (listener, address)), hold) in (1..).zip(listeners).zip(holds) {
         let mut mode = Pod::new(id, address.clone(), config, []);
         mode.set_life(id);
-        let pod = StorePod::start(mode, address.clone(), dial.clone(), Vec::new());
+        let pod = StorePod::start(mode, address.clone(), dial.clone(), Vec::new()).unwrap();
         let server = Held {
             server: StoreServer::new(pod.clone()),
             hold: Arc::clone(hold),

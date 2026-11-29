@@ -218,7 +218,7 @@ impl Cluster {
             let node = Pod::new(id, address.clone(), config, []);
             StorePod::start_apart(node, address, Dial::Plain, seeds).unwrap()
         } else {
-            StorePod::spawn(id, address, config, Dial::Plain, seeds)
+            StorePod::spawn(id, address, config, Dial::Plain, seeds).unwrap()
         }
     }
 

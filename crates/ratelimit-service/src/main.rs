@@ -243,7 +243,7 @@ async fn serve(args: PodSettings, layout: Layout) -> Result<(), Box<dyn std::err
     node.set_forwarder_decides(store.forwarder_decides);
     let (pod, threads) = match layout {
         Layout::One => (
-            StorePod::start(node, store.address, dial, store.seeds),
+            StorePod::start(node, store.address, dial, store.seeds)?,
             "one thread".to_owned(),
         ),
         Layout::Apart => (
@@ -540,7 +540,7 @@ mod tests {
         if apart {
             StorePod::start_apart(node, address, Dial::Plain, Vec::new()).unwrap()
         } else {
-            StorePod::start(node, address, Dial::Plain, Vec::new())
+            StorePod::start(node, address, Dial::Plain, Vec::new()).unwrap()
         }
     }
 

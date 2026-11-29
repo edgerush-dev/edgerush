@@ -25,7 +25,9 @@
 //!   sent its share by each owner, so that a catch-up takes a bounded share of either end.
 //! - **Keys.** A key's owner updates it ([`Node::update`]) while it serves the key's shard;
 //!   every pod forgets a key once its time comes, by its own wall clock, and past
-//!   `max_key_bytes` evicts those it may forget soonest.
+//!   `max_key_bytes` evicts those it may forget soonest. A shard it no longer holds leaves
+//!   its count in the turn that drops it, its keys handed out for its pod to free
+//!   ([`Node::take_dropped`]).
 //! - **Forming.** Pods never form a cluster on their own: the control plane names the pods to
 //!   form each generation of it, the first and any after a majority of the voting set is gone
 //!   ([`authority`]). A generation is the upper half of every term, so a cluster formed again
@@ -50,6 +52,7 @@ pub use authority::{Authority, Naming};
 pub use config::{Config, ConfigError};
 pub use kept::{Held, Kept};
 pub use key::{KIND_BIT, Kind};
+pub use keys::DroppedShard;
 pub use message::{Message, Stamp};
 pub use node::{Changed, Node, Outbox, Role};
 pub use table::{Shard, Table};

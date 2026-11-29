@@ -90,7 +90,8 @@ impl Store {
         let serving = tls.map(|secured| tokio::sync::watch::channel(Arc::new(secured.tls)).1);
         let mut pods = Vec::new();
         for (id, (listener, address)) in (1..).zip(listeners) {
-            let pod = StorePod::spawn(id, address.clone(), *config, dial.clone(), Vec::new());
+            let pod =
+                StorePod::spawn(id, address.clone(), *config, dial.clone(), Vec::new()).unwrap();
             pod.set_forwarding(true).await;
             let service = StoreServer::new(pod.clone());
             let server = match &serving {

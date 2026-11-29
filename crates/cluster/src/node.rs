@@ -1,6 +1,6 @@
 //! One pod's part of the cluster: a state machine fed messages and its clock.
 
-use crate::keys::{Keys, seconds_passed};
+use crate::keys::{DroppedShard, Keys, seconds_passed};
 use crate::message::{Message, Stamp};
 use crate::table::{self, Table, is_quorum, shard_of};
 use crate::{
@@ -251,6 +251,9 @@ pub struct Node<V> {
     seen_term: u64,
     /// Each key's value, by shard: its own shards and its copies.
     data: Keys<V>,
+    /// Shards it has let go of since its pod last took them, out of its maps and its count:
+    /// held until taken, to be freed where its pod chooses (#618).
+    dropped: Vec<DroppedShard<V>>,
     /// Keys new to it, made by an update or a copy, since its last cycle: as many more as it
     /// may evict at its next, past its cap, so that eviction keeps up with them.
     made: u64,
@@ -397,6 +400,7 @@ impl<V: Held> Node<V> {
             elect_at: None,
             seen_term: 0,
             data: Keys::default(),
+            dropped: Vec::new(),
             made: 0,
             evicting: false,
             dirty: BTreeMap::new(),
@@ -662,6 +666,16 @@ impl<V: Held> Node<V> {
     #[must_use]
     pub fn key_count(&self) -> usize {
         self.data.len()
+    }
+
+    /// The shards it has let go of since this was last asked, their keys already out of its
+    /// maps and its count ([`key_bytes`](Self::key_bytes)), and freed where they are dropped:
+    /// so that its pod frees them off the thread that runs it, as a pod taken out and given
+    /// its shards back would otherwise stop for seconds in the turn that drops them (#618).
+    /// They are held, uncounted, until taken.
+    #[must_use]
+    pub fn take_dropped(&mut self) -> Vec<DroppedShard<V>> {
+        std::mem::take(&mut self.dropped)
     }
 
     /// How many keys it holds of the shards its committed table names it the owner of: none
@@ -1451,8 +1465,9 @@ impl<V: Held> Node<V> {
                 .is_some_and(|under| *under > table.stamp());
             if !mine && !copy && !taking && !ahead {
                 // What it held of the shard dropped, so is how far it held it: an owner that
-                // never saw it taken off, sending the next copy, is told it holds nothing.
-                self.data.drop_shard(id);
+                // never saw it taken off, sending the next copy, is told it holds nothing. Its
+                // keys are handed out, to be freed by its pod, not in this turn.
+                self.dropped.extend(self.data.drop_shard(id));
                 self.dirty.remove(&id);
                 self.have.remove(&id);
                 self.copied_under.remove(&id);
@@ -4260,9 +4275,11 @@ mod tests {
         assert_eq!(behind.count(key), None);
     }
 
-    /// A shard the table takes a replica off goes whole, and what its keys took with it.
+    /// A shard the table takes a replica off goes whole, and what its keys took with it, in
+    /// the turn that drops it; its keys are handed out of the turn, once, to be freed where
+    /// its pod chooses, rather than in it (#618).
     #[test]
-    fn a_shard_dropped_takes_its_bytes_with_it() {
+    fn a_shard_dropped_takes_its_bytes_with_it_and_is_handed_out() {
         let mut node = member();
         let table = node.committed().cloned().unwrap();
         let Some(shard) = (0..4).find(|shard| {
@@ -4294,9 +4311,21 @@ mod tests {
         off.shards[usize::from(shard)]
             .replicas
             .retain(|replica| *replica != 2);
+        assert!(node.take_dropped().is_empty(), "nothing dropped yet");
         let _ = node.receive(1, Message::TableReply { table: off }, ms(3));
         assert_eq!(node.keys_of(shard), BTreeSet::new());
         assert_eq!(node.key_bytes(), 0);
+        let dropped = node.take_dropped();
+        assert_eq!(
+            dropped.iter().map(DroppedShard::shard).collect::<Vec<_>>(),
+            [shard]
+        );
+        assert_eq!(
+            dropped[0].keys().collect::<Vec<_>>(),
+            [key_in(shard)],
+            "its keys"
+        );
+        assert!(node.take_dropped().is_empty(), "handed out once");
     }
 
     /// A whole copy overtaken on its way by a later copy only adds: replacing would drop what

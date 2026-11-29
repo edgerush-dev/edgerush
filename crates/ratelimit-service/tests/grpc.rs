@@ -30,7 +30,8 @@ async fn a_client_lets_go_of_a_connection_that_never_answers() {
         edgerush_cluster::Config::defaults(),
         Dial::Plain,
         Vec::new(),
-    );
+    )
+    .unwrap();
     let server = StoreServer::new(pod);
     tokio::spawn(async move {
         tonic::transport::Server::builder()

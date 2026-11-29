@@ -70,7 +70,8 @@ async fn serve_at(
         edgerush_cluster::Config::defaults(),
         Dial::Plain,
         Vec::new(),
-    );
+    )
+    .unwrap();
     let (refusing, refused) = mpsc::unbounded_channel();
     tokio::spawn(secure::serve(
         listener,
@@ -184,7 +185,8 @@ async fn a_pod_served_plain_takes_any_call() {
         edgerush_cluster::Config::defaults(),
         Dial::Plain,
         Vec::new(),
-    );
+    )
+    .unwrap();
     tokio::spawn(secure::serve_plain(
         listener,
         StoreServer::new(pod),
@@ -480,7 +482,8 @@ async fn each_caller_may_call_only_its_own_methods() {
         edgerush_cluster::Config::defaults(),
         Dial::Plain,
         Vec::new(),
-    );
+    )
+    .unwrap();
     let mut store_server = StoreServer::new(store);
     for (path, allowed) in [
         (STORE_DECIDE, Caller::DataPlane),

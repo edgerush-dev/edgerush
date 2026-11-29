@@ -100,7 +100,7 @@ impl Cluster {
             let mut mode = Pod::new(id, address.clone(), config(), []);
             mode.set_life(1_000 + id);
             mode.set_forwarding(true);
-            let pod = StorePod::start(mode, address.clone(), Dial::Plain, Vec::new());
+            let pod = StorePod::start(mode, address.clone(), Dial::Plain, Vec::new()).unwrap();
             let server = StoreServer::new(pod.clone());
             let server = tokio::spawn(async move {
                 let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
