@@ -489,8 +489,9 @@ impl StorePod {
             .await
     }
 
-    /// Runs `with` on the mode's pod, as [`with`](Self::with) on its store.
-    async fn with_pod<R: Send + 'static>(
+    /// Runs `with` on the modes' pod, its store within, as [`with`](Self::with) on its store:
+    /// to read what the modes keep beside the store. `None` once it has stopped.
+    pub async fn with_pod<R: Send + 'static>(
         &self,
         with: impl FnOnce(&mut Pod, Time) -> R + Send + 'static,
     ) -> Option<R> {
