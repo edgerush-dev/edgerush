@@ -825,7 +825,7 @@ impl Limiter {
         };
         let (at, until) = self.deadline(now);
         let (decided, later) = oneshot::channel();
-        if self.send_ask(parts, at, (decided, place)) {
+        if self.send_ask(parts, now, at, (decided, place)) {
             Limited::Later(Later(Awaited::Hub {
                 decided: later,
                 until,
@@ -835,11 +835,17 @@ impl Limiter {
         }
     }
 
-    /// Asks the process about a request under `parts`, to be decided by `at`: its decision
-    /// sent with it, for the process to answer and to see the request gone by; its place kept
-    /// until the process answers. False if the process is gone, its decision dropped with
-    /// the message: what waits for it is told it is unavailable.
-    fn send_ask(&self, parts: &[(&[u8], Contract)], at: u64, (decided, place): Asked) -> bool {
+    /// Asks the process about a request under `parts`, met at `now`, to be decided by `at`:
+    /// its decision sent with it, for the process to answer and to see the request gone by;
+    /// its place kept until the process answers. False if the process is gone, its decision
+    /// dropped with the message: what waits for it is told it is unavailable.
+    fn send_ask(
+        &self,
+        parts: &[(&[u8], Contract)],
+        now: u64,
+        at: u64,
+        (decided, place): Asked,
+    ) -> bool {
         let id = self.next.get();
         self.next.set(id.wrapping_add(1));
         let keys = parts
@@ -850,6 +856,7 @@ impl Limiter {
             worker: self.index,
             id,
             keys,
+            sent: now,
             until: at,
             decided,
         };
