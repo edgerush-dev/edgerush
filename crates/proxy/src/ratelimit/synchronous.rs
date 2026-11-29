@@ -27,7 +27,9 @@
 //! once, and so it is when a worker's ask of it times out or its stream breaks: the worker
 //! asks for a check, which alone decides. Marked down, every worker sends its keys another way at once,
 //! letting go of its own stream to it. Only the checks mark a pod down: a worker's timeouts,
-//! the pod slow or the worker behind, decide only its own requests.
+//! the pod slow or the worker behind, decide only its own requests. A member gone from the
+//! store's table is checked no more once no worker's table names it and the newest table its
+//! checks' streams were told leaves it out; a seed is checked for as long as the process asks.
 //!
 //! With `when_unreachable: local`, the keys of the owners out of reach are decided from the
 //! process's own keys, as local mode decides (`super::local`): each made full when first met
@@ -37,7 +39,7 @@
 use super::local::{LocalLimiter, Process as LocalKeys};
 use super::{Awaited, Failed, KeyedBy, Later, Limited, Refusal, Undecided, Usage, with_keys};
 use boring::ssl::SslConnector;
-use edgerush_cluster::Key;
+use edgerush_cluster::{Key, Table};
 use edgerush_config::{CompiledLimit, CompiledModel, CompiledSynchronous, WhenUnreachable};
 use edgerush_ratelimit::local::{Decision, Limit};
 use edgerush_ratelimit::service::{Decided, longest};
@@ -49,7 +51,8 @@ use edgerush_ratelimit_service::cluster::pod::{DecideStream, decide_stream};
 use edgerush_ratelimit_service::cluster::wire::{self, Asking, Telling};
 use edgerush_telemetry::{Counter, Sharded};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::rc::{Rc, Weak};
@@ -84,7 +87,8 @@ pub(crate) struct Process {
     config: CompiledSynchronous,
     /// Each seed and member its workers have met, by the address it is reached at: a worker
     /// looks here only when it first meets one, and holds its own handle from then on, so
-    /// that an ask takes no lock.
+    /// that an ask takes no lock, until its table no longer names it. A member gone is dropped
+    /// by the checking thread ([`Process::drop_gone`]).
     members: Mutex<BTreeMap<String, Arc<Member>>>,
     /// Requests left to `when_unreachable`: let on, refused, and decided locally.
     unreachable: Arc<Sharded<[Counter; 3]>>,
@@ -222,6 +226,28 @@ impl Process {
         });
         members.insert(address.to_owned(), Arc::clone(&member));
         member
+    }
+
+    /// The addresses of the seeds and members met, in order, once each gone is dropped: not a
+    /// seed's, not named by `newest` — the newest table its checks' streams were told — and held
+    /// by no worker, each letting go of a member its own table no longer names. Its checks then
+    /// stop and its metric lines go. The table alone could drop a member that a worker with an
+    /// older table still asks, whose checks would no longer mark it down; the workers' handles
+    /// alone would drop a reload's members, with what their checks said, before the new
+    /// process's workers, made at their next request, meet them. Before any table, nothing is
+    /// dropped.
+    fn drop_gone(&self, newest: Option<&Table>) -> Vec<String> {
+        let mut members = self.members();
+        if let Some(table) = newest {
+            // A handle is taken only from this map, under its lock, or cloned from one already
+            // held: with none held but the map's, none can be taken while it is dropped.
+            members.retain(|address, member| {
+                Arc::strong_count(member) > 1
+                    || self.config.addresses.contains(address)
+                    || table.members.values().any(|named| named == address)
+            });
+        }
+        members.keys().cloned().collect()
     }
 
     /// What its streams dial with.
@@ -397,8 +423,9 @@ impl Misses {
 }
 
 /// Checks every seed and member `process`'s workers have met, each on a task and a stream of
-/// its own, for as long as the process is kept; tells `failed` if it panics, as the other
-/// rate-limiting threads do (03 §2). With `when_unreachable: local`, it takes the process's
+/// its own, for as long as the process is kept and the member is not gone
+/// ([`Process::drop_gone`], by the newest table the checks' streams were told); tells `failed`
+/// if it panics, as the other rate-limiting threads do (03 §2). With `when_unreachable: local`, it takes the process's
 /// own keys' turn at every look too ([`LocalKeys::turn`]), sweeping and evicting as local
 /// mode's thread does.
 fn check(process: &std::sync::Weak<Process>, failed: Option<Failed>) {
@@ -423,7 +450,15 @@ fn check(process: &std::sync::Weak<Process>, failed: Option<Failed>) {
         let mut look = tokio::time::interval(LOOK);
         look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut swept = Instant::now();
-        let mut checking = HashSet::new();
+        let mut checking: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+        // The tables its checks' streams are told, as every pod tells each stream the tables
+        // it commits: the newest says which members are gone.
+        let Some(newest) = process
+            .upgrade()
+            .map(|held| Arc::new(Mutex::new(Plane::new(held.config.key_secret.0))))
+        else {
+            return;
+        };
         loop {
             look.tick().await;
             let Some(held) = process.upgrade() else {
@@ -432,11 +467,24 @@ fn check(process: &std::sync::Weak<Process>, failed: Option<Failed>) {
             if let Some(local) = &held.local {
                 swept = local.turn(swept, Instant::now());
             }
-            let met: Vec<String> = held.members().keys().cloned().collect();
+            let met = held.drop_gone(lock(&newest).table());
             drop(held);
+            // `met` is in order, as the map keeps it.
+            checking.retain(|address, task| {
+                let kept = met.binary_search(address).is_ok();
+                if !kept {
+                    task.abort();
+                }
+                kept
+            });
             for address in met {
-                if checking.insert(address.clone()) {
-                    tokio::spawn(check_pod(process.clone(), address));
+                if let Entry::Vacant(vacant) = checking.entry(address) {
+                    let task = tokio::spawn(check_pod(
+                        process.clone(),
+                        vacant.key().clone(),
+                        Arc::clone(&newest),
+                    ));
+                    vacant.insert(task);
                 }
             }
         }
@@ -449,8 +497,9 @@ fn check(process: &std::sync::Weak<Process>, failed: Option<Failed>) {
 /// it is answered or the pod marked down, and at once when a worker's ask of it goes wrong,
 /// at most once each interval, as HAProxy's checks do (`fastinter`, `on-error`). A check waits `check_timeout` at most,
 /// opening the stream first if there is none, or again at once if it broke; a pod gone
-/// silent is marked down within about misses x timeout of the first ask that went wrong.
-async fn check_pod(process: std::sync::Weak<Process>, address: String) {
+/// silent is marked down within about misses x timeout of the first ask that went wrong. The
+/// tables its stream is told go to `newest`.
+async fn check_pod(process: std::sync::Weak<Process>, address: String, newest: Arc<Mutex<Plane>>) {
     let mut stream = None;
     let mut misses = Misses::default();
     let mut next = 0_u64;
@@ -469,7 +518,7 @@ async fn check_pod(process: std::sync::Weak<Process>, address: String) {
             return;
         };
         next = next.wrapping_add(1);
-        let checked = check_once(&mut stream, &address, &dial, timeout, next).await;
+        let checked = check_once(&mut stream, &address, &dial, timeout, next, &newest).await;
         let Some(held) = process.upgrade() else {
             return;
         };
@@ -522,13 +571,14 @@ async fn check_pod(process: std::sync::Weak<Process>, address: String) {
 }
 
 /// One check, `id`, of the pod at `address` on `stream`, opened first if there is none and
-/// again at once if it breaks, all within `timeout`.
+/// again at once if it breaks, all within `timeout`, the tables it is told going to `newest`.
 async fn check_once(
     stream: &mut Option<DecideStream>,
     address: &str,
     dial: &Dial,
     timeout: Duration,
     id: u64,
+    newest: &Mutex<Plane>,
 ) -> Checked {
     let until = tokio::time::Instant::now() + timeout;
     // A stream that broke is opened again once, at once: broken again, the check is refused.
@@ -543,7 +593,7 @@ async fn check_once(
         let Some(open) = stream.as_mut() else {
             return Checked::Refused;
         };
-        match tokio::time::timeout_at(until, answered(open, id)).await {
+        match tokio::time::timeout_at(until, answered(open, id, newest)).await {
             Ok(true) => return Checked::Answered,
             Ok(false) => *stream = None,
             Err(_) => return Checked::Missed,
@@ -553,18 +603,27 @@ async fn check_once(
 }
 
 /// Sends check `id` up `stream` and reads until its answer: true once it comes, false if the
-/// stream breaks first. Tables, and answers to checks missed before, are passed over.
-async fn answered(stream: &mut DecideStream, id: u64) -> bool {
+/// stream breaks first. Tables go to `newest`, which keeps the latest; answers to checks
+/// missed before are passed over.
+async fn answered(stream: &mut DecideStream, id: u64, newest: &Mutex<Plane>) -> bool {
     if stream.up.send(wire::asking_check(id)).await.is_err() {
         return false;
     }
     loop {
         match stream.down.message().await {
             Ok(Some(told)) if wire::told_checked(&told) == Some(id) => return true,
-            Ok(Some(_)) => {}
+            Ok(Some(told)) => {
+                let _passed_over = lock(newest).told(told);
+            }
             Ok(None) | Err(_) => return false,
         }
     }
+}
+
+/// The checks' plane, a lock poisoned taken as it was: what it guards is a table, replaced
+/// whole by a later one.
+fn lock(newest: &Mutex<Plane>) -> std::sync::MutexGuard<'_, Plane> {
+    newest.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// An owner's answer, or why there is none.
@@ -866,8 +925,17 @@ async fn open(stream: Weak<Stream>, limiter: Weak<SyncLimiter>, generation: u64)
                 return;
             }
         };
+        let (told, later) = {
+            let mut plane = worker.plane.borrow_mut();
+            let before = plane.stamp();
+            let told = plane.told(told);
+            (told, plane.stamp() != before)
+        };
+        if later {
+            worker.let_go_of_gone();
+        }
         // A message it cannot use is passed over, as a pod's of another release might send.
-        let Ok(Told::Answer { id, answer }) = worker.plane.borrow_mut().told(told) else {
+        let Ok(Told::Answer { id, answer }) = told else {
             continue;
         };
         held.answered(generation);
@@ -942,7 +1010,7 @@ pub(crate) struct SyncLimiter {
     streams: RefCell<HashMap<String, Rc<Stream>>>,
     /// Each seed, as the process shares it, in the order the config gives them.
     seeds: Vec<Arc<Member>>,
-    /// Each member met, as the process shares it.
+    /// Each member met that its table names, as the process shares it.
     members: RefCell<HashMap<NodeId, Arc<Member>>>,
     next: Cell<u64>,
     keys: RefCell<Vec<Vec<u8>>>,
@@ -1035,6 +1103,15 @@ impl SyncLimiter {
         let member = self.process.member_at(&address, Some(id));
         self.members.borrow_mut().insert(id, Arc::clone(&member));
         Some(member)
+    }
+
+    /// Lets go of each member its table no longer names, as it takes a later one: none of its
+    /// keys go there, and its process checks one no worker holds no more.
+    fn let_go_of_gone(&self) {
+        let plane = self.plane.borrow();
+        self.members
+            .borrow_mut()
+            .retain(|id, member| plane.address(*id) == Some(member.address.as_str()));
     }
 
     /// Whether member `id` is marked down: its keys go another way.
@@ -1562,7 +1639,8 @@ const fn ended_by(answer: &Answer) -> Ended {
 
 #[cfg(test)]
 mod tests {
-    use super::{Answered, Checked, Gone, Health, Misses, Process, giving_back};
+    use super::{Answered, Checked, Gone, Health, Misses, Process, SyncLimiter, giving_back};
+    use edgerush_cluster::Table;
     use edgerush_config::{CompiledSynchronous, KeySecret, WhenUnreachable};
     use edgerush_ratelimit_service::cluster::plane::{
         Answer, GIVE_BACK_AGAIN, GIVE_BACK_LATER, GIVE_BACK_SENDS,
@@ -1633,6 +1711,98 @@ mod tests {
             ),
             "{stats}"
         );
+    }
+
+    /// A table of the store's naming each of `named`, `(id, address)`: later than none.
+    fn table_of(named: &[(u64, &str)]) -> Table {
+        Table {
+            term: 1,
+            version: 1,
+            members: named
+                .iter()
+                .map(|(id, address)| (*id, (*address).to_owned()))
+                .collect(),
+            voting: Vec::new(),
+            draining: Vec::new(),
+            shards: Vec::new(),
+            moves: Vec::new(),
+        }
+    }
+
+    /// The addresses `process` checks, in order.
+    fn checked(process: &Process) -> Vec<String> {
+        process.members().keys().cloned().collect()
+    }
+
+    /// A member is checked no more once the newest table the checks were told leaves it out
+    /// and no worker holds it, its metric lines gone with it; one a worker holds is kept until
+    /// it lets go, one the table names is kept, and so is a seed, whatever the table says.
+    /// Before any table, nothing is dropped.
+    #[test]
+    fn a_member_gone_from_the_table_and_held_by_no_worker_is_dropped() {
+        let process = Process::new(config(20), 1 << 20, NonZeroUsize::MIN, None, None);
+        let held = process.member_at("rl-1:7000", Some(1));
+        drop(process.member_at("rl-2:7000", Some(2)));
+        drop(process.member_at("rl-3:7000", Some(3)));
+        // The seed's pod named a member, its handle let go of.
+        drop(process.member_at("127.0.0.1:1", Some(4)));
+        let all = ["127.0.0.1:1", "rl-1:7000", "rl-2:7000", "rl-3:7000"];
+        assert_eq!(process.drop_gone(None), all);
+        assert_eq!(checked(&process), all);
+        let table = table_of(&[(3, "rl-3:7000")]);
+        assert_eq!(
+            process.drop_gone(Some(&table)),
+            ["127.0.0.1:1", "rl-1:7000", "rl-3:7000"]
+        );
+        assert!(!process.render_stats().contains("rl-2:7000"));
+        drop(held);
+        assert_eq!(
+            process.drop_gone(Some(&table)),
+            ["127.0.0.1:1", "rl-3:7000"]
+        );
+        assert_eq!(checked(&process), ["127.0.0.1:1", "rl-3:7000"]);
+    }
+
+    /// A reload's members, which no worker of the new process holds until it meets them,
+    /// keep what their checks said while the table names them.
+    #[test]
+    fn members_carried_over_a_reload_are_kept_while_the_table_names_them() {
+        let one = NonZeroUsize::MIN;
+        let before = Process::new(config(20), 1 << 20, one, None, None);
+        before.member_at("rl-1:7000", Some(1)).health.mark(true);
+        let after = Process::new(config(30), 1 << 20, one, Some(&before), None);
+        drop(before);
+        after.drop_gone(None);
+        after.drop_gone(Some(&table_of(&[(1, "rl-1:7000")])));
+        assert!(after.member_at("rl-1:7000", Some(1)).health.is_down());
+    }
+
+    /// A worker that takes a later table lets go of each member it no longer names, and keeps
+    /// the others.
+    #[tokio::test]
+    async fn a_worker_lets_go_of_the_members_its_later_table_leaves_out() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let process = Process::new(config(20), 1 << 20, NonZeroUsize::MIN, None, None);
+                let limiter = SyncLimiter::new(std::sync::Arc::clone(&process), 0);
+                let mut table = table_of(&[(1, "rl-1:7000"), (2, "rl-2:7000")]);
+                assert!(limiter.plane.borrow_mut().learn(table.clone()));
+                assert!(limiter.member(1).is_some() && limiter.member(2).is_some());
+                table.version = 2;
+                table.members.remove(&2);
+                assert!(limiter.plane.borrow_mut().learn(table.clone()));
+                limiter.let_go_of_gone();
+                assert_eq!(
+                    limiter.members.borrow().keys().copied().collect::<Vec<_>>(),
+                    [1]
+                );
+                assert_eq!(
+                    process.drop_gone(Some(&table)),
+                    ["127.0.0.1:1", "rl-1:7000"]
+                );
+            })
+            .await;
     }
 
     /// Misses in a row mark a pod down, an answer between them starting the count again; a
