@@ -708,6 +708,7 @@ async fn admits(
                 worker: 0,
                 id: id as u64,
                 keys: vec![(key.into(), contract)],
+                sent: 0,
                 until: u64::MAX,
                 decided,
             })
@@ -1340,6 +1341,63 @@ async fn a_decision_taken_up_after_its_time_is_out_of_time() {
         .await;
 }
 
+/// An ask's wait is timed from when its worker asked to when its process took it: here
+/// behind its process, held up, which the wait counts in, and none of the time before the
+/// worker asked; the slowest is since the last scrape.
+#[tokio::test]
+async fn an_asks_wait_is_timed_from_when_its_worker_asked() {
+    use crate::ratelimit::{Hub, Limited, Limiter, ToHub};
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let config = limited(
+                everything_config("127.0.0.1:9".parse().unwrap()),
+                &["127.0.0.1:9".to_owned()],
+            );
+            let compiled = compile(&config).unwrap();
+            let service = compiled.rate_limit_service().unwrap().clone();
+            let hub = Hub::start(&service, 1, 1 << 20, None, None).unwrap();
+            let limiter = Limiter::new(&service, Arc::clone(&hub), 0);
+            limiter.set_most_made(0, 0);
+            limiter.set_wait(Duration::from_secs(60));
+            let rule = Arc::clone(&compiled.rules_of(0)[0]);
+            let (release, stalled) = std::sync::mpsc::channel();
+            hub.to.send(ToHub::Stall(stalled)).unwrap();
+            let held = Duration::from_millis(50);
+            // Time before the ask that a wait timed from anything earlier would count.
+            std::thread::sleep(held);
+            let asked = Instant::now();
+            let Limited::Later(waiting) =
+                limiter.decide_all(&rule.limits, 0b1, requester("203.0.113.7"))
+            else {
+                panic!("not asked about");
+            };
+            std::thread::sleep(held);
+            release.send(()).unwrap();
+            assert!(within(waiting.decided()).await.unwrap().admitted);
+            let at_most = u64::try_from(asked.elapsed().as_nanos()).unwrap();
+            let measure = |scrape: &str, name: &str| -> u64 {
+                let line = format!("edgerush_rate_limit_hub_{name} ");
+                scrape
+                    .lines()
+                    .find_map(|l| l.strip_prefix(line.as_str()))
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or_else(|| panic!("no {name}: {scrape}"))
+            };
+            let scrape = hub.render_stats();
+            let held = u64::try_from(held.as_nanos()).unwrap();
+            assert_eq!(measure(&scrape, "asks_answered_total"), 1, "{scrape}");
+            assert!(measure(&scrape, "ask_ns_total") >= held, "{scrape}");
+            let most = measure(&scrape, "ask_ns_most");
+            assert!((held..=at_most).contains(&most), "{at_most}: {scrape}");
+            let again = hub.render_stats();
+            assert_eq!(measure(&again, "ask_ns_most"), 0, "{again}");
+            limiter.stop();
+        })
+        .await;
+}
+
 /// A limiter of one worker with no room to make keys, so that it asks its process about
 /// every new client, and its process held up until the sender returned is told to go on —
 /// so that each ask waits there until then, and is decided from a full bucket after —
@@ -1589,6 +1647,7 @@ async fn an_ask_gone_or_out_of_time_when_taken_is_not_asked_of_the_service() {
                 burst: NonZeroU64::new(10).unwrap(),
             },
         )],
+        sent: 0,
         until,
         decided,
     };
@@ -1681,6 +1740,7 @@ async fn a_rate_limiting_thread_that_panics_is_told_and_one_replaced_is_not() {
                     burst: NonZeroU64::new(10).unwrap(),
                 },
             )],
+            sent: 0,
             until: u64::MAX,
             decided,
         })
@@ -1740,6 +1800,7 @@ async fn a_failed_rate_limiting_thread_tells_once() {
                 worker: 0,
                 id,
                 keys: vec![(format!("cold-{id}").into_bytes().into(), contract)],
+                sent: 0,
                 until: u64::MAX,
                 decided,
             }

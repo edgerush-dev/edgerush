@@ -69,12 +69,13 @@ pub(crate) enum ToHub {
         answers: mpsc::UnboundedSender<FromHub>,
     },
     /// A request it cannot decide itself, for the process to, by `until` in the process's
-    /// clock: its deadline, from when the worker first met it; its decision to go back in
-    /// the answer, closed once the request has gone.
+    /// clock: its deadline, counted from `sent`, when the worker met the request and asked;
+    /// its decision to go back in the answer, closed once the request has gone.
     Ask {
         worker: usize,
         id: u64,
         keys: Vec<(Box<[u8]>, Contract)>,
+        sent: u64,
         until: u64,
         decided: Decision,
     },
@@ -657,6 +658,7 @@ impl State {
                 worker,
                 id,
                 keys,
+                sent,
                 until,
                 decided: to,
             } => {
@@ -673,7 +675,8 @@ impl State {
                     Ok(over) => over,
                     Err(asked) => decided(&mut self.participant.borrow_mut(), asked, now),
                 };
-                self.shared.stats.answered(0);
+                // Its wait, behind the thread's queue: what its deadline runs out on.
+                self.shared.stats.answered(now.saturating_sub(sent));
                 self.tell(worker, told);
             }
             ToHub::Capacity(bytes) => self.participant.borrow_mut().set_capacity(bytes),
