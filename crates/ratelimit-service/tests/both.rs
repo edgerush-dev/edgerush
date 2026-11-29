@@ -12,6 +12,10 @@
     reason = "test set-up: the helpers around the tests fail them the way the tests would"
 )]
 
+/// Its pods run on the binary's allocator (`main.rs`), as a pod does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use edgerush_cluster::table::shard_of;
 use edgerush_cluster::{
     Authority, Config, Key, Kind, Message as StoreMessage, NodeId, Table, Time,
