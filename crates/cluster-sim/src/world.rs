@@ -1092,8 +1092,13 @@ impl World {
         self.schedule(next, Event::Tick(id));
     }
 
-    /// Sends what pod `id` gave back, then checks what must never happen.
+    /// Sends what pod `id` gave back, then checks what must never happen. The shards it let
+    /// go of are freed here, in its turn, where a pod on sockets frees them on a thread of
+    /// its own (#618).
     fn after(&mut self, id: NodeId, out: Vec<(NodeId, Message)>) {
+        if let Some(pod) = self.pods.get_mut(&id) {
+            drop(pod.node.store_mut().take_dropped());
+        }
         let mut copied: BTreeMap<NodeId, u64> = BTreeMap::new();
         for (to, message) in &out {
             if let Some(StoreMessage::Replicate {

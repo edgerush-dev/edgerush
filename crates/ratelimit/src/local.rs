@@ -35,7 +35,7 @@ pub use rolling::MOST_SLOTS;
 
 use crate::chunked::List;
 use crate::cutoff::{self, Count, First, Lately, Places};
-use edgerush_memory::{allocation, arc};
+use edgerush_memory::glibc::{allocation, arc};
 use key_set::KeySet;
 use rolling::Ring;
 use std::collections::HashMap;

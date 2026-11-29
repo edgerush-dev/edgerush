@@ -13,7 +13,7 @@
 #[cfg(test)]
 mod tests;
 
-use edgerush_memory::{allocation, vec};
+use edgerush_memory::glibc::{allocation, vec};
 
 /// Items of 16 bytes, an eviction time's size, to a 64 KiB chunk.
 const HEAP_CHUNK: usize = 4_096;

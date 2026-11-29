@@ -14,3 +14,9 @@ pub mod scrape;
 pub mod secure;
 pub mod service_file;
 pub mod wire;
+
+/// The pods its unit tests start run on the binary's allocator (`main.rs`), as a pod does, not
+/// the system's.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;

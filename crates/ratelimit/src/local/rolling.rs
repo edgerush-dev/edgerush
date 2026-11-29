@@ -72,9 +72,9 @@ impl Ring {
         let entry = if narrow(rolling.limit.get()) { 4 } else { 8 };
         // At most `MOST_SLOTS` eight-byte counts: a few kilobytes, which fit any `usize`.
         let counts = (slots * entry) as usize;
-        edgerush_memory::arc::<super::Terms>()
-            + edgerush_memory::allocation(size_of::<Self>())
-            + edgerush_memory::allocation(counts)
+        edgerush_memory::glibc::arc::<super::Terms>()
+            + edgerush_memory::glibc::allocation(size_of::<Self>())
+            + edgerush_memory::glibc::allocation(counts)
     }
 
     /// A new key's word at `now`: nothing counted, nothing to take off.

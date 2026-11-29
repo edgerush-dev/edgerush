@@ -4,7 +4,7 @@
 //! finding the keys due costs as many steps as there are keys due.
 
 use crate::{Held, KINDS, Kept, Key, ShardId, Time};
-use edgerush_memory::btree_entry;
+use edgerush_memory::mimalloc::btree_entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A second, in nanoseconds: what a key's time to be forgotten is rounded up to.
@@ -148,16 +148,16 @@ impl<V: Held> Keys<V> {
         }
     }
 
-    /// Drops every key of `shard`.
-    pub(crate) fn drop_shard(&mut self, shard: ShardId) {
-        let Some(keys) = self.shards.remove(&shard) else {
-            return;
-        };
+    /// Lets go of every key of `shard`, out of the totals at once: the keys, to be freed where
+    /// they are dropped; `None` if it held none of it.
+    pub(crate) fn drop_shard(&mut self, shard: ShardId) -> Option<DroppedShard<V>> {
+        let keys = self.shards.remove(&shard)?;
         if let Some(second) = keys.front {
             self.fronts.remove(&(second, shard));
         }
         self.bytes = self.bytes.saturating_sub(keys.bytes);
         self.count = self.count.saturating_sub(keys.held.len());
+        Some(DroppedShard { shard, keys })
     }
 
     /// Lets go of the key it may forget soonest of all, if that is due by second `by`: its
@@ -206,6 +206,35 @@ impl<V: Held> Keys<V> {
             }
         }
         result
+    }
+}
+
+/// A shard's keys a pod has let go of, already out of its maps and its count: their memory
+/// goes back only once this is dropped, wherever its pod drops it, so that a pod letting go of
+/// many keys at once can free them off the thread that runs its store (#618).
+#[derive(Clone, Debug)]
+pub struct DroppedShard<V> {
+    shard: ShardId,
+    keys: ShardKeys<V>,
+}
+
+impl<V> DroppedShard<V> {
+    /// The shard they are keys of.
+    #[must_use]
+    pub const fn shard(&self) -> ShardId {
+        self.shard
+    }
+
+    /// How many keys of it there are.
+    #[must_use]
+    pub fn key_count(&self) -> usize {
+        self.keys.held.len()
+    }
+
+    /// Its keys, in order.
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.keys.held.keys().copied()
     }
 }
 
@@ -400,11 +429,12 @@ mod tests {
     }
 
     /// A key counts its share of the store's maps — of its shard's keys, an entry of 16 bytes
-    /// and 32 in a node of 560 bytes as glibc allocates it, and of the schedule, 32 bytes in
-    /// one of 384, each node seven entries on average — and what its value holds on the heap.
+    /// and 32 in a node of 640 bytes as mimalloc allocates it, and of the schedule, 32 bytes
+    /// in one of 384, each node seven entries on average — and what its value holds on the
+    /// heap.
     #[test]
     fn a_key_counts_its_share_of_the_maps_and_its_values_heap() {
-        assert_eq!(entry_bytes::<Counts>(), 560 / 7 + 384 / 7);
+        assert_eq!(entry_bytes::<Counts>(), 640 / 7 + 384 / 7);
         let mut keys = Keys::default();
         keys.insert(0, 1, kept(1, ms(1_000)));
         let one_part = Counts::of(1).heap_bytes();
@@ -412,7 +442,7 @@ mod tests {
         keys.change(0, 1, |kept| kept.value.add(5));
         assert_eq!(
             keys.bytes(),
-            entry_bytes::<Counts>() + edgerush_memory::btree_ascending::<u64, u64>(2)
+            entry_bytes::<Counts>() + edgerush_memory::mimalloc::btree_ascending::<u64, u64>(2)
         );
         keys.insert(0, 2, kept(1, ms(1_000)));
         assert_eq!(keys.bytes(), 2 * entry_bytes::<Counts>() + 2 * one_part);
@@ -456,18 +486,22 @@ mod tests {
         assert_eq!(popped(&mut keys, 60), Some((0, 2)));
     }
 
-    /// A shard dropped takes its keys, its place among the fronts and what it took.
+    /// A shard dropped takes its keys, its place among the fronts and what it took, and hands
+    /// its keys out, to be freed where they are dropped.
     #[test]
-    fn a_shard_dropped_takes_everything_of_it() {
+    fn a_shard_dropped_takes_everything_of_it_and_hands_its_keys_out() {
         let mut keys = Keys::default();
         keys.insert(0, 1, kept(1, ms(1_000)));
         keys.insert(1, 2, kept(1, ms(5_000)));
         let before = keys.bytes();
-        keys.drop_shard(0);
+        let dropped = keys.drop_shard(0).unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys.bytes(), before / 2);
         assert_eq!(popped(&mut keys, 10), Some((1, 2)));
         assert!(keys.agrees());
+        assert_eq!(dropped.shard(), 0);
+        assert_eq!(dropped.keys().collect::<Vec<_>>(), [1]);
+        assert!(keys.drop_shard(0).is_none(), "nothing more of it");
     }
 
     #[derive(Clone, Debug)]
@@ -533,7 +567,17 @@ mod tests {
                         let _ = keys.change(shard, key, |kept| kept.merge(&other));
                     }
                     Step::Retain(shard, every) => keys.retain(shard, |key, _| key % every == 0),
-                    Step::Drop(shard) => keys.drop_shard(shard),
+                    Step::Drop(shard) => {
+                        let held: Vec<Key> = keys
+                            .shard(shard)
+                            .map(|held| held.keys().copied().collect())
+                            .unwrap_or_default();
+                        let dropped: Vec<Key> = keys
+                            .drop_shard(shard)
+                            .map(|dropped| dropped.keys().collect())
+                            .unwrap_or_default();
+                        prop_assert_eq!(dropped, held, "handed out what it held");
+                    }
                     Step::Pop(by) => {
                         let soonest = keys
                             .shards

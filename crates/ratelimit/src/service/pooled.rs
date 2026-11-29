@@ -43,7 +43,7 @@ use super::{
 use crate::chunked::{self, MinHeap};
 use crate::cutoff::{self, Count, First, Lately, Places};
 use crate::local::HANDLE_PARTS;
-use edgerush_memory::{allocation, arc};
+use edgerush_memory::glibc::{allocation, arc};
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry as Slot;
 use keys::Keys;

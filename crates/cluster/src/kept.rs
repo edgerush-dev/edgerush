@@ -18,8 +18,9 @@ pub trait Held: Clone + Debug + Default + PartialEq {
     fn bytes(&self) -> u64;
 
     /// What it holds in memory beside its own size — its parts kept on the heap, in the
-    /// blocks glibc allocates them in ([`edgerush_memory`]): what `max_key_bytes` counts of
-    /// it, with the key's share of the store's maps. 0 for a value kept whole in place.
+    /// blocks the service's allocator, mimalloc, allocates them in
+    /// ([`edgerush_memory::mimalloc`]): what `max_key_bytes` counts of it, with the key's
+    /// share of the store's maps. 0 for a value kept whole in place.
     fn heap_bytes(&self) -> u64;
 
     /// Its kind, below [`KINDS`]: what the store counts it apart as, in its keys, their bytes
@@ -136,7 +137,7 @@ impl Held for Counts {
     }
 
     fn heap_bytes(&self) -> u64 {
-        edgerush_memory::btree_ascending::<u64, u64>(self.0.len())
+        edgerush_memory::mimalloc::btree_ascending::<u64, u64>(self.0.len())
     }
 
     fn only(&self, parts: &BTreeSet<u64>) -> Self {

@@ -15,6 +15,10 @@
     reason = "test set-up: the helpers around the tests fail them the way the tests would"
 )]
 
+/// Its pods run on the binary's allocator (`main.rs`), as a pod does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use edgerush_cluster::table::shard_of;
 use edgerush_cluster::{
     Authority, Changed, Config, Kept, Key, Message as StoreMessage, Node, NodeId, Stamp, Table,
@@ -218,7 +222,7 @@ impl Cluster {
             let node = Pod::new(id, address.clone(), config, []);
             StorePod::start_apart(node, address, Dial::Plain, seeds).unwrap()
         } else {
-            StorePod::spawn(id, address, config, Dial::Plain, seeds)
+            StorePod::spawn(id, address, config, Dial::Plain, seeds).unwrap()
         }
     }
 

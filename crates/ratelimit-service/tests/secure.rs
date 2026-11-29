@@ -8,6 +8,10 @@
     reason = "test set-up: the helpers around the tests fail them the way the tests would"
 )]
 
+/// Its pods run on the binary's allocator (`main.rs`), as a pod does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use boring::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
 use edgerush_certificates::testing::Authority;
 use edgerush_cluster::Message;
@@ -70,7 +74,8 @@ async fn serve_at(
         edgerush_cluster::Config::defaults(),
         Dial::Plain,
         Vec::new(),
-    );
+    )
+    .unwrap();
     let (refusing, refused) = mpsc::unbounded_channel();
     tokio::spawn(secure::serve(
         listener,
@@ -184,7 +189,8 @@ async fn a_pod_served_plain_takes_any_call() {
         edgerush_cluster::Config::defaults(),
         Dial::Plain,
         Vec::new(),
-    );
+    )
+    .unwrap();
     tokio::spawn(secure::serve_plain(
         listener,
         StoreServer::new(pod),
@@ -480,7 +486,8 @@ async fn each_caller_may_call_only_its_own_methods() {
         edgerush_cluster::Config::defaults(),
         Dial::Plain,
         Vec::new(),
-    );
+    )
+    .unwrap();
     let mut store_server = StoreServer::new(store);
     for (path, allowed) in [
         (STORE_DECIDE, Caller::DataPlane),

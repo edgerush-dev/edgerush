@@ -6,7 +6,8 @@
 //! That task runs among the pod's streams ([`StorePod::start`]), or on a thread of its own
 //! with the streams on others ([`StorePod::start_apart`], #616). Either way it holds what it
 //! makes for each client and peer while commands wait, and hands it over together, so that a
-//! run of commands' answers reach their writer at once and go out in one write.
+//! run of commands' answers reach their writer at once and go out in one write; and what its
+//! store lets go of goes to a thread of its own to be freed ([`FREEING`], #618).
 //!
 //! The store names pods by member id; the pod keeps where each is reached, from four places:
 //! the members of its table, the voters of a `Form`, the hellos it is greeted with, and its
@@ -46,7 +47,7 @@ use super::wire::{
 };
 use crate::grpc::{Boxed, Client, MAX_MESSAGE, Prost, limited};
 use crate::secure::{Caller, refused};
-use edgerush_cluster::{Config, Message, Node, NodeId, Stamp, Table, Time};
+use edgerush_cluster::{Config, DroppedShard, Message, Node, NodeId, Stamp, Table, Time};
 use edgerush_cluster_modes::{Message as PodMessage, Pod, Value as PodValue};
 use http::uri::PathAndQuery;
 use prost::Message as _;
@@ -64,6 +65,29 @@ use tonic::{Request, Response, Status, Streaming};
 
 /// How often the pod's store is ticked, as the simulation ticks it.
 pub const TICK: Duration = Duration::from_millis(5);
+
+/// The thread the shards a pod's store lets go of are freed on, whatever its layout (#618): a
+/// pod taken out and given its shards back drops every key it holds in one turn, and freeing
+/// them in that turn, 3 GiB of them, held its store for seconds. Its store hands them out of
+/// the turn instead, already out of its count; the memory still being freed is not counted.
+pub const FREEING: &str = "freeing";
+
+/// The shards a store let go of in one turn, as they are sent to be freed.
+type LetGo = Vec<DroppedShard<PodValue>>;
+
+/// A thread of its own, named [`FREEING`], that frees what it is sent, in turn, and ends once
+/// nothing can send it more: what to send it on.
+fn freeing<T: Send + 'static>() -> std::io::Result<std::sync::mpsc::Sender<T>> {
+    let (sender, received) = std::sync::mpsc::channel::<T>();
+    std::thread::Builder::new()
+        .name(FREEING.to_owned())
+        .spawn(move || {
+            for sent in received {
+                drop(sent);
+            }
+        })?;
+    Ok(sender)
+}
 
 /// How often a pod that is no member asks its seeds who answers there.
 const ASK_SEEDS: Duration = Duration::from_secs(1);
@@ -271,14 +295,17 @@ impl Clone for StorePod {
 impl StorePod {
     /// Pod `id`, reached at `address`, started with `config`, dialling
     /// its peers as `dial` says and asking `seeds` who answers there until it is a member.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// When its [`FREEING`] thread cannot be made.
     pub fn spawn(
         id: NodeId,
         address: String,
         config: Config,
         dial: Dial,
         seeds: Vec<String>,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         Self::start(
             Pod::new(id, address.clone(), config, []),
             address,
@@ -309,11 +336,19 @@ impl StorePod {
     /// Runs `node`, new, reached at `address`, dialling its peers as `dial` says and
     /// asking `seeds` who answers there until it is a member: its store's task on the runtime
     /// it is started on, beside its streams, as a pod of one CPU runs.
-    #[must_use]
-    pub fn start(node: Pod, address: String, dial: Dial, seeds: Vec<String>) -> Self {
-        let (pod, running, received) = Self::new(node, address, dial, seeds, Handle::current());
+    ///
+    /// # Errors
+    ///
+    /// When its [`FREEING`] thread cannot be made.
+    pub fn start(
+        node: Pod,
+        address: String,
+        dial: Dial,
+        seeds: Vec<String>,
+    ) -> std::io::Result<Self> {
+        let (pod, running, received) = Self::new(node, address, dial, seeds, Handle::current())?;
         tokio::spawn(running.run(received));
-        pod
+        Ok(pod)
     }
 
     /// Runs `node` as [`start`](Self::start) does, but its store's task on a thread of its
@@ -324,7 +359,7 @@ impl StorePod {
     ///
     /// # Errors
     ///
-    /// Outside a Tokio runtime, or when the thread or its runtime cannot be made.
+    /// Outside a Tokio runtime, or when its threads or its runtime cannot be made.
     pub fn start_apart(
         node: Pod,
         address: String,
@@ -335,21 +370,22 @@ impl StorePod {
         let store = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()?;
-        let (pod, running, received) = Self::new(node, address, dial, seeds, wire);
+        let (pod, running, received) = Self::new(node, address, dial, seeds, wire)?;
         std::thread::Builder::new()
             .name("store".to_owned())
             .spawn(move || store.block_on(running.run(received)))?;
         Ok(pod)
     }
 
-    /// A handle on `node`, and its task, to be run, starting what else it runs on `wire`.
+    /// A handle on `node`, and its task, to be run, starting what else it runs on `wire`, and
+    /// its [`FREEING`] thread.
     fn new(
         node: Pod,
         address: String,
         dial: Dial,
         seeds: Vec<String>,
         wire: Handle,
-    ) -> (Self, Running, mpsc::Receiver<Command>) {
+    ) -> std::io::Result<(Self, Running, mpsc::Receiver<Command>)> {
         let id = node.store().id();
         let hello = Arc::new(Hello {
             from: id,
@@ -391,8 +427,9 @@ impl StorePod {
             load,
             busy: Duration::ZERO,
             wire,
+            freeing: freeing()?,
         };
-        (pod, running, received)
+        Ok((pod, running, received))
     }
 
     /// Its member id.
@@ -643,6 +680,8 @@ struct Running {
     /// The runtime its streams run on, where each task it starts goes: on a thread of its
     /// own, it leaves that thread to its store.
     wire: Handle,
+    /// Where what its store lets go of is sent, to be freed on its [`FREEING`] thread.
+    freeing: std::sync::mpsc::Sender<LetGo>,
 }
 
 /// When each peer whose wall clock is off past `skew_warning` was last told of in the log.
@@ -755,6 +794,7 @@ impl Running {
                 }
             }
         }
+        self.free_dropped();
         if ticked || waiting == 0 || self.taken >= HAND_OVER_AFTER {
             self.hand_over();
         }
@@ -769,6 +809,16 @@ impl Running {
             self.busy = Duration::ZERO;
         }
         if drained { Turned::Drained } else { Turned::On }
+    }
+
+    /// Sends the shards its store let go of in this turn to its [`FREEING`] thread, so that
+    /// its store's thread spends nothing freeing them.
+    fn free_dropped(&mut self) {
+        let dropped = self.node.store_mut().take_dropped();
+        if !dropped.is_empty() {
+            // Freed here only should that thread be gone, as it is not while the pod runs.
+            let _gone = self.freeing.send(dropped);
+        }
     }
 
     /// Takes `command`, taken at `at`: stopped by [`Command::Stop`], else on.
@@ -1553,6 +1603,7 @@ mod tests {
     fn running() -> Running {
         let config = Config::defaults();
         let (commands, _) = mpsc::channel(1);
+        let (freeing, _) = std::sync::mpsc::channel();
         Running {
             node: Pod::new(1, "pod-1:7000".to_owned(), config, []),
             started: Instant::now(),
@@ -1576,6 +1627,7 @@ mod tests {
             load: Arc::default(),
             busy: Duration::ZERO,
             wire: Handle::current(),
+            freeing,
         }
     }
 
@@ -1885,6 +1937,58 @@ mod tests {
         running.tell(&table(4));
         assert!(told.table.has_changed().unwrap(), "no table told");
         assert_eq!(answered(&mut told), vec![1]);
+    }
+
+    /// What its store lets go of in a turn, out of its count already, is sent to be freed off
+    /// the store's thread, once (#618).
+    #[tokio::test]
+    async fn the_shards_its_store_lets_go_of_are_sent_to_be_freed() {
+        let mut running = running();
+        let (freeing, freed) = std::sync::mpsc::channel();
+        running.freeing = freeing;
+        let shards = running.node.store().config().shards;
+        let key = 7;
+        let shard = edgerush_cluster::table::shard_of(key, shards);
+        running.node.store_mut().load(key, PodValue::default());
+        let members = (1..=3).map(|id| (id, format!("pod-{id}:7000"))).collect();
+        let mut table = edgerush_cluster::table::first(&members, shards, 2, 1);
+        table.shards[usize::from(shard)] = edgerush_cluster::Shard {
+            owner: Some(2),
+            replicas: vec![3],
+            term: 1,
+        };
+        let told = PodMessage::Store(Message::TableReply { table });
+        running.turn(Taken::Command(Command::Receive(2, told)), 0);
+        assert_eq!(running.node.store().key_bytes(), 0, "out of the count");
+        let sent = freed.try_recv().map(|dropped| {
+            dropped
+                .iter()
+                .map(|dropped| (dropped.shard(), dropped.key_count()))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(sent, Ok(vec![(shard, 1)]));
+        running.turn(Taken::Tick, 0);
+        assert!(freed.try_recv().is_err(), "sent once");
+    }
+
+    /// What is sent to its freeing thread is dropped there.
+    #[test]
+    fn what_is_sent_to_be_freed_is_dropped_on_the_freeing_thread() {
+        struct Tells(std::sync::mpsc::Sender<Option<String>>);
+        impl Drop for Tells {
+            fn drop(&mut self) {
+                let _gone = self
+                    .0
+                    .send(std::thread::current().name().map(str::to_owned));
+            }
+        }
+        let (told, telling) = std::sync::mpsc::channel();
+        let freeing = freeing().unwrap();
+        freeing.send(Tells(told)).unwrap();
+        assert_eq!(
+            telling.recv_timeout(Duration::from_secs(5)),
+            Ok(Some(FREEING.to_owned()))
+        );
     }
 
     /// A stop drops what is held, as a pod gone would.

@@ -95,7 +95,7 @@ async fn slow_service(delay: Option<Duration>) -> Vec<String> {
         let address = listener.local_addr().unwrap().to_string();
         let mut mode = Pod::new(id, address.clone(), config, []);
         mode.set_life(id);
-        let pod = StorePod::start(mode, address.clone(), Dial::Plain, Vec::new());
+        let pod = StorePod::start(mode, address.clone(), Dial::Plain, Vec::new()).unwrap();
         let server = Slowed {
             server: StoreServer::new(pod.clone()),
             delay: delay.unwrap_or_default(),

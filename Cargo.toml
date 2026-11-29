@@ -108,8 +108,17 @@ nix = { version = "0.32.0", features = ["net", "socket", "uio"] }
 # The open-file limit, raised by each process at its start (03 §9): a container under
 # containerd 2.x is given a soft limit of 1,024. Safe calls, by raw system calls on Linux;
 # chosen over `rlimit`, and over an exception to the ban on `unsafe`.
-# Only `edgerush-control-service::open_files` may depend on it, and tests that lower the limit.
-rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+# Only `edgerush-control-service::open_files` may depend on it, and tests that lower the limit;
+# and, with its "thread" feature, the rate-limiting service's binary, to turn transparent huge
+# pages off for its process (#618).
+rustix ={ version = "1.1", default-features = false, features = ["std", "process"] }
+# The rate-limiting service's allocator (issue #618), built from its C source by `cc`: a pod
+# that lets go of its shards frees their keys about four times as fast as under glibc, and
+# for 7-8% less CPU at the same load. Its transparent huge pages are off ("no_thp"): a fault
+# in memory it marks for them has the kernel compact memory first, and pods waited up to
+# 137 ms on it. Only the service's binary may depend on it; the data plane stays on the
+# system's allocator (02 §).
+mimalloc = { version = "0.1.52", features = ["no_thp"] }
 regex = { version = "1.13", default-features = false, features = ["std", "perf"] }
 # Finding the line feeds of a head a vector at a time; regex brings it in already.
 memchr = "2.8"

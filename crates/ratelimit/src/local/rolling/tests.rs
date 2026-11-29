@@ -269,7 +269,8 @@ fn a_rolling_window_is_counting_until_its_newest_slot_leaves() {
 fn a_rolling_key_counts_its_ring_in_its_bytes() {
     let bucket = key_bytes(b"k", contract(1, SECOND, 1).into());
     let ring = |limit, slots| key_bytes(b"k", rolling(limit, SECOND, slots).into()) - bucket;
-    let own = edgerush_memory::arc::<Terms>() + edgerush_memory::allocation(size_of::<Ring>());
+    let own = edgerush_memory::glibc::arc::<Terms>()
+        + edgerush_memory::glibc::allocation(size_of::<Ring>());
     assert_eq!(
         ring(100, 1_000),
         own + 4_016,
@@ -280,7 +281,7 @@ fn a_rolling_key_counts_its_ring_in_its_bytes() {
     assert_eq!(ring(NARROW_BELOW - 1, 1_000), own + 4_016);
     assert_eq!(
         ring(100, 5_000),
-        own + edgerush_memory::allocation(4 * MOST_SLOTS as usize),
+        own + edgerush_memory::glibc::allocation(4 * MOST_SLOTS as usize),
         "at most a thousand"
     );
     let local = local();

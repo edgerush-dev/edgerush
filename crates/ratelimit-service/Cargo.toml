@@ -26,6 +26,8 @@ edgerush-telemetry.workspace = true
 futures-core.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+# The binary's allocator (`main.rs`), its transparent huge pages off.
+mimalloc.workspace = true
 # `/metrics`, served as tonic serves gRPC: by hyper.
 hyper.workspace = true
 hyper-util.workspace = true
@@ -40,6 +42,10 @@ tokio = { workspace = true, features = ["fs", "macros", "net", "signal", "sync",
 tokio-boring.workspace = true
 tonic.workspace = true
 tower-service.workspace = true
+
+# Transparent huge pages off for the binary's process as it starts (`main.rs`), by a safe call.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["thread"] }
 
 [dev-dependencies]
 edgerush-certificates = { workspace = true, features = ["testing"] }

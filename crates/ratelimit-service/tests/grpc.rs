@@ -7,6 +7,10 @@
     reason = "test set-up: the helpers around the tests fail them the way the tests would"
 )]
 
+/// Its pods run on the binary's allocator (`main.rs`), as a pod does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use edgerush_cluster::Message;
 use edgerush_cluster_modes::Value;
 use edgerush_ratelimit_service::cluster::link::Dial;
@@ -30,7 +34,8 @@ async fn a_client_lets_go_of_a_connection_that_never_answers() {
         edgerush_cluster::Config::defaults(),
         Dial::Plain,
         Vec::new(),
-    );
+    )
+    .unwrap();
     let server = StoreServer::new(pod);
     tokio::spawn(async move {
         tonic::transport::Server::builder()
