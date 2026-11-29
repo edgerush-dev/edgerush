@@ -10,6 +10,9 @@ publish.workspace = true
 [dependencies]
 # Each certificate handed out read for its dates, and the gauge of them written (08 §1).
 edgerush-certificates.workspace = true
+# The store's `Authority`, which its leader plays as it forms the rate-limiting service's
+# cluster (06 §4).
+edgerush-cluster.workspace = true
 edgerush-config.workspace = true
 # The config versions a snapshot may be of: the stream's window (04 §2, 02 §4).
 edgerush-control-stream.workspace = true
@@ -18,6 +21,10 @@ edgerush-gateway-api.workspace = true
 edgerush-kubernetes.workspace = true
 # The DataPlane the data plane's settings are read from (05 §3).
 edgerush-planes.workspace = true
+# The store's forming as its control plane plays it: what is decided, and the pods asked
+# over gRPC as the service's own client does (06 §4). The binary links it already, through
+# the proxy.
+edgerush-ratelimit-service.workspace = true
 edgerush-telemetry.workspace = true
 edgerush-translate.workspace = true
 k8s-openapi.workspace = true

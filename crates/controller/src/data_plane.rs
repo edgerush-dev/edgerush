@@ -427,6 +427,7 @@ pub(crate) fn in_part(part: &Scope) -> String {
         Scope::Cluster => "in the cluster".to_owned(),
         Scope::Named(name) => format!("named {name}"),
         Scope::Labelled(labels) => format!("labelled {labels}"),
+        Scope::LabelledIn(namespace, labels) => format!("in {namespace} labelled {labels}"),
     }
 }
 

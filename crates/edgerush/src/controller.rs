@@ -20,6 +20,7 @@ use edgerush_controller::admission::{self, Asked};
 use edgerush_controller::data_plane::{self, follow_data_planes};
 use edgerush_controller::events::{EventsWritten, Written as EventWritten};
 use edgerush_controller::expiry::Expiry;
+use edgerush_controller::forming;
 use edgerush_controller::issuing::{self, Issuer};
 use edgerush_controller::own_pods::{Replica, follow_own_pods};
 use edgerush_controller::snapshot::Snapshot;
@@ -1439,6 +1440,24 @@ async fn control_until(
                                 Rc::clone(&say),
                             )));
                         }
+                    }
+                    // Its rate-limiting service's cluster formed by the leader, dialled with
+                    // the same certificate (06 §4), on a client of its own, so that its follows
+                    // wait behind no other.
+                    match ApiServer::in_cluster() {
+                        Ok(client) => {
+                            let telling = Rc::clone(&say);
+                            tasks.push(tokio::task::spawn_local(forming::form_signed(
+                                client,
+                                issuer.clone(),
+                                own.subscribe(),
+                                leading.clone(),
+                                move |line| telling(line),
+                            )));
+                        }
+                        Err(error) => say(&format!(
+                            "the rate-limiting service's cluster cannot be formed: {error}"
+                        )),
                     }
                     let telling = Rc::clone(&say);
                     tasks.push(tokio::task::spawn_local(issuing::issue(

@@ -43,7 +43,9 @@ use edgerush_gateway_api::gateway_class::GatewayClass;
 use edgerush_kubernetes::{ApiError, ApiServer, Kind, Scope};
 use edgerush_planes::control_plane::{ControlPlane, ControlPlaneWatchNamespaces};
 use edgerush_planes::data_plane::DataPlane;
-use edgerush_planes::objects::ratelimit::{RATE_LIMITING_COMPONENT, rate_limiting_labels};
+use edgerush_planes::objects::ratelimit::{
+    RATE_LIMITING_COMPONENT, rate_limiting_labels, ratelimit_name,
+};
 use edgerush_planes::objects::{
     self, COMPONENT_LABEL, Install, Object, authority_bundle, control_plane_labels,
     controller_name, data_plane_labels, proxy_name, registration_name,
@@ -182,6 +184,10 @@ struct Plane<'a> {
     service_labels: Option<BTreeMap<String, String>>,
     /// Its Deployment's name.
     workload: String,
+    /// For a ControlPlane declaring a rate-limiting service, that service's Deployment, which
+    /// it is programmed only once a replica of is available too (05 §1): a pod of it is
+    /// ready only once its cluster is formed and it serves.
+    service_workload: Option<String>,
     accepted: Result<(), Refused>,
     /// What to make for it, or why nothing is.
     objects: Result<Vec<Object>, Made>,
@@ -398,6 +404,12 @@ impl Operator {
                 labels: control_plane_labels(namespace, name),
                 service_labels: Some(rate_limiting_labels(namespace, name)),
                 workload: controller_name(name),
+                service_workload: control_plane
+                    .spec
+                    .rate_limiting
+                    .as_ref()
+                    .and_then(|limiting| limiting.service.as_ref())
+                    .map(|_| ratelimit_name(name)),
                 accepted: verdict.clone(),
                 objects,
                 depends: None,
@@ -449,6 +461,7 @@ impl Operator {
                 labels: data_plane_labels(namespace, of, name),
                 service_labels: None,
                 workload: proxy_name(name),
+                service_workload: None,
                 accepted: verdict.as_ref().map(|_| ()).map_err(Clone::clone),
                 objects,
                 depends: verdict
@@ -739,19 +752,27 @@ impl Operator {
         if let Some(keep) = &plane.keep {
             done &= withdraw(api, &plane, keep, seen, &what, say).await;
         }
-        let available = seen.children.iter().any(|child| {
-            child.kind == Deployment::KIND
-                && child.namespace == namespace
-                && child.name == plane.workload
-                && carries(&child.labels, &plane.labels)
-                && child.available.unwrap_or(0) > 0
-        });
+        let available = |workload: &str, labels: &BTreeMap<String, String>| {
+            seen.children.iter().any(|child| {
+                child.kind == Deployment::KIND
+                    && child.namespace == namespace
+                    && child.name == workload
+                    && carries(&child.labels, labels)
+                    && child.available.unwrap_or(0) > 0
+            })
+        };
+        let mut workloads = vec![(
+            plane.workload.as_str(),
+            available(&plane.workload, &plane.labels),
+        )];
+        if let (Some(service), Some(labels)) = (&plane.service_workload, &plane.service_labels) {
+            workloads.push((service.as_str(), available(service, labels)));
+        }
         let wanted = status::conditions(
             metadata.generation,
             plane.accepted.as_ref().map(|_| ()),
             &made,
-            &plane.workload,
-            available,
+            &workloads,
             plane.conditions,
             now,
         );

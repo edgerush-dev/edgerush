@@ -129,6 +129,11 @@ rules:
   - apiGroups: [discovery.k8s.io]
     resources: [endpointslices]
     verbs: [list, watch]
+  # Its rate-limiting service's pods, which its leader forms into a cluster: those running,
+  # and when one is gone (06 §4).
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
   # Its DataPlanes' Gateways, and the ListenerSets that attach there.
   - apiGroups: [gateway.networking.k8s.io]
     resources: [gateways, listenersets]
