@@ -1383,6 +1383,68 @@ fn a_late_answer_does_not_put_back_an_older_bucket() {
     assert_eq!(participant.late_answers(), 1);
 }
 
+/// An exchange out for its whole timeout is counted as timed out against its pod, once
+/// however long it stays out and whatever becomes of it after; one answered or failed in
+/// time is not.
+#[test]
+fn an_exchange_given_up_is_counted_timed_out_once() {
+    let mut participant = one_in_flight();
+    let mut pod = pod(1);
+    let (key, c): (&[u8], Contract) = (b"k", slow());
+    assert_eq!(participant.decide_all(&[(key, c)], 0), Decision::Admit);
+    participant.on_cycle(CYCLE);
+    let (answered, batch) = only_exchange(&mut participant);
+    let answer = pod.on_batch(batch, CYCLE);
+    participant.on_answers_to(answered, answer, 2 * CYCLE);
+    assert_eq!(
+        participant.decide_all(&[(key, c)], 2 * CYCLE),
+        Decision::Admit
+    );
+    participant.on_cycle(3 * CYCLE);
+    let (failed, _) = only_exchange(&mut participant);
+    participant.exchanged(0, failed);
+    participant.on_cycle(20 * CYCLE);
+    assert_eq!(participant.timed_out(0), 0, "answered and failed in time");
+    let (given_up, batch) = only_exchange(&mut participant);
+    participant.on_cycle(23 * CYCLE);
+    assert_eq!(participant.timed_out(0), 0, "within its timeout");
+    participant.on_cycle(24 * CYCLE);
+    assert_eq!(participant.timed_out(0), 1);
+    let late = pod.on_batch(batch, 24 * CYCLE);
+    participant.on_answers_to(given_up, late, 25 * CYCLE);
+    participant.exchanged(0, given_up);
+    participant.on_cycle(40 * CYCLE);
+    assert_eq!(participant.timed_out(0), 1, "counted once");
+}
+
+/// A pod's count of exchanges timed out goes once the routing no longer names it, so that
+/// pods gone leave nothing behind; another's is kept.
+#[test]
+fn a_pod_no_longer_named_leaves_no_timeouts_counted() {
+    let routing = Pods {
+        keyed: [(b"j".to_vec().into_boxed_slice(), 1)].into(),
+        pods: vec![0, 1],
+        ..Pods::one()
+    };
+    let mut participant = Participant::new(7, CYCLE, routing, FixedState::default()).unwrap();
+    participant.set_one_in_flight(true);
+    participant.set_levers(Levers { poll_quiet: false });
+    let c = slow();
+    for key in [b"k".as_slice(), b"j"] {
+        assert_eq!(participant.decide_all(&[(key, c)], 0), Decision::Admit);
+    }
+    participant.on_cycle(CYCLE);
+    assert_eq!(participant.take_exchanges().len(), 2, "one to each pod");
+    participant.on_cycle(5 * CYCLE);
+    assert_eq!((participant.timed_out(0), participant.timed_out(1)), (1, 1));
+    let named = Pods {
+        epoch: 2,
+        ..Pods::one()
+    };
+    participant.on_routing(named, 5 * CYCLE);
+    assert_eq!((participant.timed_out(0), participant.timed_out(1)), (1, 0));
+}
+
 /// A late answer, or a late failure, of an exchange given up does not end the one that
 /// followed it: that one is still in flight, and nothing more goes to the pod until it is
 /// over.

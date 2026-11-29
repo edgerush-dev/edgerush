@@ -118,9 +118,98 @@ struct Shared {
     /// Bytes, keys, and evictions and hits forgiven all told, as of its last cycle.
     usage: [AtomicU64; 4],
     stats: Stats,
-    /// The table's members, by the address each is reached at, and whether each is
-    /// unanswered, as of its last cycle: for the scrape, which takes the lock, never a worker.
-    pods: Mutex<Vec<(String, bool)>>,
+    /// The table's members, as of its last cycle: for the scrape, which takes the lock,
+    /// never a worker.
+    pods: Mutex<Vec<PodLine>>,
+}
+
+/// A member of the table, for the scrape: the address it is reached at, whether the thread
+/// waits on it, its exchanges the participant gave up waiting for, all told, and its
+/// stream's measures, once the thread has a stream to it.
+struct PodLine {
+    address: String,
+    unanswered: bool,
+    timed_out: u64,
+    stats: Option<Arc<PodStats>>,
+}
+
+/// What the process thread says of its exchanges with one pod, for the scrape, as long as
+/// it keeps a stream to the pod: the exchanges answered and how long each took from its
+/// send, the slowest since the last scrape, which takes it; those that failed with their
+/// stream, unanswered; and the batches for it that never went up the stream.
+#[derive(Default)]
+struct PodStats {
+    answered: AtomicU64,
+    ns: AtomicU64,
+    ns_most: AtomicU64,
+    failed: AtomicU64,
+    unsent: AtomicU64,
+}
+
+impl PodStats {
+    /// An exchange answered `took` nanoseconds after it was sent.
+    fn answered(&self, took: u64) {
+        self.answered.fetch_add(1, Ordering::Relaxed);
+        self.ns.fetch_add(took, Ordering::Relaxed);
+        self.ns_most.fetch_max(took, Ordering::Relaxed);
+    }
+
+    fn failed(&self) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn unsent(&self) {
+        self.unsent.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A measure of each pod's for the scrape: its name, its kind, and how it is read from the
+/// pod's line.
+type PodMeasure<'a> = (&'a str, &'a str, &'a dyn Fn(&PodLine) -> u64);
+
+impl Shared {
+    /// The thread's own measures, and each pod's of the table, as scrape lines: each pod
+    /// labelled by its address, which a pod keeps for its life, rather than its member id,
+    /// new each life. The most-of figures are taken.
+    fn render(&self) -> String {
+        let mut out = self.stats.render();
+        let pods = self.pods.lock().unwrap_or_else(PoisonError::into_inner);
+        let read = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+        let streamed =
+            |pod: &PodLine, value: &dyn Fn(&PodStats) -> u64| pod.stats.as_deref().map_or(0, value);
+        let lines: [PodMeasure<'_>; 7] = [
+            ("unanswered", "gauge", &|pod| u64::from(pod.unanswered)),
+            ("exchanges_answered_total", "counter", &|pod| {
+                streamed(pod, &|stats| read(&stats.answered))
+            }),
+            ("exchange_ns_total", "counter", &|pod| {
+                streamed(pod, &|stats| read(&stats.ns))
+            }),
+            ("exchange_ns_most", "gauge", &|pod| {
+                streamed(pod, &|stats| take(&stats.ns_most))
+            }),
+            ("exchanges_failed_total", "counter", &|pod| {
+                streamed(pod, &|stats| read(&stats.failed))
+            }),
+            ("exchanges_timed_out_total", "counter", &|pod| pod.timed_out),
+            ("batches_unsent_total", "counter", &|pod| {
+                streamed(pod, &|stats| read(&stats.unsent))
+            }),
+        ];
+        for (name, kind, value) in lines {
+            let _ = writeln!(out, "# TYPE edgerush_rate_limit_hub_pod_{name} {kind}");
+            for pod in pods.iter() {
+                let _ = writeln!(
+                    out,
+                    "edgerush_rate_limit_hub_pod_{name}{{pod=\"{}\"}} {}",
+                    pod.address,
+                    value(pod)
+                );
+            }
+        }
+        out
+    }
 }
 
 /// What the process thread says of its own work, for the scrape: the asks it takes and how
@@ -301,25 +390,10 @@ impl Hub {
         Arc::clone(&self.registry)
     }
 
-    /// The process thread's own measures, and whether it waits on each pod of the table, as
-    /// scrape lines: each pod labelled by its address, which a pod keeps for its life, rather
-    /// than its member id, new each life.
+    /// The process thread's own measures, and each pod's of the table — whether it waits
+    /// on the pod, and how its exchanges with it went — as scrape lines.
     pub(crate) fn render_stats(&self) -> String {
-        let mut out = self.shared.stats.render();
-        out.push_str("# TYPE edgerush_rate_limit_hub_pod_unanswered gauge\n");
-        let pods = self
-            .shared
-            .pods
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for (address, unanswered) in pods.iter() {
-            let _ = writeln!(
-                out,
-                "edgerush_rate_limit_hub_pod_unanswered{{pod=\"{address}\"}} {}",
-                u8::from(*unanswered)
-            );
-        }
-        out
+        self.shared.render()
     }
 
     /// Whether it reaches `service` as it is set now: the same seeds and secret, plain or
@@ -641,10 +715,11 @@ impl State {
         self.publish_pods();
     }
 
-    /// Says which of the table's pods it waits on, for the scrape: every cycle, and as a
-    /// table comes.
+    /// Says which of the table's pods it waits on, and how its exchanges with each went,
+    /// for the scrape: every cycle, and as a table comes.
     fn publish_pods(&self) {
         let participant = self.participant.borrow();
+        let members = self.members.borrow();
         let unanswered: BTreeSet<NodeId> = participant.unanswered(self.now()).collect();
         let pods = participant
             .routing()
@@ -653,7 +728,12 @@ impl State {
                 table
                     .members
                     .iter()
-                    .map(|(id, address)| (address.clone(), unanswered.contains(id)))
+                    .map(|(id, address)| PodLine {
+                        address: address.clone(),
+                        unanswered: unanswered.contains(id),
+                        timed_out: participant.timed_out(*id),
+                        stats: members.get(id).map(|stream| Arc::clone(&stream.stats)),
+                    })
                     .collect()
             });
         *self
@@ -763,6 +843,7 @@ impl State {
                     return;
                 };
                 self.shared.stats.landed(out.entries);
+                stream.stats.answered(now.saturating_sub(out.sent));
                 let reply = self
                     .participant
                     .borrow()
@@ -795,10 +876,12 @@ struct Sending {
     batch: asynchronous::Batch,
 }
 
-/// An exchange out on a stream: its number, and its entries.
+/// An exchange out on a stream: its number, its entries, and when it was sent, in the
+/// thread's clock.
 struct Out {
     exchange: u64,
     entries: u64,
+    sent: u64,
 }
 
 /// A stream's link, in one of three states.
@@ -825,6 +908,8 @@ struct PodStream {
     /// When its last open failed, if it did: no other is tried until the exchange timeout
     /// after, and what would go up fails at once meanwhile.
     failed: Cell<Option<u64>>,
+    /// How its exchanges went, for the scrape.
+    stats: Arc<PodStats>,
 }
 
 impl PodStream {
@@ -836,6 +921,7 @@ impl PodStream {
             next: Cell::new(0),
             out: RefCell::new(VecDeque::new()),
             failed: Cell::new(None),
+            stats: Arc::default(),
         }
     }
 
@@ -854,8 +940,16 @@ impl PodStream {
     }
 
     /// Sends `sending` up, opening the stream first if it is down: whether it went, or will
-    /// once the stream is open.
+    /// once the stream is open; if not, it is counted as never sent.
     fn send(self: &Rc<Self>, state: &Rc<State>, sending: Sending) -> bool {
+        let sent = self.try_send(state, sending);
+        if !sent {
+            self.stats.unsent();
+        }
+        sent
+    }
+
+    fn try_send(self: &Rc<Self>, state: &Rc<State>, sending: Sending) -> bool {
         let mut link = self.link.borrow_mut();
         match &mut *link {
             Link::Up(generation, up) => match up.try_send(sending.batch) {
@@ -864,6 +958,7 @@ impl PodStream {
                     self.out.borrow_mut().push_back(Out {
                         exchange: sending.exchange,
                         entries: sending.entries,
+                        sent: state.now(),
                     });
                     true
                 }
@@ -936,7 +1031,8 @@ impl PodStream {
         self.failed_out(state, was);
     }
 
-    /// What was out on the connection that was `was`, or waited for it, failed.
+    /// What was out on the connection that was `was` failed, unanswered, and what waited
+    /// for it never went.
     fn failed_out(&self, state: &State, was: Link) {
         let queued = match was {
             Link::Opening(_, queued) => {
@@ -951,9 +1047,11 @@ impl PodStream {
         let mut participant = state.participant.borrow_mut();
         for out in out {
             state.shared.stats.landed(out.entries);
+            self.stats.failed();
             participant.exchanged(pod, out.exchange);
         }
         for exchange in queued {
+            self.stats.unsent();
             participant.exchanged(pod, exchange);
         }
     }
@@ -994,8 +1092,10 @@ async fn open(state: &Rc<State>, stream: &Rc<PodStream>, generation: u64) {
                     stream.out.borrow_mut().push_back(Out {
                         exchange,
                         entries: sending.entries,
+                        sent: state.now(),
                     });
                 } else if let Some(pod) = stream.member {
+                    stream.stats.unsent();
                     state.participant.borrow_mut().exchanged(pod, exchange);
                 }
             }
@@ -1179,7 +1279,7 @@ mod tests {
     }
 
     /// A stream to member `pod`, open as connection 0, with `exchanges` out on it in that
-    /// order, each sent as the thread counts them.
+    /// order, each sent at 0 as the thread counts them.
     fn open_with(state: &State, pod: NodeId, exchanges: &[u64]) -> Rc<PodStream> {
         let stream = Rc::new(PodStream::new("127.0.0.1:9".to_owned(), Some(pod)));
         let (up, _down) = mpsc::channel(1);
@@ -1190,6 +1290,7 @@ mod tests {
             stream.out.borrow_mut().push_back(Out {
                 exchange: *exchange,
                 entries: 1,
+                sent: 0,
             });
         }
         stream
@@ -1218,6 +1319,23 @@ mod tests {
         assert_eq!(state.shared.stats.in_flight.load(Ordering::Relaxed), 1);
     }
 
+    /// An answer is timed from its batch's send: the pod's exchanges answered, how long they
+    /// took all told, and the slowest.
+    #[test]
+    fn an_answer_is_timed_from_its_batchs_send() {
+        let state = state(&[(1, "pod-1:7000")]);
+        let stream = open_with(&state, 1, &[7, 8]);
+        state.told(&stream, AsyncMessage::Answers(answers()), 7_000);
+        state.told(&stream, AsyncMessage::Answers(answers()), 5_000);
+        let stats = &stream.stats;
+        let read = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        assert_eq!(
+            (read(&stats.answered), read(&stats.ns), read(&stats.ns_most)),
+            (2, 12_000, 7_000)
+        );
+        assert_eq!(read(&stats.failed), 0);
+    }
+
     /// A relayed answer is the owner's, through the stream's pod: it answers none of the
     /// batches out on the stream.
     #[test]
@@ -1231,6 +1349,7 @@ mod tests {
         };
         state.told(&stream, relayed, 0);
         assert_eq!(stream.out.borrow().len(), 1);
+        assert_eq!(stream.stats.answered.load(Ordering::Relaxed), 0);
     }
 
     /// A stream that ends fails every batch out on it, the thread counting none in flight,
@@ -1242,14 +1361,75 @@ mod tests {
         let stream = open_with(&state, 1, &[7, 8]);
         stream.ended(&state, 5);
         assert_eq!(stream.out.borrow().len(), 2, "another connection's end");
+        assert_eq!(stream.stats.failed.load(Ordering::Relaxed), 0);
         stream.ended(&state, 0);
         assert!(stream.out.borrow().is_empty());
+        assert_eq!(stream.stats.failed.load(Ordering::Relaxed), 2);
+        assert_eq!(stream.stats.unsent.load(Ordering::Relaxed), 0);
         assert_eq!(state.shared.stats.in_flight.load(Ordering::Relaxed), 0);
         assert_eq!(
             state.shared.stats.entries_in_flight.load(Ordering::Relaxed),
             0
         );
         assert!(matches!(*stream.link.borrow(), Link::Down));
+    }
+
+    /// What waited for a stream to open never went: let go of before it opened, the stream
+    /// counts it unsent, none failed.
+    #[test]
+    fn what_waited_for_a_stream_let_go_never_went() {
+        let state = state(&[(1, "pod-1:7000")]);
+        let stream = PodStream::new("127.0.0.1:9".to_owned(), Some(1));
+        let sending = |exchange| Sending {
+            exchange,
+            entries: 1,
+            batch: asynchronous::Batch::default(),
+        };
+        *stream.link.borrow_mut() = Link::Opening(0, vec![sending(7), sending(8)]);
+        stream.shut(&state);
+        assert_eq!(stream.stats.unsent.load(Ordering::Relaxed), 2);
+        assert_eq!(stream.stats.failed.load(Ordering::Relaxed), 0);
+    }
+
+    /// The scrape has a line of each measure for each pod of the table, labelled by its
+    /// address, a pod with no stream yet at none; the slowest answer is since the last.
+    #[test]
+    fn the_scrape_has_each_pods_exchanges() {
+        let state = state(&[(1, "pod-1:7000"), (2, "pod-2:7000")]);
+        let stream = open_with(&state, 1, &[7]);
+        state.members.borrow_mut().insert(1, Rc::clone(&stream));
+        state.told(&stream, AsyncMessage::Answers(answers()), 4_000);
+        stream.stats.unsent();
+        state.publish_pods();
+        let scrape = state.shared.render();
+        for line in [
+            "# TYPE edgerush_rate_limit_hub_pod_exchanges_answered_total counter
+",
+            "edgerush_rate_limit_hub_pod_unanswered{pod=\"pod-2:7000\"} 0
+",
+            "edgerush_rate_limit_hub_pod_exchanges_answered_total{pod=\"pod-1:7000\"} 1
+",
+            "edgerush_rate_limit_hub_pod_exchanges_answered_total{pod=\"pod-2:7000\"} 0
+",
+            "edgerush_rate_limit_hub_pod_exchange_ns_total{pod=\"pod-1:7000\"} 4000
+",
+            "edgerush_rate_limit_hub_pod_exchange_ns_most{pod=\"pod-1:7000\"} 4000
+",
+            "edgerush_rate_limit_hub_pod_exchanges_failed_total{pod=\"pod-1:7000\"} 0
+",
+            "edgerush_rate_limit_hub_pod_exchanges_timed_out_total{pod=\"pod-1:7000\"} 0
+",
+            "edgerush_rate_limit_hub_pod_batches_unsent_total{pod=\"pod-1:7000\"} 1
+",
+            "edgerush_rate_limit_hub_pod_batches_unsent_total{pod=\"pod-2:7000\"} 0
+",
+        ] {
+            assert!(scrape.contains(line), "{line}{scrape}");
+        }
+        let again = state.shared.render();
+        let taken = "edgerush_rate_limit_hub_pod_exchange_ns_most{pod=\"pod-1:7000\"} 0
+";
+        assert!(again.contains(taken), "{again}");
     }
 
     /// A table that no longer names a member lets go of the stream to it; those it names are
@@ -1284,11 +1464,13 @@ mod tests {
                 stream.failed.set(Some(now));
                 assert!(!stream.send(&state, sending(1)), "backing off");
                 assert!(matches!(*stream.link.borrow(), Link::Down));
+                assert_eq!(stream.stats.unsent.load(Ordering::Relaxed), 1);
                 stream
                     .failed
                     .set(Some(now.saturating_sub(EXCHANGE_TIMEOUT)));
                 assert!(stream.send(&state, sending(2)), "tried again");
                 assert!(matches!(*stream.link.borrow(), Link::Opening(..)));
+                assert_eq!(stream.stats.unsent.load(Ordering::Relaxed), 1);
             })
             .await;
     }

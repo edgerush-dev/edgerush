@@ -1096,6 +1096,9 @@ pub struct Participant<S, R: Routing> {
     polls: u64,
     /// How long an exchange may go unanswered before it is taken as failed.
     exchange_timeout: u64,
+    /// By pod the routing names: its exchanges taken as failed for going unanswered that
+    /// long, all told.
+    timed_out: BTreeMap<R::Pod, u64>,
     capacity: u64,
     /// The bytes of the keys it keeps, each its entry and its block ([`Self::key_bytes`]).
     holding: u64,
@@ -1382,6 +1385,7 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             last_now: 0,
             polls: 0,
             exchange_timeout: RESEND_AFTER_CYCLES * cycle.max(1),
+            timed_out: BTreeMap::new(),
             capacity: u64::MAX,
             holding: 0,
             gone: chunked::List::new(),
@@ -1524,6 +1528,14 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
     #[must_use]
     pub fn late_answers(&self) -> u64 {
         self.late
+    }
+
+    /// `pod`'s exchanges taken as failed for going unanswered for the exchange timeout
+    /// ([`Self::set_exchange_timeout`]), all told: each once, whether its answer comes
+    /// later or it fails. Counted from none again once the routing no longer names it.
+    #[must_use]
+    pub fn timed_out(&self, pod: R::Pod) -> u64 {
+        self.timed_out.get(&pod).copied().unwrap_or(0)
     }
 
     /// As `DataPlane::set_capacity`: the bytes its keys may hold, entries included.
@@ -1749,8 +1761,14 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         let resend_after = RESEND_AFTER_CYCLES * self.cycle;
         // An exchange out for its whole timeout is taken as failed.
         let exchange_timeout = self.exchange_timeout;
-        self.sending
-            .retain(|_, since| now.saturating_sub(*since) < exchange_timeout);
+        let timed_out = &mut self.timed_out;
+        self.sending.retain(|pod, since| {
+            let waiting = now.saturating_sub(*since) < exchange_timeout;
+            if !waiting {
+                *timed_out.entry(*pod).or_default() += 1;
+            }
+            waiting
+        });
         let mut visit = Visit {
             now,
             resend_after,
@@ -2072,6 +2090,7 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         self.routing = routing;
         let routing = &self.routing;
         self.unanswered.retain(|pod, _| routing.names(*pod));
+        self.timed_out.retain(|pod, _| routing.names(*pod));
         for (hash, tracked) in self.keys.hashed_mut() {
             let key = &tracked.entry.key;
             let owner = routing.owner(key, hash, tracked.routed);
