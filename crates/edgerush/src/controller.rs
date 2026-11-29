@@ -243,6 +243,7 @@ pub(crate) fn command(
                         namespace: own_namespace_name()?,
                         cluster_domain: cluster_domain.clone(),
                         system_authorities,
+                        sharing: None,
                     },
                 },
             };
@@ -1144,6 +1145,15 @@ async fn control_until(
     // The data planes' settings, as they are or as their DataPlanes say them. Held for as
     // long as the control plane runs, as nothing more is said of fixed ones.
     let (settings, planes) = watch::channel(Planes::new());
+    // What the configs of DataPlanes that share counts need of the certificates' Secrets and
+    // of their ControlPlane (05 §2), as the issuing follows them: only where this replica
+    // signs certificates, and so has its DataPlanes' to give.
+    let (sharing, shared) = watch::channel(Arc::new(issuing::Sharing::default()));
+    let signs = matches!(
+        listeners.stream.as_ref().map(|stream| &stream.credentials),
+        Some(Credentialing::Signed { .. })
+    );
+    let shared = signs.then_some(shared);
     // A ControlPlane's classes, by which the Ingresses no DataPlane may still serve lose
     // their address (04 §6); the development harness has none.
     // The replicas' snapshot, where they share one (04 §2): the leader takes its records
@@ -1179,9 +1189,15 @@ async fn control_until(
                 namespace: namespace_name,
                 kept,
             };
-            let made = own.clone();
+            let (made, sharing_now) = (own.clone(), shared.clone());
             settings_of = Some(Rc::new(move |data_plane: &DataPlane| {
-                data_plane::settings(data_plane, &made).ok()
+                let own = data_plane::Own {
+                    sharing: sharing_now
+                        .as_ref()
+                        .map(|sharing| Arc::clone(&sharing.borrow())),
+                    ..made.clone()
+                };
+                data_plane::settings(data_plane, &own).ok()
             }));
             let telling = Rc::clone(&say);
             tasks.push(tokio::task::spawn_local(follow_data_planes(
@@ -1191,6 +1207,7 @@ async fn control_until(
                 settings,
                 keeping,
                 snapshot.as_ref().map(watch::Sender::subscribe),
+                shared,
                 move |line| telling(line),
             )));
             (None, Some(classes))
@@ -1429,6 +1446,7 @@ async fn control_until(
                         issuer,
                         leading.clone(),
                         own,
+                        sharing.clone(),
                         move |line| telling(line),
                     )));
                     let telling = Rc::clone(&say);

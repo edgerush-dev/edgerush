@@ -5277,3 +5277,112 @@ spec:
         })
         .await;
 }
+
+/// A DataPlane of a mode that shares counts served as Local, as its ControlPlane declares no
+/// rate-limiting service, is said so in its `Served`, true all the same (05 §2); one of
+/// Local mode itself is served as any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn served_says_a_data_plane_sharing_counts_is_served_as_local_for_want_of_a_service() {
+    let fake = Fake::start(&["127.0.0.1"], move |path| {
+        if path == SERVED_APPLIED {
+            return answer(200, "{}");
+        }
+        if path.contains("watch=true") {
+            return open();
+        }
+        if path.starts_with("/apis/networking.k8s.io/v1/ingressclasses?") {
+            page(&[class()])
+        } else if path.starts_with("/apis/networking.k8s.io/v1/ingresses?") {
+            page(&[ingress("shop", "web", "shop.example")])
+        } else if path.starts_with("/api/v1/services?") {
+            page(&[service("shop")])
+        } else if path.starts_with("/api/v1/secrets?") {
+            page(&[secret("shop", &["shop.example"])])
+        } else {
+            otherwise(path)
+        }
+    })
+    .await;
+    let applied = || -> Vec<(String, String, String)> {
+        fake.seen()
+            .iter()
+            .filter(|seen| seen.path == SERVED_APPLIED)
+            .map(|seen| {
+                let body: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
+                let served = &body["status"]["conditions"][0];
+                assert_eq!(served["type"], "Served");
+                (
+                    served["status"].as_str().unwrap().to_owned(),
+                    served["reason"].as_str().unwrap().to_owned(),
+                    served["message"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    // Generation `generation` of `web`, of mode `mode`, served as Local.
+    let of_mode = |mode: &str, generation: i64| {
+        let mut settings = of_generation(&limiting(&[]), generation);
+        let mut object = web_data_plane(&format!(
+            "  rateLimiting: {{ mode: {mode}, synchronous: {{ timeoutMs: 20, whenUnreachable: Allow, healthCheck: {{ intervalMs: 100, timeoutMs: 1000, misses: 3 }} }} }}\n"
+        ));
+        if mode != "Synchronous" {
+            object.spec.rate_limiting.as_mut().unwrap().synchronous = None;
+        }
+        object.metadata.generation = Some(generation);
+        if let Some(of) = settings.data_plane.as_mut() {
+            of.object = Arc::new(object);
+        }
+        settings
+    };
+    let api = fake.client(
+        &token("controller-served-local", "secret"),
+        Timing::default(),
+    );
+    let heard: Rc<RefCell<Heard>> = Rc::default();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (settings, planes) = watch::channel(only(of_mode("Synchronous", 1)));
+            let (_leads, leading) = watch::channel(true);
+            let controlling = tokio::task::spawn_local({
+                let said = hear(&heard);
+                async move {
+                    control(
+                        api,
+                        &WatchScope::Parts(vec![Scope::Cluster]),
+                        planes,
+                        None,
+                        Debounce::default(),
+                        Some(leading),
+                        acks(),
+                        None,
+                        "replica".to_owned(),
+                        said,
+                    )
+                    .await;
+                }
+            });
+            until("served as local written", || applied().len() == 1).await;
+            settings.send_replace(only(of_mode("Local", 2)));
+            until("served written", || applied().len() == 2).await;
+            controlling.abort();
+        })
+        .await;
+    assert_eq!(
+        applied(),
+        [
+            (
+                "True".to_owned(),
+                "ServedAsLocal".to_owned(),
+                "generation 1 is what its data planes are given, as Local: its ControlPlane \
+                 declares no rate-limiting service, so its limits are counted by each pod alone"
+                    .to_owned(),
+            ),
+            (
+                "True".to_owned(),
+                "Served".to_owned(),
+                "generation 2 is what its data planes are given".to_owned(),
+            ),
+        ]
+    );
+}

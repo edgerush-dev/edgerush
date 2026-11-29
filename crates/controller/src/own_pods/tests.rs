@@ -156,6 +156,7 @@ fn own() -> Own {
         namespace: "edge".to_owned(),
         cluster_domain: "cluster.local".to_owned(),
         system_authorities: Vec::new(),
+        sharing: None,
     }
 }
 

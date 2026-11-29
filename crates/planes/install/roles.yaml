@@ -120,7 +120,8 @@ rules:
     resources: [services]
     verbs: [list, watch, create, patch, delete]
   # The certificates its Gateway's listeners name, which need no grant (04 §1); and the
-  # authority it signs with and each DataPlane's certificate, which it writes (05 §2).
+  # authority it signs with, each DataPlane's certificate and key secret and its
+  # rate-limiting service's certificate, which it writes (05 §2).
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get, list, watch, create, update]
@@ -155,8 +156,12 @@ rules:
   - apiGroups: [gateway.edgerush.dev]
     resources: [dataplanes/status]
     verbs: [patch]
-  # Its authority's bundle, published in its ControlPlane's status under a field manager of
-  # its own (05 §2).
+  # Its ControlPlane, for whether it declares the rate-limiting service its DataPlanes share
+  # counts through (05 §2); and its authority's bundle, published in its status under a
+  # field manager of its own (05 §2).
+  - apiGroups: [gateway.edgerush.dev]
+    resources: [controlplanes]
+    verbs: [list, watch]
   - apiGroups: [gateway.edgerush.dev]
     resources: [controlplanes/status]
     verbs: [patch]

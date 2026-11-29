@@ -983,7 +983,7 @@ pub mod lease;
 mod watch;
 
 pub use follow::{Failure, Listed, Retry, follow};
-pub use kind::{Kind, Scope};
+pub use kind::{KEY_SECRET, Kind, Scope};
 pub use watch::{Request, Watch, WatchError};
 
 #[cfg(any(test, feature = "testing"))]

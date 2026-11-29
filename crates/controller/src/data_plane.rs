@@ -13,21 +13,36 @@
 //! plane's own settings the config's defaults, but for the Service of its own pods, which
 //! says its zone: the data plane's Service, of the name the control plane gives it, and
 //! writes as the DataPlane shapes it (05 §2).
+//!
+//! A DataPlane of a mode that shares counts is given its ControlPlane's rate-limiting
+//! service where the ControlPlane declares one: the ClusterIP Service it first asks, its
+//! key secret, and TLS to the pods by its own certificate. Where none is declared it is
+//! served as Local, its config without `service`, so that its data planes start afresh with
+//! a service declared later, its `Served` saying so (05 §2).
 
-use edgerush_config::{AccessLog, Forwarding, Http3, ListenerProxyProtocol, RequestId};
+use edgerush_config::{
+    AccessLog, Certificate, Forwarding, Http3, ListenerProxyProtocol, RateLimitHealthCheck,
+    RateLimitService, RateLimitServiceTls, RateLimitSynchronous, RequestId, WhenUnreachable,
+};
 use edgerush_kubernetes::{ApiServer, Scope};
 use edgerush_planes::data_plane::{
-    DataPlane, DataPlanePorts, DataPlaneRateLimiting, DataPlaneResources,
+    DataPlane, DataPlanePorts, DataPlaneRateLimiting, DataPlaneRateLimitingSynchronous,
+    DataPlaneResources,
 };
-use edgerush_planes::objects::{ProxyService, data_plane_id, proxy_name};
+use edgerush_planes::objects::ratelimit::{RATELIMIT_PORT, ratelimit_name};
+use edgerush_planes::objects::{
+    ProxyService, data_plane_id, identity_secret, key_secret_secret, proxy_name, spiffe_id,
+};
 use edgerush_translate::{
     GatewayName, IpFamily, Plane, PlaneRateLimitMode, PlaneRateLimiting, PortSettings,
     data_plane_limit,
 };
 
 use crate::across::{Across, follow_across, watch_parts};
+use crate::issuing::{KeySecret, Sharing};
 use crate::snapshot::Snapshot;
 use crate::{DataPlaneOf, Planes, Settings, WatchScope};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::rc::Rc;
@@ -49,6 +64,10 @@ pub struct Own {
     pub cluster_domain: String,
     /// The certificates, in PEM, of the authorities its own system trusts.
     pub system_authorities: Vec<String>,
+    /// What the DataPlanes that share counts are given of its ControlPlane and their
+    /// Secrets, as its certificates' issuing reads them ([`crate::issuing::issue`]); none
+    /// where it signs no certificates, and so has none to give them.
+    pub sharing: Option<Arc<Sharing>>,
 }
 
 /// What the operator says of a DataPlane's generation.
@@ -65,12 +84,20 @@ pub enum Verdict {
 /// Whether the operator accepted `data_plane` as it now is.
 #[must_use]
 pub fn verdict(data_plane: &DataPlane) -> Verdict {
-    let generation = data_plane.metadata.generation;
-    let condition = data_plane
-        .status
-        .as_ref()
-        .and_then(|status| status.conditions.as_ref())
-        .and_then(|conditions| conditions.iter().find(|c| c.type_ == ACCEPTED));
+    verdict_of(
+        data_plane.metadata.generation,
+        data_plane
+            .status
+            .as_ref()
+            .and_then(|status| status.conditions.as_deref()),
+    )
+}
+
+/// Whether the operator accepted a resource of `conditions` at `generation`, a DataPlane or
+/// a ControlPlane, as it now is.
+pub(crate) fn verdict_of(generation: Option<i64>, conditions: Option<&[Condition]>) -> Verdict {
+    let condition =
+        conditions.and_then(|conditions| conditions.iter().find(|c| c.type_ == ACCEPTED));
     match condition {
         Some(condition) if generation.is_some() && condition.observed_generation == generation => {
             match condition.status.as_str() {
@@ -109,6 +136,9 @@ pub enum Waiting {
     Refused(String),
     /// Accepted, but of a value the data plane cannot take.
     Unusable(Unusable),
+    /// Accepted, of a mode that shares counts, but what it needs of the rate-limiting
+    /// service is not there yet.
+    Sharing(Unshared),
 }
 
 impl Waiting {
@@ -119,6 +149,7 @@ impl Waiting {
             Self::None => None,
             Self::Pending(name) | Self::Refused(name) => Some(name),
             Self::Unusable(unusable) => Some(&unusable.data_plane),
+            Self::Sharing(unshared) => Some(&unshared.data_plane),
         }
     }
 }
@@ -130,6 +161,7 @@ impl fmt::Display for Waiting {
             Self::Pending(name) => write!(f, "{name}: the operator has yet to accept it"),
             Self::Refused(name) => write!(f, "{name}: the operator did not accept it"),
             Self::Unusable(unusable) => write!(f, "{unusable}"),
+            Self::Sharing(unshared) => write!(f, "{unshared}"),
         }
     }
 }
@@ -154,6 +186,9 @@ impl Choice {
             .map(|waiting| match waiting.data_plane() {
                 Some(name) if self.served.contains_key(name) => {
                     format!("{waiting}; the DataPlane last accepted is served")
+                }
+                Some(_) if matches!(waiting, Waiting::Sharing(_)) => {
+                    format!("{waiting}; it is not served until then")
                 }
                 Some(_) => format!("{waiting}; it is not served until it is accepted"),
                 None => format!("{waiting}; nothing is served until one is accepted"),
@@ -208,7 +243,10 @@ impl Chooser {
             let (served, waiting) = match verdict(data_plane) {
                 Verdict::Accepted => match settings(data_plane, own) {
                     Ok(settings) => (Some(settings), None),
-                    Err(unusable) => (kept(), Some(Waiting::Unusable(unusable))),
+                    Err(Unserved::Unusable(unusable)) => {
+                        (kept(), Some(Waiting::Unusable(unusable)))
+                    }
+                    Err(Unserved::Sharing(unshared)) => (kept(), Some(Waiting::Sharing(unshared))),
                 },
                 Verdict::Pending => (kept(), Some(Waiting::Pending(name.clone()))),
                 Verdict::Refused => (None, Some(Waiting::Refused(name.clone()))),
@@ -266,15 +304,22 @@ pub fn kept(data_planes: &[DataPlane], served: &Planes, own: &Own) -> BTreeSet<S
 /// saying to `say` why one is not served as it now is, once each time that changes, and
 /// each failure of the follow. With `snapshots`, one the operator has yet to look at is
 /// served as the latest snapshot holds it last accepted ([`Chooser::leaders`]). A namespace
-/// that joins the scope is not waited on: its DataPlanes are taken once listed. Runs until
-/// no one holds a receiver of `out`. For a `LocalSet`.
+/// that joins the scope is not waited on: its DataPlanes are taken once listed. With
+/// `sharing`, what DataPlanes that share counts are given of the rate-limiting service is
+/// taken from it as it changes ([`Own::sharing`]). Runs until no one holds a receiver of
+/// `out`. For a `LocalSet`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each a follow it takes or hands on"
+)]
 pub async fn follow_data_planes(
     api: ApiServer,
     scope: WatchScope,
-    own: Own,
+    mut own: Own,
     out: watch::Sender<Planes>,
     keeping: watch::Sender<Option<BTreeSet<String>>>,
     mut snapshots: Option<watch::Receiver<Option<Arc<Snapshot>>>>,
+    mut sharing: Option<watch::Receiver<Arc<Sharing>>>,
     say: impl Fn(&str) + 'static,
 ) {
     let say: Rc<dyn Fn(&str)> = Rc::new(say);
@@ -286,6 +331,10 @@ pub async fn follow_data_planes(
             changed = listed.changed() => if changed.is_err() { return },
             () = out.closed() => return,
             changed = taken(&mut snapshots) => if !changed { snapshots = None },
+            changed = taken(&mut sharing) => if !changed { sharing = None },
+        }
+        if let Some(sharing) = &sharing {
+            own.sharing = Some(Arc::clone(&sharing.borrow()));
         }
         if let Some(snapshots) = &snapshots {
             chooser.leaders = leaders(snapshots.borrow().as_deref(), &own);
@@ -322,11 +371,11 @@ pub async fn follow_data_planes(
     }
 }
 
-/// Whether `snapshots` changed, once it does: false once nobody sends on it, and never
+/// Whether `followed` changed, once it does: false once nobody sends on it, and never
 /// without it.
-async fn taken(snapshots: &mut Option<watch::Receiver<Option<Arc<Snapshot>>>>) -> bool {
-    match snapshots {
-        Some(snapshots) => snapshots.changed().await.is_ok(),
+async fn taken<T>(followed: &mut Option<watch::Receiver<T>>) -> bool {
+    match followed {
+        Some(followed) => followed.changed().await.is_ok(),
         None => std::future::pending().await,
     }
 }
@@ -402,14 +451,39 @@ pub struct Unusable {
     pub why: String,
 }
 
+/// What a DataPlane of a mode that shares counts waits on, of its ControlPlane's
+/// rate-limiting service, before it is served as it now is.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{data_plane}: {why}")]
+pub struct Unshared {
+    /// The DataPlane, as it is said.
+    pub data_plane: String,
+    /// What it waits on.
+    pub why: String,
+}
+
+/// Why a DataPlane accepted is not served as it now is.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Unserved {
+    /// Of a value the data plane cannot take.
+    #[error(transparent)]
+    Unusable(#[from] Unusable),
+    /// Of a mode that shares counts, waiting on the rate-limiting service.
+    #[error(transparent)]
+    Sharing(#[from] Unshared),
+}
+
 /// What is served of `data_plane`, as it now is: the settings translation is given, and
-/// the data plane's Service as it shapes it (05 §2).
+/// the data plane's Service as it shapes it (05 §2). Of a mode that shares counts, given
+/// its ControlPlane's rate-limiting service as [`share`] says.
 ///
 /// # Errors
 ///
-/// [`Unusable`] for a value its schema let through that the data plane cannot take.
-pub fn settings(data_plane: &DataPlane, own: &Own) -> Result<Settings, Unusable> {
-    let plane = plane(data_plane, own)?;
+/// [`Unserved::Unusable`] for a value its schema let through that the data plane cannot
+/// take; [`Unserved::Sharing`] for one waiting on what the rate-limiting service needs.
+pub fn settings(data_plane: &DataPlane, own: &Own) -> Result<Settings, Unserved> {
+    let mut plane = plane(data_plane, own)?;
+    share(&mut plane, data_plane, own)?;
     let service = ProxyService::of(data_plane).map_err(|error| Unusable {
         data_plane: named(data_plane),
         field: "service".to_owned(),
@@ -568,22 +642,67 @@ pub fn plane(data_plane: &DataPlane, own: &Own) -> Result<Plane, Unusable> {
 
 /// How the data plane enforces its rate limits, as `limiting` states it, and its global
 /// limits, each the limits file's own (05 §1); or the field, below `rateLimiting`, and why it
-/// cannot be.
+/// cannot be. Of a mode that shares counts, its own settings for the service, which
+/// [`share`] completes.
 fn rate_limiting(limiting: &DataPlaneRateLimiting) -> Result<PlaneRateLimiting, (String, String)> {
     let mode = match limiting.mode.as_str() {
         "Disabled" => PlaneRateLimitMode::Off,
         "Local" => PlaneRateLimitMode::Local,
-        // The schema's, which need the rate-limiting service this control plane does not yet
-        // give its data planes (05 §2).
-        shared @ ("Synchronous" | "Asynchronous") => {
-            return Err(("mode".to_owned(), format!("`{shared}` is not served yet")));
-        }
+        "Synchronous" => PlaneRateLimitMode::Synchronous,
+        "Asynchronous" => PlaneRateLimitMode::Asynchronous,
         other => {
             return Err((
                 "mode".to_owned(),
-                format!("`{other}` is not Disabled or Local"),
+                format!("`{other}` is not Disabled, Local, Synchronous or Asynchronous"),
             ));
         }
+    };
+    let synchronous = match (mode, &limiting.synchronous) {
+        (PlaneRateLimitMode::Synchronous, Some(synchronous)) => Some(
+            synchronous_of(synchronous)
+                .map_err(|(field, why)| (format!("synchronous.{field}"), why))?,
+        ),
+        // The schema's rule, held to as a pod would hold its config to it.
+        (PlaneRateLimitMode::Synchronous, None) => {
+            return Err((
+                "synchronous".to_owned(),
+                "the Synchronous mode needs it".to_owned(),
+            ));
+        }
+        _ => None,
+    };
+    // Its own levers, which the service's addresses, key secret and TLS join (05 §2).
+    let service = match mode {
+        PlaneRateLimitMode::Synchronous => Some(RateLimitService {
+            addresses: Vec::new(),
+            cycle_ms: None,
+            poll_quiet_keys: None,
+            schedule_keys: None,
+            tls: None,
+            key_secret: None,
+        }),
+        PlaneRateLimitMode::Asynchronous => {
+            let levers = limiting.asynchronous.clone().unwrap_or_default();
+            Some(RateLimitService {
+                addresses: Vec::new(),
+                cycle_ms: levers
+                    .cycle_ms
+                    .map(|cycle| {
+                        number(cycle, 1).ok_or_else(|| {
+                            (
+                                "asynchronous.cycleMs".to_owned(),
+                                format!("{cycle} is out of range"),
+                            )
+                        })
+                    })
+                    .transpose()?,
+                poll_quiet_keys: levers.poll_quiet_keys,
+                schedule_keys: levers.schedule_keys,
+                tls: None,
+                key_secret: None,
+            })
+        }
+        PlaneRateLimitMode::Off | PlaneRateLimitMode::Local => None,
     };
     let max_key_bytes = limiting
         .max_key_bytes
@@ -605,7 +724,148 @@ fn rate_limiting(limiting: &DataPlaneRateLimiting) -> Result<PlaneRateLimiting, 
         mode,
         max_key_bytes,
         global,
+        service,
+        synchronous,
+        certificate: None,
     })
+}
+
+/// How a request waits for its owner, as a Synchronous DataPlane's `synchronous` states it;
+/// or the field, below it, and why it cannot be.
+fn synchronous_of(
+    synchronous: &DataPlaneRateLimitingSynchronous,
+) -> Result<RateLimitSynchronous, (String, String)> {
+    /// `value` of `field` as a number of `T`, if it is one and at least 1.
+    fn at_least_one<T: TryFrom<i64>>(value: i64, field: &str) -> Result<T, (String, String)> {
+        number(value, 1).ok_or_else(|| (field.to_owned(), format!("{value} is out of range")))
+    }
+    let check = &synchronous.health_check;
+    Ok(RateLimitSynchronous {
+        timeout_ms: at_least_one(synchronous.timeout_ms, "timeoutMs")?,
+        when_unreachable: match synchronous.when_unreachable.as_str() {
+            "Allow" => WhenUnreachable::Allow,
+            "Deny" => WhenUnreachable::Deny,
+            "Local" => WhenUnreachable::Local,
+            other => {
+                return Err((
+                    "whenUnreachable".to_owned(),
+                    format!("`{other}` is not Allow, Deny or Local"),
+                ));
+            }
+        },
+        timeouts_before_reconnect: Some(at_least_one(
+            synchronous.timeouts_before_reconnect.into(),
+            "timeoutsBeforeReconnect",
+        )?),
+        health_check: RateLimitHealthCheck {
+            interval_ms: at_least_one(check.interval_ms, "healthCheck.intervalMs")?,
+            timeout_ms: at_least_one(check.timeout_ms, "healthCheck.timeoutMs")?,
+            misses: at_least_one(check.misses.into(), "healthCheck.misses")?,
+        },
+    })
+}
+
+/// The name of the config's certificate the data plane of DataPlane `name` of `namespace`
+/// shows the rate-limiting service's pods: its identity Secret's, as a listener's
+/// certificate is named by its Secret.
+#[must_use]
+pub fn service_certificate(namespace: &str, name: &str) -> String {
+    format!("{namespace}/{}", identity_secret(name))
+}
+
+/// Gives `plane`, of `data_plane`, of a mode that shares counts, its ControlPlane's
+/// rate-limiting service, as `own` holds what it needs (05 §2): the ClusterIP Service it
+/// first asks, its key secret, and mutual TLS to the pods by its own certificate, checking
+/// each for the pods' ID against its bundle. Where its ControlPlane declares no service, it
+/// is served as Local, its config without `service`. Of another mode, it is left as it is.
+///
+/// # Errors
+///
+/// [`Unshared`] where what it needs is not there yet: whether the service is declared, its
+/// certificate or its key secret; or where the control plane signs no certificates.
+pub fn share(plane: &mut Plane, data_plane: &DataPlane, own: &Own) -> Result<(), Unshared> {
+    let Some(limiting) = plane.rate_limiting.as_mut() else {
+        return Ok(());
+    };
+    if !matches!(
+        limiting.mode,
+        PlaneRateLimitMode::Synchronous | PlaneRateLimitMode::Asynchronous
+    ) {
+        return Ok(());
+    }
+    let namespace = data_plane.metadata.namespace.clone().unwrap_or_default();
+    let name = data_plane.metadata.name.clone().unwrap_or_default();
+    let unshared = |why: String| Unshared {
+        data_plane: named(data_plane),
+        why,
+    };
+    let Some(sharing) = &own.sharing else {
+        return Err(unshared(
+            "a mode that shares counts needs the control plane to sign certificates, which it does not here".to_owned(),
+        ));
+    };
+    match sharing.declared {
+        None => Err(unshared(
+            "whether its ControlPlane declares a rate-limiting service is not known yet".to_owned(),
+        )),
+        Some(false) => {
+            limiting.mode = PlaneRateLimitMode::Local;
+            limiting.service = None;
+            limiting.synchronous = None;
+            Ok(())
+        }
+        Some(true) => {
+            let held = sharing
+                .planes
+                .get(&(namespace.clone(), name.clone()))
+                .ok_or_else(|| unshared("its Secrets are not read yet".to_owned()))?;
+            let identity = held.identity.as_ref().ok_or_else(|| {
+                unshared(format!(
+                    "its certificate, Secret {namespace}/{}, is not written yet",
+                    identity_secret(&name)
+                ))
+            })?;
+            let key_secret = match &held.key_secret {
+                KeySecret::Held(key_secret) => key_secret.clone(),
+                KeySecret::Missing => {
+                    return Err(unshared(format!(
+                        "its key secret, Secret {namespace}/{}, is not made yet",
+                        key_secret_secret(&name)
+                    )));
+                }
+                KeySecret::Unreadable => {
+                    return Err(unshared(format!(
+                        "its key secret, Secret {namespace}/{}, holds no 32 hex digits under `key-secret`, and is never written again: delete it for one to be made afresh",
+                        key_secret_secret(&name)
+                    )));
+                }
+            };
+            let service_name = ratelimit_name(&own.control_plane);
+            let certificate = service_certificate(&namespace, &name);
+            if let Some(service) = limiting.service.as_mut() {
+                service.addresses = vec![format!(
+                    "{service_name}.{}.svc.{}:{RATELIMIT_PORT}",
+                    own.namespace, own.cluster_domain
+                )];
+                service.key_secret = Some(key_secret);
+                service.tls = Some(RateLimitServiceTls {
+                    authorities: vec![identity.bundle.clone()],
+                    pod_id: spiffe_id(
+                        &own.control_plane,
+                        &own.cluster_domain,
+                        &own.namespace,
+                        &service_name,
+                    ),
+                    certificate,
+                });
+            }
+            limiting.certificate = Some(Certificate {
+                chain: identity.certificate.clone(),
+                key: identity.key.clone(),
+            });
+            Ok(())
+        }
+    }
 }
 
 /// The key cap of a DataPlane whose `rateLimiting` leaves it out: worked out from its pods'

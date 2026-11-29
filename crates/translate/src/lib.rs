@@ -39,9 +39,10 @@ use edgerush_config::{
     Backend, Certificate, ClientValidationMode, Config, DataPlane, Endpoints, Filter, Forward,
     Global, GrpcMethod, Header, HeaderChanges, Hostname, Limit, Limits, Listener,
     ListenerCertificate, LoadBalancer, MOST_LIMITS, Match, PathMatch, Protocol, Query,
-    RateLimitMode, RateLimiting, Redirect, Route, Rule, Scheme, SharingHostname, SharingListener,
-    StatedNames, TcpRoute, TlsRoute, UdpRoute, Upstream, UpstreamProtocol, UpstreamTls, ValueMatch,
-    WellKnownAuthorities, Wildcard, compile, is_spiffe_id,
+    RateLimitMode, RateLimitService, RateLimitSynchronous, RateLimiting, Redirect, Route, Rule,
+    Scheme, SharingHostname, SharingListener, StatedNames, TcpRoute, TlsRoute, UdpRoute, Upstream,
+    UpstreamProtocol, UpstreamTls, ValueMatch, WellKnownAuthorities, Wildcard, compile,
+    is_spiffe_id,
 };
 use edgerush_gateway_api::backend_tls_policy::BackendTLSPolicy;
 use edgerush_gateway_api::gateway::Gateway;
@@ -177,9 +178,9 @@ pub struct Plane {
 }
 
 /// How a data plane enforces its rate limits, and its global limits: a DataPlane's
-/// `rateLimiting` ([05 §1](../../../docs/05-operator.md)). Only the modes that need no
-/// rate-limiting service, until the operator deploys one.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// `rateLimiting` ([05 §1](../../../docs/05-operator.md)), and in the modes that share counts
+/// what its ControlPlane's rate-limiting service gives it (05 §2).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlaneRateLimiting {
     /// Which mode.
@@ -193,16 +194,35 @@ pub struct PlaneRateLimiting {
     /// limits file writes one ([07 §2](../../../docs/07-config-and-dsl.md)).
     #[serde(default)]
     pub global: Vec<Limit>,
+    /// The rate-limiting service, as the config's `rate_limiting.service`: the modes that
+    /// share counts' alone.
+    #[serde(default)]
+    pub service: Option<RateLimitService>,
+    /// How a request waits for its owner, as the config's `rate_limiting.synchronous`: the
+    /// synchronous mode's alone.
+    #[serde(default)]
+    pub synchronous: Option<RateLimitSynchronous>,
+    /// The certificate the data plane shows the service's pods, its own, which
+    /// `service.tls.certificate` names: put among the config's certificates by that name.
+    /// The control plane's to fill in from the DataPlane's Secret, never a settings file's.
+    #[serde(skip)]
+    pub certificate: Option<Certificate>,
 }
 
-/// A data plane's mode of rate limiting, among those that need no rate-limiting service.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// A data plane's mode of rate limiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaneRateLimitMode {
     /// None enforced, nothing counted; the limits validated.
+    #[default]
     Off,
     /// Each process on what it sees alone.
     Local,
+    /// The key's owner in the rate-limiting service decides every request.
+    Synchronous,
+    /// Each process decides from its copies of the keys and shares what it admitted through
+    /// the rate-limiting service every cycle.
+    Asynchronous,
 }
 
 impl PlaneRateLimiting {
@@ -212,11 +232,27 @@ impl PlaneRateLimiting {
             mode: match self.mode {
                 PlaneRateLimitMode::Off => RateLimitMode::Off,
                 PlaneRateLimitMode::Local => RateLimitMode::Local,
+                PlaneRateLimitMode::Synchronous => RateLimitMode::Synchronous,
+                PlaneRateLimitMode::Asynchronous => RateLimitMode::Asynchronous,
             },
             max_key_bytes: self.max_key_bytes,
-            service: None,
-            synchronous: None,
+            service: self.service.clone(),
+            synchronous: self.synchronous.clone(),
             experimental_header_keys: None,
+        }
+    }
+
+    /// Writes it into `config`: its `rate_limiting`, and among its certificates the one the
+    /// data plane shows the service's pods, by the name its TLS gives it.
+    fn write_into(&self, config: &mut Config) {
+        config.rate_limiting = Some(self.written());
+        let named = self
+            .service
+            .as_ref()
+            .and_then(|service| service.tls.as_ref())
+            .map(|tls| tls.certificate.clone());
+        if let (Some(name), Some(certificate)) = (named, &self.certificate) {
+            config.certificates.insert(name, certificate.clone());
         }
     }
 }
@@ -2115,7 +2151,6 @@ fn translated(
     });
     let mut config = Config {
         data_plane: plane.data_plane.clone(),
-        rate_limiting: plane.rate_limiting.as_ref().map(PlaneRateLimiting::written),
         limits,
         ..config_of(
             bound,
@@ -2130,6 +2165,9 @@ fn translated(
     config.tls_routes = passthrough;
     config.tcp_routes = tcp;
     config.udp_routes = udp;
+    if let Some(limiting) = &plane.rate_limiting {
+        limiting.write_into(&mut config);
+    }
     if let Some(gateway) = &gateway {
         gateway_tls(&mut config, gateway, cluster, &mut report);
         if let Some(Ok(name)) = &gateway.client_certificate {

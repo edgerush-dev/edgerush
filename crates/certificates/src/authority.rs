@@ -14,7 +14,7 @@
 //! anchors trust at that certificate, as [`Authority::trusts`] does.
 //!
 //! Every time is passed in, in seconds since the Unix epoch: nothing here reads a clock.
-//! Keys and serial numbers are BoringSSL's random.
+//! Keys, serial numbers and the key secrets of DataPlanes ([`key_secret`]) are BoringSSL's random.
 
 use crate::{CertificateError, Identity, Validity, validity};
 use boring::asn1::Asn1Time;
@@ -499,6 +499,20 @@ fn key() -> Result<PKey<Private>, ErrorStack> {
 
 fn pem(certificate: &X509) -> String {
     String::from_utf8(certificate.to_pem().unwrap_or_default()).unwrap_or_default()
+}
+
+/// A DataPlane's key secret, which its rate-limit keys are hashed under: 128 bits drawn at
+/// random, as the 32 lowercase hex digits of the config's `rate_limiting.service.key_secret`
+/// ([05 §2](../../../docs/05-operator.md)). Drawn from nothing else, so that an authority
+/// replaced leaves every count as it was.
+///
+/// # Errors
+///
+/// [`IssueError::Tls`] where BoringSSL cannot draw it.
+pub fn key_secret() -> Result<String, IssueError> {
+    let mut bytes = [0_u8; 16];
+    boring::rand::rand_bytes(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 #[cfg(test)]

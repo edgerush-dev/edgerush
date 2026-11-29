@@ -15,7 +15,7 @@ use edgerush_planes::objects::ratelimit::{ratelimit_name, ratelimit_peers};
 use edgerush_planes::objects::{
     CONTROL_PLANE_GENERATED_ROLE, CONTROL_PLANE_LABEL, CONTROL_PLANE_NAMESPACE_LABEL,
     DATA_PLANE_LABEL, GATEWAY_CONTROLLER, INGRESS_CONTROLLER, NAMESPACE_LABEL, ROLES,
-    controller_name, identity_secret, proxy_name,
+    controller_name, identity_secret, key_secret_secret, proxy_name,
 };
 use k8s_openapi::api::admissionregistration::v1::{
     ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
@@ -501,15 +501,20 @@ fn the_policy_beyond_its_namespace_reads_the_control_planes_labels_as_the_code_w
             );
         }
     }
-    // And shaped as the code writes them: a data plane's identity Secret, its Service
-    // selecting its pods by the labels the operator gives them.
+    // And shaped as the code writes them: a data plane's identity Secret and key secret,
+    // its Service selecting its pods by the labels the operator gives them.
     let shaped = variable("shapedAsItsOwn");
     let identity = identity_secret("");
     let (prefix, suffix) = identity.split_at(proxy_name("").len());
+    let key_secret = key_secret_secret("");
+    let (_, key_suffix) = key_secret.split_at(proxy_name("").len());
     for written in [
         format!("startsWith('{prefix}')"),
         format!("endsWith('{suffix}')"),
+        format!("endsWith('{key_suffix}')"),
         "'kubernetes.io/tls'".to_owned(),
+        "object.type == 'Opaque'".to_owned(),
+        "object.immutable".to_owned(),
         "'ExternalName'".to_owned(),
         format!(
             "'{}' + object.spec.selector['{DATA_PLANE_LABEL}']",

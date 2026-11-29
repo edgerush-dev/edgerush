@@ -388,6 +388,14 @@ pub fn identity_secret(data_plane: &str) -> String {
     format!("{}-identity", proxy_name(data_plane))
 }
 
+/// The Secret a DataPlane's key secret is kept in, which its rate-limit keys are hashed
+/// under: made once by the control plane and never rewritten, read by it alone, mounted by
+/// no pod ([05 §2](../../../docs/05-operator.md)).
+#[must_use]
+pub fn key_secret_secret(data_plane: &str) -> String {
+    format!("{}-key-secret", proxy_name(data_plane))
+}
+
 /// The SPIFFE ID a workload of ControlPlane `control_plane`'s is known by: its
 /// ServiceAccount's, in its ControlPlane's own trust domain, `<controlplane>.<cluster
 /// domain>` ([12](../../../docs/12-open-questions.md) item 22).
