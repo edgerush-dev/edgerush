@@ -1406,6 +1406,87 @@ async fn a_checks_stream_lost_and_opened_again_marks_nothing() {
         .await;
 }
 
+/// A pod the store takes out of its table, no longer live, is checked no more once the
+/// worker's table and the checks' leave it out: its metric lines go, and its address is
+/// dialled no more, even with every connection to it cut. The seed is checked still. Each pod
+/// is behind a relay, which counts the connections to it; the one stopped is its store alone,
+/// its server still accepting, so that a check would reach it. Four pods, so that the three
+/// left vote without it and forget it, dialling it no more themselves: three would keep it
+/// voting, counted absent.
+#[tokio::test]
+async fn a_pod_taken_out_of_the_table_is_checked_no_more() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let mut listeners = Vec::new();
+            let mut relays = Vec::new();
+            for _ in 0..4 {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let relay = GatedRelay::to(listener.local_addr().unwrap()).await;
+                listeners.push((listener, relay.address.clone()));
+                relays.push(relay);
+            }
+            let store = Store::formed(listeners, &store_config(), None).await;
+            store.stop_forming();
+            let (upstream, _) = counting_upstream().await;
+            let config = |seed: &str| {
+                quick_checks(synchronous_in(
+                    everything_config(upstream),
+                    &[("per-client", 100)],
+                    &[seed.to_owned()],
+                    200,
+                    "deny",
+                ))
+            };
+            let (_, key) = keys_of(&config("127.0.0.1:1")).remove(0);
+            let owner = store.owner_of(&key).await;
+            let gone = &relays[owner].address;
+            let seed = &relays[(owner + 1) % 4].address;
+            let (proxy, _, fronts) = serving_at(&config(seed), 1).await;
+            let mut sends = connected(&fronts).await;
+            // Asked through the seed until the worker has its table, then of the owner, which
+            // it meets then.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while of_pod(&proxy.metrics(), "pod_down", gone).is_none() {
+                assert!(Instant::now() < deadline, "the owner never checked");
+                assert_eq!(statuses(&send_round(&mut sends, 1).await), [200]);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            store.pods[owner].pod.stop().await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while of_pod(&proxy.metrics(), "pod_down", gone).is_some() {
+                assert!(Instant::now() < deadline, "the owner gone still checked");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let id = u64::try_from(owner + 1).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            for (at, pod) in store.pods.iter().enumerate().filter(|(at, _)| *at != owner) {
+                while pod
+                    .pod
+                    .with(move |node, _| node.peers().contains(&id))
+                    .await
+                    .unwrap()
+                {
+                    assert!(Instant::now() < deadline, "pod {at} never forgot it");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            // A check under way when it was dropped has ended.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let dialled = relays[owner].accepted();
+            for nth in 0..dialled {
+                relays[owner].cut(nth);
+            }
+            // Several intervals, each of which would open a check's stream again.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(relays[owner].accepted(), dialled, "dialled again");
+            let scrape = proxy.metrics();
+            assert!(!scrape.contains(gone.as_str()), "{scrape}");
+            assert_eq!(of_pod(&scrape, "pod_down", seed), Some(0), "{scrape}");
+        })
+        .await;
+}
+
 /// A request to a protected upstream holds no slot of its backend while its owner decides
 /// it: one whose answer the relay holds back leaves the backend's one slot free, and takes
 /// it once admitted (25 §5). A slot held while waiting would fill a backend with requests
