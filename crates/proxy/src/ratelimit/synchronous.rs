@@ -767,6 +767,18 @@ impl Stream {
         }
     }
 
+    /// Lets go of the stream, open, opening or draining, and of what waits on it: the table no
+    /// longer names its pod.
+    fn let_go(&self) {
+        self.shut();
+        let draining = self.draining.borrow_mut().take();
+        if let Some(connection) = draining {
+            let generation = connection.generation;
+            drop(connection);
+            self.broke(generation, Gone::Broken);
+        }
+    }
+
     /// Lets go of the connection of `generation`, which ended, or never opened as `why` says:
     /// the stream is down if it is still the one it has, and what waited on it is told.
     fn ended(&self, generation: u64, why: Gone) {
@@ -1106,12 +1118,41 @@ impl SyncLimiter {
     }
 
     /// Lets go of each member its table no longer names, as it takes a later one: none of its
-    /// keys go there, and its process checks one no worker holds no more.
+    /// keys go there, and its process checks one no worker holds no more. Its stream to each
+    /// address the table no longer names, a seed's aside, is let go of at once, as the
+    /// asynchronous mode's are: the store takes out only a member no longer live whose shards
+    /// have other owners, so nothing it could still answer counts.
     fn let_go_of_gone(&self) {
         let plane = self.plane.borrow();
         self.members
             .borrow_mut()
             .retain(|id, member| plane.address(*id) == Some(member.address.as_str()));
+        let Some(table) = plane.table() else {
+            return;
+        };
+        let named = |address: &str| {
+            self.process
+                .config
+                .addresses
+                .iter()
+                .any(|seed| seed == address)
+                || table.members.values().any(|member| member == address)
+        };
+        let gone: Vec<Rc<Stream>> = {
+            let mut streams = self.streams.borrow_mut();
+            let gone: Vec<String> = streams
+                .keys()
+                .filter(|address| !named(address))
+                .cloned()
+                .collect();
+            gone.iter()
+                .filter_map(|address| streams.remove(address))
+                .collect()
+        };
+        drop(plane);
+        for stream in gone {
+            stream.let_go();
+        }
     }
 
     /// Whether member `id` is marked down: its keys go another way.
@@ -1801,6 +1842,67 @@ mod tests {
                     process.drop_gone(Some(&table)),
                     ["127.0.0.1:1", "rl-1:7000"]
                 );
+            })
+            .await;
+    }
+
+    /// A worker that takes a later table lets go of its stream to each address the table no
+    /// longer names, at once: what waited on it hears that it broke, or that it never reached
+    /// the pod if its connection was still opening, and a connection draining is let go of
+    /// too. It keeps its streams to the seeds and to the addresses still named; one named
+    /// again is made afresh.
+    #[tokio::test]
+    async fn a_worker_lets_go_of_its_streams_to_addresses_its_later_table_leaves_out() {
+        use super::{Link, Waiter};
+        use std::rc::Rc;
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let process = Process::new(config(20), 1 << 20, NonZeroUsize::MIN, None, None);
+                let limiter = SyncLimiter::new(std::sync::Arc::clone(&process), 0);
+                let mut table = table_of(&[(1, "rl-1:7000"), (2, "rl-2:7000"), (3, "rl-3:7000")]);
+                assert!(limiter.plane.borrow_mut().learn(table.clone()));
+                limiter.let_go_of_gone();
+                let kept = limiter.stream("rl-1:7000");
+                // Open on its second connection, its first draining, an ask waiting on each.
+                let up = limiter.stream("rl-2:7000");
+                let mut first = reopen(&up, 0);
+                let (asked, mut on_first) = oneshot::channel();
+                up.waiting.borrow_mut().insert(1, (0, Waiter::Asked(asked)));
+                assert!(up.timed_out(0, 1, Duration::from_secs(60)));
+                let mut second = reopen(&up, 1);
+                let (asked, mut on_second) = oneshot::channel();
+                up.waiting.borrow_mut().insert(2, (1, Waiter::Asked(asked)));
+                // Still opening, an ask waiting for it.
+                let opening = limiter.stream("rl-3:7000");
+                *opening.link.borrow_mut() = Link::Opening(0, Vec::new());
+                let (asked, mut on_opening) = oneshot::channel();
+                opening
+                    .waiting
+                    .borrow_mut()
+                    .insert(3, (0, Waiter::Asked(asked)));
+                table.version = 2;
+                table.members.retain(|id, _| *id == 1);
+                assert!(limiter.plane.borrow_mut().learn(table.clone()));
+                limiter.let_go_of_gone();
+                let mut held: Vec<String> = limiter.streams.borrow().keys().cloned().collect();
+                held.sort();
+                assert_eq!(held, ["127.0.0.1:1", "rl-1:7000"]);
+                assert!(Rc::ptr_eq(&limiter.stream("rl-1:7000"), &kept));
+                assert!(matches!(on_second.try_recv(), Ok(Err(Gone::Broken))));
+                assert!(matches!(on_first.try_recv(), Ok(Err(Gone::Broken))));
+                assert!(matches!(on_opening.try_recv(), Ok(Err(Gone::Unreached))));
+                let closed = Err(oneshot::error::TryRecvError::Closed);
+                assert_eq!(second.try_recv(), closed, "no longer read");
+                assert_eq!(first.try_recv(), closed, "nor the one draining");
+                assert!(up.waiting.borrow().is_empty() && opening.waiting.borrow().is_empty());
+                table.version = 3;
+                table.members.insert(4, "rl-2:7000".to_owned());
+                assert!(limiter.plane.borrow_mut().learn(table));
+                limiter.let_go_of_gone();
+                let again = limiter.stream("rl-2:7000");
+                assert!(!Rc::ptr_eq(&again, &up), "afresh");
+                assert!(matches!(*again.link.borrow(), Link::Down));
             })
             .await;
     }
