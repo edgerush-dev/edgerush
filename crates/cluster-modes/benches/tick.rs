@@ -158,9 +158,9 @@ fn a_second_on() -> (Box<Pod>, Time) {
 const MADE: u64 = 10_000;
 
 /// The keys under the two longer limits alone, none due to be forgotten, its cap on what they
-/// hold a tenth short of what they hold, so that its first cycles evicted down to nine tenths
-/// of it; then [`MADE`] keys new to it in one batch, taking it past its cap again, and a cycle
-/// on: as many to evict as it made, and more than a cycle's share.
+/// hold a tenth short of what they hold, so that its first cycles evicted back to just under
+/// it; then [`MADE`] keys new to it in one batch, taking it past its cap again, and a cycle on:
+/// as many to evict as it made, more than a cycle's share.
 fn over_the_cap() -> (Box<Pod>, Time) {
     let full = filled(config(), longer).store().key_bytes();
     let mut capped = config();
@@ -168,8 +168,8 @@ fn over_the_cap() -> (Box<Pod>, Time) {
     let mut pod = filled(capped, longer);
     let settled = pod.store().key_count() as u64;
     assert!(
-        settled < HELD - HELD / 10,
-        "evicted to nine tenths: {settled} kept"
+        (HELD - HELD / 10 - HELD / 100..=HELD - HELD / 10).contains(&settled),
+        "evicted back to just under its cap: {settled} kept"
     );
     let entries = (HELD..HELD + MADE)
         .map(|k| Entry {
@@ -196,8 +196,8 @@ fn over_the_cap() -> (Box<Pod>, Time) {
     let now = SETTLED + CYCLE;
     let kept = kept_after(&pod, now);
     assert!(
-        (settled - MADE / 10..made - MADE / 2).contains(&kept),
-        "a cycle evicts the keys made and more, down to nine tenths: {kept} of {made} kept"
+        (settled - MADE / 100..=settled).contains(&kept),
+        "a cycle evicts the keys made, back to just under its cap: {kept} of {made} kept"
     );
     (pod, now)
 }
