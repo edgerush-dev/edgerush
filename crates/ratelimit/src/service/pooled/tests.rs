@@ -1170,7 +1170,7 @@ fn handles_count_as_their_tables_are_allocated() {
     let c = contract(100, 10);
     participant.ensure(b"k", c, 0);
     let registry = participant.registry();
-    let shard = allocation(
+    let shard = table(
         registry.shards[registry.index(b"k")]
             .read()
             .unwrap()
@@ -1196,7 +1196,7 @@ fn handles_count_as_their_tables_are_allocated() {
     let grown: u64 = handles
         .parts
         .iter()
-        .map(|part| allocation(part.allocation_size()))
+        .map(|part| table(part.allocation_size()))
         .sum();
     assert!(
         handles.parts.iter().all(|part| part.len() < 201),
@@ -1929,7 +1929,7 @@ fn keys_chosen_to_share_a_shard_spread_under_another_processs_hash() {
 /// store's, whose pod ids are twice as long and which keeps the second half of its 128-bit
 /// key: the batches it has not seen acknowledged, which between cycles it almost never has,
 /// kept apart behind a pointer, and when its copy was last heard of in eight bytes. It is a
-/// block of its own, counted as glibc allocates it, and the key's slot in its table a
+/// block of its own, counted as mimalloc allocates it, and the key's slot in its table a
 /// pointer to it, the table holding up to three times the room its keys take (#613).
 #[test]
 fn a_keys_slot_is_small() {
@@ -2512,7 +2512,7 @@ fn the_keys_are_held_in_shards_each_counted_as_it_grows() {
     let shards = participant.keys.shards();
     let allocated: u64 = shards
         .iter()
-        .map(|shard| allocation(shard.allocation_size()))
+        .map(|shard| table(shard.allocation_size()))
         .sum();
     assert_eq!(participant.keys.bytes(), allocated);
     assert_eq!(participant.keys.len(), 2_000);

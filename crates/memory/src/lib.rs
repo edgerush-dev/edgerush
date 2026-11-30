@@ -1,11 +1,8 @@
 //! What data takes in memory, worked out from its types' sizes rather than asked of the
-//! allocator, as each of EdgeRush's two allocators allocates on a 64-bit target: Linux's C
-//! library, glibc, for the data plane and every process but one ([`glibc`]), and mimalloc
-//! for the rate-limiting service's pods ([`mimalloc`]); and as std's B-trees lay entries out.
-//! For counts that follow the memory really taken, kept as the data changes — the
-//! rate-limit keys' caps (06 §8) — where asking the allocator would need `unsafe`. Code
-//! counts by the allocator of the process it runs in: the data plane's by glibc's, the
-//! service store's by mimalloc's.
+//! allocator, as EdgeRush's allocator, mimalloc, allocates on a 64-bit target
+//! ([`mimalloc`]), and as std's B-trees lay entries out. For counts that follow the memory
+//! really taken, kept as the data changes — the rate-limit keys' caps (06 §8) — where asking
+//! the allocator would need `unsafe`.
 //!
 //! A B-tree's entries share its nodes, and how full those are depends on the order entries
 //! came in and went, so an entry's share is an average over the tree's life, not what any
@@ -14,7 +11,6 @@
 //! it; not worked out from their capacity, which falls as keys removed leave tombstones
 //! while the table stays as large.
 
-pub mod glibc;
 pub mod mimalloc;
 
 /// The most entries a std B-tree node holds.

@@ -12,6 +12,11 @@
     reason = "test set-up: the helpers around the tests fail them the way the tests would"
 )]
 
+/// Its proxies run on the binary's allocator (`edgerush`'s `main.rs`), as a data plane does,
+/// not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use bytes::{Buf, BufMut, Bytes};
 use edgerush_config::{Config, compile};
 use edgerush_proxy::{H1Limits, Proxy, Worker};

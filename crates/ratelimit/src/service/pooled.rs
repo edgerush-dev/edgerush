@@ -43,7 +43,7 @@ use super::{
 use crate::chunked::{self, MinHeap};
 use crate::cutoff::{self, Count, First, Lately, Places};
 use crate::local::HANDLE_PARTS;
-use edgerush_memory::glibc::{allocation, arc};
+use edgerush_memory::mimalloc::{allocation, arc, table};
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry as Slot;
 use keys::Keys;
@@ -171,7 +171,7 @@ pub struct Registry<S> {
     scan: AtomicBool,
     /// What keys share, by contract: read when an entry is made.
     terms: RwLock<HashMap<Contract, Arc<Terms>>>,
-    /// What the tables of handles take, its shards' and its workers' ([`Handles`]), as glibc
+    /// What the tables of handles take, its shards' and its workers' ([`Handles`]), as mimalloc
     /// allocates them: added to as they grow, and given back as a worker's handles go.
     tables: AtomicU64,
 }
@@ -193,7 +193,7 @@ impl<S: BuildHasher> Registry<S> {
         }
     }
 
-    /// What the tables of handles take, as glibc allocates them: its shards', and those of
+    /// What the tables of handles take, as mimalloc allocates them: its shards', and those of
     /// the workers' handles made on it. A table grows by doubling and never shrinks, so this
     /// falls only as a worker's handles go.
     #[must_use]
@@ -207,7 +207,7 @@ impl<S: BuildHasher> Registry<S> {
     /// place, no larger (#613).
     fn replace_in(&self, shard: &mut HashTable<Handle>, hash: u64, handle: Handle) {
         let hasher = &self.hasher;
-        let before = allocation(shard.allocation_size());
+        let before = table(shard.allocation_size());
         match shard.entry(
             hash,
             |held| held.0.key == handle.0.key,
@@ -219,7 +219,7 @@ impl<S: BuildHasher> Registry<S> {
             }
         }
         // A table only grows: never less than it was.
-        let grown = allocation(shard.allocation_size()) - before;
+        let grown = table(shard.allocation_size()) - before;
         if grown > 0 {
             self.tables.fetch_add(grown, Ordering::Relaxed);
         }
@@ -407,7 +407,7 @@ impl<S: BuildHasher> Handles<S> {
         let hasher = &self.hasher;
         let hash = hasher.hash_one(&*handle.0.key);
         let part = &mut self.parts[Self::part(hash)];
-        let before = allocation(part.allocation_size());
+        let before = table(part.allocation_size());
         match part.entry(
             hash,
             |held| held.0.key == handle.0.key,
@@ -420,7 +420,7 @@ impl<S: BuildHasher> Handles<S> {
             }
         }
         // A table only grows: never less than it was.
-        let grown = allocation(part.allocation_size()) - before;
+        let grown = table(part.allocation_size()) - before;
         if grown > 0 {
             self.registry.tables.fetch_add(grown, Ordering::Relaxed);
             self.counted += grown;
@@ -1047,14 +1047,14 @@ fn idle_at(entry: &Entry) -> u64 {
 }
 
 /// What an entry of `key` takes in memory, the block holding its counts and the one holding
-/// its key as glibc allocates them, with its eviction time: what a participant counts a key
+/// its key as mimalloc allocates them, with its eviction time: what a participant counts a key
 /// as taking beside the tables it is in, its own and its registry's and workers' handles',
 /// counted as allocated ([`Participant::tables`]), and beside the block of what it keeps of
 /// the key while it keeps it; and all that is left of a key no longer kept while that time
 /// keeps its entry, scheduled.
 #[must_use]
 pub fn entry_bytes(key: &[u8]) -> u64 {
-    arc::<Entry>() + allocation(key.len()) + size_of::<Due>() as u64
+    arc::<Entry>() + allocation(key.len(), 1) + size_of::<Due>() as u64
 }
 
 /// The process's side of the protocol: one participant, its keys shared with its workers,
@@ -1551,7 +1551,7 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         self.holding + self.gone_held + self.gone.bytes() + self.tables()
     }
 
-    /// What the tables holding its keys take, as glibc allocates them: its own, of what it
+    /// What the tables holding its keys take, as mimalloc allocates them: its own, of what it
     /// keeps of each key, and its registry's and workers' handles' ([`Registry::tables`]).
     #[must_use]
     pub fn tables(&self) -> u64 {

@@ -1,6 +1,6 @@
-//! As mimalloc 3.3 allocates for Rust, on a 64-bit target: the rate-limiting service's
-//! pods' allocator (02 §), as the `mimalloc` crate builds it and asks it for every block, by
-//! its size and its alignment (`mi_malloc_aligned`).
+//! As mimalloc 3.3 allocates for Rust, on a 64-bit target: the allocator of both binaries,
+//! the data plane's and the rate-limiting service's (02 §), as the `mimalloc` crate builds it
+//! and asks it for every block, by its size and its alignment (`mi_malloc_aligned`).
 //!
 //! mimalloc keeps blocks of a few sizes, its classes: 8 bytes, then steps of 16 to 64, then
 //! four to each doubling up to 512 KiB, each at most 12.5% over the one below; past that,
@@ -79,6 +79,15 @@ pub const fn arc<T>() -> u64 {
         2 * size_of::<usize>() + size_of::<T>(),
         larger(align_of::<usize>(), align_of::<T>()),
     )
+}
+
+/// What a hashbrown table whose `allocation_size()` is `bytes` takes: one block, aligned to
+/// the larger of its entries' alignment and its control bytes' group, 16 at most for the
+/// tables counted here (a group is 16 bytes on x86-64 and 8 elsewhere: counted as 16, which
+/// is never under).
+#[must_use]
+pub const fn table(bytes: usize) -> u64 {
+    allocation(bytes, 16)
 }
 
 /// What an entry of a `BTreeMap<K, V>` (or a `BTreeSet<K>`, `V` being `()`) takes: its share
@@ -400,5 +409,15 @@ mod tests {
         assert_eq!(btree_ascending::<u64, (u64, u64)>(11), 320);
         assert_eq!(btree_ascending::<u64, (u64, u64)>(12), 2 * 320 + 384);
         assert_eq!(btree_ascending::<u64, (u64, u64)>(90), 13 * 320 + 3 * 384);
+    }
+
+    /// A table is counted at the larger of the alignments a group may have, so never under
+    /// what it takes at the smaller.
+    #[test]
+    fn a_table_is_counted_at_its_group_s_largest_alignment() {
+        for bytes in (1..64 << 10).step_by(7) {
+            assert_eq!(table(bytes), allocation(bytes, 16), "{bytes}");
+            assert!(table(bytes) >= allocation(bytes, 8), "{bytes}");
+        }
     }
 }

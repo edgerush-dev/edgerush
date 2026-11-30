@@ -10,7 +10,7 @@
 
 use super::Key;
 use super::sync::Arc;
-use edgerush_memory::glibc::allocation;
+use edgerush_memory::mimalloc::table;
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
 use std::hash::BuildHasher;
@@ -31,14 +31,14 @@ struct Held {
 pub(super) struct KeySet<S, const PARTS: usize> {
     parts: [HashTable<Held>; PARTS],
     len: usize,
-    /// What its parts' tables take, as glibc allocates them: kept as they grow, which they
+    /// What its parts' tables take, as mimalloc allocates them: kept as they grow, which they
     /// do only as keys come in, never shrinking as keys go.
     bytes: u64,
     hasher: S,
 }
 
 impl<S, const PARTS: usize> KeySet<S, PARTS> {
-    /// What its parts' tables take, as glibc allocates them.
+    /// What its parts' tables take, as mimalloc allocates them.
     pub(super) const fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -99,10 +99,10 @@ impl<S: BuildHasher, const PARTS: usize> KeySet<S, PARTS> {
             parts, len, bytes, ..
         } = self;
         let part = &mut parts[Self::part_of(hash)];
-        let before = allocation(part.allocation_size());
+        let before = table(part.allocation_size());
         part.reserve(1, |held| held.hash);
         // A table only grows: never less than it was.
-        let grown = allocation(part.allocation_size()) - before;
+        let grown = table(part.allocation_size()) - before;
         *bytes += grown;
         let held = match part.entry(hash, |held| held.key.key == key.key, |held| held.hash) {
             Entry::Occupied(found) => {

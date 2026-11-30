@@ -70,6 +70,8 @@ tokio-boring.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
+# The tests' proxies run on the binary's allocator, as a data plane does.
+mimalloc.workspace = true
 # The rate-limiting service's pod, both modes, for the pods the data plane is tested
 # against.
 edgerush-cluster-modes.workspace = true

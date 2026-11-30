@@ -46,6 +46,25 @@ Options:
 /// "usage error" code).
 const EXIT_USAGE: u8 = 2;
 
+/// The binary's allocator, for every role it carries: mimalloc, as the rate-limiting
+/// service's (02 §). Against glibc a data plane hands back what a burst took (after large
+/// HTTP/3 answers, 40-50 MiB held where glibc kept 268), evicts a flood of new rate-limit
+/// keys in half the time, and serves HTTP/3 2-5% faster, for 2.5% more CPU a plain HTTP/1
+/// request and about 0.5 KB more an idle connection. It marks none of its memory for
+/// transparent huge pages (the crate's `no_thp`), and the process turns them off for itself
+/// as it starts, on Linux (`huge_pages_off`).
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Transparent huge pages off for the whole process, whatever the node gives (#618). A fault
+/// in memory that may take a huge page has the kernel compact memory first to find one, on
+/// the faulting thread: under mimalloc with them on, rate-limiting pods waited up to 137 ms
+/// on it, and a data plane took 15-18 MiB more at start.
+#[cfg(target_os = "linux")]
+fn huge_pages_off() -> io::Result<()> {
+    rustix::thread::disable_transparent_huge_pages(true).map_err(io::Error::from)
+}
+
 fn main() -> ExitCode {
     let args = std::env::args().skip(1);
     ExitCode::from(run(args, &mut io::stdout(), &mut io::stderr()))
@@ -60,6 +79,12 @@ fn run(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> u8 {
+    // Before any role takes its memory. A kernel without the switch leaves them as the node
+    // has them: said, not refused.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = huge_pages_off() {
+        let _nobody_reads = writeln!(stderr, "warning: transparent huge pages left on: {error}");
+    }
     let written = match args.next().as_deref() {
         None | Some("-h" | "--help") => write!(stdout, "{USAGE}").map(|()| 0),
         Some("-V" | "--version") => writeln!(stdout, "{VERSION}").map(|()| 0),
@@ -122,6 +147,19 @@ mod tests {
         assert!(stdout.is_empty());
         assert!(stderr.starts_with("error: unexpected argument '--bogus'"));
         assert!(stderr.contains(USAGE));
+    }
+
+    /// It turns transparent huge pages off for its process as it starts, whatever the command
+    /// and whatever the process had (#618).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn it_turns_huge_pages_off_as_it_starts() {
+        use rustix::thread::{disable_transparent_huge_pages, transparent_huge_pages_are_disabled};
+        disable_transparent_huge_pages(false).unwrap();
+        assert_eq!(transparent_huge_pages_are_disabled(), Ok(false));
+        let (status, _, stderr) = run_with(&["--version"]);
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(transparent_huge_pages_are_disabled(), Ok(true));
     }
 
     #[test]

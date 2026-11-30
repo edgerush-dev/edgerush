@@ -157,14 +157,14 @@ proptest! {
     }
 }
 
-/// A list counts its chunks as glibc allocates them, each with its room however few items
+/// A list counts its chunks as mimalloc allocates them, each with its room however few items
 /// it holds, and the list of them; empty, it takes nothing.
 #[test]
 fn a_list_counts_its_chunks_with_their_room() {
     let mut list = List::<u64, SMALL>::new();
     assert_eq!(list.bytes(), 0);
     list.push(1);
-    let chunk = allocation(SMALL * size_of::<u64>());
+    let chunk = allocation(SMALL * size_of::<u64>(), align_of::<u64>());
     let outer = |list: &List<u64, SMALL>| vec::<Vec<u64>>(list.items.chunks.capacity());
     assert_eq!(list.bytes(), chunk + outer(&list));
     for n in 2..=SMALL as u64 + 1 {
