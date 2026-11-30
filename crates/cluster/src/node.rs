@@ -78,7 +78,8 @@ struct Heard {
     /// Its wall clock when it sent it: 0 for none.
     wall: Time,
     /// When this pod sent the latest heartbeat it had heard from this pod, on this pod's
-    /// clock, if it heard one lately: what a lease is timed from.
+    /// clock, as the latest heartbeat to echo one said: what a lease is timed from. Kept
+    /// through later heartbeats echoing none, sent once their sender no longer heard this pod.
     echo: Option<Time>,
     /// Whether it held a lease when it sent it.
     leased: bool,
@@ -711,8 +712,8 @@ impl<V: Held> Node<V> {
         })
     }
 
-    /// Whether `member` and this pod have heard each other within `within`: its latest
-    /// heartbeat echoes one this pod sent within `within`, on this pod's own clock. Both ways,
+    /// Whether `member` and this pod have heard each other within `within`: the latest of its
+    /// heartbeats to echo one echoes one this pod sent within `within`, on this pod's own clock. Both ways,
     /// so that a pod whose own heartbeats are lost counts nobody, though it hears them all; and
     /// timed from the sending, so that old heartbeats reaching it late, saying they hear it,
     /// renew nothing.
@@ -3010,7 +3011,20 @@ impl<V: Held> Node<V> {
             ..
         } = heard;
         let known = self.heard_within(from, now, self.config.stop_serving);
-        self.heard.insert(from, heard);
+        // Its sender no longer hearing this pod, it echoes none: the echo it gave last still
+        // says when the two last heard each other, which a leader judges within `silence`. Lost,
+        // a leader thawing from a pause longer than the others' leases would read the heartbeats
+        // they sent meanwhile as none of them hearing it, and step down before they answer its
+        // first since (#611). A lease, within `stop_serving`, is not renewed by it: echoing
+        // none, its sender has heard nothing from this pod for `stop_serving` already.
+        let held_echo = self.heard.get(&from).and_then(|held| held.echo);
+        self.heard.insert(
+            from,
+            Heard {
+                echo: echo.or(held_echo),
+                ..heard
+            },
+        );
         if leased {
             self.leaseless.remove(&from);
         } else {
