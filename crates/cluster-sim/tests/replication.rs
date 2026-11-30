@@ -607,6 +607,51 @@ fn a_pod_paused_under_silence_stays_a_member_while_it_catches_up() {
     }
 }
 
+/// The leader paused for longer than the others' leases but less than `silence` less two
+/// heartbeats and a round trip keeps the lead: the heartbeats the others sent it meanwhile, no
+/// longer hearing it, echo none of its own, and on thawing it still counts them hearing it by
+/// the echoes they gave before, within `silence`, until they answer its first heartbeats.
+/// Otherwise it would step down at a pause, for an election (#611). Its last echo before the
+/// pause rides the others' next heartbeat after the one it echoes, a round trip and up to a
+/// heartbeat late, hence the two heartbeats. The others answer 10 ms late, as pods do from
+/// behind the requests queued in their one task: answered at once, it has their answers
+/// before its next tick, and never reads the heartbeats echoing none on their own.
+#[test]
+fn a_leader_paused_under_silence_keeps_the_lead() {
+    for seed in SEEDS {
+        let (mut world, _) = scenario::cluster(seed, shape());
+        world.set_default_link(Link {
+            delay: ms(10),
+            ..Link::lan()
+        });
+        world.run_for(ms(1_000));
+        let leader = world.leader().unwrap();
+        let before = world.table().unwrap().stamp();
+        // Pauses at different points between its heartbeats.
+        for round in 0..6 {
+            world.run_for(ms(1_500 + 17 * round));
+            world.freeze(leader, ms(350));
+        }
+        world.run_for(ms(2_000));
+        assert_eq!(world.leader(), Some(leader), "seed {seed}: lead lost");
+        let later: Vec<_> = world
+            .history()
+            .filter(|table| table.stamp() > before && table.term != before.0)
+            .map(|table| table.stamp())
+            .collect();
+        assert!(
+            later.is_empty(),
+            "seed {seed}: tables of other terms {later:?}"
+        );
+        assert!(world.settled(), "seed {seed}: not settled");
+        assert!(
+            world.stats.violations.is_empty(),
+            "{:?}",
+            world.stats.violations
+        );
+    }
+}
+
 /// A pod that cannot hear the leader alone still holds a lease through the others, and its
 /// heartbeats say so: the leader leaves it its shards, which it goes on serving, rather than
 /// give them a second owner while it learns of the move from the others.
