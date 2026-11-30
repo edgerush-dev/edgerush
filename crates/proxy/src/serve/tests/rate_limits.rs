@@ -862,7 +862,7 @@ fn rate_limits_need_native_128_bit_atomics() {
     use crate::serve::plane::runs_rate_limits;
     let unlimited = compile(&everything_config("127.0.0.1:1".parse().unwrap())).unwrap();
     assert_eq!(runs_rate_limits(&unlimited, false), Ok(()));
-    let mut config = limited(
+    let config = limited(
         everything_config("127.0.0.1:1".parse().unwrap()),
         &["127.0.0.1:1".to_owned()],
     );
@@ -905,23 +905,6 @@ fn rate_limits_need_native_128_bit_atomics() {
             want,
             "{when_unreachable}"
         );
-    }
-    // A burst that, with two cycles' refill, passes what a key's cycle holds: refused rather
-    // than held to less; one that fits runs.
-    for (burst, fits) in [(65_000, true), (70_000, false)] {
-        config.limits = Some(
-            serde_saphyr::from_str(&format!(
-                "limits:\n  - {{ name: per-client, key: client, model: {{ bucket: {{ rate: 10/h, burst: {burst} }} }} }}\n"
-            ))
-            .unwrap(),
-        );
-        let compiled = compile(&config).unwrap();
-        let want = if fits {
-            Ok(())
-        } else {
-            Err(ProxyError::LimitTooLarge("per-client".to_owned()))
-        };
-        assert_eq!(runs_rate_limits(&compiled, true), want, "burst {burst}");
     }
 }
 

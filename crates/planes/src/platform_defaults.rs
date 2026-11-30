@@ -274,7 +274,8 @@ pub struct PlatformDefaultsGatewayClassesDataPlaneRateLimitingAsynchronous {
     /// CycleMs is milliseconds between a proxy's messages to the service; 10
     /// unless said. Every limit's bucket holds at least two cycles of its rate,
     /// so a longer cycle asks for larger buckets: at 20 ms, a burst of 40 at
-    /// 1000/s.
+    /// 1000/s. A bucket and two cycles' refill fit 65,535, what a key's cycle
+    /// holds: at 10 ms, a burst of at most 63,521 at 100000/s.
     #[serde(rename = "cycleMs")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cycle_ms: Option<i64>,

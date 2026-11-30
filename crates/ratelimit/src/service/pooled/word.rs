@@ -369,6 +369,41 @@ mod tests {
     }
 
     proptest! {
+        /// What config refuses in the asynchronous mode as too large for a key's cycle is
+        /// what does not fit a pooled entry, for every rate and cycle: config says the
+        /// largest burst that fits in a sum of its own, and a burst at it, and around it,
+        /// fits here exactly when it is no larger.
+        #[test]
+        fn config_refuses_what_does_not_fit(
+            limit in 1u64..10_000_000,
+            window in prop_oneof![
+                Just(1_000_000_000u64),
+                Just(60_000_000_000),
+                Just(3_600_000_000_000),
+                Just(86_400_000_000_000),
+                1u64..u64::MAX,
+            ],
+            cycle_ms in 1u64..10_000,
+            near in -3i64..=3,
+            far in 1u64..1 << 42,
+            at_most in any::<bool>(),
+        ) {
+            let n = |n| NonZeroU64::new(n).unwrap();
+            let cycle = std::time::Duration::from_millis(cycle_ms);
+            let most = edgerush_config::asynchronous_most_burst(n(limit), n(window), cycle);
+            let burst = if at_most {
+                most.saturating_add_signed(near).max(1)
+            } else {
+                far
+            };
+            let nanos = u64::try_from(cycle.as_nanos()).unwrap();
+            prop_assert_eq!(
+                fits(contract(limit, window, burst), nanos),
+                burst <= most,
+                "most {}", most
+            );
+        }
+
         /// With the record lagging its word by up to a quarter of the field's range, the step
         /// is the true one wherever the gap is short of it, and a gap past half the range
         /// is a gap whatever the 16-bit number says.

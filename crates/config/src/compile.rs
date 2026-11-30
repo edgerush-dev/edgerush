@@ -32,7 +32,7 @@ use http::Method;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -750,10 +750,38 @@ const fn unsupported_in(
     }
 }
 
-/// `limit`'s bucket, if it refills in under two of the service's cycles: the copies the data
-/// planes decide from run up to a cycle and a message behind the owner's bucket, and one
-/// that refills within about that refuses clients within their rate (06 §4).
-fn bucket_under_two_cycles(limit: &CompiledLimit, cycle: Duration) -> Option<Problem> {
+/// What a key's cycle holds in the asynchronous mode: its allowance is a 16-bit field of the
+/// key's word (06 §6).
+const MOST_IN_A_CYCLE: u64 = 65_535;
+
+/// The slack the asynchronous mode's buckets are read with, in nanoseconds: what a bucket
+/// refills in it is added to the most a cycle may set (06 §6).
+const ASYNCHRONOUS_SLACK: u64 = 100_000;
+
+/// The largest burst a bucket of `count` requests a `window` (in nanoseconds) can have in the
+/// asynchronous mode at `cycle`, 0 if none: what the cycle may set, the whole bucket with the
+/// slack's refill and two cycles' refill (the cycle after a share keeps what the one before
+/// left), each rounded up by one, and one carried, is to fit what a key's cycle holds. The
+/// data plane's word takes the same sum; a test of the rate-limiting crate holds the two to
+/// one answer.
+#[must_use]
+pub fn asynchronous_most_burst(count: NonZeroU64, window: NonZeroU64, cycle: Duration) -> u64 {
+    let refilled = |span: u64| {
+        let refilled = u128::from(count.get()) * u128::from(span) / u128::from(window.get());
+        u64::try_from(refilled).unwrap_or(u64::MAX)
+    };
+    let cycle = u64::try_from(cycle.as_nanos()).unwrap_or(u64::MAX).max(1);
+    let taken =
+        u128::from(refilled(ASYNCHRONOUS_SLACK)) + 1 + 2 * (u128::from(refilled(cycle)) + 1) + 1;
+    u64::try_from(u128::from(MOST_IN_A_CYCLE).saturating_sub(taken)).unwrap_or(0)
+}
+
+/// `limit`'s bucket, if the asynchronous mode cannot run it at the service's `cycle`: if it
+/// refills in under two cycles, as the copies the data planes decide from run up to a cycle
+/// and a message behind the owner's bucket, and one that refills within about that refuses
+/// clients within their rate (06 §4); or if it does not fit what a key's cycle holds, which
+/// is refused, never held to less (06 §6). A rate no bucket can do both for is said alone.
+fn bucket_for_cycles(limit: &CompiledLimit, cycle: Duration) -> Option<Problem> {
     let CompiledModel::Bucket { rate, burst } = &limit.model else {
         return None;
     };
@@ -761,12 +789,30 @@ fn bucket_under_two_cycles(limit: &CompiledLimit, cycle: Duration) -> Option<Pro
     // Two cycles' worth of the rate, in requests times the window: the burst times the window
     // is to be no less.
     let needed = 2 * cycle.as_nanos() * u128::from(limit.count.get());
-    (u128::from(burst.get()) * window < needed).then(|| Problem::LimitBurstUnderTwoCycles {
-        burst: burst.get(),
-        rate: rate.clone(),
-        cycle_ms: cycle.as_millis(),
-        least: needed.div_ceil(window),
-    })
+    let least = needed.div_ceil(window).max(1);
+    let most = asynchronous_most_burst(limit.count, limit.window, cycle);
+    if u128::from(most) < least {
+        Some(Problem::LimitRateTooFastForACycle {
+            rate: rate.clone(),
+            cycle_ms: cycle.as_millis(),
+        })
+    } else if u128::from(burst.get()) * window < needed {
+        Some(Problem::LimitBurstUnderTwoCycles {
+            burst: burst.get(),
+            rate: rate.clone(),
+            cycle_ms: cycle.as_millis(),
+            least,
+        })
+    } else if burst.get() > most {
+        Some(Problem::LimitBurstPastACycle {
+            burst: burst.get(),
+            rate: rate.clone(),
+            cycle_ms: cycle.as_millis(),
+            most,
+        })
+    } else {
+        None
+    }
 }
 
 /// The most listeners a data plane has: what it sizes everything it keeps by listener to
@@ -1749,7 +1795,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
     }
     if let CompiledRateLimiting::Asynchronous(service) = &rate_limiting {
         for limit in engine.all() {
-            if let Some(problem) = bucket_under_two_cycles(&limit, service.cycle) {
+            if let Some(problem) = bucket_for_cycles(&limit, service.cycle) {
                 errors.push(Place::of(Object::Limit(limit.name.clone())).problem(problem));
             }
         }
@@ -3354,6 +3400,32 @@ pub enum Problem {
         cycle_ms: u128,
         /// The smallest burst that holds two cycles of the rate.
         least: u128,
+    },
+    /// A bucket that, with the slack's refill and two of the rate-limiting service's
+    /// cycles' refill, passes what a key's cycle holds in the asynchronous mode.
+    #[error(
+        "`model.bucket.burst` is {burst}: with two of `rate_limiting.service`'s {cycle_ms} ms cycles of `{rate}` it passes 65,535, the most a key's cycle holds: at most {most}"
+    )]
+    LimitBurstPastACycle {
+        /// The burst.
+        burst: u64,
+        /// The rate as it was written.
+        rate: String,
+        /// The service's cycle, in milliseconds.
+        cycle_ms: u128,
+        /// The largest burst that fits.
+        most: u64,
+    },
+    /// A rate no bucket can hold two of the rate-limiting service's cycles of and still fit
+    /// what a key's cycle holds.
+    #[error(
+        "`model.bucket.rate` is `{rate}`: no bucket holds two of `rate_limiting.service`'s {cycle_ms} ms cycles of it and, with their refill, fits 65,535, the most a key's cycle holds: a lower rate or a shorter cycle"
+    )]
+    LimitRateTooFastForACycle {
+        /// The rate as it was written.
+        rate: String,
+        /// The service's cycle, in milliseconds.
+        cycle_ms: u128,
     },
     /// A limit whose match does not compile.
     #[error("`match`, {field}: {message}")]
@@ -7653,6 +7725,95 @@ rate_limiting: {{ mode: {mode}, service: {{ addresses: ["rl-0:7000"]{tls}, key_s
             refused(1000, "1/s", 1, 2)
         );
         assert_eq!(with(", cycle_ms: 1000", "rate: 1/s, burst: 2"), Ok(()));
+    }
+
+    /// In the asynchronous mode a limit's bucket, with the slack's refill and two of the
+    /// service's cycles' refill, fits 65,535, what a key's cycle holds: a larger one is
+    /// refused, naming the largest that would do, and a rate too fast for any bucket to
+    /// hold two cycles of it and still fit is refused alone, saying so. Local mode, which
+    /// keeps no cycle, asks nothing of it.
+    #[test]
+    fn a_bucket_fits_what_a_keys_cycle_holds() {
+        let with_section = |section: &str, bucket: &str| {
+            let yaml = format!("listeners: {{}}\nroutes: []\nupstreams: {{}}\n{section}\n");
+            let mut config = config(&yaml);
+            let limits = format!(
+                "limits:\n  - {{ name: k, key: client, model: {{ bucket: {{ {bucket} }} }} }}\n"
+            );
+            config.limits = Some(serde_saphyr::from_str(&limits).unwrap());
+            compile(&config)
+                .map(|_| ())
+                .map_err(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        let with = |service: &str, bucket: &str| {
+            with_section(
+                &format!(
+                    "rate_limiting: {{ mode: asynchronous, service: {{ addresses: [\"rl-0:7000\"], key_secret: {SECRET}{service} }} }}"
+                ),
+                bucket,
+            )
+        };
+        let refused = |cycle: u64, rate: &str, burst: u64, most: u64| {
+            [format!(
+                "limit `k`: `model.bucket.burst` is {burst}: with two of `rate_limiting.service`'s {cycle} ms cycles of `{rate}` it passes 65,535, the most a key's cycle holds: at most {most}"
+            )]
+        };
+        let too_fast = |cycle: u64, rate: &str| {
+            [format!(
+                "limit `k`: `model.bucket.rate` is `{rate}`: no bucket holds two of `rate_limiting.service`'s {cycle} ms cycles of it and, with their refill, fits 65,535, the most a key's cycle holds: a lower rate or a shorter cycle"
+            )]
+        };
+        // 65,535 - 1 carried - the slack's refill (0, and 1 for its rounding) - two cycles'
+        // (1 each, and 1 each for their rounding) at the 10 ms cycle when left out.
+        assert_eq!(with("", "rate: 100/s, burst: 65529"), Ok(()));
+        assert_eq!(
+            with("", "rate: 100/s, burst: 65530").unwrap_err(),
+            refused(10, "100/s", 65_530, 65_529)
+        );
+        // #666's: 1,000 a cycle and 10 of slack, each with 1 for its rounding.
+        assert_eq!(with("", "rate: 100000/s, burst: 63521"), Ok(()));
+        assert_eq!(
+            with("", "rate: 100000/s, burst: 100000").unwrap_err(),
+            refused(10, "100000/s", 100_000, 63_521)
+        );
+        assert_eq!(
+            with_section(
+                "rate_limiting: { mode: local }",
+                "rate: 100000/s, burst: 100000"
+            ),
+            Ok(()),
+            "no cycle in local mode"
+        );
+        // Two cycles of it, 32,000, and 33,371 at most: either fits, and what is between.
+        assert_eq!(with("", "rate: 1600000/s, burst: 32000"), Ok(()));
+        assert_eq!(with("", "rate: 1600000/s, burst: 33371"), Ok(()));
+        assert_eq!(
+            with("", "rate: 1600000/s, burst: 33372").unwrap_err(),
+            refused(10, "1600000/s", 33_372, 33_371)
+        );
+        // Two cycles of it, 40,000, past the 25,331 at most: the rate is refused, once,
+        // whatever the burst, rather than asking for one at least and at most what cannot be.
+        for burst in [1, 30_000, 40_000, 100_000] {
+            assert_eq!(
+                with("", &format!("rate: 2000000/s, burst: {burst}")).unwrap_err(),
+                too_fast(10, "2000000/s"),
+                "burst {burst}"
+            );
+        }
+        assert_eq!(
+            with(", cycle_ms: 1", "rate: 2000000/s, burst: 40000"),
+            Ok(()),
+            "a shorter cycle"
+        );
+        // A longer cycle leaves less room: 100 a cycle at 1 s.
+        assert_eq!(
+            with(", cycle_ms: 1000", "rate: 100/s, burst: 65331"),
+            Ok(())
+        );
+        assert_eq!(
+            with(", cycle_ms: 1000", "rate: 100/s, burst: 65332").unwrap_err(),
+            refused(1000, "100/s", 65_332, 65_331)
+        );
     }
 
     const LIMITS: &str = r"

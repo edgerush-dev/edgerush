@@ -1424,11 +1424,6 @@ pub enum ProxyError {
     /// its runtime could not be had.
     #[error("`rate_limiting`: its thread cannot be started: {0}")]
     RateLimitThread(String),
-    /// A limit whose bucket and two cycles' refill pass 65,535, what a key's cycle can hold.
-    #[error(
-        "limit `{0}`: its burst and two cycles' refill pass 65,535, the most a key's cycle holds"
-    )]
-    LimitTooLarge(String),
     /// A listener's access log that cannot be opened to be written to.
     #[error("listener `{listener}`: its access log cannot be opened: {error}")]
     AccessLog {

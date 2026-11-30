@@ -584,6 +584,7 @@ dependencies = [
 name = "edgerush-ratelimit"
 version = "0.0.0"
 dependencies = [
+ "edgerush-config",
  "edgerush-memory",
  "hashbrown",
  "iai-callgrind",

@@ -215,7 +215,9 @@ pub struct RateLimitService {
     pub addresses: Vec<String>,
     /// Milliseconds between the process's messages to the service; 10 when left out. Every
     /// limit's bucket holds at least two cycles of its rate, so a longer cycle asks for
-    /// larger buckets: at 20 ms, a burst of 40 at `1000/s`.
+    /// larger buckets: at 20 ms, a burst of 40 at `1000/s`. A bucket and two cycles' refill
+    /// fit 65,535, what a key's cycle holds: at 10 ms, a burst of at most 63,521 at
+    /// `100000/s`.
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
     pub cycle_ms: Option<u64>,
