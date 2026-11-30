@@ -34,6 +34,24 @@ class IdleMemory(unittest.TestCase):
             self.assertIn("| idle-silent-2000 | ours | 2,000 | 1,000 KiB | 3,000 KiB | 1,029 |",
                           printed)
 
+    def test_held_h3_is_a_row_settled_or_not(self):
+        # What held.py writes: a figure once every connection was answered, and why there
+        # is none when the run never got there.
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            (directory / "ours.1.held-h3-1000.out").write_text(
+                "kind h3\nconnections 1000\nrss_quiet_kb 1000\nanswered 4000\n"
+                "last_first_answer_s 2.5\nrss_held_kb 3000\nper_connection_bytes 2048\n")
+            (directory / "nginx.1.held-h3-1000.out").write_text(
+                "kind h3\nconnections 1000\nrss_quiet_kb 1000\nanswered 3000\n"
+                "last_first_answer_s 31.2\nunsettled the last connection was first"
+                " answered at 31.2 s, with 1 samples after it where 3 are needed\n")
+            printed = table(directory)
+            self.assertIn("| held-h3-1000 | ours | 1,000 | 1,000 KiB | 3,000 KiB | 2,048 |",
+                          printed)
+            self.assertIn("| held-h3-1000 | nginx | 1,000 | 1,000 KiB | — | unsettled: the"
+                          " last connection was first answered at 31.2 s,", printed)
+
 
 class Probe(unittest.TestCase):
     def test_curls_times_are_read_in_milliseconds_with_its_connections(self):
