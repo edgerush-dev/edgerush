@@ -71,7 +71,8 @@ fn batch(from: PlaneId, sequence: u64, keys: impl Iterator<Item = u64>) -> Batch
     }
 }
 
-/// Pod 1 among `pods`, their first table taken and its lease held at `now`.
+/// Pod 1 among `pods`, their first table taken, its replicas holding the whole copies it sent
+/// them, and its lease held at `now`.
 fn member(pods: &[NodeId], now: Time) -> Pod {
     let mut config = Config::defaults();
     config.shards = 256;
@@ -83,12 +84,43 @@ fn member(pods: &[NodeId], now: Time) -> Pod {
         .collect();
     let replicas = pods.len().saturating_sub(1);
     let first = table::first(&members, 256, replicas, 1);
-    let _ = pod.receive(1, StoreMessage::TableReply { table: first }, now);
+    let sent = pod.receive(1, StoreMessage::TableReply { table: first }, now);
+    held(&mut pod, sent, now);
     lease(&mut pod, pods, now);
     pod
 }
 
-/// Its peers heard at `now`, its lease held.
+/// Each copy in `sent`, and each its answers let go on, said held at `now` by the replica it
+/// went to: an owner sends no copy of what changes to a replica still taking its whole copy of
+/// the shard.
+fn held(pod: &mut Pod, mut sent: Outbox, now: Time) {
+    while !sent.is_empty() {
+        let mut next = Outbox::new();
+        for (to, message) in sent {
+            if let Message::Store(StoreMessage::Replicate {
+                shard,
+                term,
+                assignment,
+                version,
+                more: false,
+                ..
+            }) = message
+            {
+                let held = StoreMessage::Replicated {
+                    shard,
+                    term,
+                    assignment,
+                    version,
+                    senders: 0,
+                };
+                next.extend(pod.receive(to, held, now));
+            }
+        }
+        sent = next;
+    }
+}
+
+/// Its peers heard at `now`, its lease held, and what it copies at its tick then held.
 fn lease(pod: &mut Pod, pods: &[NodeId], now: Time) {
     let hears: Vec<(NodeId, Time)> = pods.iter().map(|id| (*id, now)).collect();
     for peer in pods.iter().copied().filter(|peer| *peer != 1) {
@@ -104,7 +136,8 @@ fn lease(pod: &mut Pod, pods: &[NodeId], now: Time) {
         };
         let _ = pod.receive(peer, heard, now);
     }
-    let _ = pod.tick(now);
+    let sent = pod.tick(now);
+    held(pod, sent, now);
 }
 
 /// The only pod of its service, so that it owns every key, holding `HELD` keys from data
