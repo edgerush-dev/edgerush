@@ -1704,6 +1704,7 @@ idle)
     # written to, after one request, and after one head of most of the 64 KiB a head may
     # be (14 section 9's measurement checkpoint).
     idle_runs() {
+        local kind count
         for kind in silent one-request large-head; do
             for count in $IDLE_COUNTS; do
                 idle_memory "$1.idle-$kind-$count" "$kind" "$count"
