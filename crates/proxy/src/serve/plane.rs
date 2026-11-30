@@ -30,9 +30,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// without the native 128-bit compare-and-swap it needs (`supported` false): local mode's
 /// keys, the asynchronous mode's entries, and the synchronous mode's own keys when it
 /// decides itself where owners cannot be reached. A lock in its place would put one on
-/// every request. And, in the asynchronous mode, one with a limit whose largest allowance a
-/// cycle could pass what a key's entry holds, rather than hold it to less and refuse what it
-/// allows.
+/// every request. A limit too large for what an asynchronous key's cycle holds is refused as
+/// the config is compiled, by the control plane before it serves one.
 pub(super) fn runs_rate_limits(config: &Compiled, supported: bool) -> Result<(), ProxyError> {
     let keeps_words = match config.rate_limiting() {
         CompiledRateLimiting::Off => false,
@@ -43,22 +42,6 @@ pub(super) fn runs_rate_limits(config: &Compiled, supported: bool) -> Result<(),
     };
     if keeps_words && !supported {
         return Err(ProxyError::RateLimitsUnsupported);
-    }
-    let Some(service) = config.rate_limit_service() else {
-        return Ok(());
-    };
-    let cycle = u64::try_from(service.cycle.as_nanos()).unwrap_or(u64::MAX);
-    for limit in config.limits() {
-        // A window is refused in this mode as the config is compiled.
-        let Some(contract) = <edgerush_ratelimit::service::Contract as crate::ratelimit::Held>::of(
-            limit,
-            limit.count,
-        ) else {
-            continue;
-        };
-        if !edgerush_ratelimit::service::pooled::fits(contract, cycle) {
-            return Err(ProxyError::LimitTooLarge(limit.name.clone()));
-        }
     }
     Ok(())
 }

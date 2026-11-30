@@ -13,6 +13,8 @@ hashbrown.workspace = true
 portable-atomic.workspace = true
 
 [dev-dependencies]
+# What config refuses in the asynchronous mode, held to what `pooled::fits` says fits.
+edgerush-config.workspace = true
 iai-callgrind.workspace = true
 proptest.workspace = true
 

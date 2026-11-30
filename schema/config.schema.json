@@ -1264,7 +1264,7 @@
           "minItems": 1
         },
         "cycle_ms": {
-          "description": "Milliseconds between the process's messages to the service; 10 when left out. Every\nlimit's bucket holds at least two cycles of its rate, so a longer cycle asks for\nlarger buckets: at 20 ms, a burst of 40 at `1000/s`.",
+          "description": "Milliseconds between the process's messages to the service; 10 when left out. Every\nlimit's bucket holds at least two cycles of its rate, so a longer cycle asks for\nlarger buckets: at 20 ms, a burst of 40 at `1000/s`. A bucket and two cycles' refill\nfit 65,535, what a key's cycle holds: at 10 ms, a burst of at most 63,521 at\n`100000/s`.",
           "type": [
             "integer",
             "null"
