@@ -285,16 +285,25 @@ def middle(values):
     return statistics.median(values), min(values), max(values)
 
 
+def cell(values, digits, unit=""):
+    """The median of the reps, and their range when they differ."""
+    median, low, high = middle(values)
+    text = f"{median:,.{digits}f}{unit}"
+    if low != high:
+        text += f" ({low:,.{digits}f}–{high:,.{digits}f})"
+    return text
+
+
 def main(directory):
     runs = defaultdict(list)
-    held = {}
+    held = defaultdict(list)
     past_ports = []
     for out in sorted(directory.glob("*.out")):
         subject, _, scenario = out.name[: -len(".out")].rpartition(".")
         model = subject.rsplit(".", 1)[0] if subject.rsplit(".", 1)[-1].isdigit() else subject
         text = out.read_text()
         if "rss_quiet_kb" in text:
-            held[(scenario, model)] = memory(text)
+            held[(scenario, model)].append(memory(text))
             continue
         try:
             result = generator(text)
@@ -361,14 +370,10 @@ def main(directory):
             if not values:
                 cells.append("")
                 continue
-            median, low, high = middle(values)
             digits = 0 if column in ("rate", "bad", "mhz", "rss_peak") else 2
             if column.startswith("instructions") or column == "cycles":
                 digits = 1
-            cell = f"{median:,.{digits}f}"
-            if len(values) > 1 and low != high:
-                cell += f" ({low:,.{digits}f}–{high:,.{digits}f})"
-            cells.append(cell)
+            cells.append(cell(values, digits))
         threads = "; ".join(result.get("threads", "") for result in results)
         print(f"| {scenario} | {model} | {len(results)} | " + " | ".join(cells) + f" | {threads} |")
 
@@ -418,20 +423,35 @@ def main(directory):
 
     if held:
         # Not a row of the table: what a connection costs while nothing happens on it is
-        # not a rate and has no latency.
+        # not a rate and has no latency. The held figures are the settled reps'; a rep that
+        # never settled is counted, with why, and weighs nothing.
         print()
-        print("| scenario | variant | connections | RSS quiet | RSS held | bytes each |")
-        print("|---|---|---|---|---|---|")
-        for (scenario, model), read in sorted(held.items()):
-            if not read:
+        print("| scenario | variant | runs | connections | RSS quiet | RSS held | bytes each "
+              "| unsettled |")
+        print("|---|---|---|---|---|---|---|---|")
+        for (scenario, model), reads in sorted(held.items()):
+            reads = [read for read in reads if read]
+            if not reads:
                 continue
-            if "per_connection_bytes" in read:
-                weighed = f"{read['rss_held_kb']:,} KiB | {read['per_connection_bytes']:,}"
+            settled = [read for read in reads if "per_connection_bytes" in read]
+            unsettled = [
+                read.get("unsettled", "no figure")
+                for read in reads
+                if "per_connection_bytes" not in read
+            ]
+            if settled:
+                weighed = (
+                    cell([read["rss_held_kb"] for read in settled], 0, " KiB") + " | "
+                    + cell([read["per_connection_bytes"] for read in settled], 0)
+                )
             else:
-                weighed = f"— | unsettled: {read.get('unsettled', 'no figure')}"
+                weighed = "— | —"
+            why = f"{len(unsettled)} of {len(reads)}: {'; '.join(unsettled)}" if unsettled else ""
             print(
-                f"| {scenario} | {model} | {read['connections']:,} |"
-                f" {read['rss_quiet_kb']:,} KiB | {weighed} |"
+                f"| {scenario} | {model} | {len(reads)} |"
+                f" {cell([read['connections'] for read in reads], 0)} |"
+                f" {cell([read['rss_quiet_kb'] for read in reads], 0, ' KiB')} | {weighed} |"
+                f" {why} |"
             )
 
 

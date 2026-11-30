@@ -31,8 +31,8 @@ class IdleMemory(unittest.TestCase):
                 "kind silent\nconnections 2000\nopen 1990\nrss_quiet_kb 1000\n"
                 "rss_held_kb 3000\nper_connection_bytes 1029\n")
             printed = table(directory)
-            self.assertIn("| idle-silent-2000 | ours | 2,000 | 1,000 KiB | 3,000 KiB | 1,029 |",
-                          printed)
+            self.assertIn("| idle-silent-2000 | ours | 1 | 2,000 | 1,000 KiB | 3,000 KiB | 1,029 |"
+                          "  |", printed)
 
     def test_held_h3_is_a_row_settled_or_not(self):
         # What held.py writes: a figure once every connection was answered, and why there
@@ -47,10 +47,36 @@ class IdleMemory(unittest.TestCase):
                 "last_first_answer_s 31.2\nunsettled the last connection was first"
                 " answered at 31.2 s, with 1 samples after it where 3 are needed\n")
             printed = table(directory)
-            self.assertIn("| held-h3-1000 | ours | 1,000 | 1,000 KiB | 3,000 KiB | 2,048 |",
+            self.assertIn("| held-h3-1000 | ours | 1 | 1,000 | 1,000 KiB | 3,000 KiB | 2,048 |  |",
                           printed)
-            self.assertIn("| held-h3-1000 | nginx | 1,000 | 1,000 KiB | — | unsettled: the"
+            self.assertIn("| held-h3-1000 | nginx | 1 | 1,000 | 1,000 KiB | — | — | 1 of 1: the"
                           " last connection was first answered at 31.2 s,", printed)
+
+    def test_every_rep_counts_the_median_with_its_range(self):
+        # #682: each rep overwrote the one before, and the table gave the last rep's figure.
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            for rep, held, each in ((1, 434_000, 43_455), (2, 446_000, 44_634), (3, 440_000, 44_000)):
+                (directory / f"ours.{rep}.held-h3-10000.out").write_text(
+                    f"kind h3\nconnections 10000\nrss_quiet_kb {9000 + rep}\nanswered 40000\n"
+                    f"last_first_answer_s 20.5\nrss_held_kb {held}\nper_connection_bytes {each}\n")
+            printed = table(directory)
+            self.assertIn("| held-h3-10000 | ours | 3 | 10,000 | 9,002 KiB (9,001–9,003) |"
+                          " 440,000 KiB (434,000–446,000) | 44,000 (43,455–44,634) |  |", printed)
+
+    def test_unsettled_reps_are_counted_and_left_out_of_the_figures(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            for rep, each in ((1, 2048), (3, 2148)):
+                (directory / f"ours.{rep}.held-h3-1000.out").write_text(
+                    "kind h3\nconnections 1000\nrss_quiet_kb 1000\nanswered 4000\n"
+                    f"last_first_answer_s 2.5\nrss_held_kb 3000\nper_connection_bytes {each}\n")
+            (directory / "ours.2.held-h3-1000.out").write_text(
+                "kind h3\nconnections 1000\nrss_quiet_kb 1000\nanswered 3990\n"
+                "last_first_answer_s 2.5\nunsettled 10 requests failed\n")
+            printed = table(directory)
+            self.assertIn("| held-h3-1000 | ours | 3 | 1,000 | 1,000 KiB | 3,000 KiB |"
+                          " 2,098 (2,048–2,148) | 1 of 3: 10 requests failed |", printed)
 
 
 class Probe(unittest.TestCase):
