@@ -1209,30 +1209,33 @@ probe_h3() { # name
 }
 
 # What HTTP/3 connections cost held open: COUNT of them on a proxy started afresh, a request
-# every ten seconds on each, weighed once they are all up and have asked once.
+# every ten seconds on each, weighed once they are all up and have asked once. h2load takes
+# many seconds to bring thousands up, so the proxy is weighed every 5 s through a 45 s load
+# (`<name>.samples`), and held.py takes the median of the samples after h2load's last first
+# answer, or says the run never settled.
 held_h3() { # name, count
     local name=$1 count=$2
     stop_proxy
     start_proxy "${name%%.*}"
     sleep 1
-    local quiet
+    local quiet began
     quiet=$(python3 "$here/rss.py" "$proxy_pid")
-    taskset -c "$GEN_CPUS" "$H2LOAD3" --alpn-list=h3 -t2 -c"$count" -m1 --rps=0.1 -D 15 \
+    began=$(date +%s%N)
+    taskset -c "$GEN_CPUS" "$H2LOAD3" --alpn-list=h3 -t2 -c"$count" -m1 --rps=0.1 -D 45 \
         --connect-to="$proxy_at" "$proxy" >"$OUT/$name.load" 2>&1 &
-    local load=$!
-    sleep 11
-    local held
-    held=$(python3 "$here/rss.py" "$proxy_pid")
+    local load=$! taken now
+    : >"$OUT/$name.samples"
+    for _ in $(seq 8); do
+        sleep 5
+        taken=$(python3 "$here/rss.py" "$proxy_pid")
+        now=$(( ($(date +%s%N) - began) / 1000000 ))
+        printf '%d.%03d %s\n' $((now / 1000)) $((now % 1000)) "$taken" >>"$OUT/$name.samples"
+    done
     wait "$load" || true
     {
         echo "kind h3"
         echo "connections $count"
-        # h2load's count of the requests answered, one or two a connection: that all of
-        # them were up.
-        echo "answered $(awk '/^requests:/ { print $8 + 0 }' "$OUT/$name.load")"
-        echo "rss_quiet_kb $quiet"
-        echo "rss_held_kb $held"
-        echo "per_connection_bytes $(( (held - quiet) * 1024 / count ))"
+        python3 "$here/held.py" "$OUT/$name.load" "$OUT/$name.samples" "$quiet" "$count"
     } >"$OUT/$name.out"
     echo "done: $name"
 }

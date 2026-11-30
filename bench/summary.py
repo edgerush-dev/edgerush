@@ -153,13 +153,15 @@ def errors(text):
 
 
 def memory(text):
-    """What idle connections cost: the lines bench/run.sh's idle_memory writes."""
+    """What idle or held connections cost: the lines bench/run.sh's idle_memory and
+    held_h3 write. A held_h3 run that never settled has no figure, and says why."""
     read = dict(
         line.split(maxsplit=1) for line in text.splitlines() if " " in line
     )
-    if "per_connection_bytes" not in read:
+    if "rss_quiet_kb" not in read:
         return None
-    return {key: value if key == "kind" else int(value) for key, value in read.items()}
+    words = ("kind", "unsettled", "last_first_answer_s")
+    return {key: value if key in words else int(value) for key, value in read.items()}
 
 
 def probed(path):
@@ -291,7 +293,7 @@ def main(directory):
         subject, _, scenario = out.name[: -len(".out")].rpartition(".")
         model = subject.rsplit(".", 1)[0] if subject.rsplit(".", 1)[-1].isdigit() else subject
         text = out.read_text()
-        if "per_connection_bytes" in text:
+        if "rss_quiet_kb" in text:
             held[(scenario, model)] = memory(text)
             continue
         try:
@@ -423,10 +425,13 @@ def main(directory):
         for (scenario, model), read in sorted(held.items()):
             if not read:
                 continue
+            if "per_connection_bytes" in read:
+                weighed = f"{read['rss_held_kb']:,} KiB | {read['per_connection_bytes']:,}"
+            else:
+                weighed = f"— | unsettled: {read.get('unsettled', 'no figure')}"
             print(
                 f"| {scenario} | {model} | {read['connections']:,} |"
-                f" {read['rss_quiet_kb']:,} KiB | {read['rss_held_kb']:,} KiB |"
-                f" {read['per_connection_bytes']:,} |"
+                f" {read['rss_quiet_kb']:,} KiB | {weighed} |"
             )
 
 
