@@ -11,6 +11,12 @@
     reason = "the iai-callgrind macros generate public items without docs"
 )]
 
+/// What is measured runs on the binary's allocator (`edgerush`'s `main.rs`), as a data
+/// plane does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use edgerush_bench_support::warmed;
 use edgerush_proxy::slots::Slots;
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use std::future::Future;
@@ -56,7 +62,8 @@ fn run<F: Future<Output = u8>>(mut future: Pin<&mut F>) -> u8 {
 
 // Each request's future made in a slot of the worker's, run, and dropped where it stands.
 #[library_benchmark]
-fn in_a_slot() -> u32 {
+#[bench::warm(warmed(()))]
+fn in_a_slot(_warmed: ()) -> u32 {
     requests_in_slots()
 }
 

@@ -20,6 +20,12 @@
     reason = "the iai-callgrind macros generate public items without docs"
 )]
 
+/// What is measured runs on the binary's allocator (`edgerush`'s `main.rs`), as a data
+/// plane does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use edgerush_bench_support::warmed;
 use edgerush_ratelimit::local::{Decision, Handles, Limit, Local, Rolling, Window};
 use edgerush_ratelimit::service::{Contract, Keyed};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
@@ -171,8 +177,8 @@ fn decide_all(setup: (Worker, Limit), limits: usize) -> (Decision, Worker) {
 /// A registry of a hundred thousand keys, `KEY` among them unless said, made through another
 /// worker's handles, and a worker with none. The other's handles are handed on, boxed, as
 /// `Worker` is: dropped here, their tables would be freed just before what is measured, and
-/// its first allocation would pay for glibc sorting them, more instructions than making the
-/// key itself (GitHub #222).
+/// an allocator may leave work from a free to the next allocation (under glibc, sorting the
+/// freed blocks cost more instructions than making the key itself, GitHub #222).
 fn registry(with_key: bool) -> (Worker, Limit, Box<Handles<Keyed>>) {
     let mut worker: Worker = Box::new((Local::new(hasher()), Handles::new(hasher())));
     let contract = contract(100);
@@ -186,8 +192,8 @@ fn registry(with_key: bool) -> (Worker, Limit, Box<Handles<Keyed>>) {
 }
 
 #[library_benchmark]
-#[bench::found(registry(true))]
-#[bench::made(registry(false))]
+#[bench::found(warmed(registry(true)))]
+#[bench::made(warmed(registry(false)))]
 fn first_meeting(
     setup: (Worker, Limit, Box<Handles<Keyed>>),
 ) -> (Decision, Worker, Box<Handles<Keyed>>) {

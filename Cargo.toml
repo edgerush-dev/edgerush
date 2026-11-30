@@ -32,6 +32,8 @@ boring = "5.2"
 # The buffers an answer is read into, and the frames cut from them without a copy. Already
 # in the tree through hyper and http, at the same version.
 bytes = "1.12"
+# Benchmark-only: what the micro-benchmarks share (10 §3).
+edgerush-bench-support = { path = "crates/bench-support" }
 edgerush-certificates = { path = "crates/certificates" }
 edgerush-cluster = { path = "crates/cluster" }
 edgerush-cluster-asynchronous = { path = "crates/cluster-asynchronous" }

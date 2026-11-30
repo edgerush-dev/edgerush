@@ -19,6 +19,11 @@
     reason = "the iai-callgrind macros generate public items without docs"
 )]
 
+/// What is measured runs on the binary's allocator (`edgerush`'s `main.rs`), as a data
+/// plane does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use edgerush_config::{Compiled, Config, compile};
 use edgerush_proxy::map_head::MapHead;
 use edgerush_proxy::storage::{LIMIT, Storage};

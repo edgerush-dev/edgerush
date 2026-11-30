@@ -12,6 +12,12 @@
     reason = "the iai-callgrind macros generate public items without docs"
 )]
 
+/// What is measured runs on the binary's allocator (`edgerush`'s `main.rs`), as a data
+/// plane does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use edgerush_bench_support::warmed;
 use edgerush_filters::{PathModifier, Query, Redirect, Requested, Scheme};
 use edgerush_router::PathPattern;
 use http::HeaderValue;
@@ -57,9 +63,9 @@ fn origin_moved() -> Redirect {
 
 // The redirect is handed back so that dropping it is not measured.
 #[library_benchmark]
-#[bench::moved_path(path_moved())]
-#[bench::to_https(https_asked())]
-#[bench::to_other_origin(origin_moved())]
+#[bench::moved_path(warmed(path_moved()))]
+#[bench::to_https(warmed(https_asked()))]
+#[bench::to_other_origin(warmed(origin_moved()))]
 fn location(redirect: Redirect) -> (Redirect, HeaderValue) {
     let location = black_box(&redirect)
         .location(black_box(&requested()))

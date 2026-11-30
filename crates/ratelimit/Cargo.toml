@@ -16,6 +16,10 @@ portable-atomic.workspace = true
 # What config refuses in the asynchronous mode, held to what `pooled::fits` says fits.
 edgerush-config.workspace = true
 iai-callgrind.workspace = true
+# The allocator warmed before what is measured allocates.
+edgerush-bench-support.workspace = true
+# The benchmarks run on the binary's allocator, as a data plane does.
+mimalloc.workspace = true
 proptest.workspace = true
 
 [target.'cfg(loom)'.dev-dependencies]

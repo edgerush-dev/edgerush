@@ -13,7 +13,13 @@
     reason = "the iai-callgrind macros generate public items without docs"
 )]
 
+/// What is measured runs on the binary's allocator (`edgerush`'s `main.rs`), as a data
+/// plane does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use bytes::Bytes;
+use edgerush_bench_support::warmed;
 use edgerush_proxy::kept::Frames;
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use std::hint::black_box;
@@ -27,19 +33,19 @@ fn frames(count: usize, size: usize) -> Frames {
 // A small request's body, one frame; 64 KiB in frames of 1 KiB; 64 KiB in frames of 16 KiB,
 // which are kept as they are; and 4 KiB in frames of a byte, as one-byte chunks arrive.
 #[library_benchmark]
-#[bench::small(frames(1, 200))]
-#[bench::kib_frames(frames(64, 1024))]
-#[bench::large_frames(frames(4, 16 * 1024))]
-#[bench::byte_frames(frames(4096, 1))]
+#[bench::small(warmed(frames(1, 200)))]
+#[bench::kib_frames(warmed(frames(64, 1024)))]
+#[bench::large_frames(warmed(frames(4, 16 * 1024)))]
+#[bench::byte_frames(warmed(frames(4096, 1)))]
 fn recorded(body: Frames) -> usize {
     edgerush_proxy::kept::recorded(black_box(body))
 }
 
 #[library_benchmark]
-#[bench::small(frames(1, 200))]
-#[bench::kib_frames(frames(64, 1024))]
-#[bench::large_frames(frames(4, 16 * 1024))]
-#[bench::byte_frames(frames(4096, 1))]
+#[bench::small(warmed(frames(1, 200)))]
+#[bench::kib_frames(warmed(frames(64, 1024)))]
+#[bench::large_frames(warmed(frames(4, 16 * 1024)))]
+#[bench::byte_frames(warmed(frames(4096, 1)))]
 fn mirrored(body: Frames) -> usize {
     edgerush_proxy::kept::mirrored(black_box(body))
 }

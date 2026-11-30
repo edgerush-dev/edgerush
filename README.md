@@ -300,7 +300,11 @@ directory (`target/vendored`) of their own. CI (`.github/workflows/ci.yml`) runs
 ## Benchmarks
 
 Micro benchmarks count instructions under valgrind (`iai-callgrind`), so results do not
-depend on how busy the machine is. They need Linux; WSL2 is enough.
+depend on how busy the machine is. They need Linux; WSL2 is enough. They run on the
+binaries' allocator, mimalloc, except the rule evaluation benchmark, whose DHAT counts only
+what the C library's `malloc` hands out. A benchmark whose measured code allocates takes its
+input through `edgerush_bench_support::warmed`, so that it counts what a thread already
+serving pays rather than mimalloc fetching its first page of a size.
 
 ```sh
 cargo install iai-callgrind-runner --version 0.16.1   # must match Cargo.toml exactly

@@ -1,0 +1,15 @@
+[package]
+name = "edgerush-bench-support"
+description = "What EdgeRush's micro-benchmarks share: the allocator left as a serving thread has it before what is measured; benchmark-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+# mimalloc's classes as the size model has them, which the classes warmed are held to.
+edgerush-memory.workspace = true
+
+[lints]
+workspace = true

@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dev-dependencies]
 iai-callgrind.workspace = true
+# The benchmarks run on the binary's allocator, as a data plane does.
+mimalloc.workspace = true
 
 [target.'cfg(loom)'.dev-dependencies]
 loom.workspace = true

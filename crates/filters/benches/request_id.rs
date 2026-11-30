@@ -8,6 +8,12 @@
     reason = "the iai-callgrind macros generate public items without docs"
 )]
 
+/// What is measured runs on the binary's allocator (`edgerush`'s `main.rs`), as a data
+/// plane does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use edgerush_bench_support::warmed;
 use edgerush_filters::request_id::{LENGTH, RANDOM_BYTES, text, value};
 use http::header::HeaderValue;
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
@@ -23,7 +29,8 @@ fn as_text() -> [u8; LENGTH] {
 }
 
 #[library_benchmark]
-fn as_value() -> HeaderValue {
+#[bench::warm(warmed(()))]
+fn as_value(_warmed: ()) -> HeaderValue {
     value(black_box(NOW), black_box(RANDOM))
 }
 

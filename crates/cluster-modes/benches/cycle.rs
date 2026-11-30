@@ -15,6 +15,12 @@
     reason = "the iai-callgrind macros generate public items without docs"
 )]
 
+/// What is measured runs on the service's allocator (`edgerush-ratelimit-service`'s
+/// `main.rs`), as a pod does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use edgerush_bench_support::warmed;
 use edgerush_cluster::{Config, Message as StoreMessage, NodeId, Time, table};
 use edgerush_cluster_asynchronous::{Answers, Routed};
 use edgerush_cluster_modes::Pod;
@@ -137,7 +143,7 @@ fn answered() -> (Plane, Vec<Answers>, u64) {
 }
 
 #[library_benchmark]
-#[bench::hundred_keys(admitted())]
+#[bench::hundred_keys(warmed(admitted()))]
 fn on_cycle(setup: (Plane, Box<Pod>, u64)) -> (Plane, Box<Pod>) {
     let (mut plane, pod, now) = setup;
     plane.on_cycle(black_box(now));
@@ -149,7 +155,7 @@ fn on_cycle(setup: (Plane, Box<Pod>, u64)) -> (Plane, Box<Pod>) {
 }
 
 #[library_benchmark]
-#[bench::hundred_keys(answered())]
+#[bench::hundred_keys(warmed(answered()))]
 fn on_reply(setup: (Plane, Vec<Answers>, u64)) -> Plane {
     let (mut plane, answers, now) = setup;
     for answers in answers {

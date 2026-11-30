@@ -17,6 +17,12 @@
     reason = "the iai-callgrind macros generate public items without docs"
 )]
 
+/// What is measured runs on the binary's allocator (`edgerush`'s `main.rs`), as a data
+/// plane does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use edgerush_bench_support::warmed;
 use edgerush_config::{Compiled, Config, compile};
 use edgerush_proxy::l4::hello::{Hello, read};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
@@ -30,9 +36,9 @@ const ACROSS_RECORDS: &[u8] = include_bytes!("../../../fuzz/seeds/tls_hello/acro
 const UNNAMED: &[u8] = include_bytes!("../../../fuzz/seeds/tls_hello/unnamed");
 
 #[library_benchmark]
-#[bench::one_record(NAMED)]
-#[bench::three_records(ACROSS_RECORDS)]
-#[bench::no_name(UNNAMED)]
+#[bench::one_record(warmed(NAMED))]
+#[bench::three_records(warmed(ACROSS_RECORDS))]
+#[bench::no_name(warmed(UNNAMED))]
 fn read_hello(bytes: &[u8]) -> bool {
     black_box(matches!(read(black_box(bytes)), Hello::Whole(_)))
 }

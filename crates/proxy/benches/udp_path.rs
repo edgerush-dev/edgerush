@@ -19,6 +19,12 @@
     reason = "the iai-callgrind macros generate public items without docs"
 )]
 
+/// What is measured runs on the binary's allocator (`edgerush`'s `main.rs`), as a data
+/// plane does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use edgerush_bench_support::warmed;
 use edgerush_config::{Config, compile};
 use edgerush_proxy::{Proxy, Worker};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
@@ -142,8 +148,8 @@ fn fresh(direct: bool) -> Served {
 }
 
 #[library_benchmark]
-#[bench::through_the_listener(fresh(false))]
-#[bench::straight_to_the_backend(fresh(true))]
+#[bench::through_the_listener(warmed(fresh(false)))]
+#[bench::straight_to_the_backend(warmed(fresh(true)))]
 fn new_client(served: Served) -> SocketAddr {
     served.local.block_on(&served.runtime, async {
         for client in &served.clients {

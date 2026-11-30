@@ -18,6 +18,10 @@ thiserror.workspace = true
 
 [dev-dependencies]
 iai-callgrind.workspace = true
+# The allocator warmed before what is measured allocates.
+edgerush-bench-support.workspace = true
+# The benchmarks run on the binary's allocator, as a data plane does.
+mimalloc.workspace = true
 proptest.workspace = true
 
 [[bench]]

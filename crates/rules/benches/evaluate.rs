@@ -3,6 +3,10 @@
 //! that what the expressions cost over the work itself is the difference. DHAT counts what
 //! each allocates.
 //!
+//! Alone among the benchmarks, it runs on the system's allocator rather than the binary's
+//! mimalloc: DHAT sees only blocks taken through the C library's `malloc`, and mimalloc takes
+//! its memory from the kernel itself, so under it every rule would count as allocating nothing.
+//!
 //! Linux only (valgrind): `cargo bench -p edgerush-rules --bench evaluate`, see the
 //! repository README.
 

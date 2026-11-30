@@ -12,6 +12,11 @@
     reason = "the iai-callgrind macros generate public items without docs"
 )]
 
+/// What is measured runs on the binary's allocator (`edgerush`'s `main.rs`), as a data
+/// plane does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use edgerush_filters::HeaderModifier;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
