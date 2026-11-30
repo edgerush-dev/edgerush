@@ -16,6 +16,10 @@ edgerush-cluster-synchronous.workspace = true
 edgerush-memory.workspace = true
 edgerush-ratelimit.workspace = true
 iai-callgrind.workspace = true
+# The allocator warmed before what is measured allocates.
+edgerush-bench-support.workspace = true
+# The benchmarks run on the service's allocator, as a pod does.
+mimalloc.workspace = true
 proptest.workspace = true
 
 [[bench]]

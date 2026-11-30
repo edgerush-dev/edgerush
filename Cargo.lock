@@ -280,6 +280,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "edgerush-bench-support"
+version = "0.0.0"
+dependencies = [
+ "edgerush-memory",
+]
+
+[[package]]
 name = "edgerush-certificates"
 version = "0.0.0"
 dependencies = [
@@ -308,12 +315,14 @@ dependencies = [
 name = "edgerush-cluster-modes"
 version = "0.0.0"
 dependencies = [
+ "edgerush-bench-support",
  "edgerush-cluster",
  "edgerush-cluster-asynchronous",
  "edgerush-cluster-synchronous",
  "edgerush-memory",
  "edgerush-ratelimit",
  "iai-callgrind",
+ "mimalloc",
  "proptest",
 ]
 
@@ -346,6 +355,7 @@ dependencies = [
  "edgerush-rules",
  "http",
  "iai-callgrind",
+ "mimalloc",
  "proptest",
  "schemars",
  "serde",
@@ -460,9 +470,11 @@ dependencies = [
 name = "edgerush-filters"
 version = "0.0.0"
 dependencies = [
+ "edgerush-bench-support",
  "edgerush-router",
  "http",
  "iai-callgrind",
+ "mimalloc",
  "proptest",
  "thiserror",
 ]
@@ -534,6 +546,7 @@ version = "0.0.0"
 dependencies = [
  "iai-callgrind",
  "loom",
+ "mimalloc",
 ]
 
 [[package]]
@@ -543,6 +556,7 @@ dependencies = [
  "arc-swap",
  "boring",
  "bytes",
+ "edgerush-bench-support",
  "edgerush-certificates",
  "edgerush-cluster",
  "edgerush-cluster-asynchronous",
@@ -586,11 +600,13 @@ dependencies = [
 name = "edgerush-ratelimit"
 version = "0.0.0"
 dependencies = [
+ "edgerush-bench-support",
  "edgerush-config",
  "edgerush-memory",
  "hashbrown",
  "iai-callgrind",
  "loom",
+ "mimalloc",
  "portable-atomic",
  "proptest",
 ]
@@ -632,8 +648,10 @@ dependencies = [
 name = "edgerush-router"
 version = "0.0.0"
 dependencies = [
+ "edgerush-bench-support",
  "http",
  "iai-callgrind",
+ "mimalloc",
  "proptest",
  "regex",
  "thiserror",
@@ -654,6 +672,7 @@ name = "edgerush-telemetry"
 version = "0.0.0"
 dependencies = [
  "iai-callgrind",
+ "mimalloc",
  "proptest",
  "serde_json",
 ]

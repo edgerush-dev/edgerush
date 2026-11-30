@@ -70,7 +70,8 @@ tokio-boring.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
-# The tests' proxies run on the binary's allocator, as a data plane does.
+# The tests' proxies and the benchmarks run on the binary's allocator, as a data plane
+# does.
 mimalloc.workspace = true
 # The rate-limiting service's pod, both modes, for the pods the data plane is tested
 # against.
@@ -85,6 +86,8 @@ edgerush-kubernetes = { workspace = true, features = ["testing"] }
 hyper = { workspace = true, features = ["client"] }
 hyper-util = { workspace = true, features = ["client-legacy", "server-auto", "service"] }
 iai-callgrind.workspace = true
+# The allocator warmed before what is measured allocates.
+edgerush-bench-support.workspace = true
 proptest.workspace = true
 # A real gRPC client and server, for the acceptance tests of the four call shapes
 # (`tests/grpc_calls.rs`): payloads stay bytes, so no protobuf, and no router.

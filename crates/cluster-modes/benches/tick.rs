@@ -14,6 +14,12 @@
     reason = "the iai-callgrind macros generate public items without docs"
 )]
 
+/// What is measured runs on the service's allocator (`edgerush-ratelimit-service`'s
+/// `main.rs`), as a pod does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use edgerush_bench_support::warmed;
 use edgerush_cluster::{Config, Key, Kind, Message as StoreMessage, Time, table};
 use edgerush_cluster_asynchronous::{Batch, Entry};
 use edgerush_cluster_modes::{Outbox, Pod};
@@ -203,9 +209,9 @@ fn over_the_cap() -> (Box<Pod>, Time) {
 }
 
 #[library_benchmark]
-#[bench::none_due(nothing_due())]
-#[bench::after_a_gap(a_second_on())]
-#[bench::past_capacity(over_the_cap())]
+#[bench::none_due(warmed(nothing_due()))]
+#[bench::after_a_gap(warmed(a_second_on()))]
+#[bench::past_capacity(warmed(over_the_cap()))]
 fn on_tick(setup: (Box<Pod>, Time)) -> (Outbox, Box<Pod>) {
     let (mut pod, now) = setup;
     let out = pod.tick(black_box(now));

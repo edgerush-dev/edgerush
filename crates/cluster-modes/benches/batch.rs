@@ -11,6 +11,12 @@
     reason = "the iai-callgrind macros generate public items without docs"
 )]
 
+/// What is measured runs on the service's allocator (`edgerush-ratelimit-service`'s
+/// `main.rs`), as a pod does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use edgerush_bench_support::warmed;
 use edgerush_cluster::{Config, Key, Kind, Message as StoreMessage, NodeId, Time, table};
 use edgerush_cluster_asynchronous::{Answers, Batch, Entry};
 use edgerush_cluster_modes::{Message, Outbox, Pod};
@@ -148,9 +154,9 @@ fn among_three() -> (Box<Pod>, Batch) {
 }
 
 #[library_benchmark]
-#[bench::one_plane(holding(1))]
-#[bench::sixteen_planes(holding(16))]
-#[bench::a_third_of_them(among_three())]
+#[bench::one_plane(warmed(holding(1)))]
+#[bench::sixteen_planes(warmed(holding(16)))]
+#[bench::a_third_of_them(warmed(among_three()))]
 fn on_batch(setup: (Box<Pod>, Batch)) -> (Answers, Box<Pod>) {
     let (mut pod, batch) = setup;
     let answers = pod.batch(black_box(batch), black_box(3 * CYCLE));
@@ -160,7 +166,7 @@ fn on_batch(setup: (Box<Pod>, Batch)) -> (Answers, Box<Pod>) {
 
 // The batch and the tick after, which copies its changes to the two replicas.
 #[library_benchmark]
-#[bench::copied_among_three(among_three())]
+#[bench::copied_among_three(warmed(among_three()))]
 fn on_batch_then_copied(setup: (Box<Pod>, Batch)) -> (Answers, Outbox, Box<Pod>) {
     let (mut pod, batch) = setup;
     let answers = pod.batch(black_box(batch), black_box(3 * CYCLE));

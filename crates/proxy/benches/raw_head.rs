@@ -17,7 +17,13 @@
     reason = "the iai-callgrind macros generate public items without docs"
 )]
 
+/// What is measured runs on the binary's allocator (`edgerush`'s `main.rs`), as a data
+/// plane does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use bytes::Bytes;
+use edgerush_bench_support::warmed;
 use edgerush_config::{Compiled, Config, compile};
 use edgerush_filters::HeaderModifier;
 use edgerush_proxy::fields::FieldLines;
@@ -123,21 +129,21 @@ fn draw() -> u64 {
 #[library_benchmark]
 #[benches::requests(
     args = [
-        (shop(), peer(), sent("/pages/about?lang=en", Some("shop.example.com"))),
-        (shop(), peer(), sent("/cart/items?page=3", Some("shop.example.com"))),
-        (shop(), peer(), sent("/pages/./a/../about?lang=en", Some("shop.example.com"))),
-        (shop(), peer(), sent("http://shop.example.com/pages/about?lang=en", Some("shop.example.com"))),
-        (shop(), peer(), sent_with(
+        (shop(), peer(), warmed(sent("/pages/about?lang=en", Some("shop.example.com")))),
+        (shop(), peer(), warmed(sent("/cart/items?page=3", Some("shop.example.com")))),
+        (shop(), peer(), warmed(sent("/pages/./a/../about?lang=en", Some("shop.example.com")))),
+        (shop(), peer(), warmed(sent("http://shop.example.com/pages/about?lang=en", Some("shop.example.com")))),
+        (shop(), peer(), warmed(sent_with(
             "/pages/about?lang=en",
             Some("shop.example.com"),
             &[("connection", "keep-alive"), ("keep-alive", "timeout=5"), ("te", "trailers")]
-        )),
-        (shop(), peer(), sent_with(
+        ))),
+        (shop(), peer(), warmed(sent_with(
             "http://shop.example.com/pages.Pages/About",
             Some("shop.example.com"),
             &[("te", "trailers"), ("content-type", "application/grpc")]
-        )),
-        (shop(), peer(), sent("/pages/about", Some("other.example.org"))),
+        ))),
+        (shop(), peer(), warmed(sent("/pages/about", Some("other.example.org")))),
     ]
 )]
 fn by_raw(
@@ -185,21 +191,21 @@ fn by_raw(
 #[library_benchmark]
 #[benches::requests(
     args = [
-        (shop(), peer(), sent("/pages/about?lang=en", Some("shop.example.com"))),
-        (shop(), peer(), sent("/cart/items?page=3", Some("shop.example.com"))),
-        (shop(), peer(), sent("/pages/./a/../about?lang=en", Some("shop.example.com"))),
-        (shop(), peer(), sent("http://shop.example.com/pages/about?lang=en", Some("shop.example.com"))),
-        (shop(), peer(), sent_with(
+        (shop(), peer(), warmed(sent("/pages/about?lang=en", Some("shop.example.com")))),
+        (shop(), peer(), warmed(sent("/cart/items?page=3", Some("shop.example.com")))),
+        (shop(), peer(), warmed(sent("/pages/./a/../about?lang=en", Some("shop.example.com")))),
+        (shop(), peer(), warmed(sent("http://shop.example.com/pages/about?lang=en", Some("shop.example.com")))),
+        (shop(), peer(), warmed(sent_with(
             "/pages/about?lang=en",
             Some("shop.example.com"),
             &[("connection", "keep-alive"), ("keep-alive", "timeout=5"), ("te", "trailers")]
-        )),
-        (shop(), peer(), sent_with(
+        ))),
+        (shop(), peer(), warmed(sent_with(
             "http://shop.example.com/pages.Pages/About",
             Some("shop.example.com"),
             &[("te", "trailers"), ("content-type", "application/grpc")]
-        )),
-        (shop(), peer(), sent("/pages/about", Some("other.example.org"))),
+        ))),
+        (shop(), peer(), warmed(sent("/pages/about", Some("other.example.org")))),
     ]
 )]
 fn by_map(
@@ -313,8 +319,8 @@ fn decided_map(sent: &Bytes) -> Parts {
 // Writing a decided request's head for the upstream, both ways: the usual request, and one
 // the rule changes. Its length worked out first and room made for it, as the exchange does.
 #[library_benchmark]
-#[bench::usual_form(decided_raw(&sent("/pages/about?lang=en", Some("shop.example.com"))))]
-#[bench::with_header_changes(decided_raw(&sent("/cart/items?page=3", Some("shop.example.com"))))]
+#[bench::usual_form(warmed(decided_raw(&sent("/pages/about?lang=en", Some("shop.example.com")))))]
+#[bench::with_header_changes(warmed(decided_raw(&sent("/cart/items?page=3", Some("shop.example.com")))))]
 fn write_raw(head: RawHead) -> (RawHead, Vec<u8>) {
     let mut out = Vec::with_capacity(2048);
     let len = head_len(head.method(), head.uri(), black_box(&head), Sending::None);
@@ -332,8 +338,8 @@ fn write_raw(head: RawHead) -> (RawHead, Vec<u8>) {
 }
 
 #[library_benchmark]
-#[bench::usual_form(decided_map(&sent("/pages/about?lang=en", Some("shop.example.com"))))]
-#[bench::with_header_changes(decided_map(&sent("/cart/items?page=3", Some("shop.example.com"))))]
+#[bench::usual_form(warmed(decided_map(&sent("/pages/about?lang=en", Some("shop.example.com")))))]
+#[bench::with_header_changes(warmed(decided_map(&sent("/cart/items?page=3", Some("shop.example.com")))))]
 fn write_map(head: Parts) -> (Parts, Vec<u8>) {
     let mut out = Vec::with_capacity(2048);
     let len = head_len(
@@ -401,9 +407,9 @@ fn response_changes() -> Option<HeaderModifier> {
 // every path does to an upstream's answer (the `Trailer` declaration, the hop-by-hop fields
 // taken off, the rule's changes) and what every answer says last, for an HTTP/1.1 client.
 #[library_benchmark]
-#[bench::usual(answer(&[]), None)]
-#[bench::keep_alive(answer(&[("connection", "keep-alive"), ("keep-alive", "timeout=5")]), None)]
-#[bench::with_header_changes(answer(&[]), response_changes())]
+#[bench::usual(answer(&[]), warmed(None))]
+#[bench::keep_alive(answer(&[("connection", "keep-alive"), ("keep-alive", "timeout=5")]), warmed(None))]
+#[bench::with_header_changes(answer(&[]), warmed(response_changes()))]
 fn answer_raw(
     sent: Bytes,
     changes: Option<HeaderModifier>,
@@ -430,9 +436,9 @@ fn answer_raw(
 }
 
 #[library_benchmark]
-#[bench::usual(answer(&[]), None)]
-#[bench::keep_alive(answer(&[("connection", "keep-alive"), ("keep-alive", "timeout=5")]), None)]
-#[bench::with_header_changes(answer(&[]), response_changes())]
+#[bench::usual(answer(&[]), warmed(None))]
+#[bench::keep_alive(answer(&[("connection", "keep-alive"), ("keep-alive", "timeout=5")]), warmed(None))]
+#[bench::with_header_changes(answer(&[]), warmed(response_changes()))]
 fn answer_map(
     sent: Bytes,
     changes: Option<HeaderModifier>,

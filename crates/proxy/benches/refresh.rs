@@ -18,6 +18,12 @@
     reason = "the iai-callgrind macros generate public items without docs"
 )]
 
+/// What is measured runs on the binary's allocator (`edgerush`'s `main.rs`), as a data
+/// plane does, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use edgerush_bench_support::warmed;
 use edgerush_config::{Compiled, Config, compile};
 use edgerush_proxy::upstream::balancing::{Balancing, Carry};
 use edgerush_proxy::upstream::destination::{Destinations, Keys};
@@ -76,13 +82,13 @@ fn reloaded(upstreams: usize, one_moved: bool, one_behind: bool) -> Reloaded {
 }
 
 #[library_benchmark]
-#[bench::unchanged_10(reloaded(10, false, true))]
-#[bench::unchanged_1000(reloaded(1_000, false, true))]
-#[bench::unchanged_10000(reloaded(10_000, false, true))]
-#[bench::one_moved_1000(reloaded(1_000, true, true))]
-#[bench::one_moved_10000(reloaded(10_000, true, true))]
-#[bench::by_name_1000(reloaded(1_000, true, false))]
-#[bench::by_name_10000(reloaded(10_000, true, false))]
+#[bench::unchanged_10(warmed(reloaded(10, false, true)))]
+#[bench::unchanged_1000(warmed(reloaded(1_000, false, true)))]
+#[bench::unchanged_10000(warmed(reloaded(10_000, false, true)))]
+#[bench::one_moved_1000(warmed(reloaded(1_000, true, true)))]
+#[bench::one_moved_10000(warmed(reloaded(10_000, true, true)))]
+#[bench::by_name_1000(warmed(reloaded(1_000, true, false)))]
+#[bench::by_name_10000(warmed(reloaded(10_000, true, false)))]
 fn refresh(mut reloaded: Reloaded) -> Reloaded {
     reloaded.balancing.refresh(
         2,
