@@ -1785,7 +1785,7 @@ fn say(stderr: &mut impl Write, line: std::fmt::Arguments<'_>) {
 mod tests {
     use super::*;
     use edgerush_config::{Config, compile};
-    use edgerush_proxy::connections::{Loads, QUIC_MOST};
+    use edgerush_proxy::connections::Loads;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn parsed(args: &[&str]) -> Result<Parsed, UsageError> {
@@ -2227,7 +2227,7 @@ upstreams: {{}}
         let connections = crate::limits::Connections {
             each: 64,
             set_by: "the test",
-            quic: QUIC_MOST,
+            memory: None,
         };
         let running = per_core::start(
             &proxy,
@@ -2298,7 +2298,7 @@ upstreams: {{}}
         let connections = crate::limits::Connections {
             each: 64,
             set_by: "the test",
-            quic: QUIC_MOST,
+            memory: None,
         };
         let running = per_core::start(
             &proxy,
@@ -2422,7 +2422,7 @@ upstreams: {{}}
     /// A drain ends as soon as the last connection goes.
     #[test]
     fn a_drain_ends_when_the_last_connection_goes() {
-        let loads = Loads::new(2, 8, QUIC_MOST, 1);
+        let loads = Loads::new(2, 8, None, 1);
         let (one, two) = (loads.hold(0, 0), loads.hold(1, 0));
         let (_stopping, stop) = mpsc::channel();
         let going = thread::spawn(move || {
@@ -2444,7 +2444,7 @@ upstreams: {{}}
     /// as well as those it does.
     #[test]
     fn a_drain_waits_on_connections_the_balancer_does_not_see() {
-        let loads = Loads::new(1, 8, QUIC_MOST, 1);
+        let loads = Loads::new(1, 8, None, 1);
         let quic = Arc::new(AtomicUsize::new(1));
         let going = Arc::clone(&quic);
         let (_stopping, stop) = mpsc::channel();
@@ -2468,7 +2468,7 @@ upstreams: {{}}
     /// A connection that outlasts the drain is not waited for.
     #[test]
     fn a_drain_ends_when_time_is_up() {
-        let loads = Loads::new(1, 8, QUIC_MOST, 1);
+        let loads = Loads::new(1, 8, None, 1);
         let _held = loads.hold(0, 0);
         let (_stopping, stop) = mpsc::channel();
         let began = Instant::now();
@@ -2484,7 +2484,7 @@ upstreams: {{}}
     /// Told to stop again, a drain ends at once, and so does one nobody can stop.
     #[test]
     fn a_drain_ends_when_told_to_stop_again() {
-        let loads = Loads::new(1, 8, QUIC_MOST, 1);
+        let loads = Loads::new(1, 8, None, 1);
         let _held = loads.hold(0, 0);
         let (stopping, stop) = mpsc::channel();
         stopping.send(Told::Stop).unwrap();
@@ -2569,7 +2569,7 @@ upstreams: {{}}
     /// drain goes on until the last connection goes.
     #[test]
     fn a_drain_is_not_cut_short_by_what_ends_as_it_drains() {
-        let loads = Loads::new(1, 8, QUIC_MOST, 1);
+        let loads = Loads::new(1, 8, None, 1);
         let held = loads.hold(0, 0);
         let (stopping, stop) = mpsc::channel();
         let accepting = Ended {
@@ -2593,7 +2593,7 @@ upstreams: {{}}
     /// process to fail with once the drain is done (03 §2; review A01-02, C3).
     #[test]
     fn a_panic_as_the_workers_drain_is_remembered_and_the_drain_goes_on() {
-        let loads = Loads::new(1, 8, QUIC_MOST, 1);
+        let loads = Loads::new(1, 8, None, 1);
         let held = loads.hold(0, 0);
         let (stopping, stop) = mpsc::channel();
         let panicked = |what: &str| Ended {

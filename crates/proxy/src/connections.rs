@@ -3,7 +3,7 @@
 //! The kernel deals connections out by a hash of their addresses, which is even over
 //! thousands and not over four: a handful of long-lived HTTP/2 connections often end up on
 //! one worker while the others have nothing to do. So the worker that accepts a connection
-//! looks at what every worker holds and gives the connection to the one that holds least,
+//! looks at what every worker holds and gives the connection to the one that holds fewest,
 //! as HAProxy does. That is one look and at most one hand-over for a connection, and
 //! nothing for a request.
 //!
@@ -11,52 +11,68 @@
 //! balances at accept counts them. A connection that turns out busier than the others
 //! stays where it is.
 //!
-//! The same count bounds what a worker holds ([14 §8](../../../docs/14-downstream-server.md)).
-//! A worker at its cap does not accept: what comes meanwhile waits in the kernel's backlog,
-//! as with HAProxy, and costs the worker nothing until one of its connections ends —
-//! lingering to its close included, since a connection counts until it is let go of.
+//! The same count bounds what a worker holds ([14 §8](../../../docs/14-downstream-server.md)),
+//! and so, where the pod has a memory limit, does a second count: the memory its
+//! connections are charged, each kind at what it was measured to cost ([`Kind::cost`]).
+//! A connection is taken only where it fits under both. A worker without room does not
+//! accept: what comes meanwhile waits in the kernel's backlog, as with HAProxy, and costs
+//! the worker nothing until one of its connections ends — lingering to its close included,
+//! since a connection counts until it is let go of. A TCP connection is placed only on a
+//! worker with memory to spare for it; the one that accepted it always has.
 //!
 //! And connections are counted by listener, so that one listener cannot take every
-//! connection there is room for: once seven eighths of all the workers' room is held, a
-//! listener that holds its fair share stops accepting while the others carry on
-//! ([03 §9](../../../docs/03-data-plane.md), [`crate::share`]). Balancing keeps the
-//! workers level, so a share of all of them is a share of each.
+//! connection there is room for: once seven eighths of all the workers' connections, or of
+//! their memory, are held, a listener that holds its fair share of it stops accepting while
+//! the others carry on ([03 §9](../../../docs/03-data-plane.md), [`crate::share`]).
+//! Balancing keeps the workers level, so a share of all of them is a share of each.
 //!
 //! A WebSocket carried for an HTTP/2 or HTTP/3 client counts as one of its worker's
-//! connections too, for as long as it is open: its backend is a connection of its own
-//! beside the client's one, and a client connection may carry a hundred of them. It is
-//! refused while its worker has no room, or its listener holds its share ([`Loads::take`]).
+//! connections too, for as long as it is open, at a TCP connection's cost: its backend is a
+//! connection of its own beside the client's one, and a client connection may carry a
+//! hundred of them. It is refused while its worker has no room, or its listener holds its
+//! share ([`Loads::take`]).
 //!
-//! So does an HTTP/3 connection, as up to three ([`Loads::take_quic`]): the cap is sized from
-//! the pod's memory at what an idle TCP connection costs, and an HTTP/3 connection costs
-//! more than twice that. Where memory does not set the cap, it counts for less, down to
-//! one. Its worker owns it from its first packet, so it is never placed elsewhere; without
-//! room its Initial is dropped, and the client sends it again.
+//! So do an HTTP/3 connection and a UDP session, each at its own cost. An HTTP/3
+//! connection's worker owns it from its first packet, and a UDP session's worker its
+//! client, so neither is ever placed elsewhere; without room an Initial, or a new client's
+//! datagram, is dropped, and the client sends it again.
 
 use crate::share::over_share;
+use edgerush_config::memory::{CONNECTION_COST, QUIC_CONNECTION_COST, UDP_SESSION_COST};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
-/// What a connection counts as in a worker's load. Loads are counted in sixteenths of a
-/// connection, so that one that costs more than a connection and less than three can
-/// count as what it costs.
-pub const CONNECTION: usize = 16;
+/// What a connection is, for what it is charged of its worker's memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A TCP connection, or what holds as much as one: a WebSocket carried for an HTTP/2 or
+    /// HTTP/3 client.
+    Tcp,
+    /// An HTTP/3 connection.
+    Quic,
+    /// A UDP session.
+    Udp,
+}
 
-/// The most an HTTP/3 connection counts as: three connections. The cap is sized from the
-/// pod's memory at 32 KiB a connection, what the dearest kind of idle TCP connection costs
-/// ([03 §9]); a held HTTP/3 connection costs 51 KB ([16 §8]), all of it the process's, since
-/// it has no socket of its own. Rounded up, so that the cap never counts one short. Where
-/// open files or a worker's bound set the cap instead, an HTTP/3 connection holds no file
-/// of its own and counts for less: whoever makes the [`Loads`] says how much.
-///
-/// [03 §9]: ../../../docs/03-data-plane.md
-/// [16 §8]: ../../../docs/16-http3.md
-pub const QUIC_MOST: usize = 3 * CONNECTION;
+impl Kind {
+    /// What a connection of this kind is charged of its worker's memory, in bytes
+    /// ([`edgerush_config::memory`]).
+    #[must_use]
+    pub fn cost(self) -> usize {
+        let cost = match self {
+            Self::Tcp => CONNECTION_COST,
+            Self::Quic => QUIC_CONNECTION_COST,
+            Self::Udp => UDP_SESSION_COST,
+        };
+        usize::try_from(cost).unwrap_or(usize::MAX)
+    }
+}
 
-/// The worker that a connection accepted by `own` goes to: the one with the least load.
-/// `own` keeps it if none has less; among others that tie, the next one after `own` gets
-/// it, so that they are given to in turn and not the first of them every time.
+/// The worker that a connection accepted by `own` goes to: the one with the fewest. `own`
+/// keeps it if none has fewer; among others that tie, the next one after `own` gets it, so
+/// that they are given to in turn and not the first of them every time. A worker that may
+/// not take it is given as `usize::MAX`, which is never fewer than what `own` holds.
 ///
 /// `own` must be a position in `loads`; one that is not keeps the connection.
 fn least_loaded(loads: &[usize], own: usize) -> usize {
@@ -73,17 +89,20 @@ fn least_loaded(loads: &[usize], own: usize) -> usize {
         .unwrap_or(own)
 }
 
-/// How many connections every worker holds, and how many it may, and how many every
-/// listener holds. Written to when a connection comes or goes, never for a request, so the
-/// workers' numbers can share a line of cache. Every count is in sixteenths of a connection
-/// ([`CONNECTION`]).
+/// How many connections every worker holds, and how many it may; what memory they are
+/// charged, and how much they may be; and both by listener. Written to when a connection
+/// comes or goes, never for a request, so the workers' numbers can share a line of cache.
+/// Without a memory limit nothing is charged: the memory counts are not kept.
 #[derive(Debug)]
 pub struct Loads {
     held: Vec<AtomicUsize>,
-    /// How much a worker may hold before it stops accepting.
+    /// How many connections a worker may hold before it stops accepting.
     cap: usize,
-    /// What an HTTP/3 connection counts as.
-    quic: usize,
+    /// For every worker, the memory its connections are charged; none without a limit.
+    charged: Vec<AtomicUsize>,
+    /// How much memory a worker's connections may be charged, in bytes; none without a
+    /// limit.
+    memory: Option<usize>,
     /// For every worker and listener, at `worker * listeners + listener`, what wakes the
     /// worker's accepting on the listener when the worker has room again: one for each
     /// listener, since each accepts on its own, and the one woken may have nothing to
@@ -91,8 +110,12 @@ pub struct Loads {
     room: Vec<Notify>,
     /// Connections held by every worker together.
     total: AtomicUsize,
+    /// Memory charged to every worker together.
+    total_charged: AtomicUsize,
     /// Connections held, by listener's slot, whichever worker holds them.
     by_listener: Vec<AtomicUsize>,
+    /// Memory charged, by listener's slot; none without a limit.
+    charged_by_listener: Vec<AtomicUsize>,
     /// How many listeners there are, among the slots: one alone may take all the room.
     listening: AtomicUsize,
     /// How many listeners hold at least one connection.
@@ -103,19 +126,29 @@ pub struct Loads {
 }
 
 impl Loads {
-    /// The counts of `workers` workers that may each hold `cap` connections, on
-    /// `listeners` slots of listeners, each taken until [`Loads::listening`] says otherwise,
-    /// none held, an HTTP/3 connection counting as `quic` sixteenths of one: from
-    /// [`CONNECTION`] to [`QUIC_MOST`], and held to that.
+    /// The counts of `workers` workers that may each hold `cap` connections, charged at
+    /// most `memory` bytes (none: no limit), on `listeners` slots of listeners, each taken
+    /// until [`Loads::listening`] says otherwise, none held.
     #[must_use]
-    pub fn new(workers: usize, cap: usize, quic: usize, listeners: usize) -> Arc<Self> {
+    pub fn new(workers: usize, cap: usize, memory: Option<usize>, listeners: usize) -> Arc<Self> {
+        let counted = |count: usize| (0..count).map(|_| AtomicUsize::new(0)).collect();
+        let charged = |count: usize| {
+            if memory.is_some() {
+                counted(count)
+            } else {
+                Vec::new()
+            }
+        };
         Arc::new(Self {
-            held: (0..workers).map(|_| AtomicUsize::new(0)).collect(),
-            cap: cap.saturating_mul(CONNECTION),
-            quic: quic.clamp(CONNECTION, QUIC_MOST),
+            held: counted(workers),
+            cap,
+            charged: charged(workers),
+            memory,
             room: (0..workers * listeners).map(|_| Notify::new()).collect(),
             total: AtomicUsize::new(0),
-            by_listener: (0..listeners).map(|_| AtomicUsize::new(0)).collect(),
+            total_charged: AtomicUsize::new(0),
+            by_listener: counted(listeners),
+            charged_by_listener: charged(listeners),
             listening: AtomicUsize::new(listeners),
             holding: AtomicUsize::new(0),
             listener_room: (0..workers * listeners).map(|_| Notify::new()).collect(),
@@ -149,12 +182,18 @@ impl Loads {
 
     /// The connections all the workers together may hold.
     fn limit(&self) -> usize {
-        (self.cap / CONNECTION).saturating_mul(self.held.len())
+        self.cap.saturating_mul(self.held.len())
     }
 
-    /// Whether `listener` may take another connection: always, but where every worker's
-    /// room is seven eighths held and the listener holds its fair share of it. One that is
-    /// not there has none. Reckoned in whole connections, a part of one counted as one.
+    /// The memory all the workers' connections together may be charged, if it is limited.
+    fn memory_limit(&self) -> Option<usize> {
+        self.memory
+            .map(|memory| memory.saturating_mul(self.held.len()))
+    }
+
+    /// Whether `listener` may take another connection: always, but where seven eighths of
+    /// every worker's connections, or of their memory, are held and the listener holds its
+    /// fair share of it. One that is not there has none.
     ///
     /// Workers that look at the same moment may each take one: a share is passed by at
     /// most that many.
@@ -163,36 +202,60 @@ impl Loads {
         let Some(own) = self.by_listener.get(listener) else {
             return true;
         };
-        !over_share(
-            self.limit(),
-            connections(self.total.load(Ordering::Relaxed)),
-            connections(own.load(Ordering::Relaxed)),
-            self.holding.load(Ordering::Relaxed),
-            self.listening.load(Ordering::Relaxed) < 2,
-        )
+        let holding = self.holding.load(Ordering::Relaxed);
+        let alone = self.listening.load(Ordering::Relaxed) < 2;
+        let over = |limit, held: &AtomicUsize, holds: &AtomicUsize| {
+            over_share(
+                limit,
+                held.load(Ordering::Relaxed),
+                holds.load(Ordering::Relaxed),
+                holding,
+                alone,
+            )
+        };
+        if over(self.limit(), &self.total, own) {
+            return false;
+        }
+        match (self.memory_limit(), self.charged_by_listener.get(listener)) {
+            (Some(limit), Some(charged)) => !over(limit, &self.total_charged, charged),
+            _ => true,
+        }
     }
 
-    /// Whether `worker` has room under its cap for another connection. One that is not there
-    /// has room.
+    /// Whether `worker` has room for another TCP connection. One that is not there has room.
     ///
     /// A worker that accepts only while this holds stays within its cap, and so does every
-    /// worker it gives connections to, which hold no more than it does — except that
-    /// workers that look at the same moment may each place one on the same worker, and a
-    /// worker's listeners that are woken together may each accept one: the cap is passed
-    /// by at most that many.
+    /// worker it gives connections to, which hold no more than it does and have memory for
+    /// it — except that workers that look at the same moment may each place one on the same
+    /// worker, and a worker's listeners that are woken together may each accept one: a cap
+    /// is passed by at most that many.
     #[must_use]
     pub fn has_room(&self, worker: usize) -> bool {
-        self.fits(worker, CONNECTION)
+        self.fits(worker, Kind::Tcp)
     }
 
-    /// Whether `worker` has room under its cap for `load` more. One that is not there has.
-    fn fits(&self, worker: usize, load: usize) -> bool {
+    /// Whether `worker` has room for a connection of `kind`: among its connections, and in
+    /// its memory. One that is not there has.
+    fn fits(&self, worker: usize, kind: Kind) -> bool {
         self.held
             .get(worker)
-            .is_none_or(|held| held.load(Ordering::Relaxed).saturating_add(load) <= self.cap)
+            .is_none_or(|held| held.load(Ordering::Relaxed) < self.cap)
+            && self.has_memory_for(worker, kind)
     }
 
-    /// Waits until `worker` has room, and `listener` has room for another connection.
+    /// Whether `worker`'s memory has room for a connection of `kind`: always without a
+    /// limit. One that is not there has.
+    fn has_memory_for(&self, worker: usize, kind: Kind) -> bool {
+        match (self.memory, self.charged.get(worker)) {
+            (Some(memory), Some(charged)) => {
+                charged.load(Ordering::Relaxed).saturating_add(kind.cost()) <= memory
+            }
+            _ => true,
+        }
+    }
+
+    /// Waits until `worker` has room for a TCP connection, and `listener` has room for
+    /// another connection.
     pub async fn room(&self, worker: usize, listener: usize) {
         let at = worker * self.by_listener.len() + listener;
         let (Some(room), Some(listener_room)) = (self.room.get(at), self.listener_room.get(at))
@@ -214,9 +277,10 @@ impl Loads {
         }
     }
 
-    /// Finds the worker for a connection that `own` has accepted on `listener`, and counts
-    /// it as that worker's from now on — while it is still on its way, too, so that the
-    /// next connection does not follow it to the same place.
+    /// Finds the worker for a TCP connection that `own` has accepted on `listener`, and
+    /// counts it as that worker's from now on — while it is still on its way, too, so that
+    /// the next connection does not follow it to the same place: of the workers with
+    /// memory for it, and `own` always, the one holding fewest connections.
     ///
     /// Two workers that look at the same moment may pick the same third. They are then one
     /// connection off, which the accepts after them put right.
@@ -225,71 +289,85 @@ impl Loads {
         let loads: Vec<usize> = self
             .held
             .iter()
-            .map(|load| load.load(Ordering::Relaxed))
+            .enumerate()
+            .map(|(worker, held)| {
+                if worker == own || self.has_memory_for(worker, Kind::Tcp) {
+                    held.load(Ordering::Relaxed)
+                } else {
+                    usize::MAX
+                }
+            })
             .collect();
         self.hold(least_loaded(&loads, own), listener)
     }
 
-    /// Counts a connection on `listener` as `worker`'s, if the worker has room for one and
-    /// the listener is not at its share: for what holds as much as a connection the worker
-    /// accepted, without being one — a WebSocket carried for an HTTP/2 or HTTP/3 client.
-    /// None when there is no room, as there would be no accepting.
+    /// Counts a connection of `kind` on `listener` as `worker`'s, if the worker has room for
+    /// it and the listener is not at its share: for what is not accepted from a TCP
+    /// listener — a WebSocket carried for an HTTP/2 or HTTP/3 client, an HTTP/3 connection,
+    /// a UDP session. None when there is no room, as there would be no accepting.
     #[must_use]
-    pub fn take(self: &Arc<Self>, worker: usize, listener: usize) -> Option<Held> {
-        self.take_load(worker, listener, CONNECTION)
+    pub fn take(self: &Arc<Self>, worker: usize, listener: usize, kind: Kind) -> Option<Held> {
+        (self.fits(worker, kind) && self.listener_has_room(listener))
+            .then(|| self.hold_kind(worker, listener, kind))
     }
 
-    /// The same for an HTTP/3 connection, which counts as what the loads were made with: all
-    /// of it, only where it all fits under the worker's cap, or none.
-    #[must_use]
-    pub fn take_quic(self: &Arc<Self>, worker: usize, listener: usize) -> Option<Held> {
-        self.take_load(worker, listener, self.quic)
-    }
-
-    fn take_load(self: &Arc<Self>, worker: usize, listener: usize, load: usize) -> Option<Held> {
-        (self.fits(worker, load) && self.listener_has_room(listener))
-            .then(|| self.hold_load(worker, listener, load))
-    }
-
-    /// Counts a connection on `listener` as `worker`'s, without looking at the others.
+    /// Counts a TCP connection on `listener` as `worker`'s, without looking at the others.
     #[must_use]
     pub fn hold(self: &Arc<Self>, worker: usize, listener: usize) -> Held {
-        self.hold_load(worker, listener, CONNECTION)
+        self.hold_kind(worker, listener, Kind::Tcp)
     }
 
-    /// Counts `load` on `listener` as `worker`'s, as one connection.
-    fn hold_load(self: &Arc<Self>, worker: usize, listener: usize, load: usize) -> Held {
+    /// Counts a connection of `kind` on `listener` as `worker`'s.
+    fn hold_kind(self: &Arc<Self>, worker: usize, listener: usize, kind: Kind) -> Held {
+        let cost = if self.memory.is_some() {
+            kind.cost()
+        } else {
+            0
+        };
         if let Some(held) = self.held.get(worker) {
-            held.fetch_add(load, Ordering::Relaxed);
+            held.fetch_add(1, Ordering::Relaxed);
         }
-        self.total.fetch_add(load, Ordering::Relaxed);
+        self.total.fetch_add(1, Ordering::Relaxed);
         if let Some(own) = self.by_listener.get(listener)
-            && own.fetch_add(load, Ordering::Relaxed) == 0
+            && own.fetch_add(1, Ordering::Relaxed) == 0
         {
             self.holding.fetch_add(1, Ordering::Relaxed);
+        }
+        if cost > 0 {
+            if let Some(charged) = self.charged.get(worker) {
+                charged.fetch_add(cost, Ordering::Relaxed);
+            }
+            self.total_charged.fetch_add(cost, Ordering::Relaxed);
+            if let Some(charged) = self.charged_by_listener.get(listener) {
+                charged.fetch_add(cost, Ordering::Relaxed);
+            }
         }
         Held {
             loads: Arc::clone(self),
             worker,
             listener,
-            load,
+            cost,
         }
     }
 
-    /// How many connections every worker holds at this moment, a part of one counted as
-    /// one.
+    /// How many connections every worker holds at this moment.
     #[must_use]
     pub fn now(&self) -> Vec<usize> {
         self.held
             .iter()
-            .map(|load| connections(load.load(Ordering::Relaxed)))
+            .map(|held| held.load(Ordering::Relaxed))
             .collect()
     }
-}
 
-/// The connections `load` makes, a part of one counted as one.
-fn connections(load: usize) -> usize {
-    load.div_ceil(CONNECTION)
+    /// What memory every worker's connections are charged at this moment, in bytes: none
+    /// without a limit.
+    #[must_use]
+    pub fn charged(&self) -> Vec<usize> {
+        self.charged
+            .iter()
+            .map(|charged| charged.load(Ordering::Relaxed))
+            .collect()
+    }
 }
 
 /// A connection that counts as a worker's, until this is dropped: it goes where the
@@ -299,8 +377,8 @@ pub struct Held {
     loads: Arc<Loads>,
     worker: usize,
     listener: usize,
-    /// What it counts as, in sixteenths of a connection.
-    load: usize,
+    /// What it is charged of its worker's memory: nothing without a limit.
+    cost: usize,
 }
 
 impl Held {
@@ -314,17 +392,34 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         let loads = &self.loads;
-        let load = self.load;
+        let cost = self.cost;
         if let Some(own) = loads.by_listener.get(self.listener)
-            && own.fetch_sub(load, Ordering::Relaxed) == load
+            && own.fetch_sub(1, Ordering::Relaxed) == 1
         {
             loads.holding.fetch_sub(1, Ordering::Relaxed);
         }
-        let total = connections(loads.total.fetch_sub(load, Ordering::Relaxed));
-        // Only past seven eighths can a listener be waiting for its share, so only then is
-        // there anyone to wake; and any connection that ends may be what gives it room.
-        let limit = loads.limit();
-        if total >= limit - limit / 8 {
+        let total = loads.total.fetch_sub(1, Ordering::Relaxed);
+        let mut charged_before = None;
+        let mut total_charged = 0;
+        if cost > 0 {
+            if let Some(charged) = loads.charged_by_listener.get(self.listener) {
+                charged.fetch_sub(cost, Ordering::Relaxed);
+            }
+            total_charged = loads.total_charged.fetch_sub(cost, Ordering::Relaxed);
+            charged_before = loads
+                .charged
+                .get(self.worker)
+                .map(|charged| charged.fetch_sub(cost, Ordering::Relaxed));
+        }
+        // Only past seven eighths of either can a listener be waiting for its share, so
+        // only then is there anyone to wake; and any connection that ends may be what gives
+        // it room.
+        let short = |held: usize, limit: usize| held >= limit - limit / 8;
+        if short(total, loads.limit())
+            || loads
+                .memory_limit()
+                .is_some_and(|limit| short(total_charged, limit))
+        {
             for listener_room in &loads.listener_room {
                 listener_room.notify_one();
             }
@@ -332,11 +427,16 @@ impl Drop for Held {
         let Some(held) = loads.held.get(self.worker) else {
             return;
         };
-        let before = held.fetch_sub(load, Ordering::Relaxed);
-        // Only a worker that had no room for another connection can be waiting, so only
+        let before = held.fetch_sub(1, Ordering::Relaxed);
+        // Only a worker that had no room for another TCP connection can be waiting, so only
         // then is there anyone to wake: every one of its listeners, as each may be waiting.
+        let had_no_room = before >= loads.cap
+            || loads
+                .memory
+                .zip(charged_before)
+                .is_some_and(|(memory, before)| before.saturating_add(Kind::Tcp.cost()) > memory);
         let listeners = loads.by_listener.len();
-        if before.saturating_add(CONNECTION) > loads.cap
+        if had_no_room
             && let Some(rooms) = loads
                 .room
                 .get(self.worker * listeners..(self.worker + 1) * listeners)
@@ -384,7 +484,7 @@ mod tests {
 
     #[test]
     fn four_connections_that_one_worker_accepts_go_to_four_workers() {
-        let loads = Loads::new(4, usize::MAX, QUIC_MOST, 1);
+        let loads = Loads::new(4, usize::MAX, None, 1);
         let held: Vec<Held> = (0..4).map(|_| loads.place(2, 0)).collect();
         assert_eq!(loads.now(), [1, 1, 1, 1]);
         let mut workers: Vec<usize> = held.iter().map(Held::worker).collect();
@@ -395,7 +495,7 @@ mod tests {
 
     #[test]
     fn a_connection_counts_until_it_is_let_go_of() {
-        let loads = Loads::new(2, usize::MAX, QUIC_MOST, 1);
+        let loads = Loads::new(2, usize::MAX, None, 1);
         let first = loads.hold(1, 0);
         let second = loads.hold(1, 0);
         assert_eq!(loads.now(), [0, 2]);
@@ -428,7 +528,7 @@ mod tests {
             workers in 1_usize..9,
             accepted_by in prop::collection::vec(0_usize..8, 0..200),
         ) {
-            let loads = Loads::new(workers, usize::MAX, QUIC_MOST, 1);
+            let loads = Loads::new(workers, usize::MAX, None, 1);
             let mut held = Vec::new();
             for own in accepted_by {
                 held.push(loads.place(own % workers, 0));
@@ -445,7 +545,7 @@ mod tests {
             workers in 1_usize..9,
             events in prop::collection::vec((any::<bool>(), 0_usize..64), 0..200),
         ) {
-            let loads = Loads::new(workers, usize::MAX, QUIC_MOST, 1);
+            let loads = Loads::new(workers, usize::MAX, None, 1);
             let mut held: Vec<Held> = Vec::new();
             for (ends, which) in events {
                 if ends && !held.is_empty() {
@@ -470,7 +570,7 @@ mod tests {
             listeners in 1_usize..5,
             events in prop::collection::vec((any::<bool>(), 0_usize..64, 0_usize..8), 0..300),
         ) {
-            let loads = Loads::new(workers, cap, QUIC_MOST, listeners);
+            let loads = Loads::new(workers, cap, None, listeners);
             let limit = workers * cap;
             let mut held: Vec<(usize, Held)> = Vec::new();
             for (ends, which, listener) in events {
@@ -504,7 +604,7 @@ mod tests {
             cap in 1_usize..6,
             events in prop::collection::vec((any::<bool>(), 0_usize..64), 0..300),
         ) {
-            let loads = Loads::new(workers, cap, QUIC_MOST, 1);
+            let loads = Loads::new(workers, cap, None, 1);
             let mut held: Vec<Held> = Vec::new();
             for (ends, which) in events {
                 if ends && !held.is_empty() {
@@ -515,13 +615,78 @@ mod tests {
                 prop_assert!(loads.now().iter().all(|load| *load <= cap), "{:?}", loads.now());
             }
         }
+
+        /// Whatever mix of kinds comes and goes, on whatever workers and listeners, with a
+        /// memory limit: TCP accepted only with room and placed, the others taken; no worker
+        /// ever holds more connections than its cap nor is charged more than its memory;
+        /// what is charged is what is held, at each kind's cost; a TCP connection goes to the
+        /// worker holding fewest of those with memory for it, the one that accepted
+        /// included; and a listener's room is the fair share of both counts.
+        #[test]
+        fn a_mix_of_kinds_keeps_within_both_counts_and_shares_them(
+            workers in 1_usize..5,
+            cap in 1_usize..12,
+            tcp_room in 1_usize..12,
+            listeners in 1_usize..4,
+            events in prop::collection::vec(
+                (any::<bool>(), 0_usize..64, 0_usize..8, 0_usize..3),
+                0..300,
+            ),
+        ) {
+            let memory = tcp_room * TCP;
+            let loads = Loads::new(workers, cap, Some(memory), listeners);
+            let kinds = [Kind::Tcp, Kind::Quic, Kind::Udp];
+            let mut held: Vec<(usize, Kind, Held)> = Vec::new();
+            for (ends, which, listener, kind) in events {
+                let (listener, kind, worker) = (listener % listeners, kinds[kind], which % workers);
+                if ends && !held.is_empty() {
+                    held.swap_remove(which % held.len());
+                } else if kind == Kind::Tcp {
+                    if loads.has_room(worker) && loads.listener_has_room(listener) {
+                        let before = loads.now();
+                        let charged = loads.charged();
+                        let placed = loads.place(worker, listener);
+                        let qualifies = |at: usize| at == worker || charged[at] + TCP <= memory;
+                        let fewest = (0..workers).filter(|at| qualifies(*at)).map(|at| before[at]).min();
+                        prop_assert!(qualifies(placed.worker()));
+                        prop_assert_eq!(Some(before[placed.worker()]), fewest);
+                        held.push((listener, kind, placed));
+                    }
+                } else if let Some(taken) = loads.take(worker, listener, kind) {
+                    held.push((listener, kind, taken));
+                }
+                let now = loads.now();
+                let charged = loads.charged();
+                prop_assert!(now.iter().all(|count| *count <= cap), "{:?}", now);
+                prop_assert!(charged.iter().all(|bytes| *bytes <= memory), "{:?}", charged);
+                for at in 0..workers {
+                    let mine = held.iter().filter(|(_, _, h)| h.worker() == at);
+                    prop_assert_eq!(mine.clone().count(), now[at]);
+                    prop_assert_eq!(mine.map(|(_, kind, _)| kind.cost()).sum::<usize>(), charged[at]);
+                }
+                let counts: Vec<(usize, usize)> = (0..listeners)
+                    .map(|l| {
+                        let of = held.iter().filter(|(on, _, _)| *on == l);
+                        (of.clone().count(), of.map(|(_, kind, _)| kind.cost()).sum())
+                    })
+                    .collect();
+                let holding = counts.iter().filter(|(count, _)| *count > 0).count();
+                let total_charged: usize = counts.iter().map(|(_, bytes)| bytes).sum();
+                for (l, (count, bytes)) in counts.iter().enumerate() {
+                    let alone = listeners < 2;
+                    let expected = !over_share(workers * cap, held.len(), *count, holding, alone)
+                        && !over_share(workers * memory, total_charged, *bytes, holding, alone);
+                    prop_assert_eq!(loads.listener_has_room(l), expected, "listener {}", l);
+                }
+            }
+        }
     }
 
     /// Once seven eighths of every worker's room is held, a listener holding its share has
     /// no room and one holding less has; with a single listener there is no share to hold.
     #[test]
     fn once_short_a_listener_at_its_share_has_no_room_and_the_others_have() {
-        let loads = Loads::new(2, 8, QUIC_MOST, 2);
+        let loads = Loads::new(2, 8, None, 2);
         // 16 in all, short from 14: one listener holds 14, over its half.
         let held: Vec<Held> = (0..14).map(|at| loads.hold(at % 2, 0)).collect();
         assert!(!loads.listener_has_room(0));
@@ -529,12 +694,12 @@ mod tests {
         drop(held);
         assert!(loads.listener_has_room(0));
 
-        let alone = Loads::new(2, 8, QUIC_MOST, 1);
+        let alone = Loads::new(2, 8, None, 1);
         let _held: Vec<Held> = (0..15).map(|at| alone.hold(at % 2, 0)).collect();
         assert!(alone.listener_has_room(0));
 
         // One listener among slots no other has taken is alone all the same.
-        let slots = Loads::new(2, 8, QUIC_MOST, 4);
+        let slots = Loads::new(2, 8, None, 4);
         slots.listening(1);
         let _held: Vec<Held> = (0..15).map(|at| slots.hold(at % 2, 0)).collect();
         assert!(slots.listener_has_room(0));
@@ -546,92 +711,187 @@ mod tests {
     /// and the listener is not at its share, and counts like any other once taken.
     #[test]
     fn a_connection_is_taken_only_where_there_is_room() {
-        let loads = Loads::new(1, 2, QUIC_MOST, 2);
+        let loads = Loads::new(1, 2, None, 2);
         let accepted = loads.hold(0, 0);
-        let taken = loads.take(0, 1).expect("room for a second");
+        let taken = loads.take(0, 1, Kind::Tcp).expect("room for a second");
         assert_eq!(loads.now(), [2]);
-        assert!(loads.take(0, 1).is_none(), "taken past the worker's cap");
+        assert!(
+            loads.take(0, 1, Kind::Tcp).is_none(),
+            "taken past the worker's cap"
+        );
         drop(accepted);
-        assert!(loads.take(0, 0).is_some(), "room again once one ended");
+        assert!(
+            loads.take(0, 0, Kind::Tcp).is_some(),
+            "room again once one ended"
+        );
         drop(taken);
 
         // 16 in all, short from 14: the first listener holds 14, over its half.
-        let shared = Loads::new(2, 8, QUIC_MOST, 2);
+        let shared = Loads::new(2, 8, None, 2);
         let _held: Vec<Held> = (0..14).map(|at| shared.hold(at % 2, 0)).collect();
         assert!(
-            shared.take(0, 0).is_none(),
+            shared.take(0, 0, Kind::Tcp).is_none(),
             "taken past the listener's share"
         );
-        assert!(shared.take(0, 1).is_some(), "the other listener refused");
+        assert!(
+            shared.take(0, 1, Kind::Tcp).is_some(),
+            "the other listener refused"
+        );
     }
 
-    /// An HTTP/3 connection takes all it counts as or nothing — only where it all fits under
-    /// the worker's cap — counts it on its listener, and gives it all back when it ends.
+    const TCP: usize = CONNECTION_COST as usize;
+    const QUIC: usize = QUIC_CONNECTION_COST as usize;
+    const UDP: usize = UDP_SESSION_COST as usize;
+
+    /// Each kind costs what `edgerush_config::memory` says it was measured at.
     #[test]
-    fn an_http3_connection_is_taken_only_where_all_it_counts_as_fits() {
-        let loads = Loads::new(1, 4, QUIC_MOST, 2);
-        let accepted = loads.hold(0, 0);
-        let heavy = loads.take_quic(0, 1).expect("room for three");
-        assert_eq!(loads.now(), [4]);
-        assert_eq!(loads.by_listener[1].load(Ordering::Relaxed), QUIC_MOST);
-        assert_eq!(loads.holding.load(Ordering::Relaxed), 2);
-        drop(accepted);
-        assert!(loads.take_quic(0, 1).is_none(), "three taken with one free");
-        assert!(loads.take(0, 0).is_some(), "the one free refused");
-        drop(heavy);
-        assert_eq!(loads.now(), [0]);
-        assert_eq!(loads.total.load(Ordering::Relaxed), 0);
-        assert_eq!(loads.holding.load(Ordering::Relaxed), 0);
-        let small = Loads::new(1, 2, QUIC_MOST, 1);
-        assert!(small.take_quic(0, 0).is_none(), "more taken than the cap");
+    fn each_kind_costs_what_it_was_measured_at() {
+        assert_eq!(Kind::Tcp.cost(), TCP);
+        assert_eq!(Kind::Quic.cost(), QUIC);
+        assert_eq!(Kind::Udp.cost(), UDP);
     }
 
-    /// An HTTP/3 connection that counts as part of a connection more than a whole one leaves
-    /// the rest of the cap to whatever fits in it: a connection while a whole one is left,
-    /// nothing once less is. Asked in whole connections, the part counts as one.
+    /// Every kind counts as one connection, and is charged its own cost of its worker's
+    /// memory, on its listener too, until it ends.
     #[test]
-    fn an_http3_connection_counts_as_the_part_of_a_connection_it_was_given() {
-        // 34 sixteenths, 2⅛ connections, under a cap of 4.
-        let loads = Loads::new(1, 4, 34, 1);
-        let quic = loads.take_quic(0, 0).expect("room for 2⅛");
-        assert_eq!(loads.now(), [3]);
-        assert!(loads.has_room(0), "no room with 1⅞ left");
+    fn a_connection_counts_as_one_and_is_charged_its_kinds_cost() {
+        let loads = Loads::new(2, 8, Some(4 * QUIC), 2);
         let tcp = loads.hold(0, 0);
-        assert!(!loads.has_room(0), "room with ⅞ left");
-        assert!(loads.take(0, 0).is_none(), "taken with ⅞ left");
-        assert!(loads.take_quic(0, 0).is_none(), "2⅛ taken with ⅞ left");
+        let quic = loads.take(0, 1, Kind::Quic).expect("room for HTTP/3");
+        let udp = loads.take(1, 1, Kind::Udp).expect("room for a UDP session");
+        assert_eq!(loads.now(), [2, 1]);
+        assert_eq!(loads.charged(), [TCP + QUIC, UDP]);
+        assert_eq!(
+            loads.total_charged.load(Ordering::Relaxed),
+            TCP + QUIC + UDP
+        );
+        assert_eq!(loads.charged_by_listener[0].load(Ordering::Relaxed), TCP);
+        assert_eq!(
+            loads.charged_by_listener[1].load(Ordering::Relaxed),
+            QUIC + UDP
+        );
+        drop((tcp, quic, udp));
+        assert_eq!(loads.now(), [0, 0]);
+        assert_eq!(loads.charged(), [0, 0]);
+        assert_eq!(loads.total_charged.load(Ordering::Relaxed), 0);
+        assert!(
+            loads
+                .charged_by_listener
+                .iter()
+                .all(|charged| charged.load(Ordering::Relaxed) == 0)
+        );
+        assert_eq!(loads.holding.load(Ordering::Relaxed), 0);
+    }
+
+    /// Without a memory limit nothing is charged, and only the connections count.
+    #[test]
+    fn without_a_memory_limit_only_connections_count() {
+        let loads = Loads::new(1, 2, None, 1);
+        let _quic = loads.take(0, 0, Kind::Quic).expect("room for one");
+        let _udp = loads.take(0, 0, Kind::Udp).expect("room for two");
+        assert!(loads.charged().is_empty());
+        assert!(loads.charged_by_listener.is_empty());
+        assert_eq!(loads.total_charged.load(Ordering::Relaxed), 0);
+        assert!(loads.take(0, 0, Kind::Quic).is_none(), "taken past the cap");
+        assert!(!loads.has_room(0));
+    }
+
+    /// A connection is taken only where its cost fits what is left of the worker's memory,
+    /// whatever room is left among its connections.
+    #[test]
+    fn a_connection_is_taken_only_where_its_cost_fits_the_memory_left() {
+        let loads = Loads::new(1, 100, Some(QUIC + TCP), 1);
+        let quic = loads.take(0, 0, Kind::Quic).expect("room for HTTP/3");
+        assert!(
+            loads.take(0, 0, Kind::Quic).is_none(),
+            "HTTP/3 past the memory"
+        );
+        assert!(loads.has_room(0), "no room for TCP with its cost left");
+        let tcp = loads.hold(0, 0);
+        assert!(!loads.has_room(0), "room for TCP with no memory left");
+        assert!(loads.take(0, 0, Kind::Udp).is_none(), "UDP past the memory");
         drop(quic);
-        assert!(loads.take_quic(0, 0).is_some(), "no room once it went");
+        assert!(
+            loads.take(0, 0, Kind::Quic).is_some(),
+            "no room once HTTP/3 ended"
+        );
         drop(tcp);
     }
 
-    /// What an HTTP/3 connection counts as is held to between one connection and three,
-    /// whatever it was given.
+    /// The connections' cap holds however much memory is left.
     #[test]
-    fn an_http3_connection_counts_as_one_connection_to_three() {
-        let light = Loads::new(1, 8, 0, 1);
-        let _one = light.take_quic(0, 0).expect("room for one");
-        assert_eq!(light.now(), [1]);
-        let heavy = Loads::new(1, 8, 1000, 1);
-        let _three = heavy.take_quic(0, 0).expect("room for three");
-        assert_eq!(heavy.now(), [3]);
+    fn the_connections_cap_holds_with_memory_to_spare() {
+        let loads = Loads::new(1, 2, Some(100 * QUIC), 1);
+        let _first = loads.take(0, 0, Kind::Quic).expect("room for one");
+        let _second = loads.take(0, 0, Kind::Udp).expect("room for two");
+        assert!(loads.take(0, 0, Kind::Quic).is_none(), "taken past the cap");
+        assert!(!loads.has_room(0));
     }
 
-    /// A worker left with part of a connection's room has none, and is woken when what
-    /// filled it ends — an HTTP/3 connection counted as a part as much as a whole one.
+    /// A TCP connection is placed only on a worker with memory for it: here the worker
+    /// holding fewest connections has its memory full of HTTP/3, and the one that accepted
+    /// keeps it.
     #[test]
-    fn a_worker_with_less_than_a_connection_left_waits_for_room() {
+    fn a_connection_is_placed_only_where_memory_has_room_for_it() {
+        // 4 TCP: 128 KiB, room for one more in 160; 3 HTTP/3: 144 KiB, none.
+        let memory = Some(5 * TCP);
+        let loads = Loads::new(2, 100, memory, 1);
+        let _tcp: Vec<Held> = (0..4).map(|_| loads.hold(0, 0)).collect();
+        let _quic: Vec<Held> = (0..3)
+            .map(|_| loads.take(1, 0, Kind::Quic).unwrap())
+            .collect();
+        assert!(loads.has_room(0));
+        assert!(!loads.has_room(1));
+        assert_eq!(loads.place(0, 0).worker(), 0);
+        // With a third worker holding more than either, still the one that accepted.
+        let three = Loads::new(3, 100, memory, 1);
+        let _tcp: Vec<Held> = (0..4).map(|_| three.hold(0, 0)).collect();
+        let quic: Vec<Held> = (0..3)
+            .map(|_| three.take(1, 0, Kind::Quic).unwrap())
+            .collect();
+        let _more: Vec<Held> = (0..5).map(|_| three.hold(2, 0)).collect();
+        assert_eq!(three.place(0, 0).worker(), 0);
+        // Once the HTTP/3 connections end, the worker holding fewest gets it.
+        drop(quic);
+        assert_eq!(three.place(0, 0).worker(), 1);
+    }
+
+    /// Once seven eighths of the workers' memory is charged, a listener holding its share of
+    /// it has no room, though its connections are few; the other listener has.
+    #[test]
+    fn once_memory_is_short_a_listener_at_its_share_of_it_has_no_room() {
+        let loads = Loads::new(1, 1_000, Some(16 * QUIC), 2);
+        // 14 of 16 HTTP/3 connections' memory: short; 14 connections of 1,000 are not.
+        let _held: Vec<Held> = (0..14)
+            .map(|_| loads.take(0, 0, Kind::Quic).unwrap())
+            .collect();
+        assert!(!loads.listener_has_room(0));
+        assert!(loads.listener_has_room(1));
+        assert!(
+            loads.take(0, 0, Kind::Udp).is_none(),
+            "taken past its share"
+        );
+        assert!(
+            loads.take(0, 1, Kind::Udp).is_some(),
+            "the other listener refused"
+        );
+    }
+
+    /// A worker without memory for another TCP connection, though it has room among its
+    /// connections, waits, and is woken when what filled its memory ends.
+    #[test]
+    fn a_worker_without_memory_for_a_connection_waits_for_room() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(waits_with_less_than_a_connection_left());
+        runtime.block_on(waits_without_memory_for_a_connection());
     }
 
-    async fn waits_with_less_than_a_connection_left() {
-        // 2⅛ and one under a cap of 4: ⅞ left.
-        let loads = Loads::new(1, 4, 34, 1);
-        let quic = loads.take_quic(0, 0).unwrap();
+    async fn waits_without_memory_for_a_connection() {
+        // HTTP/3 and TCP: 80 KiB of 96 KiB, 16 KiB left, less than TCP's 32.
+        let loads = Loads::new(1, 100, Some(3 * TCP), 1);
+        let quic = loads.take(0, 0, Kind::Quic).unwrap();
         let _tcp = loads.hold(0, 0);
         assert!(!loads.has_room(0));
         let waiting = tokio::spawn({
@@ -639,7 +899,7 @@ mod tests {
             async move { loads.room(0, 0).await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(!waiting.is_finished(), "woken with ⅞ of a connection left");
+        assert!(!waiting.is_finished(), "woken with 16 KiB left");
         drop(quic);
         tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
             .await
@@ -659,7 +919,7 @@ mod tests {
     }
 
     async fn waits_until_it_has_room() {
-        let loads = Loads::new(1, 8, QUIC_MOST, 2);
+        let loads = Loads::new(1, 8, None, 2);
         // Short from 7; the first listener holds 7, its share 4.
         let mut first: Vec<Held> = (0..7).map(|_| loads.hold(0, 0)).collect();
         let waiting = tokio::spawn({
@@ -691,7 +951,7 @@ mod tests {
     }
 
     async fn waits_for_one_of_its_connections_to_end() {
-        let loads = Loads::new(2, 2, QUIC_MOST, 1);
+        let loads = Loads::new(2, 2, None, 1);
         let first = loads.hold(0, 0);
         let _second = loads.hold(0, 0);
         let other = loads.hold(1, 0);
@@ -729,7 +989,7 @@ mod tests {
     }
 
     async fn wakes_every_listener_waiting_on_it() {
-        let loads = Loads::new(1, 2, QUIC_MOST, 2);
+        let loads = Loads::new(1, 2, None, 2);
         let first = loads.hold(0, 0);
         let _second = loads.hold(0, 1);
         assert!(!loads.has_room(0));

@@ -8,6 +8,7 @@ use super::{
     balance_of,
 };
 use crate::balance::Tried;
+use crate::connections::Kind;
 use crate::downstream::h1::connection::{self as h1, Answered};
 use crate::forwarding::{Client, Requester};
 use crate::grpc::answer::{Answered as GrpcAnswered, is_grpc_answer};
@@ -602,7 +603,8 @@ impl Worker {
             && handshake.on_a_stream()
             && let Some(connections) = &self.connections
         {
-            let Some(held) = connections.take(usize::from(self.position), listener) else {
+            let Some(held) = connections.take(usize::from(self.position), listener, Kind::Tcp)
+            else {
                 return self.proxy.answer_to(listener, Answer::NoRoom, call).into();
             };
             handshake.held.set(Some(held));

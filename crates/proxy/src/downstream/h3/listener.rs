@@ -5,8 +5,8 @@
 //! found by the destination ID its first packet names. A version 1 Initial that names no
 //! connection may start one: only in a datagram of the size RFC 9000 §14.1 requires, while
 //! the worker is not draining and holds fewer connections than its bound, with room for it
-//! among the worker's connections, where an HTTP/3 connection counts as [`SLOTS`] of
-//! them (03 §9), a few to a batch
+//! in the worker's connections and in their memory, charged an HTTP/3 connection's cost
+//! (03 §9), a few to a batch
 //! as TCP's accept is paced, and — past a number of handshakes under way — only from a
 //! client that has proved its address with a Retry token. A version the server does not
 //! speak is answered with a version negotiation.
@@ -16,7 +16,7 @@
 //! inbox, once (16 §3). An inbox is bounded by count and by bytes; a datagram that finds it
 //! full is dropped and counted, and QUIC sends it again.
 
-use crate::connections::Loads;
+use crate::connections::{Kind, Loads};
 use crate::downstream::h1::connection::Answered;
 use crate::downstream::h1::date::HttpDate;
 use crate::downstream::h3::Settings;
@@ -231,8 +231,8 @@ impl Issuer {
 }
 
 /// Where a worker counts its connections, and which worker and listener these are: an HTTP/3
-/// connection counts as [`SLOTS`] of the worker's connections, on its listener, for as long
-/// as it lives, as a TCP connection counts as one (03 §9).
+/// connection counts as one of the worker's connections, on its listener, for as long as it
+/// lives, and is charged an HTTP/3 connection's cost of their memory (03 §9).
 pub(crate) struct Room {
     pub(crate) loads: Arc<Loads>,
     pub(crate) worker: usize,
@@ -710,7 +710,7 @@ fn admit<T: Fn() -> Option<InForce>>(
     // listener's pause is: from outside, a refusal looks like a slow server.
     let held = match &shared.room {
         Some(room) => {
-            let Some(held) = room.loads.take_quic(room.worker, room.listener) else {
+            let Some(held) = room.loads.take(room.worker, room.listener, Kind::Quic) else {
                 (shared.count)(Quic::NoRoom);
                 return None;
             };

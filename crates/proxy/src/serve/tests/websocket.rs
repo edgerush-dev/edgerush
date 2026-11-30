@@ -593,7 +593,8 @@ async fn an_http3_websocket_is_carried_to_an_http1_backend() {
 }
 
 /// A WebSocket over HTTP/3 counts as one of its worker's connections while it is open,
-/// as over HTTP/2: with no room left for one, the next is answered 503 (03 §9).
+/// as over HTTP/2, charged a TCP connection's memory: with no memory left for one, the next
+/// is answered 503 (03 §9).
 #[tokio::test]
 async fn http3_websockets_count_as_connections_of_their_worker() {
     let local = tokio::task::LocalSet::new();
@@ -607,9 +608,10 @@ async fn http3_websockets_count_as_connections_of_their_worker() {
             };
             let config = compile(&h3_config(upstream, http3)).unwrap();
             let proxy = Arc::new(Proxy::new(config, NonZeroUsize::MIN).unwrap());
-            // Room for the client's connection, which counts as an HTTP/3 connection
-            // does, and one WebSocket.
-            let connections = Loads::new(1, 3 + 1, QUIC_MOST, 1);
+            // Memory for the client's connection, charged as an HTTP/3 connection, and one
+            // WebSocket, charged as a TCP connection; room for many more by count.
+            let (quic, tcp) = (Kind::Quic.cost(), Kind::Tcp.cost());
+            let connections = Loads::new(1, 100, Some(quic + tcp), 1);
             let worker = Worker::made(
                 Arc::clone(&proxy),
                 H1Limits::default(),
@@ -641,7 +643,8 @@ async fn http3_websockets_count_as_connections_of_their_worker() {
                         .is_some_and(|answer| answer.body.ends_with(b"hello"))
                 })
                 .await;
-            assert_eq!(connections.now(), [3 + 1]);
+            assert_eq!(connections.now(), [2]);
+            assert_eq!(connections.charged(), [quic + tcp]);
             let second = client.request(&h3_connect("websocket"), false);
             client
                 .until(|client| {
@@ -653,7 +656,8 @@ async fn http3_websockets_count_as_connections_of_their_worker() {
                 .await;
             let answer = client.answers.get(&second).unwrap().clone();
             assert_eq!(answer.final_status(), Some("503"), "{answer:?}");
-            assert_eq!(connections.now(), [3 + 1]);
+            assert_eq!(connections.now(), [2]);
+            assert_eq!(connections.charged(), [quic + tcp]);
         })
         .await;
 }

@@ -734,8 +734,8 @@ async fn http3_connections_are_held_to_their_workers_connection_cap() {
             };
             let config = compile(&h3_config(upstream, http3)).unwrap();
             let proxy = Arc::new(Proxy::new(config, NonZeroUsize::MIN).unwrap());
-            // Room for one HTTP/3 connection.
-            let connections = Loads::new(1, 3, QUIC_MOST, 1);
+            // Room for one connection.
+            let connections = Loads::new(1, 1, None, 1);
             // The first client asks for nothing, and must stay until it goes: under `SHORT`
             // it would be closed for that within the second's wait, and the second let in
             // or not as its next Initial happened to fall.
@@ -753,7 +753,7 @@ async fn http3_connections_are_held_to_their_workers_connection_cap() {
             let _serving =
                 tokio::task::spawn_local(Rc::clone(&worker).serve_h3(0, socket, alone).unwrap());
             let mut first = Client::connect(front, "a.test").await;
-            assert_eq!(connections.now(), [3]);
+            assert_eq!(connections.now(), [1]);
             let mut second = Client::new(front, "a.test").await;
             second.for_a_while(Duration::from_secs(1)).await;
             assert!(
@@ -785,7 +785,7 @@ async fn http3_connections_are_held_to_their_workers_connection_cap() {
             .await
             .expect("the first connection was never let go of");
             second.until(|client| client.quic.is_established()).await;
-            assert_eq!(connections.now(), [3]);
+            assert_eq!(connections.now(), [1]);
         })
         .await;
 }

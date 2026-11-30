@@ -21,16 +21,15 @@
 //! what it does not — connection and TLS state, the kernel's socket buffers, what the
 //! allocator keeps.
 //!
-//! That rest holds the connections, which no storage account counts: so a worker's
-//! connection cap is no more than it, shared out, at what the dearest kind of idle
-//! connection was measured to cost the pod.
+//! That rest holds the connections, which no storage account counts: so it is shared out as
+//! the memory each worker's connections may be charged, each kind at what it was measured
+//! to cost the pod, beside the cap on how many it may hold, which open files set.
 //!
 //! [03 §9]: ../../../docs/03-data-plane.md
 
 use crate::per_core::CONNECTIONS_PER_WORKER;
 use edgerush_config::memory::{default_max_key_bytes, set_aside};
 use edgerush_control_service::open_files::OpenFiles;
-use edgerush_proxy::connections::{CONNECTION, QUIC_MOST};
 use edgerush_proxy::{H1Limits, KeyCap};
 use std::num::NonZeroUsize;
 
@@ -38,11 +37,22 @@ use std::num::NonZeroUsize;
 /// largest size, so that no limit leaves a worker unable to read a request.
 const STORAGE_FLOOR: usize = 8 * 1024 * 1024;
 
-/// What an idle TCP connection costs the pod at most
-/// ([`edgerush_config::memory::CONNECTION_COST`]). An HTTP/3 connection, dearer, counts as
-/// up to three connections of this cost ([`quic_weight`]) rather than raising it for every
-/// connection.
-const CONNECTION_COST: u64 = edgerush_config::memory::CONNECTION_COST;
+/// What the dearest kind of connection costs the pod, an HTTP/3 connection
+/// ([`edgerush_config::memory`]): a worker's connections may always be charged at least
+/// that, so that a worker can always take one of any kind.
+const CONNECTION_FLOOR: u64 = {
+    use edgerush_config::memory::{CONNECTION_COST, QUIC_CONNECTION_COST, UDP_SESSION_COST};
+    let dearer = if QUIC_CONNECTION_COST > CONNECTION_COST {
+        QUIC_CONNECTION_COST
+    } else {
+        CONNECTION_COST
+    };
+    if UDP_SESSION_COST > dearer {
+        UDP_SESSION_COST
+    } else {
+        dearer
+    }
+};
 
 /// Where the pod's limit is read, in a cgroup namespace or not.
 #[cfg(target_os = "linux")]
@@ -103,42 +113,36 @@ pub(crate) fn beside_keys(memory: Memory, most: u64) -> Memory {
 }
 
 /// How many connections each of `workers` may hold, and what set it: under `open_files`,
-/// what the limit leaves after the reserve, two open files to a connection, shared out; and
-/// under `memory`, what storage leaves of it ([`storage_per_worker`]) at
-/// [`CONNECTION_COST`] a connection, shared out — the fewer of the two, never more than
-/// [`CONNECTIONS_PER_WORKER`], and never none. And what an HTTP/3 connection counts as
-/// against that ([`quic_weight`]).
+/// what the limit leaves after the reserve, two open files to a connection, shared out,
+/// never more than [`CONNECTIONS_PER_WORKER`] and never none. And under `memory`, what its
+/// connections may be charged: what storage leaves of it ([`storage_per_worker`]), shared
+/// out, never less than the dearest kind's cost; none with no limit.
 pub(crate) fn connections_per_worker(
     open_files: OpenFiles,
     memory: Memory,
     workers: NonZeroUsize,
 ) -> Connections {
     let workers = u64::try_from(workers.get()).unwrap_or(u64::MAX);
-    let bounded = |each: u64| {
-        usize::try_from(each)
+    let by_files = open_files.limit().map(|limit| {
+        usize::try_from((limit - RESERVE.min(limit / 2)) / PER_CONNECTION / workers)
             .unwrap_or(usize::MAX)
             .clamp(1, CONNECTIONS_PER_WORKER)
-    };
-    let by_files = open_files
-        .limit()
-        .map(|limit| bounded((limit - RESERVE.min(limit / 2)) / PER_CONNECTION / workers));
-    // What memory allows a worker before it is bounded: what an HTTP/3 connection counts as
-    // turns on how far that is above the cap.
-    let memory_allows = match memory {
-        Memory::NoLimit => None,
-        Memory::Limit { .. } => Some(beside_storage(memory, workers) / CONNECTION_COST / workers),
-    };
-    let by_memory = memory_allows.map(bounded);
-    let (each, set_by) = match (by_files, by_memory) {
-        (Some(files), Some(memory)) if memory < files => (memory, "memory"),
-        (None, Some(memory)) if memory < CONNECTIONS_PER_WORKER => (memory, "memory"),
-        (Some(files), _) if files < CONNECTIONS_PER_WORKER => (files, "open files"),
+    });
+    let (each, set_by) = match by_files {
+        Some(files) if files < CONNECTIONS_PER_WORKER => (files, "open files"),
         _ => (CONNECTIONS_PER_WORKER, "a worker's bound"),
+    };
+    let memory = match memory {
+        Memory::NoLimit => None,
+        Memory::Limit { .. } => Some(
+            usize::try_from((beside_storage(memory, workers) / workers).max(CONNECTION_FLOOR))
+                .unwrap_or(usize::MAX),
+        ),
     };
     Connections {
         each,
         set_by,
-        quic: quic_weight(each, memory_allows),
+        memory,
     }
 }
 
@@ -170,42 +174,14 @@ pub(crate) fn descriptors_per_worker(
     })
 }
 
-/// What an HTTP/3 connection counts as, in sixteenths of a connection ([`CONNECTION`]),
-/// against a cap of `each` connections where memory allows a worker `memory` of them
-/// (`None` with no limit): `3 × each / memory` connections, rounded up, and never less than
-/// one. An HTTP/3 connection costs three connections' memory ([`QUIC_MOST`]) and holds no
-/// open file of its own, so it counts as all three where memory sets the cap, and as one
-/// where memory allows three times the cap or more, or has no limit.
-///
-/// No mix of TCP and HTTP/3 connections the cap then admits holds more memory than
-/// `memory` connections' worth: with `tcp + w × quic ≤ each`, `w ≥ 3 × each / memory` and
-/// `memory ≥ each`, `tcp + 3 × quic ≤ (memory / each) × (tcp + w × quic) ≤ memory`. A
-/// single weight picked by which bound is lowest would not do: at one, a cap set by open
-/// files just under what memory allows would admit three times the memory in HTTP/3.
-fn quic_weight(each: usize, memory: Option<u64>) -> usize {
-    let Some(memory) = memory else {
-        return CONNECTION;
-    };
-    let each = u64::try_from(each).unwrap_or(u64::MAX);
-    let most = u64::try_from(QUIC_MOST).unwrap_or(u64::MAX);
-    // With less memory than the cap, which is never none, nothing is to spare.
-    if memory < each {
-        return QUIC_MOST;
-    }
-    let weight = most.saturating_mul(each).div_ceil(memory);
-    usize::try_from(weight)
-        .unwrap_or(QUIC_MOST)
-        .clamp(CONNECTION, QUIC_MOST)
-}
-
-/// How many connections a worker may hold, which limit set it, and what an HTTP/3
-/// connection counts as.
+/// How many connections a worker may hold, which limit set it, and how much memory they
+/// may be charged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Connections {
     pub(crate) each: usize,
     pub(crate) set_by: &'static str,
-    /// In sixteenths of a connection, from one connection to three ([`quic_weight`]).
-    pub(crate) quic: usize,
+    /// In bytes; none with no memory limit.
+    pub(crate) memory: Option<usize>,
 }
 
 /// What memory the pod may use, as its cgroup says.
@@ -335,13 +311,21 @@ pub(crate) fn described_memory(memory: Memory, keys: Keys, storage: usize) -> St
     }
 }
 
-/// What the start says of the open files, and the connections each worker may hold and
-/// what set that.
+/// What the start says of the open files, and the connections each worker may hold, what
+/// set that, and the memory they may be charged.
 pub(crate) fn described(open_files: OpenFiles, connections: Connections) -> String {
-    let each = format!(
+    let mut each = format!(
         "{} connections a worker, by {}",
         connections.each, connections.set_by
     );
+    if let Some(memory) = connections.memory {
+        const KIB: usize = 1024;
+        let memory = match memory / (KIB * KIB) {
+            0 => format!("{} KiB", memory / KIB),
+            mebibytes => format!("{mebibytes} MiB"),
+        };
+        each.push_str(&format!(", charged at most {memory} of memory"));
+    }
     match open_files.described() {
         Some(files) => format!("{files}; {each}"),
         None => each,
@@ -363,46 +347,50 @@ mod tests {
         }
     }
 
-    fn bound(each: usize, set_by: &'static str, quic: usize) -> Connections {
-        Connections { each, set_by, quic }
+    fn bound(each: usize, set_by: &'static str, memory: Option<u64>) -> Connections {
+        let memory = memory.map(|bytes| usize::try_from(bytes).unwrap());
+        Connections {
+            each,
+            set_by,
+            memory,
+        }
     }
 
+    /// Open files, or a worker's bound, set how many connections a worker may hold, and
+    /// memory, apart, what they may be charged: what storage leaves, shared out.
     #[test]
-    fn the_cap_is_the_fewer_of_what_open_files_and_memory_allow() {
-        // 512 MiB, 4 workers: 256 MiB at 32 KiB a connection, 8,192, 2,048 each. Memory
-        // sets the cap, so an HTTP/3 connection counts as all it costs.
+    fn the_cap_is_from_open_files_and_the_memory_from_what_storage_leaves() {
+        // 512 MiB, 4 workers: storage 64 MiB each, and 256 MiB left, 64 MiB each: 2,048
+        // TCP connections at 32 KiB, or 1,365 HTTP/3 at 48 KiB.
         assert_eq!(
             connections_per_worker(limit(524_288), limited(512 * MIB), workers(4)),
-            bound(2_048, "memory", QUIC_MOST)
+            bound(CONNECTIONS_PER_WORKER, "a worker's bound", Some(64 * MIB))
         );
-        // 1 GiB beside a hard limit of 65,536 open files: memory's 4,096 is fewer than
-        // the files' 8,064.
+        // 1 GiB beside a hard limit of 65,536 open files: the files' 8,064, and 128 MiB.
         assert_eq!(
             connections_per_worker(limit(65_536), limited(1024 * MIB), workers(4)),
-            bound(4_096, "memory", QUIC_MOST)
+            bound(8_064, "open files", Some(128 * MIB))
         );
-        // 8 GiB: storage at its ceiling, 1 GiB, and memory would allow more than a worker's
-        // bound, 57,344 a worker. An HTTP/3 connection counts as 3 × 32,768 / 57,344 of
-        // one, 1.71, rounded up to the next sixteenth: 28.
+        // 8 GiB: storage at its ceiling, 1 GiB, and 7 GiB left, 1,792 MiB each.
         assert_eq!(
             connections_per_worker(limit(524_288), limited(8192 * MIB), workers(4)),
-            bound(CONNECTIONS_PER_WORKER, "a worker's bound", 28)
+            bound(CONNECTIONS_PER_WORKER, "a worker's bound", Some(1792 * MIB))
         );
-        // A small memory limit with no open-file limit to speak of.
+        // A small memory limit with no open-file limit to speak of: 64 MiB on 2 workers,
+        // storage 16 MiB each, 16 MiB left each.
         assert_eq!(
             connections_per_worker(OpenFiles::NoLimit, limited(64 * MIB), workers(2)),
-            bound(512, "memory", QUIC_MOST)
+            bound(CONNECTIONS_PER_WORKER, "a worker's bound", Some(16 * MIB))
         );
-        // Open files fewer than memory allows, far fewer: an HTTP/3 connection, holding no
-        // file of its own, counts as one.
+        // Open files fewer than memory allows, far fewer.
         assert_eq!(
             connections_per_worker(limit(4_096), limited(8192 * MIB), workers(1)),
-            bound(1_536, "open files", CONNECTION)
+            bound(1_536, "open files", Some(7936 * MIB))
         );
-        // However small, never none.
+        // However small, room for one connection of the dearest kind, HTTP/3.
         assert_eq!(
             connections_per_worker(OpenFiles::NoLimit, limited(0), workers(1)),
-            bound(1, "memory", QUIC_MOST)
+            bound(CONNECTIONS_PER_WORKER, "a worker's bound", Some(48 * 1024))
         );
     }
 
@@ -432,10 +420,9 @@ mod tests {
         );
     }
 
-    /// With no memory limit nothing is sized from memory, and an HTTP/3 connection counts as
-    /// any other.
+    /// With no memory limit nothing is charged.
     #[test]
-    fn with_no_memory_limit_an_http3_connection_counts_as_one() {
+    fn with_no_memory_limit_nothing_is_charged() {
         for files in [
             limit(1024),
             limit(65_536),
@@ -443,17 +430,16 @@ mod tests {
             OpenFiles::NoLimit,
         ] {
             let cap = connections_per_worker(files, Memory::NoLimit, workers(4));
-            assert_eq!(cap.quic, CONNECTION, "{cap:?}");
+            assert_eq!(cap.memory, None, "{cap:?}");
         }
     }
 
     proptest::proptest! {
-        /// Whatever the limits, no mix of TCP and HTTP/3 connections the cap lets a worker
-        /// hold costs more memory than the limit allows a worker: at what an idle TCP
-        /// connection costs, an HTTP/3 connection costing three. Nor does an HTTP/3
-        /// connection ever count as less than one connection or more than three.
+        /// Whatever the limits, the workers' connections together are charged no more than
+        /// storage leaves, unless that is less than a TCP connection each, which each always
+        /// has; and the cap on how many is the open files' alone.
         #[test]
-        fn no_mix_the_cap_admits_holds_more_than_memory_allows(
+        fn the_workers_are_charged_no_more_than_storage_leaves(
             mebibytes in 0_u64..65_536,
             files in proptest::option::of(0_u64..2_000_000),
             count in 1_usize..64,
@@ -462,22 +448,19 @@ mod tests {
                 Some(now) => limit(now),
                 None => OpenFiles::NoLimit,
             };
-            let cap = connections_per_worker(files, limited(mebibytes * MIB), workers(count));
-            proptest::prop_assert!((CONNECTION..=QUIC_MOST).contains(&cap.quic), "{:?}", cap);
-            let allowed = beside_storage(limited(mebibytes * MIB), count as u64)
-                / CONNECTION_COST
-                / count as u64;
-            // A cap is never none, however little memory there is.
-            proptest::prop_assume!(allowed >= cap.each as u64);
-            let room = cap.each * CONNECTION;
-            for quic in 0..=room / cap.quic {
-                let tcp = (room - quic * cap.quic) / CONNECTION;
-                let costs = tcp as u64 + 3 * quic as u64;
-                proptest::prop_assert!(
-                    costs <= allowed,
-                    "{} TCP and {} HTTP/3 cost {} of {}: {:?}", tcp, quic, costs, allowed, cap
-                );
-            }
+            let pod = limited(mebibytes * MIB);
+            let cap = connections_per_worker(files, pod, workers(count));
+            let each = cap.memory.unwrap() as u64;
+            let left = beside_storage(pod, count as u64);
+            proptest::prop_assert!(each >= CONNECTION_FLOOR, "{:?}", cap);
+            proptest::prop_assert!(
+                each * count as u64 <= left || each == CONNECTION_FLOOR,
+                "{} each of {}: {:?}", each, left, cap
+            );
+            proptest::prop_assert_eq!(
+                cap.each,
+                connections_per_worker(files, Memory::NoLimit, workers(count)).each
+            );
         }
     }
 
@@ -549,10 +532,7 @@ mod tests {
     #[test]
     fn the_start_says_what_became_of_the_limit_and_what_each_worker_may_hold() {
         assert_eq!(
-            described(
-                limit(524_288),
-                bound(32_768, "a worker's bound", CONNECTION)
-            ),
+            described(limit(524_288), bound(32_768, "a worker's bound", None)),
             "open files: soft limit 1024 raised to 524288; 32768 connections a worker, by a worker's bound"
         );
         let same = OpenFiles::Raised {
@@ -560,7 +540,7 @@ mod tests {
             now: Some(4096),
         };
         assert_eq!(
-            described(same, bound(1_792, "open files", CONNECTION)),
+            described(same, bound(1_792, "open files", None)),
             "open files: soft limit 4096; 1792 connections a worker, by open files"
         );
         let kept = OpenFiles::Kept {
@@ -568,12 +548,19 @@ mod tests {
             why: std::io::ErrorKind::PermissionDenied,
         };
         assert_eq!(
-            described(kept, bound(256, "open files", CONNECTION)),
+            described(kept, bound(256, "open files", None)),
             "open files: soft limit 1024, not raised (permission denied); 256 connections a worker, by open files"
         );
         assert_eq!(
-            described(OpenFiles::NoLimit, bound(32_768, "memory", QUIC_MOST)),
-            "32768 connections a worker, by memory"
+            described(
+                OpenFiles::NoLimit,
+                bound(32_768, "a worker's bound", Some(64 * MIB))
+            ),
+            "32768 connections a worker, by a worker's bound, charged at most 64 MiB of memory"
+        );
+        assert_eq!(
+            described(limit(4_096), bound(1_536, "open files", Some(32 * 1024))),
+            "open files: soft limit 1024 raised to 4096; 1536 connections a worker, by open files, charged at most 32 KiB of memory"
         );
     }
 
@@ -657,25 +644,20 @@ mod tests {
     /// what storage leaves: past the ceiling, all of it.
     #[test]
     fn the_connections_have_what_storage_leaves() {
+        let charged = |pod, count| {
+            connections_per_worker(OpenFiles::NoLimit, pod, workers(count))
+                .memory
+                .map(|bytes| bytes as u64)
+        };
         // 1 GiB, 4 workers: storage 128 MiB each, half; the connections the other half,
-        // 512 MiB, 16,384, 4,096 each.
-        assert_eq!(
-            connections_per_worker(OpenFiles::NoLimit, limited(GIB), workers(4)).each,
-            4_096
-        );
-        // 6 GiB: storage at its ceiling, 1 GiB in all; the connections 5 GiB, 163,840,
-        // 40,960 each, more than a worker's bound. An HTTP/3 connection counts as
-        // 3 x 32,768 / 40,960 of one, 2.4, rounded up to the next sixteenth: 39.
-        assert_eq!(
-            connections_per_worker(OpenFiles::NoLimit, limited(6 * GIB), workers(4)),
-            bound(CONNECTIONS_PER_WORKER, "a worker's bound", 39)
-        );
+        // 512 MiB, 128 MiB each.
+        assert_eq!(charged(limited(GIB), 4), Some(128 * MIB));
+        // 6 GiB: storage at its ceiling, 1 GiB in all; the connections 5 GiB, 1,280 MiB
+        // each.
+        assert_eq!(charged(limited(6 * GIB), 4), Some(1280 * MIB));
         // Storage raised to its floor takes from the connections: 64 MiB on 16 workers,
-        // 8 MiB each, 128 MiB, leaves none, and a worker still one.
-        assert_eq!(
-            connections_per_worker(OpenFiles::NoLimit, limited(64 * MIB), workers(16)).each,
-            1
-        );
+        // 8 MiB each, 128 MiB, leaves none, and a worker still one HTTP/3 connection's cost.
+        assert_eq!(charged(limited(64 * MIB), 16), Some(48 * 1024));
     }
 
     /// The figures #609's default was chosen by, on 4 workers: the keys' cap, what it sets
@@ -690,20 +672,20 @@ mod tests {
             (
                 keys.cap.most,
                 storage_per_worker(rest, four),
-                connections.each,
+                connections.memory.map(|bytes| bytes as u64),
             )
         };
         // 512 MiB: a quarter, 128 MiB, and 192 MiB set aside; of the 320 MiB left, 40 MiB
-        // storage each, and 160 MiB of connections, 5,120, 1,280 each.
-        assert_eq!(planned(512 * MIB), (128 * MIB, 40 << 20, 1_280));
-        // 2 GiB: 512 MiB, 768 MiB set aside; 160 MiB each, 640 MiB of connections, 5,120
-        // each.
-        assert_eq!(planned(2 * GIB), (512 * MIB, 160 << 20, 5_120));
+        // storage each, and 160 MiB of connections, 40 MiB each: 1,280 TCP connections.
+        assert_eq!(planned(512 * MIB), (128 * MIB, 40 << 20, Some(40 * MIB)));
+        // 2 GiB: 512 MiB, 768 MiB set aside; 160 MiB each, 640 MiB of connections, 160
+        // MiB each: 5,120 TCP connections.
+        assert_eq!(planned(2 * GIB), (512 * MIB, 160 << 20, Some(160 * MIB)));
         // 16 GiB: two thirds of what the workers' 5,120 MiB leave; the workers then have
-        // all they can use.
+        // 1,024 MiB each, a worker's bound of TCP connections.
         assert_eq!(
             planned(16 * GIB),
-            (11_264 * MIB * 2 / 3, 256 << 20, CONNECTIONS_PER_WORKER)
+            (11_264 * MIB * 2 / 3, 256 << 20, Some(1024 * MIB))
         );
     }
 
