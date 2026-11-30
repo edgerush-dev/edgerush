@@ -161,3 +161,9 @@ pub use tls::TlsError;
 // What a worker will not go beyond. There is no configuration for these; what there
 // is, is one value per worker, which whoever makes the workers hands them.
 pub use upstream::h1::H1Limits;
+
+/// The proxies its unit tests start run on the binary's allocator (`edgerush`'s `main.rs`),
+/// as a data plane does, not the system's.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;

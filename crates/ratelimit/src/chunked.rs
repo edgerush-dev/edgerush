@@ -1,10 +1,10 @@
 //! What a thread off the request path keeps one of for every key, or for every key let go
 //! of, held in chunks of a fixed size (06 §4): a binary min-heap and a list.
 //!
-//! A `Vec` or a `BinaryHeap` holds its items in one block that doubles as it fills. Grown
-//! inside glibc's arena, a block is copied under the arena's lock, and a large one freed trims
-//! the arena under the same lock: a worker freeing anything the thread made waits meanwhile,
-//! some 6 ms for a block of 16 MB. A chunk here is made once with room for `CHUNK` items and
+//! A `Vec` or a `BinaryHeap` holds its items in one block that doubles as it fills, copied
+//! whole each time it grows. Under glibc, where it was measured, the copy is made under the
+//! arena's lock, and a large block freed trims the arena under the same lock: a worker
+//! freeing anything the thread made waited meanwhile, some 6 ms for a block of 16 MB. A chunk here is made once with room for `CHUNK` items and
 //! never grows; one is freed only when the items have shrunk past it and another chunk, so
 //! that items rising and falling at a boundary make and free none.
 //!
@@ -13,7 +13,7 @@
 #[cfg(test)]
 mod tests;
 
-use edgerush_memory::glibc::{allocation, vec};
+use edgerush_memory::mimalloc::{allocation, vec};
 
 /// Items of 16 bytes, an eviction time's size, to a 64 KiB chunk.
 const HEAP_CHUNK: usize = 4_096;
@@ -217,10 +217,10 @@ impl<T, const CHUNK: usize> List<T, CHUNK> {
         }
     }
 
-    /// What it takes in memory, as glibc allocates it: its chunks, each with its room, and
+    /// What it takes in memory, as mimalloc allocates it: its chunks, each with its room, and
     /// the list of them.
     pub(crate) fn bytes(&self) -> u64 {
-        let chunk = allocation(CHUNK.saturating_mul(size_of::<T>()));
+        let chunk = allocation(CHUNK.saturating_mul(size_of::<T>()), align_of::<T>());
         let chunks = u64::try_from(self.items.chunks.len()).unwrap_or(u64::MAX);
         chunks
             .saturating_mul(chunk)

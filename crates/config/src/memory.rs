@@ -24,14 +24,14 @@ pub const STORAGE_CEILING: usize = 256 * 1024 * 1024;
 /// memory allow fewer.
 pub const CONNECTIONS_PER_WORKER: usize = 32_768;
 
-/// What an idle TCP connection costs the pod at most, of the kinds measured: TLS with
-/// HTTP/2, after one request, 21.5–21.9 KB of the cgroup's memory (18.2 KB the process's,
-/// 4.0 KB the kernel's), rounded up. Plain HTTP/1 is 7.7 KB, HTTP/2 16.4 KB, TLS HTTP/1
-/// 16.4 KB (laptop, 4 workers, `bench/idle.py`, 03 §9).
-pub const CONNECTION_COST: u64 = 22 * 1024;
+/// What an idle TCP connection costs the pod at most, of the kinds measured, after one
+/// request: plain HTTP/2's 32.2-32.6 KB of the cgroup's memory at 1,000 and 2,000
+/// connections, rounded up; TLS HTTP/2's is 28.4-28.5 KB at 20,000 (laptop, 4 workers, on
+/// mimalloc, `bench/idle.py`, 03 §9).
+pub const CONNECTION_COST: u64 = 32 * 1024;
 
 /// The most a worker's storage and connections can use together: the storage ceiling, and
-/// every connection it may hold at the dearest kind's cost. About 960 MiB.
+/// every connection it may hold at the dearest kind's cost: 1,280 MiB.
 // Widening casts: a `usize` is no wider than a `u64` on any target.
 pub const WORKER_MOST: u64 =
     STORAGE_CEILING as u64 + CONNECTIONS_PER_WORKER as u64 * CONNECTION_COST;
@@ -54,9 +54,9 @@ pub fn default_max_key_bytes(limit: Option<u64>, workers: NonZeroU64) -> u64 {
 }
 
 /// What a cap of `max_key_bytes` sets aside of the pod's limit: the cap and half again.
-/// Keys freed are not all given back to the system at once: #602 measured the process's
-/// resident memory at up to 1.17× its keys' cap, and half again leaves room for what was not
-/// measured.
+/// Keys freed are not all given back to the system at once, and keys turning over run past
+/// the cap before they are evicted: the process's resident memory was measured at up to
+/// 1.23× its keys' cap, and half again leaves room for what was not measured.
 pub const fn set_aside(max_key_bytes: u64) -> u64 {
     max_key_bytes.saturating_add(max_key_bytes / 2)
 }
@@ -81,9 +81,9 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_can_use_about_960_mib() {
-        // 256 MiB of storage and 32,768 connections at 22 KiB: 704 MiB.
-        assert_eq!(WORKER_MOST, 960 * MIB);
+    fn a_worker_can_use_1280_mib() {
+        // 256 MiB of storage and 32,768 connections at 32 KiB: 1,024 MiB.
+        assert_eq!(WORKER_MOST, 1280 * MIB);
     }
 
     #[test]
@@ -101,12 +101,15 @@ mod tests {
             (GIB, 256 * MIB),
             (2 * GIB, 512 * MIB),
             (4 * GIB, GIB),
-            // Where the two meet: the workers use 3,840 MiB, and a quarter, 1,536 MiB, and
-            // half again is the 2,304 MiB beyond them.
+            // Still a quarter: two thirds of the 1,024 MiB beyond the workers' 5,120 MiB
+            // is less.
             (6 * GIB, 1536 * MIB),
-            // Two thirds of what is beyond the workers: (8,192 - 3,840) MiB.
-            (8 * GIB, 4352 * MIB * 2 / 3),
-            (64 * GIB, 61_696 * MIB * 2 / 3),
+            // Where the two meet: a quarter, 2,048 MiB, is two thirds of the 3,072 MiB
+            // beyond the workers.
+            (8 * GIB, 3072 * MIB * 2 / 3),
+            // Two thirds of what is beyond the workers: (16,384 - 5,120) MiB.
+            (16 * GIB, 11_264 * MIB * 2 / 3),
+            (64 * GIB, 60_416 * MIB * 2 / 3),
         ] {
             assert_eq!(default_max_key_bytes(Some(limit), four), cap, "{limit}");
         }
@@ -118,7 +121,7 @@ mod tests {
             default_max_key_bytes(Some(64 * GIB), workers(16))
                 < default_max_key_bytes(Some(64 * GIB), workers(4))
         );
-        // 16 workers use 15 GiB of the 16: a quarter is more than what is beyond them.
+        // 16 workers use 20 GiB, more than the 16: nothing is beyond them, so a quarter.
         assert_eq!(default_max_key_bytes(Some(16 * GIB), workers(16)), 4 * GIB);
     }
 

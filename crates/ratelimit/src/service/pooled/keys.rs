@@ -14,7 +14,7 @@
 //! in each slot took more than the keys' entries, and a cap held a third fewer keys (#613).
 
 use super::Tracked;
-use edgerush_memory::glibc::allocation;
+use edgerush_memory::mimalloc::{allocation, table};
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
 use std::hash::{BuildHasher, Hasher};
@@ -42,15 +42,16 @@ pub(super) struct Keys<S, P, K> {
     hasher: S,
     shards: Box<[Shard<P, K>]>,
     len: usize,
-    /// What the shards' tables take, as glibc allocates them: kept as they grow, which they
+    /// What the shards' tables take, as mimalloc allocates them: kept as they grow, which they
     /// do only as keys come in, never shrinking as keys go.
     bytes: u64,
 }
 
 impl<S: BuildHasher, P, K> Keys<S, P, K> {
-    /// What the block kept of a key takes, as glibc allocates it: counted with the key, not
+    /// What the block kept of a key takes, as mimalloc allocates it: counted with the key, not
     /// its table.
-    pub(super) const KEY_BYTES: u64 = allocation(size_of::<Tracked<P, K>>());
+    pub(super) const KEY_BYTES: u64 =
+        allocation(size_of::<Tracked<P, K>>(), align_of::<Tracked<P, K>>());
 
     /// None yet, hashed by `hasher`.
     pub(super) fn new(hasher: S) -> Self {
@@ -112,7 +113,7 @@ impl<S: BuildHasher, P, K> Keys<S, P, K> {
         let hash = self.hash(&tracked.entry.key);
         let hasher = &self.hasher;
         let shard = &mut self.shards[Self::shard(hash)];
-        let before = allocation(shard.allocation_size());
+        let before = table(shard.allocation_size());
         match shard.entry(
             hash,
             |held| held.entry.key == tracked.entry.key,
@@ -125,14 +126,14 @@ impl<S: BuildHasher, P, K> Keys<S, P, K> {
             }
         }
         // A table only grows: never less than it was.
-        self.bytes += allocation(shard.allocation_size()) - before;
+        self.bytes += table(shard.allocation_size()) - before;
     }
 
     pub(super) fn len(&self) -> usize {
         self.len
     }
 
-    /// What its shards' tables take, as glibc allocates them.
+    /// What its shards' tables take, as mimalloc allocates them.
     pub(super) const fn bytes(&self) -> u64 {
         self.bytes
     }

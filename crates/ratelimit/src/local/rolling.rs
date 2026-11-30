@@ -66,15 +66,15 @@ impl Ring {
     }
 
     /// The bytes a key under `rolling` keeps beside the others': its own terms, its ring and
-    /// the ring's counts, three blocks as glibc allocates them.
+    /// the ring's counts, three blocks as mimalloc allocates them.
     pub(super) fn bytes(rolling: Rolling) -> u64 {
         let slots = rolling.slots.get().clamp(1, MOST_SLOTS);
         let entry = if narrow(rolling.limit.get()) { 4 } else { 8 };
         // At most `MOST_SLOTS` eight-byte counts: a few kilobytes, which fit any `usize`.
         let counts = (slots * entry) as usize;
-        edgerush_memory::glibc::arc::<super::Terms>()
-            + edgerush_memory::glibc::allocation(size_of::<Self>())
-            + edgerush_memory::glibc::allocation(counts)
+        edgerush_memory::mimalloc::arc::<super::Terms>()
+            + edgerush_memory::mimalloc::allocation(size_of::<Self>(), align_of::<Self>())
+            + edgerush_memory::mimalloc::allocation(counts, entry as usize)
     }
 
     /// A new key's word at `now`: nothing counted, nothing to take off.

@@ -83,7 +83,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tonic::server::NamedService;
 
-/// The pod's allocator: mimalloc, not the system's, as the data plane's is (02 §). A pod
+/// The pod's allocator: mimalloc, not the system's, as the data plane's is too (02 §). A pod
 /// letting go of its shards frees their keys about four times as fast as under glibc, for
 /// 7-8% less CPU at the same load (#618). It marks none of its memory for transparent huge
 /// pages (the crate's `no_thp`), and the pod turns them off for itself as it starts

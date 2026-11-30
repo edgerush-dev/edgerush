@@ -44,7 +44,7 @@ use tokio::sync::Notify;
 pub const CONNECTION: usize = 16;
 
 /// The most an HTTP/3 connection counts as: three connections. The cap is sized from the
-/// pod's memory at 22 KiB a connection, what the dearest kind of idle TCP connection costs
+/// pod's memory at 32 KiB a connection, what the dearest kind of idle TCP connection costs
 /// ([03 §9]); a held HTTP/3 connection costs 51 KB ([16 §8]), all of it the process's, since
 /// it has no socket of its own. Rounded up, so that the cap never counts one short. Where
 /// open files or a worker's bound set the cap instead, an HTTP/3 connection holds no file

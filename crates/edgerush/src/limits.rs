@@ -369,29 +369,29 @@ mod tests {
 
     #[test]
     fn the_cap_is_the_fewer_of_what_open_files_and_memory_allow() {
-        // 512 MiB, 4 workers: 256 MiB at 22 KiB a connection, 11,915, 2,978 each. Memory
+        // 512 MiB, 4 workers: 256 MiB at 32 KiB a connection, 8,192, 2,048 each. Memory
         // sets the cap, so an HTTP/3 connection counts as all it costs.
         assert_eq!(
             connections_per_worker(limit(524_288), limited(512 * MIB), workers(4)),
-            bound(2_978, "memory", QUIC_MOST)
+            bound(2_048, "memory", QUIC_MOST)
         );
-        // 1 GiB beside a hard limit of 65,536 open files: memory's 5,957 is fewer than
+        // 1 GiB beside a hard limit of 65,536 open files: memory's 4,096 is fewer than
         // the files' 8,064.
         assert_eq!(
             connections_per_worker(limit(65_536), limited(1024 * MIB), workers(4)),
-            bound(5_957, "memory", QUIC_MOST)
+            bound(4_096, "memory", QUIC_MOST)
         );
         // 8 GiB: storage at its ceiling, 1 GiB, and memory would allow more than a worker's
-        // bound, 83,409 a worker. An HTTP/3 connection counts as 3 × 32,768 / 83,409 of
-        // one, 1.18, rounded up to the next sixteenth: 19.
+        // bound, 57,344 a worker. An HTTP/3 connection counts as 3 × 32,768 / 57,344 of
+        // one, 1.71, rounded up to the next sixteenth: 28.
         assert_eq!(
             connections_per_worker(limit(524_288), limited(8192 * MIB), workers(4)),
-            bound(CONNECTIONS_PER_WORKER, "a worker's bound", 19)
+            bound(CONNECTIONS_PER_WORKER, "a worker's bound", 28)
         );
         // A small memory limit with no open-file limit to speak of.
         assert_eq!(
             connections_per_worker(OpenFiles::NoLimit, limited(64 * MIB), workers(2)),
-            bound(744, "memory", QUIC_MOST)
+            bound(512, "memory", QUIC_MOST)
         );
         // Open files fewer than memory allows, far fewer: an HTTP/3 connection, holding no
         // file of its own, counts as one.
@@ -658,17 +658,17 @@ mod tests {
     #[test]
     fn the_connections_have_what_storage_leaves() {
         // 1 GiB, 4 workers: storage 128 MiB each, half; the connections the other half,
-        // 512 MiB, 23,831, 5,957 each.
+        // 512 MiB, 16,384, 4,096 each.
         assert_eq!(
             connections_per_worker(OpenFiles::NoLimit, limited(GIB), workers(4)).each,
-            5_957
+            4_096
         );
-        // 4 GiB: storage at its ceiling, 1 GiB in all; the connections 3 GiB, 142,987,
-        // 35,746 each, more than a worker's bound. An HTTP/3 connection counts as
-        // 3 x 32,768 / 35,746 of one, 2.75, rounded up to the next sixteenth: 45.
+        // 6 GiB: storage at its ceiling, 1 GiB in all; the connections 5 GiB, 163,840,
+        // 40,960 each, more than a worker's bound. An HTTP/3 connection counts as
+        // 3 x 32,768 / 40,960 of one, 2.4, rounded up to the next sixteenth: 39.
         assert_eq!(
-            connections_per_worker(OpenFiles::NoLimit, limited(4 * GIB), workers(4)),
-            bound(CONNECTIONS_PER_WORKER, "a worker's bound", 45)
+            connections_per_worker(OpenFiles::NoLimit, limited(6 * GIB), workers(4)),
+            bound(CONNECTIONS_PER_WORKER, "a worker's bound", 39)
         );
         // Storage raised to its floor takes from the connections: 64 MiB on 16 workers,
         // 8 MiB each, 128 MiB, leaves none, and a worker still one.
@@ -694,16 +694,16 @@ mod tests {
             )
         };
         // 512 MiB: a quarter, 128 MiB, and 192 MiB set aside; of the 320 MiB left, 40 MiB
-        // storage each, and 160 MiB of connections, 7,447, 1,861 each.
-        assert_eq!(planned(512 * MIB), (128 * MIB, 40 << 20, 1_861));
-        // 2 GiB: 512 MiB, 768 MiB set aside; 160 MiB each, 640 MiB of connections, 7,447
+        // storage each, and 160 MiB of connections, 5,120, 1,280 each.
+        assert_eq!(planned(512 * MIB), (128 * MIB, 40 << 20, 1_280));
+        // 2 GiB: 512 MiB, 768 MiB set aside; 160 MiB each, 640 MiB of connections, 5,120
         // each.
-        assert_eq!(planned(2 * GIB), (512 * MIB, 160 << 20, 7_447));
-        // 8 GiB: two thirds of what the workers' 3,840 MiB leave; the workers then have
+        assert_eq!(planned(2 * GIB), (512 * MIB, 160 << 20, 5_120));
+        // 16 GiB: two thirds of what the workers' 5,120 MiB leave; the workers then have
         // all they can use.
         assert_eq!(
-            planned(8 * GIB),
-            (4352 * MIB * 2 / 3, 256 << 20, CONNECTIONS_PER_WORKER)
+            planned(16 * GIB),
+            (11_264 * MIB * 2 / 3, 256 << 20, CONNECTIONS_PER_WORKER)
         );
     }
 
@@ -755,11 +755,11 @@ mod tests {
         );
         assert_eq!(
             described_memory(
-                limited(8 * GIB),
-                keys(Some(None), limited(8 * GIB)),
+                limited(16 * GIB),
+                keys(Some(None), limited(16 * GIB)),
                 256 << 20
             ),
-            "memory: limit 8192 MiB (memory.max); keys 2901 MiB (what the workers leave, less half again), 4351 MiB set aside; 256 MiB storage a worker"
+            "memory: limit 16384 MiB (memory.max); keys 7509 MiB (what the workers leave, less half again), 11263 MiB set aside; 256 MiB storage a worker"
         );
         assert_eq!(
             described_memory(pod, keys(Some(Some(400 * MIB)), pod), 8 << 20),

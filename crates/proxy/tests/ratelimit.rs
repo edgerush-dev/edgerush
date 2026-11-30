@@ -10,6 +10,11 @@
     reason = "test set-up: the helpers around the tests fail them the way the tests would"
 )]
 
+/// Its proxies, and the rate-limiting service's pods, run on the binaries' allocator, as
+/// they do, not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use edgerush_cluster::Config as StoreConfig;
 use edgerush_cluster_modes::Pod;
 use edgerush_config::{Config, compile};

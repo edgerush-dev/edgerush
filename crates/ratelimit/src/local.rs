@@ -35,7 +35,7 @@ pub use rolling::MOST_SLOTS;
 
 use crate::chunked::List;
 use crate::cutoff::{self, Count, First, Lately, Places};
-use edgerush_memory::glibc::{allocation, arc};
+use edgerush_memory::mimalloc::{allocation, arc};
 use key_set::KeySet;
 use rolling::Ring;
 use std::collections::HashMap;
@@ -629,7 +629,7 @@ pub struct Local<S> {
     gone: RwLock<Gone>,
     /// What those take ([`Gone::bytes`]), read without the lock.
     gone_bytes: AtomicU64,
-    /// What the tables of the keys take, the registry's and the workers' handles', as glibc
+    /// What the tables of the keys take, the registry's and the workers' handles', as mimalloc
     /// allocates them: added to as they grow, and given back as a worker's handles go.
     tables: Arc<AtomicU64>,
     capacity: AtomicU64,
@@ -662,7 +662,7 @@ impl Gone {
 }
 
 /// The bytes a key of `key` under `limit` is counted as taking in memory beside its handles:
-/// the key itself and its name, in the blocks glibc allocates them in; a rolling window's
+/// the key itself and its name, in the blocks mimalloc allocates them in; a rolling window's
 /// own terms and ring besides. Its handles are in the tables of the registry and of the
 /// workers that met it, counted as the tables are allocated ([`Local::tables`]). Any other
 /// limit's terms are not counted: there is one a limit, however many keys it has.
@@ -672,7 +672,7 @@ pub fn key_bytes(key: &[u8], limit: Limit) -> u64 {
         Limit::RollingWindow(rolling) => Ring::bytes(rolling),
         Limit::Bucket(_) | Limit::FixedWindow(_) => 0,
     };
-    arc::<Key>() + allocation(key.len()) + own
+    arc::<Key>() + allocation(key.len(), 1) + own
 }
 
 impl<S: BuildHasher + Clone> Local<S> {
@@ -728,7 +728,7 @@ impl<S: BuildHasher + Clone> Local<S> {
         self.shards.iter().map(|shard| read(shard).bytes()).sum()
     }
 
-    /// What the tables holding its keys take, as glibc allocates them: its registry's, and
+    /// What the tables holding its keys take, as mimalloc allocates them: its registry's, and
     /// the handles' of every worker deciding from it. A table grows by doubling and never
     /// shrinks, so this falls only as a worker's handles go.
     #[must_use]

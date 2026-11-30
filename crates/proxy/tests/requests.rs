@@ -17,6 +17,11 @@
     reason = "test set-up: the helpers around the cases fail them the way the cases would"
 )]
 
+/// Its proxies run on the binary's allocator (`edgerush`'s `main.rs`), as a data plane does,
+/// not the system's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use edgerush_config::{Config, compile};
 use edgerush_proxy::{Proxy, Worker};
 use std::net::SocketAddr;

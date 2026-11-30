@@ -335,21 +335,22 @@ fn a_key_cap_left_out_is_worked_out_from_the_pods() {
         cap("  resources: { requests: { cpu: 4 }, limits: { memory: 512Mi } }\n"),
         Some(128 * MIB)
     );
-    // 8 GiB on 4: two thirds of what the workers' 3,840 MiB leave, as a quantity, as bytes
+    // 16 GiB on 4: two thirds of what the workers' 5,120 MiB leave, as a quantity, as bytes
     // written as one, or as bytes written as an integer over 32 bits.
-    for memory in ["8Gi", "\"8589934592\"", "8589934592"] {
+    for memory in ["16Gi", "\"17179869184\"", "17179869184"] {
         assert_eq!(
             cap(&format!(
                 "  resources: {{ requests: {{ cpu: \"4\" }}, limits: {{ memory: {memory} }} }}\n"
             )),
-            Some(4352 * MIB * 2 / 3),
+            Some(11_264 * MIB * 2 / 3),
             "{memory}"
         );
     }
-    // The same memory on 8 workers leaves the keys less.
+    // The same memory on 8 workers leaves the keys less: a quarter, more than two thirds
+    // of what their 10,240 MiB leave.
     assert_eq!(
-        cap("  resources: { requests: { cpu: 8 }, limits: { memory: 8Gi } }\n"),
-        Some(2048 * MIB)
+        cap("  resources: { requests: { cpu: 8 }, limits: { memory: 16Gi } }\n"),
+        Some(4096 * MIB)
     );
 }
 

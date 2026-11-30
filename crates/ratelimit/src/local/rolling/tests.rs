@@ -264,24 +264,24 @@ fn a_rolling_window_is_counting_until_its_newest_slot_leaves() {
 }
 
 /// A rolling key is counted with its own terms and its ring, and the ring's counts, a count a
-/// slot, 4 bytes below 2^19, 8 from it: each a block, as glibc allocates it.
+/// slot, 4 bytes below 2^19, 8 from it: each a block, as mimalloc allocates it.
 #[test]
 fn a_rolling_key_counts_its_ring_in_its_bytes() {
     let bucket = key_bytes(b"k", contract(1, SECOND, 1).into());
     let ring = |limit, slots| key_bytes(b"k", rolling(limit, SECOND, slots).into()) - bucket;
-    let own = edgerush_memory::glibc::arc::<Terms>()
-        + edgerush_memory::glibc::allocation(size_of::<Ring>());
+    let own = edgerush_memory::mimalloc::arc::<Terms>()
+        + edgerush_memory::mimalloc::allocation(size_of::<Ring>(), align_of::<Ring>());
     assert_eq!(
         ring(100, 1_000),
-        own + 4_016,
-        "4,000 bytes and a header, rounded to 16"
+        own + 4_096,
+        "4,000 bytes, in mimalloc's class of 4 KiB"
     );
     assert_eq!(ring(100, 60), own + 256);
-    assert_eq!(ring(NARROW_BELOW, 1_000), own + 8_016);
-    assert_eq!(ring(NARROW_BELOW - 1, 1_000), own + 4_016);
+    assert_eq!(ring(NARROW_BELOW, 1_000), own + 8_192);
+    assert_eq!(ring(NARROW_BELOW - 1, 1_000), own + 4_096);
     assert_eq!(
         ring(100, 5_000),
-        own + edgerush_memory::glibc::allocation(4 * MOST_SLOTS as usize),
+        own + edgerush_memory::mimalloc::allocation(4 * MOST_SLOTS as usize, 4),
         "at most a thousand"
     );
     let local = local();
