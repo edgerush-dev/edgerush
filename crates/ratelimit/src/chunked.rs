@@ -15,11 +15,13 @@ mod tests;
 
 use edgerush_memory::mimalloc::{allocation, vec};
 
-/// Items of 16 bytes, an eviction time's size, to a 64 KiB chunk.
-const HEAP_CHUNK: usize = 4_096;
+/// Items of 16 bytes, an eviction time's size, to a chunk of 65,520 bytes, which mimalloc
+/// takes from its 64 KiB class: a whole 64 KiB, a power of two past 4 KiB, it takes from
+/// the 80 KiB class over it, to align within (`edgerush_memory::mimalloc`).
+const HEAP_CHUNK: usize = 4_095;
 
-/// Items of 8 bytes, a handle's size, to a 64 KiB chunk.
-const LIST_CHUNK: usize = 8_192;
+/// Items of 8 bytes, a handle's size, to a chunk of 65,528 bytes: the same class.
+const LIST_CHUNK: usize = 8_191;
 
 /// Items in chunks of `CHUNK`: all full but the last that holds any, then at most one empty.
 #[derive(Debug)]
