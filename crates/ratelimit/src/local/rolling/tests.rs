@@ -351,10 +351,11 @@ fn rolling_keys_keep_terms_of_their_own() {
     assert!(read(&local.terms).is_empty());
 }
 
-/// A key held to other slots, or to another limit, is a new key: counted afresh, the old one
-/// counted until it is freed, at the next look once no handle holds it.
+/// A key held to other slots, or to another limit, is replaced by a key of its own, carrying
+/// what the old one counted (#690); the old one counted until it is freed, at the next look
+/// once no handle holds it.
 #[test]
-fn a_rolling_window_of_other_slots_starts_the_key_afresh() {
+fn a_rolling_window_of_other_slots_replaces_the_key() {
     let local = local();
     let mut handles = Handles::new(FixedState::default());
     assert_eq!(
@@ -362,9 +363,9 @@ fn a_rolling_window_of_other_slots_starts_the_key_afresh() {
         Ok(())
     );
     assert!(one(&local, &mut handles, b"k", rolling(1, SECOND, 1_000), 0).is_err());
-    assert_eq!(
-        one(&local, &mut handles, b"k", rolling(1, SECOND, 60), 0),
-        Ok(())
+    assert!(
+        one(&local, &mut handles, b"k", rolling(1, SECOND, 60), 0).is_err(),
+        "the count carried over"
     );
     let new = key_bytes(b"k", rolling(1, SECOND, 60).into());
     let old = key_bytes(b"k", rolling(1, SECOND, 1_000).into());

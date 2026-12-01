@@ -262,6 +262,41 @@ impl Ring {
         }
     }
 
+    /// A word for a key under this ring, made at `now` to replace one under `from` that held
+    /// `was` as it was closed (#690): each of `from`'s slots in its window counted again in
+    /// this ring's slot holding the old slot's start, as an admission is counted in the slot
+    /// holding its time — so room may come back up to one of the wider slots early while a
+    /// change settles, never later than it would have; an old slot that began before this
+    /// window is left out. The total is what was carried, at most what `from` held: a slot
+    /// may count a request whose total never did, between its two writes as `from` closed.
+    /// This ring is its new key's own and no worker reaches it yet.
+    pub(super) fn carried(&self, from: &Self, was: u128, now: u64) -> u128 {
+        let (low, through) = local_parts(was);
+        let low = low & !CLOSED;
+        let from_slot = from.slot(now);
+        let from_oldest = from.oldest(from_slot);
+        let held = if through < from_oldest {
+            from.taken_off(low, through, from_oldest)
+        } else {
+            low
+        };
+        let slot = self.slot(now);
+        let oldest = self.oldest(slot);
+        let mut carried = 0;
+        from.cells.oldest_counting(
+            from.runs(from_oldest.max(through), from_slot + 1),
+            |x, count| {
+                // At most `now`, a slot of `from` within its window: its start is too.
+                let at = x * from.len / self.len;
+                if (oldest..=slot).contains(&at) {
+                    carried += self.cells.put(at, self.slots, count);
+                }
+                false
+            },
+        );
+        local(carried.min(held), oldest)
+    }
+
     /// Nanoseconds from `now` until it counts none: until the newest slot holding a count
     /// leaves the window.
     pub(super) fn full_in(&self, state: &AtomicU128, now: u64) -> u64 {
@@ -394,6 +429,24 @@ trait Entry {
         while seen >> Self::count_bits() == lap && seen & ((1 << Self::count_bits()) - 1) > 0 {
             match self.swap_if(seen, seen - 1) {
                 Ok(()) => return,
+                Err(now) => seen = now,
+            }
+        }
+    }
+
+    /// `count` more for the slot of `lap` here, as far as the entry counts: how many it took.
+    fn put(&self, lap: u64, count: u64) -> u64 {
+        let most = (1 << Self::count_bits()) - 1;
+        let mut seen = self.get();
+        loop {
+            let held = if seen >> Self::count_bits() == Self::tag(lap) {
+                seen & most
+            } else {
+                0
+            };
+            let next = held.saturating_add(count).min(most);
+            match self.swap_if(seen, Self::tag(lap) << Self::count_bits() | next) {
+                Ok(()) => return next - held,
                 Err(now) => seen = now,
             }
         }
@@ -571,6 +624,15 @@ impl Cells {
         match self {
             Self::Narrow(cells) => cells[at].add(lap),
             Self::Wide(cells) => cells[at].add(lap),
+        }
+    }
+
+    /// See [`Entry::put`].
+    fn put(&self, x: u64, slots: u64, count: u64) -> u64 {
+        let (at, lap) = Self::place(x, slots);
+        match self {
+            Self::Narrow(cells) => cells[at].put(lap, count),
+            Self::Wide(cells) => cells[at].put(lap, count),
         }
     }
 

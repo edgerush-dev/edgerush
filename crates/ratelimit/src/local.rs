@@ -15,6 +15,8 @@
 //! What a limit's keys share — the limit and the arithmetic made from it — is kept once a
 //! limit, in terms each of its keys points to, rather than copied into every key: two
 //! thirds of a key's bytes otherwise, at the tens of millions of keys a process may hold.
+//! A key met under other numbers than its own is closed and replaced by one under them that
+//! carries over the count it had used (#690): a limit lowered never hands out a full bucket.
 //!
 //! Times are nanoseconds from any origin the caller keeps to, as everywhere in the crate.
 //! A bucket's arrival time is kept in units of 1/65,536 of a request's interval, modulo
@@ -25,6 +27,8 @@ mod key_set;
 mod rolling;
 mod sync;
 
+#[cfg(test)]
+mod carry_tests;
 #[cfg(all(test, loom))]
 mod loom_tests;
 #[cfg(test)]
@@ -587,8 +591,68 @@ impl Key {
         }
     }
 
-    fn close(&self) {
-        self.state.fetch_or(u128::from(CLOSED), Ordering::AcqRel);
+    /// Closes it: the state it held as it was closed.
+    fn close(&self) -> u128 {
+        self.state.fetch_or(u128::from(CLOSED), Ordering::AcqRel)
+    }
+
+    /// A key of `key` under `terms`, made at `now` to replace `old`, which held `was` as it
+    /// was closed: what `old` had used as its own numbers read it, carried over (#690) — a
+    /// bucket's count used, a fixed window's count, a rolling window's slots. Afresh if `old`
+    /// was closed already (forgotten or evicted, its count gone with it) or counted under
+    /// another model.
+    fn carried(
+        key: Box<[u8]>,
+        terms: Arc<Terms>,
+        hash: u64,
+        now: u64,
+        old: &Self,
+        was: u128,
+    ) -> Self {
+        let mut made = Self::new(key, terms, hash, now);
+        let seen = Seen::of(was);
+        if seen.word & CLOSED != 0 {
+            return made;
+        }
+        let state = match (&old.terms.held, &made.terms.held) {
+            (Held::Bucket(from), Held::Bucket(to)) => {
+                let from_units = from.units(now);
+                let ahead = Rate::ahead(Self::arrival(from, seen, now, from_units), from_units);
+                if ahead == 0 {
+                    return made;
+                }
+                // The count used is how far ahead of now the arrival is, in units of a
+                // request's interval under either rate: the same ahead of now's units under
+                // the new one. A unit more, since each `now` converts up to a unit late: a key
+                // passed back and forth between two rates never gives room back.
+                let ahead = ahead + 1;
+                // Beyond a smaller bucket, it may owe more than the bucket's refill, after
+                // which a key unused is read as full (`idle`): taken as charged once what it
+                // owes beyond its bucket has drained, it is read as full no sooner than its
+                // count allows.
+                let over = ahead.saturating_sub(to.tolerance);
+                Seen {
+                    word: to.units(now).wrapping_add(ahead) & MASK,
+                    cycle: Self::cycle_of(now.saturating_add(to.nanos(over))),
+                }
+                .pack()
+            }
+            (Held::Window(from), Held::Window(to)) => {
+                let from = from.at(old.offset);
+                let idle = Self::idle(seen, now, from.window);
+                let (_, count) = Self::window_at(&from, seen.word, idle, now);
+                if count == 0 {
+                    return made;
+                }
+                // Into the window `now` is in under the new numbers, whole: a shorter window
+                // holds it all until it ends, a longer one lets off what came before it.
+                Self::fresh(Span::word(to.at(made.offset).number(now), count), now)
+            }
+            (Held::Rolling(from), Held::Rolling(to)) => to.carried(from, was, now),
+            _ => return made,
+        };
+        made.state = AtomicU128::new(state);
+        made
     }
 }
 
@@ -776,7 +840,8 @@ impl<S: BuildHasher + Clone> Local<S> {
     }
 
     /// The live key of `key` under `contract`, made at `now`, full, if there is none; one
-    /// closed or under another contract is replaced.
+    /// closed is replaced afresh, and one under another contract by one carrying over what it
+    /// had used ([`Key::carried`]).
     fn find_or_make(&self, key: &[u8], contract: Limit, now: u64) -> Arc<Key> {
         let hash = self.hasher.hash_one(key);
         let shard = self.shard(hash);
@@ -787,19 +852,25 @@ impl<S: BuildHasher + Clone> Local<S> {
             return Arc::clone(found);
         }
         let mut set = write(shard);
+        let mut replaced = None;
         if let Some(found) = set.get_hashed(hash, key) {
             if found.limit() == contract && !found.closed() {
                 return Arc::clone(found);
             }
-            found.close();
-            let old = Arc::clone(found);
-            self.let_go([old]);
+            let was = found.close();
+            replaced = Some((Arc::clone(found), was));
         }
         let terms = match contract {
             Limit::RollingWindow(_) => Arc::new(Terms::new(contract)),
             Limit::Bucket(_) | Limit::FixedWindow(_) => self.terms(contract),
         };
-        let made = Arc::new(Key::new(key.into(), terms, hash, now));
+        let made = Arc::new(match &replaced {
+            Some((old, was)) => Key::carried(key.into(), terms, hash, now, old, *was),
+            None => Key::new(key.into(), terms, hash, now),
+        });
+        if let Some((old, _)) = replaced {
+            self.let_go([old]);
+        }
         let (grown, _) = set.replace_hashed(hash, Arc::clone(&made));
         if grown > 0 {
             self.tables.fetch_add(grown, Ordering::Relaxed);
