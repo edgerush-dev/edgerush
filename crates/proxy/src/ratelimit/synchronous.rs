@@ -37,12 +37,14 @@
 //! thread, forgets it full and idle. Nothing is charged there while the owners answer.
 
 use super::local::{LocalLimiter, Process as LocalKeys};
-use super::{Awaited, Failed, KeyedBy, Later, Limited, Refusal, Undecided, Usage, with_keys};
+use super::{
+    Awaited, Failed, KeyedBy, Later, Limited, Refusal, Undecided, Usage, answering, with_keys,
+};
 use boring::ssl::SslConnector;
 use edgerush_cluster::{Key, Table};
 use edgerush_config::{CompiledLimit, CompiledModel, CompiledSynchronous, WhenUnreachable};
 use edgerush_ratelimit::local::{Decision, Limit};
-use edgerush_ratelimit::service::{Decided, longest};
+use edgerush_ratelimit::service::Decided;
 use edgerush_ratelimit_service::cluster::link::Dial;
 use edgerush_ratelimit_service::cluster::plane::{
     Answer, Due, GIVE_BACK_AGAIN, GIVE_BACK_LATER, Giving, NodeId, Plane, Rule, Told,
@@ -1240,7 +1242,7 @@ impl SyncLimiter {
             limits,
             limited,
             client.into(),
-            |keys| {
+            |keys, _| {
                 if keys.is_empty() {
                     return Limited::Admit;
                 }
@@ -1367,7 +1369,7 @@ impl SyncLimiter {
             limits,
             limited,
             client.into(),
-            |keys| {
+            |keys, first| {
                 // A key begins with its limit's name and a zero.
                 let at = |part: usize| {
                     let (key, _) = keys.get(part)?;
@@ -1381,7 +1383,7 @@ impl SyncLimiter {
                     .filter_map(|(part, _)| at(*part))
                     .filter_map(|at| 1_u64.checked_shl(u32::try_from(at).ok()?))
                     .fold(0, |by, bit| by | bit);
-                let longest = longest(told.iter().copied()).and_then(|(part, wait)| {
+                let longest = answering(told.iter().copied(), first).and_then(|(part, wait)| {
                     let limit = limits.get(at(part)?)?;
                     Some((&**limit, Duration::from_nanos(wait)))
                 });

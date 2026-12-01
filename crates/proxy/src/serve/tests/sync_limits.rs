@@ -508,7 +508,7 @@ fn keys_of(config: &Config) -> Vec<(String, Vec<u8>)> {
         &rule.limits,
         every,
         client.into(),
-        |keys| keys.iter().map(|(key, _)| key.to_vec()).collect::<Vec<_>>(),
+        |keys, _| keys.iter().map(|(key, _)| key.to_vec()).collect::<Vec<_>>(),
     );
     rule.limits
         .iter()
@@ -663,6 +663,32 @@ async fn a_reload_in_the_synchronous_mode_carries_a_limits_count() {
                     let next = statuses(&send_round(&mut sends, 1).await);
                     assert_eq!(next, [after], "after a reload that changed {what}, {step}");
                 }
+            }
+        })
+        .await;
+}
+
+/// A limit with no key in the synchronous mode refuses as it says, its refusal answering
+/// before a client's own though every owner is asked at once ([`keyless`]).
+#[tokio::test]
+async fn a_limit_with_no_key_refuses_as_it_says_in_the_synchronous_mode() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _) = counting_upstream().await;
+            for case in keyless() {
+                // A pod of its own: another case's spent keys are held there.
+                let store = Store::plain(1).await;
+                let mut config = synchronous_in(
+                    everything_config(upstream),
+                    &[("per-client", 10)],
+                    &store.addresses(),
+                    1_000,
+                    "deny",
+                );
+                under_keyless(&mut config, &case);
+                let (_proxy, mut sends) = serving(&config, 1).await;
+                held_as(sends.remove(0), &case, false).await;
             }
         })
         .await;

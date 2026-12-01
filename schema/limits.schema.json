@@ -71,7 +71,7 @@
           "default": false
         },
         "key": {
-          "description": "Whose requests are counted together: `client`, the client's address as forwarding\nworks it out for each request — the peer, or the client a trusted PROXY protocol\nheader names, or the client a trusted proxy's `X-Forwarded-For` names — an IPv6\nclient by its /64, which one client holds whole. Never what an untrusted client says.",
+          "description": "Whose requests are counted together: `client`, the client's address as forwarding\nworks it out for each request — the peer, or the client a trusted PROXY protocol\nheader names, or the client a trusted proxy's `X-Forwarded-For` names — an IPv6\nclient by its /64, which one client holds whole. Never what an untrusted client says.\nOr `none`: one count for every request it applies to, wherever it is named — a\nbackend's requests-a-second ceiling, a contracted rate to a third party.",
           "type": "string"
         },
         "match": {
@@ -94,6 +94,20 @@
           "description": "Its name, unique among the limits: what routes name it by, what its counts are kept\nunder, so that they go on through a reload that leaves the limit as it was, and what\nthe `RateLimit` header of a request it refuses calls it. Printable ASCII, which is\nall the header can hold.",
           "type": "string",
           "pattern": "^[ -~]+$"
+        },
+        "status": {
+          "description": "The status it refuses with, `429` or `503`; `429` when left out. Only a limit with\n`key: none` says one: its count is everyone's, not one client's, and `503` says the\nservice is full rather than that the client sent too many. `Retry-After` goes on\neither; the `RateLimit` field on a `429` alone.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "enum": [
+            429,
+            503
+          ],
+          "maximum": 65535,
+          "minimum": 0
         }
       },
       "additionalProperties": false,

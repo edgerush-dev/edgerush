@@ -28,7 +28,7 @@ use edgerush_ratelimit::local::{HANDLE_PARTS, Limit, Rolling, Window};
 use edgerush_ratelimit::service::pooled::{
     self, Entry, Handle, Local as PooledLocal, Outcome as Pooled, Registry,
 };
-use edgerush_ratelimit::service::{Contract, Decided, Keyed, longest};
+use edgerush_ratelimit::service::{Contract, Decided, Keyed};
 use edgerush_rules::{Address, Context, KeyValue, Named, Outcome, Text};
 use http::HeaderName;
 use hub::SYNC;
@@ -567,7 +567,7 @@ impl Limiter {
         places: &Places,
     ) -> Limited {
         let now = self.now();
-        self.with_keys(limits, limited, client, |parts| {
+        self.with_keys(limits, limited, client, |parts, _| {
             if parts.is_empty() {
                 return Limited::Admit;
             }
@@ -593,7 +593,7 @@ impl Limiter {
         told: &[(usize, u64)],
     ) -> Refusal<'a> {
         let now = self.now();
-        self.with_keys(limits, limited, client.into(), |parts| {
+        self.with_keys(limits, limited, client.into(), |parts, first| {
             // A key begins with its limit's name and a zero.
             let at = |part: usize| {
                 let (key, _) = parts.get(part)?;
@@ -631,7 +631,7 @@ impl Limiter {
                         by |= bit;
                     }
                 });
-            let longest = longest(waits).and_then(|(part, wait)| {
+            let longest = answering(waits, first).and_then(|(part, wait)| {
                 let limit = limits.get(at(part)?)?;
                 Some((&**limit, Duration::from_nanos(wait)))
             });
@@ -646,7 +646,7 @@ impl Limiter {
         limits: &[Arc<CompiledLimit>],
         limited: u64,
         client: KeyedBy<'_>,
-        then: impl FnOnce(&[(&[u8], Contract)]) -> R,
+        then: impl FnOnce(&[(&[u8], Contract)], u64) -> R,
     ) -> R {
         with_keys(&self.keys, &self.contracts, limits, limited, client, then)
     }
@@ -978,7 +978,7 @@ pub(crate) fn with_keys<R, H: Held>(
     limits: &[Arc<CompiledLimit>],
     limited: u64,
     client: KeyedBy<'_>,
-    then: impl FnOnce(&[(&[u8], H)]) -> R,
+    then: impl FnOnce(&[(&[u8], H)], u64) -> R,
 ) -> R {
     let mut keys = keys.borrow_mut();
     let mut contracts = contracts.borrow_mut();
@@ -988,6 +988,8 @@ pub(crate) fn with_keys<R, H: Held>(
         fields: client.fields,
     };
     let mut used = 0;
+    // The keys of limits with no key, bit `n` for the `n`th: first, as the rule orders them.
+    let mut first = 0_u64;
     for (at, limit) in limits.iter().enumerate() {
         let bit = 1_u64.checked_shl(u32::try_from(at).unwrap_or(u32::MAX));
         if bit.is_none_or(|bit| limited & bit == 0) {
@@ -1007,24 +1009,57 @@ pub(crate) fn with_keys<R, H: Held>(
         };
         key_into(buffer, &limit.name, limit.definition, key);
         contracts.push(held);
+        if limit.keyless {
+            first |= u32::try_from(used)
+                .ok()
+                .and_then(|at| 1_u64.checked_shl(at))
+                .unwrap_or(0);
+        }
         used += 1;
     }
     // The usual few at once without a list made for them.
     match (&keys[..used], &contracts[..]) {
-        ([], _) => then(&[]),
-        ([a], [ca]) => then(&[(a, *ca)]),
-        ([a, b], [ca, cb]) => then(&[(a, *ca), (b, *cb)]),
-        ([a, b, c], [ca, cb, cc]) => then(&[(a, *ca), (b, *cb), (c, *cc)]),
-        ([a, b, c, d], [ca, cb, cc, cd]) => then(&[(a, *ca), (b, *cb), (c, *cc), (d, *cd)]),
+        ([], _) => then(&[], first),
+        ([a], [ca]) => then(&[(a, *ca)], first),
+        ([a, b], [ca, cb]) => then(&[(a, *ca), (b, *cb)], first),
+        ([a, b, c], [ca, cb, cc]) => then(&[(a, *ca), (b, *cb), (c, *cc)], first),
+        ([a, b, c, d], [ca, cb, cc, cd]) => then(&[(a, *ca), (b, *cb), (c, *cc), (d, *cd)], first),
         (many, contracts) => {
             let parts: Vec<(&[u8], H)> = many
                 .iter()
                 .map(Vec::as_slice)
                 .zip(contracts.iter().copied())
                 .collect();
-            then(&parts)
+            then(&parts, first)
         }
     }
+}
+
+/// Of a refused request's `waits`, each by its key's place among the request's, the one that
+/// answers it: the longest wait of a key `first` marks, bit `n` for the `n`th — a limit with
+/// no key, whose refusal answers before any other's (06 §2) — if one refused; otherwise the
+/// longest of all; the first of those that wait as long.
+pub(crate) fn answering(
+    waits: impl Iterator<Item = (usize, u64)>,
+    first: u64,
+) -> Option<(usize, u64)> {
+    let marked = |part: usize| {
+        u32::try_from(part)
+            .ok()
+            .and_then(|at| 1_u64.checked_shl(at))
+            .is_some_and(|bit| first & bit != 0)
+    };
+    let mut all: Option<(usize, u64)> = None;
+    let mut ahead: Option<(usize, u64)> = None;
+    for (part, wait) in waits {
+        if all.is_none_or(|(_, most)| wait > most) {
+            all = Some((part, wait));
+        }
+        if marked(part) && ahead.is_none_or(|(_, most)| wait > most) {
+            ahead = Some((part, wait));
+        }
+    }
+    ahead.or(all)
 }
 
 /// What `config` reaches the rate-limiting service's pods with, if with TLS (06 §4): its
@@ -1054,6 +1089,24 @@ pub(crate) fn service_tls(config: &Compiled) -> Result<Option<SslConnector>, Pro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal is answered by the longest wait among the keys marked first — limits with
+    /// no key — if any of them refused, whatever the others wait; otherwise by the longest
+    /// of all; of those that wait as long, the first.
+    #[test]
+    fn a_refusal_is_answered_by_a_limit_with_no_key_first() {
+        let waits = [(0, 10), (1, 100), (2, 40), (3, 40)];
+        assert_eq!(answering(waits.into_iter(), 0), Some((1, 100)));
+        assert_eq!(answering(waits.into_iter(), 0b1101), Some((2, 40)));
+        assert_eq!(answering(waits.into_iter(), 0b0001), Some((0, 10)));
+        assert_eq!(
+            answering([(1, 100)].into_iter(), 0b0001),
+            Some((1, 100)),
+            "none marked refused: the longest of all"
+        );
+        assert_eq!(answering(std::iter::empty(), 0b1), None);
+        assert_eq!(answering([(64, 7)].into_iter(), u64::MAX), Some((64, 7)));
+    }
 
     /// A definition's digest for the tests: what it is matters only in being the same.
     const DEFINED: [u8; 8] = [7; 8];

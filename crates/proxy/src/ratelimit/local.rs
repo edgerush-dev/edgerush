@@ -194,14 +194,17 @@ impl LocalLimiter {
             limits,
             limited,
             client.into(),
-            |keys| {
+            |keys, first| {
                 if keys.is_empty() {
                     return Limited::Admit;
                 }
-                let decided =
-                    self.process
-                        .local
-                        .decide_saying(&mut self.handles.borrow_mut(), keys, now);
+                // Those of limits with no key answer a refusal first (06 §2).
+                let decided = self.process.local.decide_first(
+                    &mut self.handles.borrow_mut(),
+                    keys,
+                    first,
+                    now,
+                );
                 let (Decision::Refuse { position, wait }, mut parts) = decided else {
                     return Limited::Admit;
                 };

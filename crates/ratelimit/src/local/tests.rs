@@ -206,6 +206,33 @@ fn a_refusal_names_each_limit_out_of_room_and_charges_none() {
     assert_eq!(left, 4);
 }
 
+/// A key marked to answer first — a limit with no key (#266) — refusing names the request's
+/// refusal, though another refusing waits longer; unmarked, the longest wait does. A
+/// refusal charges none, the other's room kept whole.
+#[test]
+fn a_key_marked_first_answers_a_refusal_before_the_others() {
+    let local = local();
+    let mut handles = Handles::new(FixedState::default());
+    // Everyone's ceiling, a request every 10 ms; a client's own, one every 100 ms.
+    let (ceiling, own) = (contract(100, SECOND, 1), contract(10, SECOND, 1));
+    let both: [(&[u8], Contract); 2] = [(b"ceiling", ceiling), (b"own", own)];
+    assert_eq!(local.decide(&mut handles, &both, 0), Decision::Admit);
+    let (decision, refusing) = local.decide_first(&mut handles, &both, 0b01, 0);
+    assert_refused(decision, 0, 10 * MS, ceiling);
+    assert_eq!(refusing, 0b11);
+    let (decision, _) = local.decide_first(&mut handles, &both, 0, 0);
+    assert_refused(decision, 1, 100 * MS, own);
+    // The ceiling alone out of room: its refusal charges the client's own nothing.
+    let fresh: [(&[u8], Contract); 2] = [(b"ceiling", ceiling), (b"other", own)];
+    let (decision, refusing) = local.decide_first(&mut handles, &fresh, 0b01, 0);
+    assert_refused(decision, 0, 10 * MS, ceiling);
+    assert_eq!(refusing, 0b01);
+    assert!(
+        one(&local, &mut handles, b"other", own, 0),
+        "charged when refused"
+    );
+}
+
 #[test]
 fn one_limit_refusing_is_named() {
     let local = local();

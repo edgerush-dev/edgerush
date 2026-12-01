@@ -3349,9 +3349,19 @@ pub enum Problem {
     /// A limit with the name of another.
     #[error("another limit has the same name")]
     LimitTwice,
-    /// A key other than the client's address, the only one before authentication.
-    #[error("`key`: `{0}` is not a key: `client`, until authentication comes")]
+    /// A key other than the client's address, the only one before authentication, or none.
+    #[error(
+        "`key`: `{0}` is not a key: `client`, or `none` for one count for every request, until authentication comes"
+    )]
     LimitKey(String),
+    /// A status a limit does not refuse with.
+    #[error("`status`: {0} is not one a limit refuses with: `429` or `503`")]
+    LimitStatus(u16),
+    /// A status said beside a key: a client's own count is refused with 429 alone.
+    #[error(
+        "`status` is said beside `key: {0}`: only a limit with `key: none` refuses with another than `429`"
+    )]
+    LimitStatusKeyed(String),
     /// A header as a key, without the switch that allows it.
     #[error("`key`: `{0}` is a header, which needs `rate_limiting.experimental_header_keys`")]
     LimitHeaderKeyOff(String),
@@ -7969,6 +7979,72 @@ upstreams: {{ u: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }} }}
         assert_eq!(compiled.rules[0][0].limits[0].position, 1);
     }
 
+    /// A limit with `key: none` counts every request it applies to as one, and refuses with
+    /// 429 unless it says 503; a status is one of the two, and said only beside no key
+    /// (#266).
+    #[test]
+    fn a_limit_with_no_key_says_its_status() {
+        let limits = |limit: &str| {
+            format!(
+                "limits:
+  - {limit}
+"
+            )
+        };
+        let ceiling = |status: &str| {
+            limits(&format!(
+                "{{ name: ceiling, key: none, model: {{ bucket: {{ rate: 100/s, burst: 100 }} }}{status} }}"
+            ))
+        };
+        for (status, said) in [("", 429), (", status: 429", 429), (", status: 503", 503)] {
+            let (_, _, compiled) = limited("", "ceiling", "", &ceiling(status), false).unwrap();
+            let limit = &compiled.rules[0][0].limits[0];
+            assert!(limit.keyless, "{status}");
+            assert_eq!(limit.status, said, "{status}");
+        }
+        let (_, _, compiled) = limited(
+            "",
+            "own",
+            "",
+            &limits("{ name: own, key: client, model: { bucket: { rate: 1/s, burst: 1 } } }"),
+            false,
+        )
+        .unwrap();
+        let limit = &compiled.rules[0][0].limits[0];
+        assert!(!limit.keyless);
+        assert_eq!(limit.status, 429);
+        assert_eq!(
+            limited("", "", "", &ceiling(", status: 404"), false).unwrap_err(),
+            ["limit `ceiling`: `status`: 404 is not one a limit refuses with: `429` or `503`"]
+        );
+        assert_eq!(
+            limited(
+                "",
+                "",
+                "",
+                &limits("{ name: own, key: client, status: 503, model: { bucket: { rate: 1/s, burst: 1 } } }"),
+                false
+            )
+            .unwrap_err(),
+            ["limit `own`: `status` is said beside `key: client`: only a limit with `key: none` refuses with another than `429`"]
+        );
+    }
+
+    /// The limits with no key come first in a rule's, whatever their room, so that their
+    /// refusal answers a request before any other's (06 §2); among them, and among the
+    /// rest, the smallest room first.
+    #[test]
+    fn limits_with_no_key_come_first() {
+        let limits = "global: { rate_limits: [site] }
+limits:
+  - { name: site, key: none, model: { bucket: { rate: 1000/s, burst: 1000 } } }
+  - { name: backend, key: none, status: 503, model: { bucket: { rate: 100/s, burst: 100 } } }
+  - { name: own, key: client, model: { bucket: { rate: 1/s, burst: 1 } } }
+";
+        let (rule, _, _) = limited("own", "backend", "", limits, false).unwrap();
+        assert_eq!(rule, ["backend", "site", "own"]);
+    }
+
     #[test]
     fn a_header_is_a_key_only_behind_its_switch() {
         let with = |switch: &str, key: &str| {
@@ -8023,7 +8099,9 @@ rate_limiting: {{ mode: local{switch} }}
         // The switch allows a header, nothing else the client says.
         assert_eq!(
             with(on, "path").unwrap_err(),
-            ["limit `k`: `key`: `path` is not a key: `client`, until authentication comes"]
+            [
+                "limit `k`: `key`: `path` is not a key: `client`, or `none` for one count for every request, until authentication comes"
+            ]
         );
     }
 
@@ -8049,7 +8127,9 @@ rate_limiting: {{ mode: local{switch} }}
         );
         assert_eq!(
             refused(&format!("{{ name: k, key: auth.api_key, {bucket} }}")),
-            ["limit `k`: `key`: `auth.api_key` is not a key: `client`, until authentication comes"]
+            [
+                "limit `k`: `key`: `auth.api_key` is not a key: `client`, or `none` for one count for every request, until authentication comes"
+            ]
         );
         for rate in ["10/m", "0/s", "ten/s"] {
             let limit = format!(

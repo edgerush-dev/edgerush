@@ -323,6 +323,24 @@ async fn a_reload_in_local_mode_carries_a_limits_count() {
         .await;
 }
 
+/// A limit with no key in local mode refuses as it says, before a client's own limit
+/// ([`keyless`]).
+#[tokio::test]
+async fn a_limit_with_no_key_refuses_as_it_says_in_local_mode() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _) = counting_upstream().await;
+            for case in keyless() {
+                let mut config = limited_in(everything_config(upstream), local_mode());
+                under_keyless(&mut config, &case);
+                let (_proxy, mut sends) = serving_workers(&config, 1).await;
+                held_as(sends.remove(0), &case, false).await;
+            }
+        })
+        .await;
+}
+
 /// A data plane never has its keys hold more than the cap it started with, beside which its
 /// memory was shared out (06 §8): a reload asking for more is held to it, and says so; one
 /// asking for less is taken at once. A cap left out is the data plane's own.

@@ -901,6 +901,20 @@ impl<S: BuildHasher + Clone> Local<S> {
         keys: &[(K, L)],
         now: u64,
     ) -> (Decision, u64) {
+        self.decide_first(handles, keys, 0, now)
+    }
+
+    /// The same, those of `keys` that `first` marks, bit `n` for the `n`th, answering a
+    /// refusal before the others: refused by any of them, the request is refused by the one
+    /// of them that waits longest, whatever the others wait — a limit with no key, whose
+    /// count is everyone's (#266).
+    pub fn decide_first<K: AsRef<[u8]>, L: core::marker::Copy + Into<Limit>>(
+        &self,
+        handles: &mut Handles<S>,
+        keys: &[(K, L)],
+        first: u64,
+        now: u64,
+    ) -> (Decision, u64) {
         if let [(key, contract)] = keys {
             return loop {
                 match handles.with_key(self, key.as_ref(), (*contract).into(), now, |held| {
@@ -913,6 +927,7 @@ impl<S: BuildHasher + Clone> Local<S> {
             };
         }
         let mut longest: Option<(usize, u64)> = None;
+        let mut longest_first: Option<(usize, u64)> = None;
         let mut refused = 0;
         for (position, (key, contract)) in keys.iter().enumerate() {
             let wait = loop {
@@ -926,15 +941,19 @@ impl<S: BuildHasher + Clone> Local<S> {
             let Some(wait) = wait else {
                 continue;
             };
-            refused |= u32::try_from(position)
+            let bit = u32::try_from(position)
                 .ok()
                 .and_then(|at| 1_u64.checked_shl(at))
                 .unwrap_or(0);
+            refused |= bit;
             if longest.is_none_or(|(_, most)| wait > most) {
                 longest = Some((position, wait));
             }
+            if first & bit != 0 && longest_first.is_none_or(|(_, most)| wait > most) {
+                longest_first = Some((position, wait));
+            }
         }
-        if let Some((position, wait)) = longest {
+        if let Some((position, wait)) = longest_first.or(longest) {
             return (Decision::Refuse { position, wait }, refused);
         }
         charge_each(self, handles, keys, now);
