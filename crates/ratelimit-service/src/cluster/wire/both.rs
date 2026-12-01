@@ -109,7 +109,7 @@ mod tests {
     use super::*;
     use edgerush_cluster::{Kept, Message as StoreMessage};
     use edgerush_cluster_asynchronous::{Batch, Message as AsyncMessage};
-    use edgerush_cluster_synchronous::Message as SyncMessage;
+    use edgerush_cluster_synchronous::{Basis as SyncBasis, Message as SyncMessage};
 
     /// A whole copy of shard 3 holding `entries`.
     fn copy(entries: Vec<(Key, Kept<BothValue>)>) -> Message {
@@ -136,7 +136,14 @@ mod tests {
     }
 
     fn synchronous() -> BothValue {
-        BothValue::Synchronous(SyncValue::Bucket { due: 7, given: 2 })
+        BothValue::Synchronous(SyncValue::Bucket {
+            due: 7,
+            given: 2,
+            basis: SyncBasis {
+                length: 10,
+                converted: 3,
+            },
+        })
     }
 
     fn asynchronous() -> BothValue {

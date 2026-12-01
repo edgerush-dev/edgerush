@@ -1,6 +1,12 @@
 //! What the synchronous mode keeps under each key, and the rules its owner decides requests by:
 //! each part of a value only rises, so that two copies merge by keeping the larger of each, in
 //! whatever order they meet.
+//!
+//! A value keeps the length its parts count in — a bucket's interval, a fixed window's
+//! length, a rolling window's slot — and a request under a rule of another length converts it,
+//! carrying over what it had used (#690), stamped with when by the owner's wall clock. Copies
+//! converted at other times do not mix: the one converted later wins whole, so that every
+//! copy still comes to one value in any order.
 
 use edgerush_cluster::key::mixed;
 use edgerush_cluster::{Held, Key, Time};
@@ -17,9 +23,12 @@ pub enum Value {
         counted: u64,
         /// Of those, the ones given back, as charged for a request then refused.
         given: u64,
+        /// The window's length; none for a plain count.
+        basis: Basis,
     },
-    /// A rolling window's counts, by slot: each slot counted and given back.
-    Slots(BTreeMap<u64, (u64, u64)>),
+    /// A rolling window's counts, by slot: each slot counted and given back; and the slot's
+    /// length.
+    Slots(BTreeMap<u64, (u64, u64)>, Basis),
     /// A bucket, as GCRA keeps one: the time its next request is due at, and the requests
     /// given back, each an emission interval taken off it.
     Bucket {
@@ -27,7 +36,21 @@ pub enum Value {
         due: Time,
         /// Requests given back.
         given: u64,
+        /// The emission interval.
+        basis: Basis,
     },
+}
+
+/// What a value's parts count in: the length of its rule's interval, window or slot, 0 if not
+/// yet known — a plain count's, or one a pod that kept none copied, taken as the rule's that
+/// meets it — and when it was last converted to another length, by its owner's wall clock,
+/// 0 if never (#690).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Basis {
+    /// The length, in nanoseconds; 0 if not known.
+    pub length: Time,
+    /// When it was last converted to another; 0 if never.
+    pub converted: Time,
 }
 
 impl Default for Value {
@@ -41,12 +64,13 @@ impl Held for Value {
         Self::merge(self, other)
     }
 
-    /// A count's three parts, a slot's number with its two counts each, a bucket's two.
+    /// A count's three parts, a slot's number with its two counts each, a bucket's two; and
+    /// each its basis's two.
     fn bytes(&self) -> u64 {
         match self {
-            Self::Count { .. } => 24,
-            Self::Slots(slots) => 8 + 24 * slots.len() as u64,
-            Self::Bucket { .. } => 16,
+            Self::Count { .. } => 40,
+            Self::Slots(slots, _) => 24 + 24 * slots.len() as u64,
+            Self::Bucket { .. } => 32,
         }
     }
 
@@ -54,7 +78,7 @@ impl Held for Value {
     /// count or a bucket, kept in place.
     fn heap_bytes(&self) -> u64 {
         match self {
-            Self::Slots(slots) => {
+            Self::Slots(slots, _) => {
                 edgerush_memory::mimalloc::btree_ascending::<u64, (u64, u64)>(slots.len())
             }
             Self::Count { .. } | Self::Bucket { .. } => 0,
@@ -64,12 +88,13 @@ impl Held for Value {
     /// Of a rolling window, the slots `parts` names alone; of any other shape, the whole.
     fn only(&self, parts: &BTreeSet<u64>) -> Self {
         match self {
-            Self::Slots(slots) => Self::Slots(
+            Self::Slots(slots, basis) => Self::Slots(
                 slots
                     .iter()
                     .filter(|(slot, _)| parts.contains(slot))
                     .map(|(slot, counts)| (*slot, *counts))
                     .collect(),
+                *basis,
             ),
             Self::Count { .. } | Self::Bucket { .. } => self.clone(),
         }
@@ -84,7 +109,39 @@ impl Value {
             window: 0,
             counted,
             given: 0,
+            basis: Basis {
+                length: 0,
+                converted: 0,
+            },
         }
+    }
+
+    /// What its parts count in.
+    #[must_use]
+    pub const fn basis(&self) -> Basis {
+        match self {
+            Self::Count { basis, .. } | Self::Slots(_, basis) | Self::Bucket { basis, .. } => {
+                *basis
+            }
+        }
+    }
+
+    const fn basis_mut(&mut self) -> &mut Basis {
+        match self {
+            Self::Count { basis, .. } | Self::Slots(_, basis) | Self::Bucket { basis, .. } => basis,
+        }
+    }
+
+    /// Where it ranks among copies of its key, the higher winning whole: the one converted
+    /// later; of two converted at once, one charged over one never charged; then by shape.
+    /// Copies ranked alike are of one shape, and merge part by part.
+    fn rank(&self) -> (Time, bool, u8) {
+        let shape = match self {
+            Self::Count { .. } => 0,
+            Self::Slots(..) => 1,
+            Self::Bucket { .. } => 2,
+        };
+        (self.basis().converted, *self != Self::default(), shape)
     }
 
     /// What stands of a count: counted less given back; nothing for any other shape.
@@ -92,7 +149,7 @@ impl Value {
     pub const fn net(&self) -> u64 {
         match self {
             Self::Count { counted, given, .. } => counted.saturating_sub(*given),
-            Self::Slots(_) | Self::Bucket { .. } => 0,
+            Self::Slots(..) | Self::Bucket { .. } => 0,
         }
     }
 
@@ -101,7 +158,7 @@ impl Value {
     pub const fn window(&self) -> u64 {
         match self {
             Self::Count { window, .. } => *window,
-            Self::Slots(_) | Self::Bucket { .. } => 0,
+            Self::Slots(..) | Self::Bucket { .. } => 0,
         }
     }
 
@@ -121,33 +178,49 @@ impl Value {
         }
     }
 
-    /// Takes in `other`, a copy of the same key: for a count, a later window in place of this
-    /// one, else the larger of each part; for slots, the larger of each part of each slot; for
-    /// a bucket, the larger of each part. A copy of another shape, the rule having changed,
-    /// replaces a value never charged. Whether it raised anything.
+    /// Takes in `other`, a copy of the same key: ranked alike — converted at the same time,
+    /// of one shape, charged alike — for a count, a later window in place of this one, else
+    /// the larger of each part; for slots, the larger of each part of each slot; for a bucket,
+    /// the larger of each part; and the longer length, one known over none. Otherwise the copy
+    /// that ranks higher, whole: the one converted later (#690), or one charged over a value
+    /// never charged. Whether it raised anything.
     pub fn merge(&mut self, other: &Self) -> bool {
+        let (mine, theirs) = (self.rank(), other.rank());
+        if mine != theirs {
+            if theirs > mine {
+                *self = other.clone();
+                return true;
+            }
+            return false;
+        }
         let before = self.clone();
+        let length = self.basis().length.max(other.basis().length);
+        self.basis_mut().length = length;
         match (&mut *self, other) {
             (
                 Self::Count {
                     window,
                     counted,
                     given,
+                    basis,
                 },
                 Self::Count {
                     window: theirs,
                     counted: their_counted,
                     given: their_given,
+                    ..
                 },
             ) => {
                 if *theirs > *window {
+                    let basis = *basis;
                     *self = other.clone();
+                    *self.basis_mut() = basis;
                 } else if *theirs == *window {
                     *counted = (*counted).max(*their_counted);
                     *given = (*given).max(*their_given);
                 }
             }
-            (Self::Slots(slots), Self::Slots(theirs)) => {
+            (Self::Slots(slots, _), Self::Slots(theirs, _)) => {
                 for (slot, (counted, given)) in theirs {
                     let held = slots.entry(*slot).or_insert((0, 0));
                     held.0 = held.0.max(*counted);
@@ -163,20 +236,18 @@ impl Value {
                 }
             }
             (
-                Self::Bucket { due, given },
+                Self::Bucket { due, given, .. },
                 Self::Bucket {
                     due: their_due,
                     given: their_given,
+                    ..
                 },
             ) => {
                 *due = (*due).max(*their_due);
                 *given = (*given).max(*their_given);
             }
-            _ => {
-                if *self == Self::default() {
-                    *self = other.clone();
-                }
-            }
+            // Ranked alike, of one shape.
+            _ => {}
         }
         *self != before
     }
@@ -238,16 +309,128 @@ fn slot_length(window: Time, slots: u64) -> Time {
     (window / slots_of(slots)).max(1)
 }
 
+/// The number of the window `key` is in at `at`, windows `window` long, counted from 1.
+fn window_number(key: Key, window: Time, at: Time) -> u64 {
+    let window = window.max(1);
+    (at + mixed(key) % window) / window + 1
+}
+
 impl Rule {
+    /// The length a value under it counts in: a bucket's emission interval, a fixed window's
+    /// length, a rolling window's slot; never 0.
+    #[must_use]
+    pub fn length(&self) -> Time {
+        match *self {
+            Self::Window { window, .. } => window.max(1),
+            Self::Rolling { window, slots, .. } => slot_length(window, slots),
+            Self::Bucket { per, period, burst } => {
+                Self::interval_and_tolerance(per, period, burst).0.max(1)
+            }
+        }
+    }
+
+    /// Makes `value`, kept under `key`, count in this rule's length at `at`: a value of
+    /// another shape, the model changed, made afresh; one of no known length takes this
+    /// one's; one of another converted, carrying over what it had used (#690), and stamped
+    /// later than any conversion before. A bucket's count used — how far its next request is
+    /// due ahead of `at`, in intervals — the same under the new interval, rounded up to the
+    /// nanosecond, so that a key passed back and forth never gives room back. A fixed window's
+    /// count in its window at `at`, whole into the new window at `at`: strict until it ends. A
+    /// rolling window's slots each into the new slot holding its start, as admission rounds a
+    /// request down to its slot's start; one before the new window left out. What was given
+    /// back is taken off what is carried.
+    fn keep(&self, key: Key, value: &mut Value, at: Time) {
+        let shaped = matches!(
+            (self, &*value),
+            (Self::Window { .. }, Value::Count { .. })
+                | (Self::Rolling { .. }, Value::Slots(..))
+                | (Self::Bucket { .. }, Value::Bucket { .. })
+        );
+        if !shaped {
+            *value = match self {
+                Self::Window { .. } => Value::default(),
+                Self::Rolling { .. } => Value::Slots(BTreeMap::new(), Basis::default()),
+                Self::Bucket { .. } => Value::Bucket {
+                    due: 0,
+                    given: 0,
+                    basis: Basis::default(),
+                },
+            };
+        }
+        let length = self.length();
+        let basis = value.basis();
+        if basis.length == length {
+            return;
+        }
+        if basis.length == 0 {
+            value.basis_mut().length = length;
+            return;
+        }
+        let old = basis.length;
+        let converted = Basis {
+            length,
+            converted: at.max(basis.converted.saturating_add(1)),
+        };
+        *value = match (*self, &*value) {
+            (
+                Self::Window { window, .. },
+                Value::Count {
+                    window: number,
+                    counted,
+                    given,
+                    ..
+                },
+            ) => {
+                // Its window at `at`, or one later, copied from an owner whose clock runs
+                // ahead: what it counts is still standing.
+                let standing = if *number >= window_number(key, old, at) {
+                    counted.saturating_sub(*given)
+                } else {
+                    0
+                };
+                Value::Count {
+                    window: window_number(key, window, at),
+                    counted: standing,
+                    given: 0,
+                    basis: converted,
+                }
+            }
+            (Self::Rolling { slots: count, .. }, Value::Slots(slots, _)) => {
+                let now = at / length;
+                let oldest = now.saturating_sub(slots_of(count) - 1);
+                let mut moved = BTreeMap::new();
+                for (slot, (counted, given)) in slots {
+                    let start = u128::from(*slot) * u128::from(old);
+                    let into = u64::try_from(start / u128::from(length)).unwrap_or(u64::MAX);
+                    let net = counted.saturating_sub(*given);
+                    if (oldest..=now).contains(&into) && net > 0 {
+                        let held: &mut (u64, u64) = moved.entry(into).or_default();
+                        held.0 = held.0.saturating_add(net);
+                    }
+                }
+                Value::Slots(moved, converted)
+            }
+            (Self::Bucket { .. }, Value::Bucket { due, given, .. }) => {
+                let next = due.saturating_sub(given.saturating_mul(old));
+                let ahead = u128::from(next.saturating_sub(at));
+                let ahead = (ahead * u128::from(length)).div_ceil(u128::from(old));
+                Value::Bucket {
+                    due: at.saturating_add(u64::try_from(ahead).unwrap_or(u64::MAX)),
+                    given: 0,
+                    basis: converted,
+                }
+            }
+            // Shaped as the rule above.
+            _ => return,
+        };
+    }
+
     /// The number of the window `key` is in at `at` under a fixed window, counted from 1; for
     /// a rolling window the slot; 0 for a bucket.
     #[must_use]
     pub fn window_of(&self, key: Key, at: Time) -> u64 {
         match *self {
-            Self::Window { window, .. } => {
-                let window = window.max(1);
-                (at + mixed(key) % window) / window + 1
-            }
+            Self::Window { window, .. } => window_number(key, window, at),
             Self::Rolling { window, slots, .. } => at / slot_length(window, slots),
             Self::Bucket { .. } => 0,
         }
@@ -263,18 +446,19 @@ impl Rule {
     }
 
     /// Charges `value`, under `key`, one at `at` if it has room: the receipt — the window or
-    /// slot charged, 0 for a bucket — if so; a refusal charges nothing.
+    /// slot charged, 0 for a bucket — if so; a refusal charges nothing. A value counting in
+    /// another length is converted to this rule's first, carrying over what it had used
+    /// (#690).
     pub fn admit(&self, key: Key, value: &mut Value, at: Time) -> Option<u64> {
+        self.keep(key, value, at);
         match *self {
             Self::Window { per, .. } => {
                 let now = self.window_of(key, at);
-                if !matches!(value, Value::Count { .. }) {
-                    *value = Value::default();
-                }
                 let Value::Count {
                     window,
                     counted,
                     given,
+                    ..
                 } = value
                 else {
                     return None;
@@ -296,10 +480,7 @@ impl Rule {
                 per, slots: count, ..
             } => {
                 let slot = self.window_of(key, at);
-                if !matches!(value, Value::Slots(_)) {
-                    *value = Value::Slots(BTreeMap::new());
-                }
-                let Value::Slots(slots) = value else {
+                let Value::Slots(slots, _) = value else {
                     return None;
                 };
                 // The slots the window covers: this one and those of the rest of the window
@@ -318,10 +499,7 @@ impl Rule {
             }
             Self::Bucket { per, period, burst } => {
                 let (interval, tolerance) = Self::interval_and_tolerance(per, period, burst);
-                if !matches!(value, Value::Bucket { .. }) {
-                    *value = Value::Bucket { due: 0, given: 0 };
-                }
-                let Value::Bucket { due, given } = value else {
+                let Value::Bucket { due, given, .. } = value else {
                     return None;
                 };
                 let credit = given.saturating_mul(interval);
@@ -354,7 +532,7 @@ impl Rule {
                     slots: count,
                     ..
                 },
-                Value::Slots(slots),
+                Value::Slots(slots, _),
             ) => {
                 let length = slot_length(window, count);
                 slots.keys().next_back().map_or(0, |newest| {
@@ -386,7 +564,7 @@ impl Rule {
                     window,
                     slots: count,
                 },
-                Value::Slots(slots),
+                Value::Slots(slots, _),
             ) => {
                 let length = slot_length(window, count);
                 let net = |(counted, given): &(u64, u64)| counted.saturating_sub(*given);
@@ -404,7 +582,7 @@ impl Rule {
                     })
                     .unwrap_or(0)
             }
-            (Self::Bucket { per, period, burst }, Value::Bucket { due, given }) => {
+            (Self::Bucket { per, period, burst }, Value::Bucket { due, given, .. }) => {
                 let (interval, tolerance) = Self::interval_and_tolerance(per, period, burst);
                 due.saturating_sub(given.saturating_mul(interval))
                     .saturating_sub(tolerance)
@@ -421,7 +599,7 @@ impl Rule {
     pub fn give_back(&self, value: &mut Value, receipt: u64) {
         match value {
             Value::Count { window, given, .. } if *window == receipt => *given += 1,
-            Value::Slots(slots) => {
+            Value::Slots(slots, _) => {
                 if let Some((_, given)) = slots.get_mut(&receipt) {
                     *given += 1;
                 }
@@ -433,6 +611,9 @@ impl Rule {
 }
 
 #[cfg(test)]
+mod carry_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use edgerush_cluster::ms;
@@ -442,6 +623,28 @@ mod tests {
             window,
             counted,
             given,
+            basis: Basis::default(),
+        }
+    }
+
+    /// `counted` in window `window` of windows `length` long, none given back.
+    fn in_window(window: u64, counted: u64, length: Time) -> Value {
+        Value::Count {
+            window,
+            counted,
+            given: 0,
+            basis: Basis {
+                length,
+                converted: 0,
+            },
+        }
+    }
+
+    fn bucket(due: Time, given: u64) -> Value {
+        Value::Bucket {
+            due,
+            given,
+            basis: Basis::default(),
         }
     }
 
@@ -450,8 +653,13 @@ mod tests {
     #[test]
     fn only_a_rolling_windows_slots_take_room_of_their_own() {
         assert_eq!(count(1, 1, 0).heap_bytes(), 0);
-        assert_eq!(Value::Bucket { due: 1, given: 0 }.heap_bytes(), 0);
-        let slots = |n: u64| Value::Slots((0..n).map(|slot| (slot, (1, 0))).collect());
+        assert_eq!(bucket(1, 0).heap_bytes(), 0);
+        let slots = |n: u64| {
+            Value::Slots(
+                (0..n).map(|slot| (slot, (1, 0))).collect(),
+                Basis::default(),
+            )
+        };
         assert_eq!(slots(0).heap_bytes(), 0);
         assert_eq!(
             slots(1).heap_bytes(),
@@ -567,7 +775,9 @@ mod tests {
     /// the owner does: a replica of a key kept busy holds no more.
     #[test]
     fn merged_slots_keep_only_the_window() {
-        let slots = |pairs: &[(u64, (u64, u64))]| Value::Slots(pairs.iter().copied().collect());
+        let slots = |pairs: &[(u64, (u64, u64))]| {
+            Value::Slots(pairs.iter().copied().collect(), Basis::default())
+        };
         // The window ending at slot 1 500 starts at 501.
         let mut held = slots(&[(1, (1, 0)), (500, (1, 0)), (501, (1, 0))]);
         let _ = held.merge(&slots(&[(1_500, (1, 0))]));
@@ -579,7 +789,9 @@ mod tests {
     /// Copies met in any order, or twice, come to the same value, whatever its shape.
     #[test]
     fn copies_merge_to_the_same_value_in_any_order() {
-        let slots = |pairs: &[(u64, (u64, u64))]| Value::Slots(pairs.iter().copied().collect());
+        let slots = |pairs: &[(u64, (u64, u64))]| {
+            Value::Slots(pairs.iter().copied().collect(), Basis::default())
+        };
         for (a, b) in [
             (count(0, 5, 1), count(0, 3, 2)),
             (count(4, 5, 1), count(5, 1, 0)),
@@ -587,10 +799,7 @@ mod tests {
                 slots(&[(1, (2, 0)), (2, (1, 0))]),
                 slots(&[(2, (3, 1)), (3, (1, 0))]),
             ),
-            (
-                Value::Bucket { due: 9, given: 1 },
-                Value::Bucket { due: 7, given: 2 },
-            ),
+            (bucket(9, 1), bucket(7, 2)),
         ] {
             let mut ab = a.clone();
             ab.merge(&b);
@@ -618,7 +827,7 @@ mod tests {
         let first = rule.admit(key, &mut value, start).unwrap();
         assert!(rule.admit(key, &mut value, start + ms(1)).is_some());
         assert_eq!(rule.admit(key, &mut value, start + ms(2)), None);
-        assert_eq!(value, count(first, 2, 0), "a refusal charged");
+        assert_eq!(value, in_window(first, 2, ms(100)), "a refusal charged");
         rule.give_back(&mut value, first);
         assert!(rule.admit(key, &mut value, start + ms(3)).is_some());
         let next = rule.admit(key, &mut value, start + ms(100));
@@ -640,7 +849,7 @@ mod tests {
         let behind = rule.window_of(key, ms(1_000));
         let mut value = count(behind + 1, 2, 0);
         assert_eq!(rule.admit(key, &mut value, ms(1_000)), Some(behind + 1));
-        assert_eq!(value, count(behind + 1, 3, 0));
+        assert_eq!(value, in_window(behind + 1, 3, ms(100)));
         assert_eq!(
             rule.admit(key, &mut value, ms(1_000)),
             None,

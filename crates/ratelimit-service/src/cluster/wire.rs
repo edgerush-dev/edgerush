@@ -35,7 +35,8 @@ use edgerush_cluster::key::{joined, lower};
 use edgerush_cluster::table::{Changes as StoreChanges, Shard as StoreShard, Table as StoreTable};
 use edgerush_cluster::{Held, Kept, Key, Message, NodeId, ShardId, Stamp as StoreStamp};
 use edgerush_cluster_synchronous::{
-    Answer as SyncAnswer, MOST_SLOTS, Message as SyncMessage, Rule as SyncRule, Value as SyncValue,
+    Answer as SyncAnswer, Basis as SyncBasis, MOST_SLOTS, Message as SyncMessage, Rule as SyncRule,
+    Value as SyncValue,
 };
 use std::collections::BTreeMap;
 use std::fmt::Debug;
@@ -1857,6 +1858,14 @@ pub struct Synchronous {
     /// Its shape.
     #[prost(oneof = "Shape", tags = "1, 2, 3")]
     pub shape: Option<Shape>,
+    /// The length its parts count in, in nanoseconds: a bucket's interval, a fixed window's
+    /// length, a rolling window's slot; 0 if not known, as from a pod that keeps none.
+    #[prost(uint64, tag = "4")]
+    pub length: u64,
+    /// When it was last converted to another length, in nanoseconds of its owner's wall
+    /// clock; 0 if never.
+    #[prost(uint64, tag = "5")]
+    pub converted: u64,
 }
 
 impl Value for SyncValue {
@@ -1868,12 +1877,13 @@ impl Value for SyncValue {
                 window,
                 counted,
                 given,
+                ..
             } => Shape::Count(Count {
                 window: *window,
                 counted: *counted,
                 given: *given,
             }),
-            Self::Slots(slots) => Shape::Slots(Slots {
+            Self::Slots(slots, _) => Shape::Slots(Slots {
                 slots: slots
                     .iter()
                     .map(|(slot, (counted, given))| Slot {
@@ -1883,20 +1893,30 @@ impl Value for SyncValue {
                     })
                     .collect(),
             }),
-            Self::Bucket { due, given } => Shape::Bucket(Bucket {
+            Self::Bucket { due, given, .. } => Shape::Bucket(Bucket {
                 due: *due,
                 given: *given,
             }),
         };
-        Synchronous { shape: Some(shape) }
+        let basis = self.basis();
+        Synchronous {
+            shape: Some(shape),
+            length: basis.length,
+            converted: basis.converted,
+        }
     }
 
     fn from_wire(wire: Synchronous) -> Result<Self, Invalid> {
+        let basis = SyncBasis {
+            length: wire.length,
+            converted: wire.converted,
+        };
         Ok(match wire.shape.ok_or(Invalid::Missing)? {
             Shape::Count(count) => Self::Count {
                 window: count.window,
                 counted: count.counted,
                 given: count.given,
+                basis,
             },
             Shape::Slots(slots) => {
                 let mut held = BTreeMap::new();
@@ -1905,11 +1925,12 @@ impl Value for SyncValue {
                         return Err(Invalid::SlotTwice);
                     }
                 }
-                Self::Slots(held)
+                Self::Slots(held, basis)
             }
             Shape::Bucket(bucket) => Self::Bucket {
                 due: bucket.due,
                 given: bucket.given,
+                basis,
             },
         })
     }
@@ -2004,15 +2025,27 @@ mod tests {
     }
 
     fn value() -> impl Strategy<Value = SyncValue> {
+        let basis =
+            || any::<(u64, u64)>().prop_map(|(length, converted)| SyncBasis { length, converted });
         prop_oneof![
-            any::<(u64, u64, u64)>().prop_map(|(window, counted, given)| SyncValue::Count {
-                window,
-                counted,
-                given,
+            (any::<(u64, u64, u64)>(), basis()).prop_map(|((window, counted, given), basis)| {
+                SyncValue::Count {
+                    window,
+                    counted,
+                    given,
+                    basis,
+                }
             }),
-            prop::collection::btree_map(any::<u64>(), any::<(u64, u64)>(), 0..6)
-                .prop_map(SyncValue::Slots),
-            any::<(u64, u64)>().prop_map(|(due, given)| SyncValue::Bucket { due, given }),
+            (
+                prop::collection::btree_map(any::<u64>(), any::<(u64, u64)>(), 0..6),
+                basis()
+            )
+                .prop_map(|(slots, basis)| SyncValue::Slots(slots, basis)),
+            (any::<(u64, u64)>(), basis()).prop_map(|((due, given), basis)| SyncValue::Bucket {
+                due,
+                given,
+                basis
+            }),
         ]
     }
 
@@ -2657,7 +2690,10 @@ mod tests {
         };
         assert_eq!(from_peer::<SyncValue>(handoff(None)), Err(Invalid::Missing));
         assert_eq!(
-            from_peer::<SyncValue>(handoff(Some(Synchronous { shape: None }))),
+            from_peer::<SyncValue>(handoff(Some(Synchronous {
+                shape: None,
+                ..Synchronous::default()
+            }))),
             Err(Invalid::Missing)
         );
     }
@@ -2674,6 +2710,7 @@ mod tests {
             shape: Some(Shape::Slots(Slots {
                 slots: vec![slot(1), slot(2)],
             })),
+            ..Synchronous::default()
         };
         assert_eq!(SyncValue::from_wire(twice), Err(Invalid::SlotTwice));
     }
@@ -2783,7 +2820,7 @@ mod tests {
             .map(|slot| (slot, (u64::MAX, u64::MAX)))
             .collect();
         let kept = Kept {
-            value: SyncValue::Slots(slots),
+            value: SyncValue::Slots(slots, SyncBasis::default()),
             forget_at: u64::MAX,
         };
         let copy = Message::Replicate {
@@ -2830,17 +2867,23 @@ mod tests {
         let slots = (0..1_000)
             .map(|slot| (u64::MAX - slot, (u64::MAX, u64::MAX)))
             .collect();
+        let basis = SyncBasis {
+            length: u64::MAX,
+            converted: u64::MAX,
+        };
         let costliest = [
             SyncValue::Count {
                 window: u64::MAX,
                 counted: u64::MAX,
                 given: u64::MAX,
+                basis,
             },
             SyncValue::Bucket {
                 due: u64::MAX,
                 given: u64::MAX,
+                basis,
             },
-            SyncValue::Slots(slots),
+            SyncValue::Slots(slots, basis),
         ];
         let part = |entries: Vec<(Key, Kept<SyncValue>)>, dropped: Vec<Key>| {
             let Outgoing::Copy(sent) = wire(

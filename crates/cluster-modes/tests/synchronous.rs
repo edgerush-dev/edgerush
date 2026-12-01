@@ -13,7 +13,7 @@ use edgerush_cluster::Message as StoreMessage;
 use edgerush_cluster::table::shard_of;
 use edgerush_cluster::{Config, Kept, Key, NodeId, ShardId, Time, ms, table};
 use edgerush_cluster_modes as modes;
-use edgerush_cluster_synchronous::{Answer, GIVE_BACK_SENDS, Rule, Value};
+use edgerush_cluster_synchronous::{Answer, Basis, GIVE_BACK_SENDS, Rule, Value};
 
 /// The synchronous mode's messages, over the store of both modes' values.
 type Message = edgerush_cluster_synchronous::Message<modes::Value>;
@@ -562,7 +562,7 @@ fn a_rolling_windows_copy_carries_only_the_slots_changed() {
                         .iter()
                         .find(|(copied, _)| *copied == key)
                         .map(|(_, kept)| match &kept.value {
-                            modes::Value::Synchronous(Value::Slots(slots)) => {
+                            modes::Value::Synchronous(Value::Slots(slots, _)) => {
                                 slots.keys().copied().collect::<Vec<_>>()
                             }
                             _ => Vec::new(),
@@ -589,6 +589,7 @@ fn a_rolling_windows_copy_carries_only_the_slots_changed() {
             Kept {
                 value: modes::Value::Synchronous(Value::Slots(
                     [(36, (1, 0))].into_iter().collect(),
+                    Basis::default(),
                 )),
                 forget_at: ms(10_000),
             },
@@ -601,6 +602,27 @@ fn a_rolling_windows_copy_carries_only_the_slots_changed() {
     let _ = node.receive(1, last, ms(41));
     let whole: Outbox = (42..=55).flat_map(|at| node.tick(ms(at))).collect();
     assert_eq!(slots_sent(&whole), vec![3, 4, 20, 36, 40]);
+    // A request under slots ten times as long converts the key (#690): stamped later, the
+    // copy wins whole on a replica, so it is sent whole — each slot in the new one holding
+    // its start — not the slot charged alone, which would leave the replica that alone.
+    let wider = Message::Request {
+        client: 1_000_000,
+        id: 5,
+        key,
+        stamp: table.stamp(),
+        hops: 0,
+        via: None,
+        give_back: false,
+        rule: Some(Rule::Rolling {
+            per: 100,
+            window: ms(1_000),
+            slots: 100,
+        }),
+        receipt: 0,
+    };
+    let _ = node.receive(9, wider, ms(60));
+    let converted: Outbox = (61..=75).flat_map(|at| node.tick(ms(at))).collect();
+    assert_eq!(slots_sent(&converted), vec![0, 2, 3, 4, 6]);
 }
 
 /// An owner decides a request under a rule by its wall clock: admitted and charged with

@@ -509,6 +509,7 @@ fn decide<V: Holds>(key: Key, kept: &mut Kept<V>, ask: Ask, wall: Time) -> (Answ
     // A give-back is counted apart, a part of the value that only rises, so that copies merge
     // by keeping the larger of each part.
     let value = kept.value.synchronous_mut();
+    let converted = value.basis().converted;
     let answer = match (ask.rule, ask.give_back) {
         (None, false) => {
             value.count_one();
@@ -536,13 +537,16 @@ fn decide<V: Holds>(key: Key, kept: &mut Kept<V>, ask: Ask, wall: Time) -> (Answ
     });
     // A refusal charges nothing: no change for a replica, which a saturated rolling window
     // would otherwise be sent whole of with every refusal. Of a rolling window, the slot
-    // charged or given back alone.
+    // charged or given back alone. Converted to another length, refused or not, the whole:
+    // stamped later, a copy wins whole on a replica (#690), and must hold every slot.
     let slot = match answer {
         Answer::Admitted(slot) => Some(slot),
         _ if ask.give_back => Some(ask.receipt),
         _ => None,
     };
-    let changed = if matches!(answer, Answer::Limited { .. }) {
+    let changed = if value.basis().converted != converted {
+        Changed::Whole
+    } else if matches!(answer, Answer::Limited { .. }) {
         Changed::Nothing
     } else if let (Some(Rule::Rolling { .. }), Some(slot)) = (ask.rule, slot) {
         Changed::Part(slot)

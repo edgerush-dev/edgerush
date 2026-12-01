@@ -261,7 +261,7 @@ mod tests {
     /// under.
     #[test]
     fn each_modes_keys_are_counted_under_its_own_number() {
-        let synchronous = BothValue::Synchronous(SyncValue::Bucket { due: 0, given: 0 });
+        let synchronous = BothValue::Synchronous(SyncValue::default());
         let asynchronous = BothValue::Asynchronous(AsyncValue::default());
         assert_eq!(synchronous.kind(), SYNCHRONOUS);
         assert_eq!(asynchronous.kind(), ASYNCHRONOUS);
