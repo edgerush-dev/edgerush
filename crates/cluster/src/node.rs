@@ -1,6 +1,6 @@
 //! One pod's part of the cluster: a state machine fed messages and its clock.
 
-use crate::keys::{DroppedShard, Keys, seconds_passed};
+use crate::keys::{DroppedShard, Keys, by_lower_half, seconds_passed};
 use crate::message::{Message, Stamp};
 use crate::table::{self, Table, is_quorum, shard_of};
 use crate::{
@@ -3179,7 +3179,7 @@ impl<V: Held> Node<V> {
         &mut self,
         shard: ShardId,
         term: u64,
-        entries: Vec<(Key, Kept<V>)>,
+        mut entries: Vec<(Key, Kept<V>)>,
         dropped: &[Key],
         replace: bool,
     ) -> bool {
@@ -3193,6 +3193,9 @@ impl<V: Held> Node<V> {
         }
         let mine = entry.is_some_and(|entry| entry.owner == Some(self.id));
         let held = self.data.len();
+        // Taken in the key order the part was cut in, its keys would take more of their
+        // shard's nodes than they are counted at (#658).
+        by_lower_half(&mut entries);
         for (key, value) in entries {
             if replace && !mine {
                 self.data.insert(shard, key, value);
@@ -3873,6 +3876,47 @@ mod tests {
             });
             assert!(told, "replica {replica} not told of {gone:?}");
         }
+    }
+
+    /// A value that notes each copy merged into it: the order a pod takes a copy's keys in.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Noted(Key);
+
+    thread_local! {
+        static MERGED: std::cell::RefCell<Vec<Key>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    impl Held for Noted {
+        fn merge(&mut self, other: &Self) -> bool {
+            MERGED.with_borrow_mut(|merged| merged.push(other.0));
+            *self = other.clone();
+            true
+        }
+
+        fn bytes(&self) -> u64 {
+            KEY_BYTES
+        }
+
+        fn heap_bytes(&self) -> u64 {
+            0
+        }
+    }
+
+    /// A pod takes a copy's part by its keys' lower halves, not in the key order it was cut
+    /// in: taken in key order, the keys would fill their shard's B-tree as rising keys do, its
+    /// nodes six of eleven full, a sixth over what a key's share is counted at (#658).
+    #[test]
+    fn a_pod_takes_a_copys_keys_by_their_lower_halves() {
+        let mut node = super::Node::<Noted>::new(2, address(2), config(), [1, 3]);
+        let keys: Vec<Key> = (1..=4_u128).map(|n| (n << 64) | (5 - n)).collect();
+        let entries = keys
+            .iter()
+            .map(|key| (*key, Kept::new(Noted(*key))))
+            .collect();
+        MERGED.with_borrow_mut(Vec::clear);
+        assert!(node.on_copy(0, 0, entries, &[], false));
+        let merged = MERGED.with_borrow_mut(std::mem::take);
+        assert_eq!(merged, keys.into_iter().rev().collect::<Vec<_>>());
     }
 
     /// Past its cap, at its sweep, a pod evicts the keys it may forget soonest first, copies
