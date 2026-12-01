@@ -38,7 +38,8 @@ pub struct Applied {
 /// Data plane `from`'s report on a key it holds under `contract` reaches the key's owner at
 /// `now`, by the wall clock; its data planes send every `cycle` nanoseconds.
 ///
-/// A contract other than the key's starts the key afresh. Hits not yet applied are applied in
+/// A contract other than the key's converts the key to it, carrying over the count its bucket
+/// had used (#690). Hits not yet applied are applied in
 /// order, once each, as of when the earliest was admitted, owing what does not fit while it
 /// would be paid back within a refill time; one ahead of a batch still missing waits for it.
 /// Records of data planes silent for ten minutes, or a refill time if longer, go.
@@ -54,9 +55,7 @@ pub fn apply(
     // The cycle is the data plane's, as its batch says it: one past what 64 bits hold of
     // thirty counts every data plane.
     let lately = ACTIVE_CYCLES.saturating_mul(cycle.max(1));
-    if value.contract != Some(contract) {
-        *value = Value::new(contract);
-    }
+    value.keep_under(contract, now);
     let latest = value
         .planes
         .iter()
@@ -303,16 +302,133 @@ mod tests {
         assert!(record(&copy, 1).waiting.is_none());
     }
 
-    /// A contract changed starts the key afresh: what was counted under the old one goes.
+    /// `limit` a second, a bucket of `burst`.
+    fn per_second(limit: u64, burst: u64) -> Contract {
+        let n = |n| NonZeroU64::new(n).unwrap();
+        Contract {
+            limit: n(limit),
+            window: n(1_000 * MS),
+            burst: n(burst),
+        }
+    }
+
+    /// Requests `value`'s bucket has room for at `now`.
+    fn room(value: &Value, now: u64) -> u64 {
+        value.bucket().unwrap().remaining(now)
+    }
+
+    /// A contract changed carries over the count used (#690): five of ten used, the bucket
+    /// doubled, fifteen left; the hits counted carry as they are.
     #[test]
-    fn a_changed_contract_starts_the_key_afresh() {
+    fn a_changed_contract_carries_the_count_used() {
         let mut value = Value::default();
         send(&mut value, 1, hits(1, 5, 0), 0);
-        let mut bigger = contract();
-        bigger.burst = NonZeroU64::new(20).unwrap();
-        apply(&mut value, 1, bigger, hits(2, 1, 1), CYCLE, 0);
+        let bigger = per_second(100, 20);
+        apply(&mut value, 1, bigger, Report::Poll, CYCLE, 0);
         assert_eq!(value.contract(), Some(bigger));
-        assert_eq!(value.counted(), 1, "the owner starts afresh");
+        assert_eq!(room(&value, 0), 15);
+        assert_eq!(value.counted(), 5);
+        assert_eq!(value.applied(1), Some(1), "its records carry too");
+    }
+
+    /// A bucket run empty, its rate halved, hands out nothing at once: its next request comes
+    /// a new interval later, 20 ms, not the old 10.
+    #[test]
+    fn a_lowered_rate_hands_out_nothing() {
+        let mut value = Value::default();
+        send(&mut value, 1, hits(1, 10, 0), 0);
+        apply(&mut value, 1, per_second(50, 10), Report::Poll, CYCLE, 0);
+        assert_eq!(room(&value, 0), 0);
+        assert_eq!(room(&value, 20 * MS - 1), 0);
+        assert_eq!(room(&value, 20 * MS), 1);
+    }
+
+    /// A count beyond a smaller bucket is owed: ten used, the bucket cut to four, at 50 a
+    /// second, nothing until the six over it and one more have drained, 140 ms.
+    #[test]
+    fn a_count_beyond_a_smaller_bucket_is_owed() {
+        let mut value = Value::default();
+        send(&mut value, 1, hits(1, 10, 0), 0);
+        apply(&mut value, 1, per_second(50, 4), Report::Poll, CYCLE, 0);
+        assert_eq!(room(&value, 140 * MS - 1), 0);
+        assert_eq!(room(&value, 140 * MS), 1);
+    }
+
+    /// The same bucket written in another unit is unchanged: 100 a second is 360,000 an hour.
+    #[test]
+    fn the_same_bucket_in_another_unit_is_unchanged() {
+        let n = |n| NonZeroU64::new(n).unwrap();
+        let hourly = Contract {
+            limit: n(360_000),
+            window: n(3_600_000 * MS),
+            burst: n(10),
+        };
+        let mut value = Value::default();
+        send(&mut value, 1, hits(1, 7, 0), 0);
+        let before = value.bucket().unwrap();
+        apply(&mut value, 1, hourly, Report::Poll, CYCLE, 5 * MS);
+        for at in [5 * MS, 15 * MS, 50 * MS, 100 * MS] {
+            assert_eq!(room(&value, at), before.remaining(at), "at {at}");
+        }
+    }
+
+    proptest::proptest! {
+        /// A key passed back and forth between two contracts, as data planes on old and new
+        /// numbers pass it while they roll out, never gives room back: after any number of
+        /// changes at one instant it has no more room under the first than if it had never
+        /// changed, and no less than a request fewer for each change, its rounding.
+        #[test]
+        fn a_key_passed_between_contracts_gives_no_room_back(
+            a in (1u64..1_000, 1u64..5_000, 1u64..50),
+            b in (1u64..1_000, 1u64..5_000, 1u64..50),
+            used in 0u64..60,
+            changes in 1usize..20,
+            at in 0u64..5 * MS,
+        ) {
+            let n = |n| NonZeroU64::new(n).unwrap();
+            let contract = |(limit, window, burst): (u64, u64, u64)| Contract {
+                limit: n(limit),
+                window: n(window * MS),
+                burst: n(burst),
+            };
+            let (a, b) = (contract(a), contract(b));
+            let mut value = Value::default();
+            apply(&mut value, 1, a, hits(1, used, 0), CYCLE, 0);
+            let kept = value.bucket().unwrap();
+            for change in 0..changes {
+                let to = if change % 2 == 0 { b } else { a };
+                apply(&mut value, 1, to, Report::Poll, CYCLE, at);
+            }
+            apply(&mut value, 1, a, Report::Poll, CYCLE, at);
+            let (room, unchanged) = (room(&value, at), kept.remaining(at));
+            proptest::prop_assert!(room <= unchanged, "{room} > {unchanged}");
+            proptest::prop_assert!(
+                room + changes as u64 + 1 >= unchanged,
+                "{room} far below {unchanged}"
+            );
+        }
+    }
+
+    /// Each conversion is stamped later than the last, by the owner's clock, so that its
+    /// copy wins over those before it: two at the same instant too.
+    #[test]
+    fn each_conversion_is_stamped_later() {
+        let mut value = Value::default();
+        send(&mut value, 1, hits(1, 1, 0), 0);
+        assert_eq!(value.converted(), 0, "made, not converted");
+        apply(
+            &mut value,
+            1,
+            per_second(50, 10),
+            Report::Poll,
+            CYCLE,
+            7 * MS,
+        );
+        assert_eq!(value.converted(), 7 * MS);
+        apply(&mut value, 1, contract(), Report::Poll, CYCLE, 7 * MS);
+        assert_eq!(value.converted(), 7 * MS + 1);
+        apply(&mut value, 1, contract(), Report::Poll, CYCLE, 9 * MS);
+        assert_eq!(value.converted(), 7 * MS + 1, "unchanged, not converted");
     }
 
     /// A key is forgotten once quiet for a refill time and full again; a poll keeps it a

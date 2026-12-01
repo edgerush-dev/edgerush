@@ -1150,14 +1150,20 @@ fn a_worker_finds_the_pods_entry_without_asking() {
         registry.find(key, contract(100, 11)).is_none(),
         "another contract"
     );
-    // Replaced by a changed contract: the old one is closed and gone from the registry.
+    // Replaced by a changed contract: the old one is closed and gone from the registry, its
+    // successor found in its place, carrying the two hits it has still to report (#690).
     participant.ensure(key, contract(50, 10), 0);
+    assert!(found.closed());
     assert!(registry.find(key, c).is_none());
-    assert!(registry.find(key, contract(50, 10)).is_some());
-    // Evicted, idle: no longer found.
+    let successor = registry.find(key, contract(50, 10)).unwrap();
+    assert_eq!(successor.snapshot().unreported, 2);
+    // Evicted, idle, with nothing to report: no longer found.
+    let idle: &[u8] = b"idle";
+    participant.ensure(idle, c, 0);
+    assert!(registry.find(idle, c).is_some());
     let later = 100 * 1_000 * MS;
     participant.on_cycle(later);
-    assert!(registry.find(key, contract(50, 10)).is_none(), "evicted");
+    assert!(registry.find(idle, c).is_none(), "evicted");
 }
 
 /// The handles to a key's entry count as their tables are allocated: the registry's shard
@@ -1928,9 +1934,11 @@ fn keys_chosen_to_share_a_shard_spread_under_another_processs_hash() {
 /// What the participant keeps of a key takes 72 bytes routed by today's pods, 88 by the
 /// store's, whose pod ids are twice as long and which keeps the second half of its 128-bit
 /// key: the batches it has not seen acknowledged, which between cycles it almost never has,
-/// kept apart behind a pointer, and when its copy was last heard of in eight bytes. It is a
-/// block of its own, counted as mimalloc allocates it, and the key's slot in its table a
-/// pointer to it, the table holding up to three times the room its keys take (#613).
+/// kept apart behind a pointer, when its copy was last heard of in eight bytes, and the
+/// exchange before it was last replaced under other numbers in six beside its two flags
+/// (#690). It is a block of its own, counted as mimalloc allocates it, and the key's slot in
+/// its table a pointer to it, the table holding up to three times the room its keys take
+/// (#613).
 #[test]
 fn a_keys_slot_is_small() {
     assert_eq!(size_of::<Tracked<PodId, ()>>(), 72);

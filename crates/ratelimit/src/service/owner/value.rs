@@ -5,6 +5,11 @@
 //! whatever order they meet. Batches kept waiting behind a missing one merge as a union, the
 //! same batch twice taking the smaller count; records of data planes long silent are retired
 //! in the merge as in the applying, by one rule that reads no clock.
+//!
+//! A key reported under other numbers than its own is converted to them, carrying over the
+//! count its bucket had used (#690), and stamped with when, by its owner's wall clock. Copies
+//! under other numbers, or converted at other times, do not mix: the one converted later
+//! wins whole, so that every copy still comes to one value in any order.
 
 use crate::reference::{BucketState, TokenBucket};
 use crate::service::{Contract, MOST_UNACKNOWLEDGED, PlaneId, RECORD_KEPT};
@@ -15,6 +20,9 @@ use edgerush_memory::mimalloc::{allocation, vec};
 pub struct Value {
     /// The contract it is kept under; `None` for a key never made.
     pub(crate) contract: Option<Contract>,
+    /// When it was last converted to another contract, by its owner's wall clock, rising
+    /// with each conversion; 0 if never.
+    pub(crate) converted: u64,
     /// Its bucket's state, the contract its terms, by the wall clock.
     pub(crate) bucket: BucketState,
     /// Hits applied, each once: for measuring.
@@ -37,6 +45,44 @@ impl Value {
     #[must_use]
     pub const fn contract(&self) -> Option<Contract> {
         self.contract
+    }
+
+    /// When it was last converted to another contract, by its owner's wall clock; 0 if
+    /// never.
+    #[must_use]
+    pub const fn converted(&self) -> u64 {
+        self.converted
+    }
+
+    /// Kept under `contract` from `now` on: unchanged if it is already; made afresh if it was
+    /// never made; otherwise converted, carrying over the count its bucket had used — how far
+    /// from full, in requests, the same under the new contract, rounded up so that a key
+    /// passed back and forth between two contracts never gives room back (#690). A count
+    /// beyond the new bucket is owed, paid back at the new rate. Hits counted and what it
+    /// knows of each data plane are counts, and carry as they are.
+    pub(crate) fn keep_under(&mut self, contract: Contract, now: u64) {
+        let Some(old) = self.contract else {
+            *self = Self::new(contract);
+            return;
+        };
+        if old == contract {
+            return;
+        }
+        // How far from full, as time multiplied by the limit: one request is the window.
+        let behind = self.bucket_under(old).behind(now);
+        let behind = behind
+            .saturating_mul(u128::from(contract.window.get()))
+            .div_ceil(u128::from(old.window.get()));
+        let mut converted = TokenBucket::from_state(
+            contract.limit,
+            contract.window,
+            contract.burst,
+            BucketState::from_parts(0, self.bucket.last()),
+        );
+        converted.set_behind(now, behind);
+        self.bucket = converted.state();
+        self.contract = Some(contract);
+        self.converted = now.max(self.converted.saturating_add(1));
     }
 
     /// Hits applied, each once.
@@ -125,16 +171,30 @@ impl Value {
         self.planes.retire(kept)
     }
 
-    /// Takes in `other`, a copy of the same key: under the same contract, the larger of each
-    /// part, then the records of data planes silent for ten minutes (or a refill time, if
-    /// longer) before the latest admission gone, as the owner lets them go; under another, it
-    /// replaces a value never charged — never made, or made by polls alone — and is otherwise
-    /// ignored, as the synchronous mode's value of another shape is. Whether it changed
-    /// anything.
+    /// Where it ranks among copies of its key, the higher winning whole: the one converted
+    /// later; of two converted at once, one charged over one never charged — never made, or
+    /// made by polls alone; then, under other contracts, either, by their numbers. Copies
+    /// ranked alike are under one contract, and merge part by part.
+    fn rank(&self) -> (u64, bool, Option<(u64, u64, u64)>) {
+        (
+            self.converted,
+            self.counted > 0,
+            self.contract
+                .map(|c| (c.limit.get(), c.window.get(), c.burst.get())),
+        )
+    }
+
+    /// Takes in `other`, a copy of the same key: ranked alike — under the same contract,
+    /// converted at the same time, charged alike — the larger of each part, then the records
+    /// of data planes silent for ten minutes (or a refill time, if longer) before the latest
+    /// admission gone, as the owner lets them go; otherwise the copy that ranks higher,
+    /// whole: the one converted later, or charged where the other never was (#690). A copy
+    /// converted earlier is an older state of the key, whose hits the later one carries, but
+    /// for any a second owner applied meanwhile, lost. Whether it changed anything.
     pub fn merge(&mut self, other: &Self) -> bool {
-        if self.contract != other.contract {
-            // No hit applied, of any count: the bucket was never charged either.
-            if self.counted == 0 {
+        let (mine, theirs) = (self.rank(), other.rank());
+        if mine != theirs {
+            if theirs > mine {
                 *self = other.clone();
                 return true;
             }
@@ -169,6 +229,7 @@ impl Value {
     pub fn parts(&self) -> Parts {
         Parts {
             contract: self.contract,
+            converted: self.converted,
             bucket: self.bucket,
             counted: self.counted,
             planes: self
@@ -196,6 +257,7 @@ impl Value {
     pub fn from_parts(parts: Parts) -> Option<Self> {
         let Parts {
             contract,
+            converted,
             bucket,
             counted,
             mut planes,
@@ -226,6 +288,7 @@ impl Value {
         }
         Some(Self {
             contract,
+            converted,
             bucket,
             counted,
             planes: Records(records),
@@ -238,6 +301,9 @@ impl Value {
 pub struct Parts {
     /// The contract it is kept under; `None` for a key never made.
     pub contract: Option<Contract>,
+    /// When it was last converted to another contract, by its owner's wall clock; 0 if
+    /// never.
+    pub converted: u64,
     /// Its bucket's state, by the wall clock.
     pub bucket: BucketState,
     /// Hits applied, each once.
@@ -261,9 +327,9 @@ pub struct PlaneParts {
 }
 
 impl Value {
-    /// What it holds, as an estimate of its own data: the contract's three parts, the bucket's
-    /// two, the count, and for each record its data plane, highest applied and last admission,
-    /// and each batch waiting's number, count and time.
+    /// What it holds, as an estimate of its own data: the contract's three parts, when it was
+    /// converted, the bucket's two, the count, and for each record its data plane, highest
+    /// applied and last admission, and each batch waiting's number, count and time.
     #[must_use]
     pub fn bytes(&self) -> u64 {
         let records: u64 = self
@@ -271,7 +337,7 @@ impl Value {
             .iter()
             .map(|(_, record)| 24 + 24 * record.waiting_len() as u64)
             .sum();
-        56 + records
+        64 + records
     }
 
     /// What it holds in memory beside its own size: its records' list, with the room it was
@@ -589,12 +655,32 @@ mod tests {
     }
 
     /// What one data plane does: sends a new batch, lost on the way or not; sends its oldest
-    /// unseen again, emptied or not; or polls.
+    /// unseen again, emptied or not; or polls; or polls under the other of two contracts,
+    /// reporting under it from then on.
     #[derive(Clone, Debug)]
     enum Step {
         Send { count: u64, lost: bool },
         Again { emptied: bool },
         Poll,
+        Change,
+    }
+
+    /// The other contract steps change to: half the rate, the bucket of a hundredth of a
+    /// second's, in another unit.
+    fn other() -> Contract {
+        let n = |n| NonZeroU64::new(n).unwrap();
+        Contract {
+            limit: n(180_000),
+            window: n(3_600_000 * MS),
+            burst: n(4),
+        }
+    }
+
+    fn step_or_change() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            5 => step(),
+            1 => Just(Step::Change),
+        ]
     }
 
     fn step() -> impl Strategy<Value = Step> {
@@ -617,6 +703,7 @@ mod tests {
         let mut value = Value::default();
         let mut now = 0;
         let mut copies = Vec::new();
+        let mut under = contract();
         for (plane, step, gap) in steps {
             now += gap;
             let id = *plane;
@@ -638,8 +725,16 @@ mod tests {
                     hits(sequence, if *emptied { 0 } else { count }, plane.seen)
                 }
                 Step::Poll => Report::Poll,
+                Step::Change => {
+                    under = if under == contract() {
+                        other()
+                    } else {
+                        contract()
+                    };
+                    Report::Poll
+                }
             };
-            let answer = apply(&mut value, id, contract(), report, CYCLE, now).answered;
+            let answer = apply(&mut value, id, under, report, CYCLE, now).answered;
             plane.seen = plane.seen.max(answer.applied);
             let seen = plane.seen;
             plane.out.retain(|(sequence, _)| *sequence > seen);
@@ -697,6 +792,29 @@ mod tests {
             prop_assert_eq!(&twice, &owner);
         }
 
+        /// The same with the contract changed back and forth: the copies converted last win,
+        /// and merged among themselves end as the owner.
+        #[test]
+        fn copies_under_changing_contracts_end_as_the_owner(
+            steps in proptest::collection::vec((0u64..4, step_or_change(), 0u64..30 * MS), 1..60),
+            seed in any::<u64>(),
+        ) {
+            let copies = history(&steps);
+            let Some(owner) = copies.last().cloned() else {
+                return Ok(());
+            };
+            prop_assert_eq!(&merged(&copies), &owner, "in order");
+            let mut backwards = copies.clone();
+            backwards.reverse();
+            prop_assert_eq!(&merged(&backwards), &owner, "backwards");
+            let mixed = shuffled(copies.clone(), seed);
+            let mut twice = merged(&mixed);
+            prop_assert_eq!(&twice, &owner, "shuffled");
+            for copy in &mixed {
+                prop_assert!(!twice.merge(copy), "a copy taken again changes nothing");
+            }
+        }
+
         /// A merge never lowers a part: the merged bucket admits no more than either, the
         /// count and every record value are as high as either's.
         #[test]
@@ -749,6 +867,7 @@ mod tests {
         };
         let parts = |planes| Parts {
             contract: Some(contract()),
+            converted: 0,
             bucket: BucketState::default(),
             counted: 3,
             planes,
@@ -799,33 +918,60 @@ mod tests {
         assert_eq!(owner, value);
     }
 
-    /// Under another contract a copy replaces a value never charged — never made, or made by
-    /// polls alone — and is otherwise ignored.
+    /// A copy converted later wins whole, as a converted value copied to replicas that hold
+    /// the key under its old contract must (#690); one converted earlier changes nothing.
+    /// Converted at once, a copy charged wins over one never charged — never made, or made by
+    /// polls alone — whatever their contracts.
     #[test]
-    fn a_copy_under_another_contract_replaces_only_a_value_never_charged() {
+    fn a_copy_converted_later_wins_whole() {
         let mut bigger = contract();
         bigger.burst = NonZeroU64::new(20).unwrap();
+        let mut owner = Value::default();
+        apply(&mut owner, 1, contract(), hits(1, 5, 0), CYCLE, 0);
+        let replica = owner.clone();
+        apply(&mut owner, 1, bigger, hits(2, 1, 1), CYCLE, MS);
+        assert_eq!(owner.converted(), MS);
+
+        let mut taken = replica.clone();
+        assert!(taken.merge(&owner));
+        assert_eq!(taken, owner, "the replica takes the converted copy");
+        let mut kept = owner.clone();
+        assert!(!kept.merge(&replica));
+        assert_eq!(kept, owner, "and the converted value keeps itself");
+
         let charged = |contract, count| {
             let mut value = Value::default();
             apply(&mut value, 1, contract, hits(1, count, 0), CYCLE, 0);
             value
         };
         let new = charged(bigger, 3);
-
         let mut never_made = Value::default();
         assert!(never_made.merge(&new));
         assert_eq!(never_made, new);
-
         let mut polled = Value::default();
         apply(&mut polled, 1, contract(), Report::Poll, CYCLE, 0);
-        assert_eq!(polled.contract(), Some(contract()));
         assert!(polled.merge(&new));
         assert_eq!(polled, new);
+        let mut new_polled = new.clone();
+        assert!(!new_polled.merge(&polled), "charged wins either way");
+    }
 
-        let mut old = charged(contract(), 5);
-        let before = old.clone();
-        assert!(!old.merge(&new));
-        assert_eq!(old, before, "value under its own contract");
+    /// Two copies never converted, both charged under other contracts, as two owners making a
+    /// key at once could leave them: one wins, the same whichever merges into which.
+    #[test]
+    fn copies_charged_under_two_contracts_agree_on_one() {
+        let mut bigger = contract();
+        bigger.burst = NonZeroU64::new(20).unwrap();
+        let charged = |contract| {
+            let mut value = Value::default();
+            apply(&mut value, 1, contract, hits(1, 2, 0), CYCLE, 0);
+            value
+        };
+        let (mut a, mut b) = (charged(contract()), charged(bigger));
+        let (a0, b0) = (a.clone(), b.clone());
+        a.merge(&b0);
+        b.merge(&a0);
+        assert_eq!(a, b);
     }
 
     /// Batches waiting merge as the union of those above the highest applied, the same batch
@@ -866,17 +1012,17 @@ mod tests {
         assert_eq!(waiting.last().unwrap().0, 1 + most);
     }
 
-    /// The store counts the contract, the bucket and the count, and each record with each of
-    /// its batches waiting.
+    /// The store counts the contract, when it was converted, the bucket and the count, and
+    /// each record with each of its batches waiting.
     #[test]
     fn a_value_counts_its_records_and_batches_waiting() {
         let mut value = Value::default();
         apply(&mut value, 1, contract(), Report::Poll, CYCLE, 0);
-        assert_eq!(value.bytes(), 56, "a poll leaves no record");
+        assert_eq!(value.bytes(), 64, "a poll leaves no record");
         apply(&mut value, 1, contract(), hits(1, 1, 0), CYCLE, 0);
-        assert_eq!(value.bytes(), 56 + 24);
+        assert_eq!(value.bytes(), 64 + 24);
         apply(&mut value, 1, contract(), hits(3, 1, 1), CYCLE, 0);
-        assert_eq!(value.bytes(), 56 + 24 + 24);
+        assert_eq!(value.bytes(), 64 + 24 + 24);
     }
 
     /// What a value holds on the heap is its records' list, with the room it was grown to, and

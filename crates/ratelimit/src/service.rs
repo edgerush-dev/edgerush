@@ -187,7 +187,8 @@ pub struct Entry {
     /// The key.
     pub key: Box<[u8]>,
     /// Its contract, as the data plane holds it: the service needs no configuration of its
-    /// own, and a contract changed anywhere starts the key afresh.
+    /// own, and a contract changed anywhere converts the key to it, carrying over the count
+    /// its bucket had used (#690).
     pub contract: Contract,
     /// What about it.
     pub report: Report,

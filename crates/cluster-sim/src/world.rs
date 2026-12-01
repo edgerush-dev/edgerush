@@ -1035,8 +1035,8 @@ impl World {
             .collect();
         let out = pod.node.receive(from, message, local);
         for (key, before) in reported.iter().zip(before) {
-            // Lower after, the key was made afresh (its contract changed): what it holds now
-            // was applied in this step.
+            // Lower after, the key was made afresh, or taken from a copy converted later
+            // (#690): what it holds now was applied in this step.
             let after = both::counted(&pod.node, *key);
             let rose = if after >= before {
                 after - before

@@ -79,6 +79,10 @@ pub struct Asynchronous {
     /// What it knows of each data plane admitting the key.
     #[prost(message, repeated, tag = "6")]
     pub planes: Vec<Record>,
+    /// When it was last converted to another contract, in nanoseconds of its owner's wall
+    /// clock; 0 if never.
+    #[prost(uint64, tag = "10")]
+    pub converted: u64,
 }
 
 impl Value for AsyncValue {
@@ -87,6 +91,7 @@ impl Value for AsyncValue {
     fn to_wire(&self) -> Asynchronous {
         let Parts {
             contract,
+            converted,
             bucket,
             counted,
             planes,
@@ -99,6 +104,7 @@ impl Value for AsyncValue {
             arrival_low: u64::try_from(arrival & u128::from(u64::MAX)).unwrap_or(u64::MAX),
             last: bucket.last(),
             counted,
+            converted,
             planes: planes
                 .into_iter()
                 .map(|plane| Record {
@@ -128,6 +134,7 @@ impl Value for AsyncValue {
         let arrival = (u128::from(wire.arrival_high) << 64) | u128::from(wire.arrival_low);
         let parts = Parts {
             contract,
+            converted: wire.converted,
             bucket: BucketState::from_parts(arrival, wire.last),
             counted: wire.counted,
             planes: wire
@@ -661,14 +668,16 @@ mod tests {
         let plane = (any::<u64>(), prop::option::of(any::<u64>()), waiting);
         (
             prop::option::of(contracts()),
+            any::<u64>(),
             any::<u128>(),
             any::<u64>(),
             any::<u64>(),
             prop::collection::btree_map(any::<u64>(), plane, 0..4),
         )
-            .prop_map(|(contract, arrival, last, counted, planes)| {
+            .prop_map(|(contract, converted, arrival, last, counted, planes)| {
                 AsyncValue::from_parts(Parts {
                     contract,
+                    converted,
                     bucket: BucketState::from_parts(arrival, last),
                     counted,
                     planes: planes
@@ -704,8 +713,9 @@ mod tests {
     }
 
     proptest! {
-        /// A value comes through the wire as it was sent: its contract, its bucket's whole
-        /// arrival time, its count, and every record with its batches waiting.
+        /// A value comes through the wire as it was sent: its contract, when it was converted,
+        /// its bucket's whole arrival time, its count, and every record with its batches
+        /// waiting.
         #[test]
         fn a_value_comes_through_the_wire_as_it_was_sent(value in values()) {
             let sent = value.to_wire();
