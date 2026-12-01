@@ -192,7 +192,7 @@ struct Cluster {
     /// What the API shows running, each pod with its address.
     running: Arc<Mutex<BTreeMap<NodeId, String>>>,
     control: JoinHandle<()>,
-    /// Whether each pod's store runs on a thread of its own, as a pod of two CPUs or more
+    /// Whether each pod's store runs on a thread of its own, as a pod of more than one CPU
     /// runs it, rather than beside its streams.
     apart: bool,
 }
@@ -1049,7 +1049,7 @@ async fn a_request_at_a_pod_not_its_keys_owner_is_forwarded_and_counted_once() {
     assert_eq!(held_at(cluster.pod(2), key).await, Some(1));
 }
 
-/// Pods whose stores run on threads of their own, as pods of two CPUs or more run them, are
+/// Pods whose stores run on threads of their own, as pods of more than one CPU run them, are
 /// formed, forward to each other, answer a data plane's stream and take in a pod given a seed:
 /// what each starts for its links, its seeds and its streams runs beside its streams, as its
 /// store's thread has no sockets.

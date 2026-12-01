@@ -142,16 +142,114 @@ enum Layout {
     Apart,
 }
 
-/// The layout for a pod given `cpus`, as `available_parallelism` reads its container's
-/// limit (decided, #616): its store's task on a thread of its own once it has two, and its
-/// streams on one beside it however many more it has, which kept up with a catch-up
-/// measured; one thread for everything with one CPU or less, which is what it has anyway.
-const fn layout(cpus: usize) -> Layout {
-    if cpus >= 2 {
+/// What a pod is given to run on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cpus {
+    /// The CPUs it may run on: its affinity where its cgroup's quota was read, else what
+    /// `available_parallelism` says, which rounds a quota down.
+    on: usize,
+    /// Its cgroup v2's quota of their time, where one is set and could be read.
+    quota: Option<Quota>,
+}
+
+/// A cgroup's quota of CPU time: `time` microseconds in every `period`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Quota {
+    time: u64,
+    period: u64,
+}
+
+impl std::fmt::Display for Cpus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.quota {
+            Some(Quota { time, period }) => {
+                let tenths = time.saturating_mul(10) / period.max(1);
+                write!(
+                    f,
+                    "{}.{} CPUs by its cgroup's quota, of {} it may run on",
+                    tenths / 10,
+                    tenths % 10,
+                    self.on
+                )
+            }
+            None => write!(f, "{} CPUs", self.on),
+        }
+    }
+}
+
+/// The layout for a pod given `cpus` (decided, #616 and #662): its store's task on a thread of
+/// its own once it may run on two CPUs and has more than one CPU's time, and its streams on
+/// one beside it however many more it has, which kept up with a catch-up measured; one thread
+/// for everything with one CPU or less. A quota between one CPU and two counts as two: at 1.2
+/// and 1.5 CPUs, the thread apart ended the stall and the dropped messages of a pod refilled
+/// after a pause, which one thread, still at one CPU's worth, kept (#662). At one CPU, two
+/// threads taking turns raised a steady request's worst wait from 2-8 ms to 28-53 ms.
+const fn layout(cpus: Cpus) -> Layout {
+    let above_one = match cpus.quota {
+        Some(Quota { time, period }) => time > period,
+        None => true,
+    };
+    if cpus.on >= 2 && above_one {
         Layout::Apart
     } else {
         Layout::One
     }
+}
+
+/// What the pod is given to run on: its cgroup v2's quota where one is set (Linux), with the
+/// CPUs it may run on; else what `available_parallelism` says, which reads cgroup v1 too.
+fn cpus() -> Cpus {
+    let parallelism = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    #[cfg(target_os = "linux")]
+    if let Some(quota) = cpu_quota() {
+        let on = rustix::thread::sched_getaffinity(None)
+            .ok()
+            .and_then(|set| usize::try_from(set.count()).ok())
+            .unwrap_or(parallelism);
+        return Cpus {
+            on,
+            quota: Some(quota),
+        };
+    }
+    Cpus {
+        on: parallelism,
+        quota: None,
+    }
+}
+
+/// The process's own cgroup's CPU quota, from `cpu.max` (cgroup v2), as the data plane reads
+/// its memory limit: none where there is none or it cannot be read.
+#[cfg(target_os = "linux")]
+fn cpu_quota() -> Option<Quota> {
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let own = cgroup_of(&cgroups)?;
+    let file = Path::new("/sys/fs/cgroup")
+        .join(own.trim_start_matches('/'))
+        .join("cpu.max");
+    quota_in(&std::fs::read_to_string(file).ok()?)
+}
+
+/// The process's cgroup v2 path in what `/proc/self/cgroup` says: the line `0::<path>`,
+/// `/` inside a cgroup namespace. None where there is no cgroup v2.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "only Linux has cgroups to read")
+)]
+fn cgroup_of(cgroups: &str) -> Option<&str> {
+    cgroups.lines().find_map(|line| line.strip_prefix("0::"))
+}
+
+/// The quota a cgroup's `cpu.max` says, `<time> <period>` in microseconds: none for `max`, no
+/// limit, and none for what cannot be read, which leaves the pod to `available_parallelism`.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "only Linux has cgroups to read")
+)]
+fn quota_in(written: &str) -> Option<Quota> {
+    let mut fields = written.split_whitespace();
+    let time = fields.next()?.parse().ok()?;
+    let period = fields.next()?.parse().ok()?;
+    (period > 0 && fields.next().is_none()).then_some(Quota { time, period })
 }
 
 /// The runtime a pod's streams run on, one thread whatever its layout. A stream's answers
@@ -197,7 +295,7 @@ fn run(args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let cpus = cpus();
     let layout = layout(cpus);
     let runtime = match runtime() {
         Ok(runtime) => runtime,
@@ -206,7 +304,7 @@ fn run(args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(serve(args, layout)) {
+    match runtime.block_on(serve(args, layout, cpus)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("edgerush-ratelimit-service: {error}");
@@ -215,7 +313,11 @@ fn run(args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
-async fn serve(args: PodSettings, layout: Layout) -> Result<(), Box<dyn std::error::Error>> {
+async fn serve(
+    args: PodSettings,
+    layout: Layout,
+    cpus: Cpus,
+) -> Result<(), Box<dyn std::error::Error>> {
     let tls = match &args.tls {
         Some(files) => Some(secured(files.clone()).await?),
         None => None,
@@ -252,7 +354,7 @@ async fn serve(args: PodSettings, layout: Layout) -> Result<(), Box<dyn std::err
         ),
     };
     eprintln!(
-        "edgerush-ratelimit-service: pod, member {id}, on {}, reached at {address}, on {threads}",
+        "edgerush-ratelimit-service: pod, member {id}, on {}, reached at {address}, on {threads} ({cpus})",
         args.listen
     );
     stop.run(pod).await
@@ -595,14 +697,79 @@ mod tests {
         assert!(said.contains("store's task ended"), "{said}");
     }
 
-    /// Its store's task gets a thread of its own once the pod has two CPUs, however many it
-    /// has; with one CPU or less, everything shares one thread.
+    fn on(on: usize) -> Cpus {
+        Cpus { on, quota: None }
+    }
+
+    fn quota(on: usize, time: u64) -> Cpus {
+        Cpus {
+            on,
+            quota: Some(Quota {
+                time,
+                period: 100_000,
+            }),
+        }
+    }
+
+    /// Without a quota read, its store's task gets a thread of its own once the pod may run
+    /// on two CPUs, however many; with one or none, everything shares one thread.
     #[test]
     fn a_pods_store_gets_a_thread_of_its_own_from_two_cpus() {
-        assert_eq!(layout(0), Layout::One);
-        assert_eq!(layout(1), Layout::One);
-        assert_eq!(layout(2), Layout::Apart);
-        assert_eq!(layout(64), Layout::Apart);
+        assert_eq!(layout(on(0)), Layout::One);
+        assert_eq!(layout(on(1)), Layout::One);
+        assert_eq!(layout(on(2)), Layout::Apart);
+        assert_eq!(layout(on(64)), Layout::Apart);
+    }
+
+    /// A quota above one CPU's time counts as two, not rounded down to one as
+    /// `available_parallelism` rounds it (#662); one CPU's time or less shares one thread
+    /// however many CPUs the pod may run on, and so does a pod held to one CPU whatever its
+    /// quota.
+    #[test]
+    fn a_quota_above_one_cpu_gives_its_store_a_thread_of_its_own() {
+        assert_eq!(layout(quota(8, 50_000)), Layout::One);
+        assert_eq!(layout(quota(8, 100_000)), Layout::One);
+        assert_eq!(layout(quota(8, 100_001)), Layout::Apart);
+        assert_eq!(layout(quota(8, 120_000)), Layout::Apart);
+        assert_eq!(layout(quota(8, 150_000)), Layout::Apart);
+        assert_eq!(layout(quota(8, 400_000)), Layout::Apart);
+        assert_eq!(layout(quota(1, 150_000)), Layout::One);
+    }
+
+    #[test]
+    fn a_cgroups_cpu_quota_is_read_from_cpu_max() {
+        let read = |time, period| Some(Quota { time, period });
+        assert_eq!(quota_in("150000 100000\n"), read(150_000, 100_000));
+        assert_eq!(quota_in("50000 50000"), read(50_000, 50_000));
+        assert_eq!(quota_in("max 100000\n"), None);
+        assert_eq!(quota_in(""), None);
+        assert_eq!(quota_in("150000"), None);
+        assert_eq!(quota_in("150000 0"), None);
+        assert_eq!(quota_in("150000 100000 7"), None);
+        assert_eq!(quota_in("1.5 100000"), None);
+    }
+
+    #[test]
+    fn a_process_cgroup_v2_is_its_0_line() {
+        assert_eq!(
+            cgroup_of("0::/kubepods/pod1/c2\n"),
+            Some("/kubepods/pod1/c2")
+        );
+        assert_eq!(cgroup_of("0::/\n"), Some("/"));
+        assert_eq!(cgroup_of("12:cpu,cpuacct:/a\n11:memory:/a\n"), None);
+    }
+
+    #[test]
+    fn what_a_pod_runs_on_is_said() {
+        assert_eq!(on(8).to_string(), "8 CPUs");
+        assert_eq!(
+            quota(8, 150_000).to_string(),
+            "1.5 CPUs by its cgroup's quota, of 8 it may run on"
+        );
+        assert_eq!(
+            quota(4, 120_000).to_string(),
+            "1.2 CPUs by its cgroup's quota, of 4 it may run on"
+        );
     }
 
     #[test]
