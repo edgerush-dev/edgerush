@@ -504,8 +504,10 @@ pub fn plan_moves(
     (next.moves != table.moves).then_some(next)
 }
 
-/// `table` with `shard` handed to `to`: its owner, its term raised, its move done, `to` no
-/// longer among its replicas and the old owner among them instead unless it is draining.
+/// `table` with `shard` handed to `to`: its owner, its term raised, its move done. If `to` was
+/// one of its replicas, the old owner takes its place, first among them, unless it is
+/// draining; else the old owner leaves it, so that the shard keeps the replicas it had, no
+/// more (#698).
 #[must_use]
 pub fn moved(table: &Table, shard: ShardId, to: NodeId) -> Option<Table> {
     let mut next = table.clone();
@@ -516,8 +518,12 @@ pub fn moved(table: &Table, shard: ShardId, to: NodeId) -> Option<Table> {
     }
     entry.owner = Some(to);
     entry.term += 1;
+    let was_replica = entry.replicas.contains(&to);
     entry.replicas.retain(|replica| *replica != to);
-    if !table.is_draining(old) {
+    // A taker holding no copy means the shard is not short of `replicas` without the old
+    // owner: the leader's repair, run before a move completes, fills a short shard on any
+    // member not draining that holds no copy, and the taker was one.
+    if was_replica && !table.is_draining(old) {
         entry.replicas.insert(0, old);
     }
     next.moves.retain(|(moving, _, _)| *moving != shard);
@@ -729,6 +735,28 @@ mod tests {
         assert_eq!(done.move_of(0), None);
     }
 
+    /// A shard moved to a member holding no copy of it is left by its old owner, so that it
+    /// keeps the replicas it had, no more (#698); moved to one of its replicas, the two swap,
+    /// the old owner taking the taker's slot, first among the replicas, as before.
+    #[test]
+    fn a_moved_shard_keeps_as_many_replicas_as_it_had() {
+        let mut table = first(&named(&[1, 2, 3]), 3, 2, 1);
+        table.members = named(&[1, 2, 3, 4]);
+        assert_eq!(table.owner(0), Some(1));
+        assert_eq!(table.shards[0].replicas, [2, 3]);
+        let to_new = moved(&table, 0, 4).unwrap();
+        assert_eq!(to_new.owner(0), Some(4));
+        assert_eq!(to_new.shards[0].term, 2);
+        assert_eq!(to_new.shards[0].replicas, [2, 3], "the old owner leaves");
+        let to_replica = moved(&table, 0, 3).unwrap();
+        assert_eq!(to_replica.owner(0), Some(3));
+        assert_eq!(
+            to_replica.shards[0].replicas,
+            [1, 2],
+            "the old owner takes its slot"
+        );
+    }
+
     #[test]
     fn a_member_joining_is_given_shards_until_no_two_differ_by_more_than_one() {
         let mut table = first(&named(&[1, 2, 3]), 9, 2, 1);
@@ -753,6 +781,9 @@ mod tests {
             counts.iter().all(|count| (2..=3).contains(count)),
             "{counts:?}"
         );
+        for shard in &now.shards {
+            assert_eq!(shard.replicas.len(), 2, "no more than it had: {shard:?}");
+        }
         live.remove(&4);
         assert_eq!(
             plan_moves(&now, &live, &live, 2),

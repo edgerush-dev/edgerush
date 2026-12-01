@@ -9,7 +9,7 @@
     reason = "test set-up: the helpers around the tests fail them the way the tests would"
 )]
 
-use edgerush_cluster::ms;
+use edgerush_cluster::{ShardId, ms};
 use edgerush_cluster_sim::scenario::{self, Shape};
 use edgerush_cluster_sim::world::{Link, World};
 
@@ -54,6 +54,63 @@ fn a_rollout_refuses_nothing_however_long_a_shard_takes_to_copy() {
             world.stats.refused, 0,
             "seed {seed}: refused during the rollout"
         );
+        assert_eq!(world.lost(), 0, "seed {seed}");
+    }
+}
+
+/// A pod joining three, every shard then on all three: once settled no shard has more
+/// replicas than it had, and each of the three, having handed shards to the new pod, holds no
+/// keys of a shard the table no longer names it holding — the old owner of a shard moved to a
+/// pod holding no copy leaves it (#698). Nothing refused or lost.
+#[test]
+fn a_pod_joining_leaves_no_shard_more_replicas_than_it_had() {
+    for seed in SEEDS {
+        let shape = Shape {
+            shards: 16,
+            preload: 100,
+            ..Shape::defaults()
+        };
+        let (mut world, pods) = scenario::cluster(seed, shape);
+        let new = world.add_pod();
+        let ready = world.run_while_not(ms(10_000), |world| scenario::ready(world, new));
+        assert!(ready.is_some(), "seed {seed}: {new} never ready");
+        assert!(
+            world.run_while_not(ms(10_000), World::settled).is_some(),
+            "seed {seed}"
+        );
+        world.run_for(ms(1_000));
+        let table = world.table().expect("a table").clone();
+        for (index, shard) in table.shards.iter().enumerate() {
+            assert!(
+                shard.replicas.len() <= shape.replicas,
+                "seed {seed}: shard {index} {shard:?}"
+            );
+        }
+        for pod in pods {
+            let node = world.node(pod).expect("alive");
+            let mut held = 0;
+            for (index, shard) in table.shards.iter().enumerate() {
+                let id = ShardId::try_from(index).expect("16 shards");
+                if shard.owner == Some(pod) || shard.replicas.contains(&pod) {
+                    held += 1;
+                } else {
+                    assert!(
+                        node.keys_of(id).is_empty(),
+                        "seed {seed}: {pod} still holds shard {index}"
+                    );
+                }
+            }
+            assert!(
+                held < table.shards.len(),
+                "seed {seed}: {pod} holds every shard still"
+            );
+        }
+        assert!(
+            world.stats.violations.is_empty(),
+            "{:?}",
+            world.stats.violations
+        );
+        assert_eq!(world.stats.refused, 0, "seed {seed}: refused");
         assert_eq!(world.lost(), 0, "seed {seed}");
     }
 }
