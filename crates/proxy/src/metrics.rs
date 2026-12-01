@@ -481,6 +481,9 @@ pub(crate) enum Answer {
     Misdirected,
     /// Over its rule's rate limit.
     RateLimited,
+    /// Over a limit with no key that refuses with 503: a count every client shares, full,
+    /// the service busy rather than the client over its own (06 §2).
+    RateLimitedBusy,
     /// Its rate limits had no place for it to wait in: the gateway's own
     /// trouble, never over a limit, as are the two after it.
     RateLimitFull,
@@ -491,7 +494,7 @@ pub(crate) enum Answer {
 }
 
 impl Answer {
-    const ALL: [Self; 33] = [
+    const ALL: [Self; 34] = [
         Self::BadHost,
         Self::BadPath,
         Self::BadConnection,
@@ -522,6 +525,7 @@ impl Answer {
         Self::MaxForwards,
         Self::Misdirected,
         Self::RateLimited,
+        Self::RateLimitedBusy,
         Self::RateLimitFull,
         Self::RateLimitTimeout,
         Self::RateLimitUnavailable,
@@ -562,6 +566,7 @@ impl Answer {
             Self::MaxForwards => StatusCode::METHOD_NOT_ALLOWED,
             Self::Misdirected => StatusCode::MISDIRECTED_REQUEST,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::RateLimitedBusy => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -597,6 +602,7 @@ impl Answer {
             Self::MaxForwards => "max_forwards",
             Self::Misdirected => "misdirected",
             Self::RateLimited => "rate_limited",
+            Self::RateLimitedBusy => "rate_limited_busy",
             Self::RateLimitFull => "rate_limit_full",
             Self::RateLimitTimeout => "rate_limit_timeout",
             Self::RateLimitUnavailable => "rate_limit_unavailable",
@@ -662,6 +668,10 @@ impl Answer {
                 "the call came on a connection made for another host",
             ),
             Self::RateLimited => (Code::ResourceExhausted, "the call is over its rate limit"),
+            Self::RateLimitedBusy => (
+                Code::Unavailable,
+                "the call is over a limit every caller shares",
+            ),
             Self::RateLimitFull => (
                 Code::Unavailable,
                 "the rate limits had no room to decide the call",

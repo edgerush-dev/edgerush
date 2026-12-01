@@ -11,7 +11,7 @@
 # Then:
 #   - a ControlPlane and DataPlanes of each kind (Ingress, Gateway API, both) are admitted,
 #     and so is every golden case's resource of crates/planes, and DataPlanes limiting
-#     locally under a limit of each model, with rate limiting disabled, synchronously, and
+#     locally under a limit of each model and limits of no key, with rate limiting disabled, synchronously, and
 #     asynchronously of every default and of each setting; a ControlPlane's rate-limiting
 #     service of every default, which are three pods, 256 shards and two copies, of every
 #     field, and, dropped, declared again of other shards; and RateLimitPolicies on each
@@ -39,7 +39,8 @@
 #     without how pods are checked, checks of no interval, of no time, marking a pod down
 #     by no miss or not saying how many, the asynchronous mode's settings in
 #     another or a cycle of no time, a
-#     limit of no model or of two, keyed by what it does not know, a rate or a
+#     limit of no model or of two, keyed by what it does not know, saying a status beside a
+#     key or one of neither 429 nor 503, a rate or a
 #     window of no unit, a rolling window of one slot, a method in lower case, a path
 #     prefix that is no path, and two limits of one name; a RateLimitPolicy of no target or
 #     of more than 16, of a kind it does not take or one of another group, of targets of
@@ -281,7 +282,9 @@ admitted "a DataPlane limiting locally under a limit of each model" "$(limiting 
     global:
       - { name: per-client, key: Client, model: { bucket: { rate: 100/s, burst: 200 } } }
       - { name: writes, match: { methods: [POST], pathPrefix: /v1/ }, key: Client, model: { fixedWindow: { limit: 10, window: 1m } }, dryRun: true }
-      - { name: hourly, key: Client, model: { rollingWindow: { limit: 100, window: 1h, slots: 60 } } }')"
+      - { name: hourly, key: Client, model: { rollingWindow: { limit: 100, window: 1h, slots: 60 } } }
+      - { name: ceiling, key: None, status: 503, model: { bucket: { rate: 1000/s, burst: 1000 } } }
+      - { name: provider, key: None, model: { bucket: { rate: 50/s, burst: 50 } } }')"
 admitted "a DataPlane whose rate limiting is disabled" "$(limiting '{ mode: Disabled }')"
 waits='{ timeoutMs: 20, whenUnreachable: Local, healthCheck: { intervalMs: 100, timeoutMs: 1000, misses: 3 } }'
 admitted "a DataPlane limiting synchronously" "$(limiting "
@@ -334,6 +337,8 @@ refused "a cycle of no time" "spec.rateLimiting.asynchronous.cycleMs" "$(limitin
 refused "a limit of no model" "one of bucket, fixedWindow and rollingWindow" "$(limit 'key: Client, model: {}')"
 refused "a limit of two models" "one of bucket, fixedWindow and rollingWindow" "$(limit 'key: Client, model: { bucket: { rate: 1/s, burst: 1 }, fixedWindow: { limit: 1, window: 1s } }')"
 refused "a limit keyed by what it does not know" "spec.rateLimiting.global[0].key" "$(limit 'key: Header, model: { bucket: { rate: 1/s, burst: 1 } }')"
+refused "a limit's status beside a key" "status is said only beside key None" "$(limit 'key: Client, status: 503, model: { bucket: { rate: 1/s, burst: 1 } }')"
+refused "a limit's status of neither 429 nor 503" "spec.rateLimiting.global[0].status" "$(limit 'key: None, status: 404, model: { bucket: { rate: 1/s, burst: 1 } }')"
 refused "a rate of no unit" "spec.rateLimiting.global[0].model.bucket.rate" "$(limit 'key: Client, model: { bucket: { rate: "100", burst: 1 } }')"
 refused "a window of no unit" "spec.rateLimiting.global[0].model.fixedWindow.window" "$(limit 'key: Client, model: { fixedWindow: { limit: 1, window: "60" } }')"
 refused "a rolling window of one slot" "spec.rateLimiting.global[0].model.rollingWindow.slots" "$(limit 'key: Client, model: { rollingWindow: { limit: 1, window: 1s, slots: 1 } }')"
@@ -434,6 +439,8 @@ refused "a RateLimitPolicy's limit of no model" "one of bucket, fixedWindow and 
   limits: [{ name: per-client, key: Client, model: {} }]")"
 refused "a RateLimitPolicy's limit keyed by what it does not know" "spec.limits[0].key" "$(policy "  targetRefs: [$(target Gateway web)]
   limits: [{ name: per-client, key: Header, model: { bucket: { rate: 1/s, burst: 1 } } }]")"
+refused "a RateLimitPolicy's limit's status beside a key" "status is said only beside key None" "$(policy "  targetRefs: [$(target Gateway web)]
+  limits: [{ name: per-client, key: Client, status: 503, model: { bucket: { rate: 1/s, burst: 1 } } }]")"
 refused "a RateLimitPolicy's two limits of one name" "Duplicate value" "$(policy "  targetRefs: [$(target Gateway web)]
   limits: [{ name: a, key: Client, model: { bucket: { rate: 1/s, burst: 1 } } }, { name: a, key: Client, model: { bucket: { rate: 2/s, burst: 1 } } }]")"
 

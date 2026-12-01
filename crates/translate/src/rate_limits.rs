@@ -60,8 +60,18 @@ macro_rules! limit_of {
         let limit = $limit;
         let key = match limit.key.as_str() {
             "Client" => "client",
-            other => return Err(("key".to_owned(), format!("`{other}` is not Client"))),
+            "None" => "none",
+            other => {
+                return Err(("key".to_owned(), format!("`{other}` is not Client or None")));
+            }
         };
+        let status = limit
+            .status
+            .map(|status| {
+                u16::try_from(status)
+                    .map_err(|_| ("status".to_owned(), format!("{status} is out of range")))
+            })
+            .transpose()?;
         let count = |field: &str, value: i64| {
             number(value).ok_or_else(|| (field.to_owned(), format!("{value} is out of range")))
         };
@@ -100,6 +110,7 @@ macro_rules! limit_of {
             key: key.to_owned(),
             model,
             dry_run: limit.dry_run.unwrap_or(false),
+            status,
         })
     }};
 }
@@ -110,7 +121,8 @@ macro_rules! limit_of {
 /// # Errors
 ///
 /// The field, and why, where the limit states what the limits file cannot: a key other than
-/// `Client`, a number below 1 or too large, or not exactly one model.
+/// `Client` or `None`, a number below 1 or too large, a status out of range, or not exactly
+/// one model.
 pub fn data_plane_limit(limit: &DataPlaneRateLimitingGlobal) -> Result<Limit, (String, String)> {
     limit_of!(limit)
 }
@@ -1671,7 +1683,7 @@ spec:
             [
                 "RateLimitPolicy shop/moved, generation 2, of Ingress shop/web: \
                  Accepted=False/Invalid (the data plane would refuse it: limits[moved-0].key: \
-                 `Header` is not Client; generation 1 applies instead)"
+                 `Header` is not Client or None; generation 1 applies instead)"
             ]
         );
     }
@@ -1802,7 +1814,13 @@ spec:
             ),
             (
                 "limits: [{ name: bad, key: Header, model: { bucket: { rate: 1/s, burst: 1 } } }]",
-                "the data plane would refuse it: limits[bad].key: `Header` is not Client",
+                "the data plane would refuse it: limits[bad].key: `Header` is not Client or None",
+            ),
+            // What the CRD's rule refuses, refused here as well.
+            (
+                "limits: [{ name: bad, key: Client, status: 503, model: { bucket: { rate: 1/s, burst: 1 } } }]",
+                "the data plane would refuse it: limit `bad`: `status` is said beside \
+                 `key: client`: only a limit with `key: none` refuses with another than `429`",
             ),
             // What the CRD's schema lets by.
             (
@@ -1819,5 +1837,24 @@ spec:
             let (_, _, report) = judged(PLANE, &[policy], &[]);
             assert_eq!(report, [format!("RateLimitPolicy shop/alone: {why}")]);
         }
+    }
+
+    /// A limit with no key, `None`, is the limits file's `none`, its status carried as it
+    /// is said; and so is a DataPlane's global one (#266).
+    #[test]
+    fn a_limit_with_no_key_keeps_its_status() {
+        let policy: RateLimitPolicyLimits = serde_saphyr::from_str(
+            "{ name: ceiling, key: None, status: 503, model: { bucket: { rate: 50/s, burst: 50 } } }",
+        )
+        .unwrap();
+        let limit = policy_limit(&policy).unwrap();
+        assert_eq!((limit.key.as_str(), limit.status), ("none", Some(503)));
+        let global: DataPlaneRateLimitingGlobal = serde_saphyr::from_str(
+            "{ name: ceiling, key: None, model: { bucket: { rate: 50/s, burst: 50 } } }",
+        )
+        .unwrap();
+        let limit = data_plane_limit(&global).unwrap();
+        assert_eq!((limit.key.as_str(), limit.status), ("none", None));
+        assert!(policy_refused_alone(&alone("limits: [{ name: ceiling, key: None, status: 503, model: { bucket: { rate: 50/s, burst: 50 } } }]").spec).is_none());
     }
 }

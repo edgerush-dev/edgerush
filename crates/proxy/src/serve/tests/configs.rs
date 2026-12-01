@@ -383,3 +383,141 @@ pub(super) fn reloads(windows: bool) -> Vec<Reload> {
     }
     reloads
 }
+
+/// A limit with no key, refusing as it says, and how a request it refuses is answered
+/// (06 §2, #266): its limits, as written, the rule under every one of them, the requests
+/// admitted before the first refusal, and that refusal's status, `Retry-After` in seconds
+/// (either of two, its wait rounded either way) and the limit `RateLimit` names, if any.
+pub(super) struct Keyless {
+    pub(super) what: &'static str,
+    pub(super) limits: &'static [&'static str],
+    pub(super) admitted: usize,
+    pub(super) status: u16,
+    pub(super) after: [&'static str; 2],
+    pub(super) named: Option<&'static str>,
+}
+
+/// Everyone's ten an hour refusing with 503: no `RateLimit`, as a 503 is no client's quota;
+/// saying nothing, with 429 and `RateLimit` naming it; and beside a client's own five an
+/// hour, both out of room, the one with no key answering, though the client's own waits
+/// ten times longer.
+pub(super) fn keyless() -> [Keyless; 3] {
+    const CEILING: &str =
+        "{ name: ceiling, key: none, status: 503, model: { bucket: { rate: 10/h, burst: 10 } } }";
+    [
+        Keyless {
+            what: "a ceiling saying 503",
+            limits: &[CEILING],
+            admitted: 10,
+            status: 503,
+            after: ["360", "361"],
+            named: None,
+        },
+        Keyless {
+            what: "a ceiling saying nothing",
+            limits: &["{ name: ceiling, key: none, model: { bucket: { rate: 10/h, burst: 10 } } }"],
+            admitted: 10,
+            status: 429,
+            after: ["360", "361"],
+            named: Some("ceiling"),
+        },
+        Keyless {
+            what: "a ceiling and a client's own",
+            limits: &[
+                "{ name: ceiling, key: none, status: 503, model: { bucket: { rate: 10/h, burst: 5 } } }",
+                "{ name: own, key: client, model: { bucket: { rate: 1/h, burst: 5 } } }",
+            ],
+            admitted: 5,
+            status: 503,
+            after: ["360", "361"],
+            named: None,
+        },
+    ]
+}
+
+/// `config` with `case`'s limits, its first route's first rule under every one.
+pub(super) fn under_keyless(config: &mut Config, case: &Keyless) {
+    let written: String = case
+        .limits
+        .iter()
+        .map(|limit| format!("  - {limit}\n"))
+        .collect();
+    let limits: edgerush_config::Limits =
+        serde_saphyr::from_str(&format!("limits:\n{written}")).unwrap();
+    config.routes[0].rules[0].rate_limits = limits
+        .limits
+        .iter()
+        .map(|limit| limit.name.clone())
+        .collect();
+    config.limits = Some(limits);
+}
+
+/// Requests on `send` until one is refused, held to `case`: as many admitted before it —
+/// or, where an ask may be given up and its request counted twice (06 §4), `loose`, one
+/// fewer — and the refusal answered as `case` says; then a gRPC call, refused with
+/// `RESOURCE_EXHAUSTED` for a 429, or for a 503 `UNAVAILABLE` saying in
+/// `grpc-retry-pushback-ms` when to come back, which a retrying client waits out (gRFC A6).
+pub(super) async fn held_as(
+    mut send: ::h2::client::SendRequest<Bytes>,
+    case: &Keyless,
+    loose: bool,
+) {
+    let what = case.what;
+    let mut admitted = 0;
+    let refusal = loop {
+        send = within(send.ready()).await.unwrap();
+        let request = Request::get("http://example.test/")
+            .version(Version::HTTP_2)
+            .body(())
+            .unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        let response = within(response).await.unwrap();
+        if response.status() != StatusCode::OK {
+            break response;
+        }
+        admitted += 1;
+        assert!(admitted <= case.admitted, "{what}: none refused");
+    };
+    let least = if loose {
+        case.admitted - 1
+    } else {
+        case.admitted
+    };
+    assert!(
+        (least..=case.admitted).contains(&admitted),
+        "{what}: {admitted} admitted"
+    );
+    assert_eq!(refusal.status().as_u16(), case.status, "{what}");
+    let headers = refusal.headers();
+    let after = headers["retry-after"].to_str().unwrap();
+    assert!(case.after.contains(&after), "{what}: retry-after {after}");
+    match case.named {
+        Some(name) => assert_eq!(
+            headers["ratelimit"],
+            format!(r#""{name}";r=0;t={after}"#).as_str(),
+            "{what}"
+        ),
+        None => assert!(headers.get("ratelimit").is_none(), "{what}: {headers:?}"),
+    }
+    send = within(send.ready()).await.unwrap();
+    let (answer, _) = send.send_request(grpc_call("/", None), true).unwrap();
+    let answer = within(answer).await.unwrap();
+    let headers = answer.headers();
+    assert!(headers.get("retry-after").is_none(), "{what}");
+    assert!(headers.get("ratelimit").is_none(), "{what}");
+    if case.status == 503 {
+        assert_eq!(headers["grpc-status"], "14", "{what}: UNAVAILABLE");
+        let pushback: u64 = headers["grpc-retry-pushback-ms"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (359_000..=361_000).contains(&pushback),
+            "{what}: pushback {pushback}"
+        );
+    } else {
+        assert_eq!(headers["grpc-status"], "8", "{what}: RESOURCE_EXHAUSTED");
+        assert!(headers.get("grpc-retry-pushback-ms").is_none(), "{what}");
+    }
+}

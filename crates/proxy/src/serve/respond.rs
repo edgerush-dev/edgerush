@@ -35,7 +35,7 @@ use edgerush_config::{CompiledRateLimiting, CompiledRule, RequestId, UpstreamPro
 use edgerush_filters::request_id;
 use edgerush_router::Fields;
 use http::uri::Authority;
-use http::{HeaderValue, Method, Request, Response, Version};
+use http::{HeaderName, HeaderValue, Method, Request, Response, Version};
 use http_body::Body as HttpBody;
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -274,13 +274,17 @@ impl Worker {
         response
     }
 
-    /// The answer to a request from `client` that the rate limits it is `under` refused:
-    /// 429, with `Retry-After` in whole seconds, rounded up and at least one — the longest
-    /// any of them waits — and `RateLimit` naming the limit that waits that long, none
-    /// left, for as long (06 §2). A gRPC call is answered `RESOURCE_EXHAUSTED`, which says
-    /// no more. Counted under each limit that refused it: as its decision `said`, where it
-    /// did (local mode); otherwise as `told`, where the service pod that decided it said,
-    /// by position among its keys, or else as the copies have them.
+    /// The answer to a request from `client` that the rate limits it is `under` refused,
+    /// by the limit that answers it — of those with no key, if one refused, the one that
+    /// waits longest; otherwise the one of all that waits longest (06 §2): its status, 429,
+    /// or 503 for a limit with no key that says so; `Retry-After` in whole seconds, rounded
+    /// up and at least one, for as long as it waits; and on a 429 `RateLimit` naming it, none
+    /// left, for as long. A gRPC call is answered `RESOURCE_EXHAUSTED` for a 429, which says
+    /// no more; `UNAVAILABLE` for a 503, with `grpc-retry-pushback-ms` for as long as it
+    /// waits. Counted under each limit that refused it:
+    /// as its decision `said`, where it did (local mode); otherwise as `told`, where the
+    /// service pod that decided it said, by position among its keys, or else as the copies
+    /// have them.
     fn refused(
         &self,
         listener: usize,
@@ -290,7 +294,6 @@ impl Worker {
         said: Option<Refused>,
         told: &[(usize, u64)],
     ) -> Response<Body> {
-        let mut response = self.proxy.answer_to(listener, Answer::RateLimited, call);
         let refusal = match (said, self.limiting()) {
             (Some(said), _) => said.of(&under.rule.limits),
             (None, Some(Limiting::Asynchronous(limiter))) => {
@@ -299,8 +302,17 @@ impl Worker {
             (None, Some(Limiting::Synchronous(limiter))) => {
                 limiter.refusal(&under.rule.limits, under.marked, client, told)
             }
-            (None, _) => return response,
+            (None, _) => return self.proxy.answer_to(listener, Answer::RateLimited, call),
         };
+        let busy = refusal
+            .longest
+            .is_some_and(|(limit, _)| limit.status == 503);
+        let answer = if busy {
+            Answer::RateLimitedBusy
+        } else {
+            Answer::RateLimited
+        };
+        let mut response = self.proxy.answer_to(listener, answer, call);
         self.count_limits(under.rule, refusal.by, under.slots, |counters| {
             &counters.refused
         });
@@ -314,11 +326,26 @@ impl Worker {
             field.extend_from_slice(b";r=0;t=");
             field.extend_from_slice(seconds.as_bytes());
             let headers = response.headers_mut();
-            // A name is printable ASCII, so the field always makes a header value.
-            if let Ok(field) = HeaderValue::from_bytes(&field) {
+            // A name is printable ASCII, so the field always makes a header value. A 503
+            // says the service is busy, not that the client is over a quota of its own:
+            // `RateLimit` describes a quota, and goes on a 429 alone.
+            if !busy && let Ok(field) = HeaderValue::from_bytes(&field) {
                 headers.insert(RATELIMIT, field);
             }
             headers.insert(http::header::RETRY_AFTER, seconds);
+        }
+        // A gRPC call has no `Retry-After`: refused as busy, `UNAVAILABLE`, which clients
+        // commonly retry, it says when by gRPC's own pushback (gRFC A6), which a retrying
+        // client waits out rather than coming straight back.
+        if call.is_some()
+            && busy
+            && let Some((_, wait)) = refusal.longest
+        {
+            let millis = wait.as_millis() + u128::from(wait.subsec_nanos() % 1_000_000 > 0);
+            response.headers_mut().insert(
+                HeaderName::from_static("grpc-retry-pushback-ms"),
+                HeaderValue::from(u64::try_from(millis).unwrap_or(u64::MAX)),
+            );
         }
         response
     }

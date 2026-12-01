@@ -58,9 +58,18 @@ pub struct Limit {
     /// works it out for each request — the peer, or the client a trusted PROXY protocol
     /// header names, or the client a trusted proxy's `X-Forwarded-For` names — an IPv6
     /// client by its /64, which one client holds whole. Never what an untrusted client says.
+    /// Or `none`: one count for every request it applies to, wherever it is named — a
+    /// backend's requests-a-second ceiling, a contracted rate to a third party.
     pub key: String,
     /// How the requests are counted.
     pub model: Model,
+    /// The status it refuses with, `429` or `503`; `429` when left out. Only a limit with
+    /// `key: none` says one: its count is everyone's, not one client's, and `503` says the
+    /// service is full rather than that the client sent too many. `Retry-After` goes on
+    /// either; the `RateLimit` field on a `429` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("enum" = LIMIT_STATUSES)))]
+    pub status: Option<u16>,
     /// Counted and reported, never refusing: a request it has no room for goes on, counted
     /// as `dry_run_refused`, and it is not charged, as it would not be had it refused.
     /// Decided after the limits that refuse, and only when they admit; never waited for.
@@ -153,6 +162,10 @@ pub struct Rolling {
 /// The slots a rolling window is counted in when its limit says none.
 pub(crate) const DEFAULT_SLOTS: u64 = 1_000;
 
+/// The statuses a limit refuses with: 429, and 503 for a limit with no key that says so
+/// (06 §2).
+pub(crate) const LIMIT_STATUSES: [u16; 2] = [429, 503];
+
 /// What a rate looks like.
 #[cfg(feature = "schema")]
 const RATE_PATTERN: &str = "^[1-9][0-9]*/(s|min|h|d)$";
@@ -193,6 +206,10 @@ pub struct CompiledLimit {
     pub model: CompiledModel,
     /// Whether it only counts and reports, never refusing (06 §2).
     pub dry_run: bool,
+    /// Whether it has no key: one count for every request it applies to (`key: none`).
+    pub keyless: bool,
+    /// The status it refuses with: 429, or 503 for a limit with no key that says so.
+    pub status: u16,
 }
 
 /// A limit's model, compiled: what it holds beyond its count and window.
@@ -317,12 +334,25 @@ pub(crate) fn compile_limits(
             errors.push(place.problem(Problem::LimitTwice));
         }
         let header = limit.key.starts_with("headers[");
+        let keyless = limit.key == "none";
         let key_refused = if header && !header_keys {
             Some(Problem::LimitHeaderKeyOff(limit.key.clone()))
-        } else if !header && limit.key != "client" {
+        } else if !header && !keyless && limit.key != "client" {
             Some(Problem::LimitKey(limit.key.clone()))
         } else {
             None
+        };
+        let status = match limit.status {
+            None => 429,
+            Some(status) if !keyless => {
+                errors.push(place.problem(Problem::LimitStatusKeyed(limit.key.clone())));
+                status
+            }
+            Some(status) if LIMIT_STATUSES.contains(&status) => status,
+            Some(status) => {
+                errors.push(place.problem(Problem::LimitStatus(status)));
+                status
+            }
         };
         // A key refused here is said once: the rule is not compiled to say it again.
         let key_ok = key_refused.is_none();
@@ -335,7 +365,12 @@ pub(crate) fn compile_limits(
             name: limit.name.clone(),
             methods: matches.methods,
             path_prefix: matches.path_prefix,
-            key: Key::Field(limit.key.clone()),
+            // No key: one count for every request, the same text for each.
+            key: if keyless {
+                Key::Constant(String::new())
+            } else {
+                Key::Field(limit.key.clone())
+            },
             limit: Count::Count(numbers.as_ref().map_or(1, |(count, _, _)| count.get())),
         };
         let rule = if key_ok {
@@ -367,6 +402,8 @@ pub(crate) fn compile_limits(
                 window,
                 model,
                 dry_run: limit.dry_run,
+                keyless,
+                status,
             };
             by_name.insert(limit.name.clone(), Arc::new(compiled));
         }
@@ -535,7 +572,8 @@ impl CompiledLimits {
     }
 
     /// The limits a route rule's requests are under — the data plane's, its route's, its
-    /// own — each once, in the order a decision takes them: the smallest room first, a
+    /// own — each once, in the order a decision takes them: those with no key first, whose
+    /// refusal answers a request before any other's (06 §2); then the smallest room first, a
     /// bucket's or a window's count, the limit most likely at its edge, ties going to the
     /// most specific (06 §4). Names with no
     /// limit are problems at `route_place` and `rule_place`.
@@ -562,7 +600,7 @@ impl CompiledLimits {
                 }
             }
         }
-        levelled.sort_by_key(|(level, limit)| (limit.room(), *level));
+        levelled.sort_by_key(|(level, limit)| (!limit.keyless, limit.room(), *level));
         levelled.into_iter().map(|(_, limit)| limit).collect()
     }
 }

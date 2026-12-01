@@ -367,6 +367,31 @@ async fn http2_requests_are_held_to_their_limit() {
         .await;
 }
 
+/// A limit with no key in the asynchronous mode refuses as it says, before a client's own
+/// limit ([`keyless`]).
+#[tokio::test]
+async fn a_limit_with_no_key_refuses_as_it_says_in_the_asynchronous_mode() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _) = counting_upstream().await;
+            for case in keyless() {
+                // Pods of their own: another case's spent keys are held there.
+                let service = service().await;
+                let mut config = limited(everything_config(upstream), &service);
+                under_keyless(&mut config, &case);
+                let proxy = started(&config, NonZeroUsize::MIN);
+                let worker = Worker::with_deadlines(Arc::new(proxy), H1Limits::default(), SHORT);
+                let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let front = socket.local_addr().unwrap();
+                let _serving = serving(&worker, socket);
+                let send = h2_library_client(front, &::h2::client::Builder::new()).await;
+                held_as(send, &case, true).await;
+            }
+        })
+        .await;
+}
+
 /// Behind a trusted proxy each of its clients is held to a bucket of its own, the client
 /// being whom its `X-Forwarded-For` names, as forwarding works it out (03 §11, 06 §2): the
 /// eleventh request of each is refused. From a peer that is no trusted proxy the field is
