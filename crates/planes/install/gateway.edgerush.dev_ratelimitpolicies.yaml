@@ -96,8 +96,10 @@ spec:
                         Key is whose requests are counted together:
                   
                         * Client: the client's address, as the port's forwarding works it out, an IPv6 client by its /64.
+                        * None: every request it applies to, in one count, wherever it is named: a backend's requests-a-second ceiling, a contracted rate to a third party.
                       enum:
                       - Client
+                      - None
                       type: string
                     match:
                       description: Match is the requests it applies to; every request when left out.
@@ -203,11 +205,25 @@ spec:
                       minLength: 1
                       pattern: ^[ -~]+$
                       type: string
+                    status:
+                      description: |-
+                        Status is what a limit with Key None refuses with: 429, as every
+                        limit does unless said, or 503, saying the service is busy rather than
+                        that the client sent too many. Retry-After goes on either, the RateLimit
+                        header on a 429 alone. Only beside Key None.
+                      enum:
+                      - 429
+                      - 503
+                      format: int32
+                      type: integer
                   required:
                   - key
                   - model
                   - name
                   type: object
+                  x-kubernetes-validations:
+                  - message: status is said only beside key None
+                    rule: "!has(self.status) || self.key == 'None'"
                   # End of the DataPlane's limit.
                 maxItems: 64
                 type: array

@@ -67,8 +67,9 @@ pub struct RateLimitPolicyLimits {
     /// Key is whose requests are counted together:
     ///
     /// * Client: the client's address, as the port's forwarding works it out, an IPv6 client by its /64.
+    /// * None: every request it applies to, in one count, wherever it is named: a backend's requests-a-second ceiling, a contracted rate to a third party.
     ///
-    /// The schema's values: `Client`. Another is read as it is.
+    /// The schema's values: `Client`, `None`. Another is read as it is.
     #[serde(default)]
     pub key: String,
     /// Match is the requests it applies to; every request when left out.
@@ -83,6 +84,12 @@ pub struct RateLimitPolicyLimits {
     /// it. Printable ASCII.
     #[serde(default)]
     pub name: String,
+    /// Status is what a limit with Key None refuses with: 429, as every
+    /// limit does unless said, or 503, saying the service is busy rather than
+    /// that the client sent too many. Retry-After goes on either, the RateLimit
+    /// header on a 429 alone. Only beside Key None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<i32>,
 }
 
 /// Match is the requests it applies to; every request when left out.
