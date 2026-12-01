@@ -6,9 +6,9 @@
 //! A client is its address and port with the local address its datagram arrived on. Its
 //! first datagram makes its session, and picks the session's backend by weight, once: every
 //! later datagram of the client's goes where the first went. A session counts as one of its
-//! worker's connections, on its listener, from when it is made until it ends
-//! ([`Loads::take`]): a new client that finds no room has no session, and its datagram is
-//! dropped. A session picked for an invalid backend counts as any other, though it holds
+//! worker's connections, on its listener, and is charged a UDP session's cost of their
+//! memory, from when it is made until it ends ([`Loads::take`]): a new client that finds no
+//! room has no session, and its datagram is dropped. A session picked for an invalid backend counts as any other, though it holds
 //! no socket, so that sessions nothing can serve are bounded as the others are (24 §4).
 //!
 //! The idle bound is a deadline in a [`Heap`] that moves later with every datagram either
@@ -29,7 +29,7 @@
 //! Nothing here reads a clock, draws a random number or touches a socket: the time and the
 //! randomness are handed in, and what a session holds of its own is the caller's.
 
-use crate::connections::{Held, Loads};
+use crate::connections::{Held, Kind, Loads};
 use crate::timers::heap::{Heap, Key};
 use edgerush_config::{Destination, WeightedBackends};
 use std::collections::HashMap;
@@ -227,7 +227,7 @@ impl<T> Sessions<T> {
                 let backend = backends.pick(random()).ok_or(Dropped::NoBackend)?;
                 let held = self
                     .loads
-                    .take(self.worker, self.listener)
+                    .take(self.worker, self.listener, Kind::Udp)
                     .ok_or(Dropped::NoRoom)?;
                 // Dropping `held` with the error gives the room back.
                 let value = open(backend).map_err(Dropped::Unopened)?;
@@ -383,7 +383,6 @@ fn touch<T>(deadlines: &mut Heap<Client>, session: &Session<T>, now: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connections::QUIC_MOST;
     use edgerush_config::UpstreamId;
     use proptest::prelude::*;
     use std::cell::Cell;
@@ -416,7 +415,7 @@ mod tests {
 
     /// Sessions of the one worker's one listener, with room for `cap`.
     fn sessions(cap: usize) -> (Sessions<u32>, Arc<Loads>) {
-        let loads = Loads::new(1, cap, QUIC_MOST, 1);
+        let loads = Loads::new(1, cap, None, 1);
         (
             Sessions::new(seconds(IDLE), Arc::clone(&loads), 0, 0),
             loads,
@@ -581,6 +580,28 @@ mod tests {
         assert!(sessions.end(&client(1)).is_some());
         assert_eq!(loads.now(), [0]);
         assert!(datagram(&mut sessions, client(2), start, &backends, 0).is_ok());
+    }
+
+    /// Under a memory limit a session is charged a UDP session's cost, so a new client finds
+    /// no room once the worker's memory has none, with its connections cap far off.
+    #[test]
+    fn a_session_is_charged_its_cost_and_needs_memory_room() {
+        let cost = Kind::Udp.cost();
+        let loads = Loads::new(1, 100, Some(2 * cost), 1);
+        let mut sessions = Sessions::new(seconds(IDLE), Arc::clone(&loads), 0, 0);
+        let backends = backends(&[1]);
+        let start = Instant::now();
+        assert!(datagram(&mut sessions, client(1), start, &backends, 0).is_ok());
+        assert_eq!(loads.charged(), [cost]);
+        assert!(datagram(&mut sessions, client(2), start, &backends, 0).is_ok());
+        assert_eq!(
+            datagram(&mut sessions, client(3), start, &backends, 0),
+            Err(Dropped::NoRoom)
+        );
+        assert_eq!((loads.now(), loads.charged()), (vec![2], vec![2 * cost]));
+        assert!(sessions.end(&client(1)).is_some());
+        assert_eq!(loads.charged(), [cost], "its memory is given back");
+        assert!(datagram(&mut sessions, client(3), start, &backends, 0).is_ok());
     }
 
     /// The sessions picked are ended at once and handed over, their room given back and
@@ -991,7 +1012,7 @@ mod tests {
             cap in 0_usize..6,
             ops in prop::collection::vec(op(), 1..60),
         ) {
-            let loads = Loads::new(1, cap, QUIC_MOST, 1);
+            let loads = Loads::new(1, cap, None, 1);
             let mut sessions = Sessions::<u8>::new(idle_s, Arc::clone(&loads), 0, 0);
             let backends = backends(&weights);
             let start = Instant::now();
@@ -1118,7 +1139,7 @@ mod tests {
             seed in any::<u64>(),
         ) {
             const CLIENTS: u16 = 4000;
-            let loads = Loads::new(1, usize::MAX, QUIC_MOST, 1);
+            let loads = Loads::new(1, usize::MAX, None, 1);
             let mut sessions = Sessions::<()>::new(seconds(IDLE), loads, 0, 0);
             let backends = backends(&weights);
             let now = Instant::now();

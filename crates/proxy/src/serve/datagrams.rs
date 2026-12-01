@@ -24,7 +24,7 @@
 use super::logged::Passing;
 use super::{Proxy, Worker, balance_of};
 use crate::balance::Tried;
-use crate::connections::{Loads, QUIC_MOST};
+use crate::connections::Loads;
 use crate::descriptors::Descriptor;
 use crate::drain::Drain;
 use crate::metrics::{Dropped, SessionEnd};
@@ -97,7 +97,7 @@ impl Worker {
         // A worker made apart from the others counts its sessions in loads of its own.
         let (loads, worker) = match &self.connections {
             Some(loads) => (Arc::clone(loads), usize::from(self.position)),
-            None => (Loads::new(1, usize::MAX, QUIC_MOST, listener + 1), 0),
+            None => (Loads::new(1, usize::MAX, None, listener + 1), 0),
         };
         let buffer = Rc::clone(
             self.udp_buffer

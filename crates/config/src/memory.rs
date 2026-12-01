@@ -30,8 +30,21 @@ pub const CONNECTIONS_PER_WORKER: usize = 32_768;
 /// mimalloc, `bench/idle.py`, 03 §9).
 pub const CONNECTION_COST: u64 = 32 * 1024;
 
+/// What a held HTTP/3 connection costs the pod, beyond what the first ones cost once, a
+/// request every 10 s on each: 48.9 KiB each of the cgroup's memory from 2,000 to 5,000
+/// held, on top of about 8 MiB paid once (47.5 KiB and 12 MiB of the process's resident
+/// memory from 1,000 to 5,000), taken as 48 KiB (laptop, 4 workers, on mimalloc,
+/// `held-h3-N`, 03 §9).
+pub const QUIC_CONNECTION_COST: u64 = 48 * 1024;
+
+/// What a held UDP session costs the pod, its upstream socket's kernel memory included:
+/// 8.7 KiB of the cgroup's memory each at 2,000 sessions, 8.3-8.4 at 10,000, rounded up
+/// (laptop, 4 workers, on mimalloc, `bench/idle.py`, 03 §9).
+pub const UDP_SESSION_COST: u64 = 9 * 1024;
+
 /// The most a worker's storage and connections can use together: the storage ceiling, and
-/// every connection it may hold at the dearest kind's cost: 1,280 MiB.
+/// every connection it may hold at a TCP connection's cost: 1,280 MiB. Connections that
+/// cost more are held to the memory left for them, so fewer fit, never more memory.
 // Widening casts: a `usize` is no wider than a `u64` on any target.
 pub const WORKER_MOST: u64 =
     STORAGE_CEILING as u64 + CONNECTIONS_PER_WORKER as u64 * CONNECTION_COST;

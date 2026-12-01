@@ -402,7 +402,7 @@ async fn a_new_client_finds_no_room_until_a_session_ends() {
                 NonZeroUsize::MIN,
             )
             .unwrap();
-            let loads = Loads::new(1, 1, QUIC_MOST, 1);
+            let loads = Loads::new(1, 1, None, 1);
             let worker = Worker::at(Arc::new(proxy), H1Limits::default(), 0, loads);
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let front = socket.local_addr().unwrap();

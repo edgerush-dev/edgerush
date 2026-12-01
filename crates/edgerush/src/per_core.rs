@@ -406,7 +406,7 @@ pub(crate) fn start(
     let loads = Loads::new(
         sockets.len(),
         connections.each,
-        connections.quic,
+        connections.memory,
         names.len(),
     );
     loads.listening(listeners);
@@ -790,18 +790,17 @@ mod tests {
     use super::*;
     use crate::bind::{Port, datagrams, listen, listen_both};
     use edgerush_config::{Compiled, Config, compile};
-    use edgerush_proxy::connections::QUIC_MOST;
     use std::io::{Read, Write};
     use std::net::SocketAddr;
     use std::num::NonZeroUsize;
     use std::time::{Duration, Instant};
 
-    /// A cap of `each` connections a worker, an HTTP/3 connection counting as three.
+    /// A cap of `each` connections a worker, and no memory limit.
     fn capped(each: usize) -> Connections {
         Connections {
             each,
             set_by: "the test",
-            quic: QUIC_MOST,
+            memory: None,
         }
     }
 

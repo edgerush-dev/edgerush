@@ -18,7 +18,7 @@
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use edgerush_config::{Destination, UpstreamId, WeightedBackends};
-use edgerush_proxy::connections::{Loads, QUIC_MOST};
+use edgerush_proxy::connections::Loads;
 use edgerush_proxy::udp::sessions::{Client, Sessions};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use std::hint::black_box;
@@ -44,7 +44,7 @@ fn client(port: u16) -> Client {
 type Table = (Sessions<u64>, WeightedBackends, Instant);
 
 fn full() -> Table {
-    let loads = Loads::new(1, usize::MAX, QUIC_MOST, 1);
+    let loads = Loads::new(1, usize::MAX, None, 1);
     let mut sessions = Sessions::new(60, loads, 0, 0);
     let backends = WeightedBackends::new([(UpstreamId(0), 1), (UpstreamId(1), 1)]);
     let start = Instant::now();
