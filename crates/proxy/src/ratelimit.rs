@@ -6,7 +6,8 @@
 //!
 //! Nothing here runs unless a rule limits: the worker makes its limiter the first time one
 //! does, and makes it again when the service's settings change, which starts every key
-//! afresh, as any change to a limit does.
+//! afresh, as a change of what a limit applies to does; one of a limit's numbers carries
+//! each key's count over (06 §2).
 
 mod hub;
 pub(crate) mod local;
@@ -177,8 +178,9 @@ const LONGEST_TEXT: usize = 128;
 /// defined as `definition` says: the name, a zero, the definition's digest, and the key's
 /// value — an IPv6 client by its /64, not its whole address, which one client holds 2^64
 /// of (06 §2), and a text longer than [`LONGEST_TEXT`] by its SHA-256, after a 0xFF, which
-/// begins no UTF-8 character, so that no text is taken for a digest. A limit changed has
-/// keys of its own, which start afresh.
+/// begins no UTF-8 character, so that no text is taken for a digest. A limit applied
+/// otherwise — its condition, key or model changed — has keys of its own, which start
+/// afresh; one whose numbers changed keeps its keys, which carry their counts over (#690).
 fn key_into(buffer: &mut Vec<u8>, name: &str, definition: [u8; 8], key: KeyValue<'_>) {
     buffer.clear();
     buffer.extend_from_slice(name.as_bytes());

@@ -177,9 +177,11 @@ pub struct CompiledLimit {
     /// Its place among the engine's limits, in the file's order: what the data plane finds
     /// its series by.
     pub position: usize,
-    /// A digest of what defines it apart from its name — its condition, its key, its model
-    /// as written — which every key of its carries: a limit changed counts apart from the
-    /// one it replaces, afresh, and never mixed with it while pods take the change (06 §2).
+    /// A digest of what it applies to apart from its name — its condition, its key, which
+    /// model — which every key of its carries: a limit changed in any of those counts apart
+    /// from the one it replaces, afresh, and never mixed with it while pods take the change.
+    /// Its numbers are not in it: changed, its keys carry over what they had used (06 §2,
+    /// #690).
     pub definition: [u8; 8],
     /// When it applies, its key and its count: requests a window.
     pub rule: Rule,
@@ -455,9 +457,11 @@ fn window_numbers(
     (count, length)
 }
 
-/// The digest of what defines `limit` apart from its name, the same on every data plane
-/// that reads it: FNV-1a over each field, each after its length, so that no two
-/// definitions run together into the same bytes.
+/// The digest of what `limit` applies to apart from its name, the same on every data plane
+/// that reads it: its condition, its key and which model, FNV-1a over each, each after its
+/// length, so that no two run together into the same bytes. Not its numbers — a rate, a
+/// burst, a window's count or length, a rolling window's slots — nor whether it is a dry
+/// run: a change of those keeps its keys, which carry over what they had used (#690).
 fn definition(limit: &Limit) -> [u8; 8] {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut feed = |bytes: &[u8]| {
@@ -479,28 +483,11 @@ fn definition(limit: &Limit) -> [u8; 8] {
         None => feed(b""),
     }
     feed(limit.key.as_bytes());
-    match &limit.model {
-        Model::Bucket(bucket) => {
-            feed(b"bucket");
-            feed(bucket.rate.as_bytes());
-            feed(&bucket.burst.to_le_bytes());
-        }
-        Model::FixedWindow(window) => {
-            feed(b"fixed_window");
-            feed(&window.limit.to_le_bytes());
-            feed(window.window.as_bytes());
-        }
-        Model::RollingWindow(rolling) => {
-            feed(b"rolling_window");
-            feed(&rolling.limit.to_le_bytes());
-            feed(rolling.window.as_bytes());
-            // Only slots other than the default: a limit that says none, as every one did
-            // before they could be said, keeps its keys, and saying 1,000 is saying none.
-            if let Some(slots) = rolling.slots.filter(|slots| *slots != DEFAULT_SLOTS) {
-                feed(&slots.to_le_bytes());
-            }
-        }
-    }
+    feed(match &limit.model {
+        Model::Bucket(_) => b"bucket",
+        Model::FixedWindow(_) => b"fixed_window",
+        Model::RollingWindow(_) => b"rolling_window",
+    });
     hash.to_le_bytes()
 }
 
@@ -584,17 +571,24 @@ impl CompiledLimits {
 mod tests {
     use super::*;
 
-    /// Two limits defined alike have one digest; any change to the condition, the key or
-    /// the model gives another. The name is not in it: a key carries the name apart.
+    /// Two limits applying alike have one digest, whatever their numbers; a change to the
+    /// condition, the key or the model gives another. The name is not in it: a key carries
+    /// the name apart.
     #[test]
-    fn a_limit_is_digested_by_all_that_defines_it() {
+    fn a_limit_is_digested_by_what_it_applies_to() {
         let limit = |yaml: &str| -> Limit { serde_saphyr::from_str(yaml).unwrap() };
         let base = "{ name: a, key: client, model: { bucket: { rate: 10/s, burst: 20 } } }";
         let digest = |yaml: &str| definition(&limit(yaml));
         assert_eq!(digest(base), digest(&base.replace("name: a", "name: b")));
-        for changed in [
+        for unchanged in [
             base.replace("10/s", "11/s"),
+            base.replace("10/s", "36000/h"),
             base.replace("burst: 20", "burst: 21"),
+            base.replace("} } }", "} }, dry_run: true }"),
+        ] {
+            assert_eq!(digest(base), digest(&unchanged), "{unchanged}");
+        }
+        for changed in [
             base.replace("key: client", "key: auth.api_key"),
             base.replace("key: client,", "match: { methods: [GET] }, key: client,"),
             base.replace("key: client,", "match: { path_prefix: /v1 }, key: client,"),
@@ -613,10 +607,11 @@ mod tests {
         assert_ne!(methods("GET, POST"), methods("GETP, OST"));
     }
 
-    /// A window's model is in its digest, its count and its window as written: a change of
-    /// model, even to the same numbers, counts afresh.
+    /// A window's model is in its digest, its numbers not: a change of model, even to the same
+    /// numbers, counts afresh; a change of its count, its window or a rolling window's slots
+    /// carries over what its keys had used (#690).
     #[test]
-    fn a_windows_model_and_numbers_are_digested() {
+    fn a_windows_model_is_digested_and_its_numbers_not() {
         let limit = |yaml: &str| -> Limit { serde_saphyr::from_str(yaml).unwrap() };
         let digest = |model: &str| {
             definition(&limit(&format!(
@@ -624,49 +619,25 @@ mod tests {
             )))
         };
         let fixed = digest("fixed_window: { limit: 10, window: 1s }");
-        for other in [
+        for same in [
             "fixed_window: { limit: 11, window: 1s }",
             "fixed_window: { limit: 10, window: 2s }",
-            "fixed_window: { limit: 10, window: 1000ms }",
+        ] {
+            assert_eq!(fixed, digest(same), "{same}");
+        }
+        for other in [
             "rolling_window: { limit: 10, window: 1s }",
             "bucket: { rate: 10/s, burst: 10 }",
         ] {
             assert_ne!(fixed, digest(other), "{other}");
         }
-    }
-
-    /// A rolling window's slots are in its digest when they are not the default: other slots
-    /// count afresh, and a limit saying 1,000, or none as before slots could be said, keeps
-    /// its keys.
-    #[test]
-    fn a_rolling_windows_slots_are_digested_unless_the_default() {
-        let limit = |yaml: &str| -> Limit { serde_saphyr::from_str(yaml).unwrap() };
-        let digest = |numbers: &str| {
-            definition(&limit(&format!(
-                "{{ name: a, key: client, model: {{ rolling_window: {{ limit: 10, window: 1s{numbers} }} }} }}"
-            )))
-        };
-        assert_eq!(digest(""), digest(", slots: 1000"));
-        assert_ne!(digest(""), digest(", slots: 60"));
-        assert_ne!(digest(", slots: 60"), digest(", slots: 61"));
-        // What every rolling window's digest was before slots could be said.
-        let before = {
-            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-            let mut feed = |bytes: &[u8]| {
-                for byte in (bytes.len() as u64).to_le_bytes().iter().chain(bytes) {
-                    hash ^= u64::from(*byte);
-                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-                }
-            };
-            feed(&0_u64.to_le_bytes());
-            feed(b"");
-            feed(b"client");
-            feed(b"rolling_window");
-            feed(&10_u64.to_le_bytes());
-            feed(b"1s");
-            hash.to_le_bytes()
-        };
-        assert_eq!(digest(""), before, "a rolling window's keys not kept");
+        let rolling = digest("rolling_window: { limit: 10, window: 1s }");
+        for same in [
+            "rolling_window: { limit: 10, window: 1s, slots: 60 }",
+            "rolling_window: { limit: 20, window: 1h, slots: 1000 }",
+        ] {
+            assert_eq!(rolling, digest(same), "{same}");
+        }
     }
 
     #[test]

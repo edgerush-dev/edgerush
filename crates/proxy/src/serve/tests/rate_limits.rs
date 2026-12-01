@@ -2091,78 +2091,54 @@ async fn the_keys_held_are_shown_and_kept_within_their_bound() {
         .await;
 }
 
-/// What a reload does to a client's spent bucket, by what it changed (06 §2): an edit
-/// elsewhere, or of what the keys may hold, keeps it — the next request is still refused;
-/// a change to the limit itself, its rate, its condition or its name, starts it afresh.
+/// What a reload does to a client's spent bucket, by what it changed (06 §2, #690): an edit
+/// elsewhere, or of what the keys may hold, keeps it; so does a change of the limit's
+/// numbers, which carries over what the client used — lowered, the next request is still
+/// refused; raised, the room it gives comes within a cycle; a change of its condition or its
+/// name starts it afresh.
 #[tokio::test]
-async fn a_reload_keeps_a_limit_as_it_was_and_starts_a_changed_one_afresh() {
-    let limits = |yaml: &str| -> edgerush_config::Limits { serde_saphyr::from_str(yaml).unwrap() };
-    const PER_CLIENT: &str = "limits:
-  - { name: per-client, key: client, model: { bucket: { rate: 10/h, burst: 10 } } }
-";
-    // What a reload changed, and the status of the next request after it.
-    type Change = fn(&mut Config);
-    let cases: [(&str, Change, u16); 5] = [
-        (
-            "a limit added that no rule names",
-            |config| {
-                config.limits = Some(serde_saphyr::from_str(&format!(
-                "{PER_CLIENT}  - {{ name: other, key: client, model: {{ bucket: {{ rate: 1/s, burst: 1 }} }} }}\n"
-            )).unwrap());
-            },
-            429,
-        ),
-        (
-            "what the keys may hold",
-            |config| {
-                if let Some(limiting) = &mut config.rate_limiting {
-                    limiting.max_key_bytes = Some(128 << 20);
-                }
-            },
-            429,
-        ),
-        (
-            "its rate",
-            |config| {
-                config.limits =
-                    Some(serde_saphyr::from_str(&PER_CLIENT.replace("10/h", "20/h")).unwrap());
-            },
-            200,
-        ),
-        (
-            "its condition",
-            |config| {
-                config.limits = Some(
-                    serde_saphyr::from_str(
-                        &PER_CLIENT
-                            .replace("key: client,", "match: { methods: [GET] }, key: client,"),
-                    )
-                    .unwrap(),
-                );
-            },
-            200,
-        ),
-        (
-            "its name",
-            |config| {
-                config.limits = Some(
-                    serde_saphyr::from_str(&PER_CLIENT.replace("per-client", "per-client-2"))
-                        .unwrap(),
-                );
-                config.routes[0].rules[0].rate_limits = vec!["per-client-2".to_owned()];
-            },
-            200,
-        ),
-    ];
+async fn a_reload_carries_a_limits_count_and_starts_a_changed_one_afresh() {
+    let mut cases = reloads(false);
+    cases.extend([
+        Reload {
+            what: "a limit added that no rule names",
+            before: BUCKET_PER_CLIENT,
+            steps: vec![(
+                Box::new(|config: &mut Config| {
+                    config.limits = Some(serde_saphyr::from_str(&format!(
+                        "limits:\n  - {BUCKET_PER_CLIENT}\n  - {{ name: other, key: client, model: {{ bucket: {{ rate: 1/s, burst: 1 }} }} }}\n"
+                    )).unwrap());
+                }),
+                429,
+            )],
+        },
+        Reload {
+            what: "what the keys may hold",
+            before: BUCKET_PER_CLIENT,
+            steps: vec![(
+                Box::new(|config: &mut Config| {
+                    if let Some(limiting) = &mut config.rate_limiting {
+                        limiting.max_key_bytes = Some(128 << 20);
+                    }
+                }),
+                429,
+            )],
+        },
+    ]);
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
             let (upstream, _) = counting_upstream().await;
-            for (changed, change, after) in cases {
+            for Reload {
+                what,
+                before,
+                steps,
+            } in cases
+            {
                 // Pods of its own: another case's spent bucket is held there for the client.
                 let service = service().await;
                 let mut config = limited(everything_config(upstream), &service);
-                config.limits = Some(limits(PER_CLIENT));
+                under(&mut config, before);
                 let proxy = started(&config, NonZeroUsize::MIN);
                 let worker = Worker::with_deadlines(Arc::new(proxy), H1Limits::default(), SHORT);
                 let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2190,13 +2166,24 @@ async fn a_reload_keeps_a_limit_as_it_was_and_starts_a_changed_one_afresh() {
                 let (admitted, refused) = tally(&statuses);
                 assert!(
                     (9..=10).contains(&admitted) && refused == 1,
-                    "{changed}: {statuses:?}"
+                    "{what}: {statuses:?}"
                 );
                 let mut reloaded = config.clone();
-                change(&mut reloaded);
-                worker.proxy().reload(compile(&reloaded).unwrap()).unwrap();
-                let (_, status) = ask(send).await;
-                assert_eq!(status, after, "after a reload that changed {changed}");
+                for (step, (change, after)) in steps.into_iter().enumerate() {
+                    change(&mut reloaded);
+                    worker.proxy().reload(compile(&reloaded).unwrap()).unwrap();
+                    let mut status;
+                    (send, status) = ask(send).await;
+                    // Room a change gives is the copy's from its next cycle at the latest: the
+                    // cycle's share of it was set under the old numbers (06 §2). A refusal
+                    // charges nothing.
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while status != after && after == 200 && Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        (send, status) = ask(send).await;
+                    }
+                    assert_eq!(status, after, "after a reload that changed {what}, {step}");
+                }
             }
         })
         .await;
