@@ -11,7 +11,8 @@
 //!
 //! The store names pods by member id; the pod keeps where each is reached, from four places:
 //! the members of its table, the voters of a `Form`, the hellos it is greeted with, and its
-//! seeds — addresses only, asked who answers there until it is a member. A pod whose cluster
+//! seeds — names or addresses only, each address a seed's name has asked who answers there
+//! until it is a member, a Service's name standing for every pod it lists. A pod whose cluster
 //! has another shard count is refused, asking or asked, and so is never taken in. A peer the
 //! store forgets has its link dropped.
 //!
@@ -91,6 +92,19 @@ fn freeing<T: Send + 'static>() -> std::io::Result<std::sync::mpsc::Sender<T>> {
 
 /// How often a pod that is no member asks its seeds who answers there.
 const ASK_SEEDS: Duration = Duration::from_secs(1);
+
+/// A seed's addresses, as its name resolves, a lookup at a time.
+type Resolving = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>> + Send>,
+>;
+
+/// How a seed is resolved to its addresses: [`looked_up`], but in a test.
+type Resolve = fn(String) -> Resolving;
+
+/// Every address `seed` (`host:port`) has, as the system resolves it.
+fn looked_up(seed: String) -> Resolving {
+    Box::pin(async move { Ok(tokio::net::lookup_host(seed).await?.collect()) })
+}
 
 /// How long a drained pod waits for its streams to send what they hold before it stops
 /// anyway (decided): what is left then, to a peer slow or cut off, is failed over as a crash's
@@ -410,6 +424,7 @@ impl StorePod {
             hello,
             dial,
             seeds,
+            resolve: looked_up,
             asked_at: None,
             addresses: BTreeMap::new(),
             links: BTreeMap::new(),
@@ -652,6 +667,7 @@ struct Running {
     hello: Arc<Hello>,
     dial: Dial,
     seeds: Vec<String>,
+    resolve: Resolve,
     asked_at: Option<Instant>,
     /// Where each peer is reached, as last learnt.
     addresses: BTreeMap<NodeId, String>,
@@ -1123,8 +1139,12 @@ impl Running {
         );
     }
 
-    /// Asks each seed who answers there, every [`ASK_SEEDS`] while it is no member: the
-    /// answers come back as hellos.
+    /// Asks who answers at each address each seed's name has, every [`ASK_SEEDS`] while it is
+    /// no member: the answers come back as hellos. Each address, not the name: a Service's
+    /// name stands for every pod it lists, this one among them, and glibc puts a pod's own
+    /// address first on its subnet (by longest matching prefix), so that a connection to the
+    /// name reached the pod itself each time, its answer refused, and the pod was never taken
+    /// in (#689). Its own address is asked with the rest, and its answer refused, as before.
     fn ask_seeds(&mut self) {
         let member = self
             .node
@@ -1138,23 +1158,39 @@ impl Running {
             return;
         }
         self.asked_at = Some(Instant::now());
-        // Each ask, and tonic's tasks for its connection, beside its streams.
+        // Each lookup and ask, and tonic's tasks for its connection, beside its streams.
         let _wire = self.wire.enter();
         for seed in &self.seeds {
-            let client = match &self.dial {
-                Dial::Plain => Client::new(seed),
-                Dial::Secured(tls) => Client::secured(seed, tls.clone()),
-            };
-            let (Ok(client), Some(commands)) = (client, self.commands.upgrade()) else {
-                continue;
-            };
-            let hello = Hello::clone(&self.hello);
+            let (dial, hello, commands) = (
+                self.dial.clone(),
+                Arc::clone(&self.hello),
+                self.commands.clone(),
+            );
+            let resolving = (self.resolve)(seed.clone());
             tokio::spawn(async move {
-                let answer: Result<Hello, _> = client.call(hello.clone(), GREET).await;
-                if let Ok(answer) = answer
-                    && may_be_peer(&hello, &answer).is_ok()
-                {
-                    let _stopped = commands.send(Command::Greeted(answer)).await;
+                // A name that does not resolve is asked again at the next round, as one that
+                // does not answer is.
+                let (Ok(addresses), Some(commands)) = (resolving.await, commands.upgrade()) else {
+                    return;
+                };
+                for address in addresses {
+                    let address = address.to_string();
+                    let client = match &dial {
+                        Dial::Plain => Client::new(&address),
+                        Dial::Secured(tls) => Client::secured(&address, tls.clone()),
+                    };
+                    let Ok(client) = client else {
+                        continue;
+                    };
+                    let (hello, commands) = (Hello::clone(&hello), commands.clone());
+                    tokio::spawn(async move {
+                        let answer: Result<Hello, _> = client.call(hello.clone(), GREET).await;
+                        if let Ok(answer) = answer
+                            && may_be_peer(&hello, &answer).is_ok()
+                        {
+                            let _stopped = commands.send(Command::Greeted(answer)).await;
+                        }
+                    });
                 }
             });
         }
@@ -1611,6 +1647,7 @@ mod tests {
             hello: Arc::new(hello(1, u32::from(config.shards))),
             dial: Dial::Plain,
             seeds: Vec::new(),
+            resolve: looked_up,
             asked_at: None,
             addresses: BTreeMap::new(),
             links: BTreeMap::new(),
@@ -2043,6 +2080,53 @@ mod tests {
         let (mut asked, _) = tokio::time::timeout(within, seed.accept())
             .await
             .unwrap()
+            .unwrap();
+        let mut preface = [0; 24];
+        let read = tokio::time::timeout(within, asked.read_exact(&mut preface)).await;
+        assert!(matches!(read, Ok(Ok(_))), "{read:?}");
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    }
+
+    /// A seed's name stands for every pod a Service lists, this one among them, its own
+    /// address first as glibc sorts them on its subnet: a connection to the name reached the
+    /// pod itself each time, and it was never taken in (#689). Each address the name has is
+    /// asked, those after its own too.
+    #[tokio::test]
+    async fn a_seed_is_asked_at_every_address_its_name_has() {
+        use tokio::io::AsyncReadExt;
+        let within = Duration::from_secs(5);
+        let own = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (own_address, other_address) = (own.local_addr().unwrap(), other.local_addr().unwrap());
+        let node = Pod::new(1, own_address.to_string(), Config::defaults(), []);
+        let (_pod, mut running, received) = StorePod::new(
+            node,
+            own_address.to_string(),
+            Dial::Plain,
+            vec![format!("{own_address},{other_address}")],
+            Handle::current(),
+        )
+        .unwrap();
+        // The test's seed is its name's addresses, in order, as the system resolves one.
+        running.resolve = |seed| {
+            Box::pin(async move {
+                Ok(seed
+                    .split(',')
+                    .map(|address| address.parse().unwrap())
+                    .collect())
+            })
+        };
+        tokio::spawn(running.run(received));
+        // Its own address answering, as the pod itself listens there, as an HTTP/2 server.
+        tokio::spawn(async move {
+            let mut taken = Vec::new();
+            while let Ok((connection, _)) = own.accept().await {
+                taken.push(connection);
+            }
+        });
+        let (mut asked, _) = tokio::time::timeout(within, other.accept())
+            .await
+            .expect("the address after its own never asked")
             .unwrap();
         let mut preface = [0; 24];
         let read = tokio::time::timeout(within, asked.read_exact(&mut preface)).await;
