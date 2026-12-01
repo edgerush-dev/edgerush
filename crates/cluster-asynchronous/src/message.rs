@@ -65,8 +65,8 @@ pub struct Batch {
 pub struct Entry {
     /// The key, as the data plane hashed it.
     pub key: Key,
-    /// Its contract, as the data plane holds it: a contract changed anywhere starts the key
-    /// afresh.
+    /// Its contract, as the data plane holds it: a contract changed anywhere converts the key
+    /// to it, carrying over the count its bucket had used (#690).
     pub contract: Contract,
     /// What about it.
     pub report: Report,

@@ -121,17 +121,6 @@ fn workers_share_a_key() {
 }
 
 #[test]
-fn a_changed_contract_starts_the_key_afresh() {
-    let local = local();
-    let mut handles = Handles::new(FixedState::default());
-    let (before, after) = (contract(10, SECOND, 1), contract(20, SECOND, 1));
-    assert!(one(&local, &mut handles, b"k", before, 0));
-    assert!(!one(&local, &mut handles, b"k", before, 0));
-    assert!(one(&local, &mut handles, b"k", after, 0));
-    assert_eq!(local.key_count(), 1);
-}
-
-#[test]
 fn several_limits_charge_all_or_none() {
     let local = local();
     let mut handles = Handles::new(FixedState::default());

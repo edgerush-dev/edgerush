@@ -188,7 +188,7 @@ impl<S: BuildHasher, P, K> Keys<S, P, K> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Entry, Heard, Tracked, Unacknowledged};
+    use super::super::{Entry, Fence, Heard, Tracked, Unacknowledged};
     use super::*;
     use crate::service::{Contract, FixedState, PodId};
     use std::collections::VecDeque;
@@ -214,6 +214,7 @@ mod tests {
             unsent: 0,
             unsent_since: 0,
             heard: Heard::default(),
+            replaced: Fence::default(),
             queued: false,
             left_out: false,
         }

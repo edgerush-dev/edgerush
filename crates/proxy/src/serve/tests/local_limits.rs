@@ -286,6 +286,43 @@ async fn a_reload_in_local_mode_keeps_the_keys() {
         .await;
 }
 
+/// What a reload in local mode does to a client's spent limit, by what it changed (06 §2,
+/// #690): its numbers changed carry over what the client used, its model, condition or name
+/// changed starts it afresh ([`reloads`]).
+#[tokio::test]
+async fn a_reload_in_local_mode_carries_a_limits_count() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _) = counting_upstream().await;
+            for Reload {
+                what,
+                before,
+                steps,
+            } in reloads(true)
+            {
+                let mut config = limited_in(everything_config(upstream), local_mode());
+                under(&mut config, before);
+                let (proxy, mut sends) = serving_workers(&config, 1).await;
+                let (statuses, _) = send_round(&mut sends, 11).await;
+                assert_eq!(statuses[..10], [200; 10], "{what}: {statuses:?}");
+                assert_eq!(statuses[10], 429, "{what}: {statuses:?}");
+                let mut reloaded = config.clone();
+                for (step, (change, after)) in steps.into_iter().enumerate() {
+                    change(&mut reloaded);
+                    proxy.reload(compile(&reloaded).unwrap()).unwrap();
+                    let (statuses, _) = send_round(&mut sends, 1).await;
+                    assert_eq!(
+                        statuses,
+                        [after],
+                        "after a reload that changed {what}, {step}"
+                    );
+                }
+            }
+        })
+        .await;
+}
+
 /// A data plane never has its keys hold more than the cap it started with, beside which its
 /// memory was shared out (06 §8): a reload asking for more is held to it, and says so; one
 /// asking for less is taken at once. A cap left out is the data plane's own.

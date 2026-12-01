@@ -15,7 +15,7 @@ pub mod value;
 
 pub use message::{Answer, Message, Outbox};
 pub use pod::{Decider, GIVE_BACK_SENDS, Holds, PART_FOR};
-pub use value::{MOST_SLOTS, Rule, Value};
+pub use value::{Basis, MOST_SLOTS, Rule, Value};
 
 impl<V> From<edgerush_cluster::Message<V>> for Message<V> {
     fn from(message: edgerush_cluster::Message<V>) -> Self {

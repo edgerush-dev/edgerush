@@ -94,6 +94,6 @@ mod tests {
         assert_eq!(replica, owner.value);
         assert!(!Held::merge(&mut replica, &owner.value));
         assert_eq!(Held::bytes(&owner.value), owner.value.bytes());
-        assert_eq!(Held::bytes(&owner.value), 56 + 2 * 24);
+        assert_eq!(Held::bytes(&owner.value), 64 + 2 * 24);
     }
 }

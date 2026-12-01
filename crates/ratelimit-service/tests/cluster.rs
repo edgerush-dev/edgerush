@@ -25,7 +25,9 @@ use edgerush_cluster::{
     Time, generation_of, ms,
 };
 use edgerush_cluster_modes::{Message as BothMessage, Pod, Value};
-use edgerush_cluster_synchronous::{Answer, Message as ModeMessage, Rule, Value as SyncValue};
+use edgerush_cluster_synchronous::{
+    Answer, Basis as SyncBasis, Message as ModeMessage, Rule, Value as SyncValue,
+};
 use edgerush_ratelimit_service::cluster::forming::{self, Forming};
 use edgerush_ratelimit_service::cluster::link::Dial;
 use edgerush_ratelimit_service::cluster::plane::{Plane, Told};
@@ -463,6 +465,7 @@ fn count(counted: u64) -> Value {
         window: 1,
         counted,
         given: 0,
+        basis: SyncBasis::default(),
     })
 }
 
@@ -892,6 +895,7 @@ async fn when_a_follower_crashes_its_keys_are_held_by_their_new_owners() {
                                 window: 1,
                                 counted,
                                 given: 0,
+                                basis: SyncBasis::default(),
                             });
                             kept.forget_at = Time::MAX;
                             ((), Changed::Whole)

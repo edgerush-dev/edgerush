@@ -626,6 +626,48 @@ async fn a_fixed_window_is_held_at_its_owner() {
         .await;
 }
 
+/// What a reload in the synchronous mode does to a client's spent limit, held at its owner,
+/// by what it changed (06 §2, #690): its numbers changed carry over what the client used, the
+/// owner converting the key; its model, condition or name changed starts it afresh
+/// ([`reloads`]).
+#[tokio::test]
+async fn a_reload_in_the_synchronous_mode_carries_a_limits_count() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _) = counting_upstream().await;
+            for Reload {
+                what,
+                before,
+                steps,
+            } in reloads(true)
+            {
+                // A pod of its own: another case's spent key is held there for the client.
+                let store = Store::plain(1).await;
+                let mut config = synchronous_in(
+                    everything_config(upstream),
+                    &[("per-client", 10)],
+                    &store.addresses(),
+                    1_000,
+                    "deny",
+                );
+                under(&mut config, before);
+                let (proxy, mut sends) = serving(&config, 1).await;
+                let spent = statuses(&send_round(&mut sends, 11).await);
+                assert_eq!(spent[..10], [200; 10], "{what}: {spent:?}");
+                assert_eq!(spent[10], 429, "{what}: {spent:?}");
+                let mut reloaded = config.clone();
+                for (step, (change, after)) in steps.into_iter().enumerate() {
+                    change(&mut reloaded);
+                    proxy.reload(compile(&reloaded).unwrap()).unwrap();
+                    let next = statuses(&send_round(&mut sends, 1).await);
+                    assert_eq!(next, [after], "after a reload that changed {what}, {step}");
+                }
+            }
+        })
+        .await;
+}
+
 /// A request under limits owned by two pods is asked of both at once; refused by one, the
 /// other's charge is given back: the limit that had room is charged only for the requests
 /// admitted. The refusal names the limit that refused, whose key is the request's second.

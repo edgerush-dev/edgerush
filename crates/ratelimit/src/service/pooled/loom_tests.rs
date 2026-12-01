@@ -2,9 +2,9 @@
 //! (`RUSTFLAGS="--cfg loom" cargo test --release -p edgerush-ratelimit --lib loom`).
 //!
 //! Loom has no 128-bit atomic, so the word is behind a loom mutex here ([`super::sync`]):
-//! these check how a request's reads and charges, the cycle record and the signals order
-//! around the word, not the word's own orderings, which the threaded tests in `tests`
-//! exercise.
+//! these check how a request's reads and charges, the cycle record, the signals and a key's
+//! replacement under other numbers order around the word, not the word's own orderings,
+//! which the threaded tests in `tests` exercise.
 
 #![cfg(loom)]
 
@@ -179,5 +179,25 @@ fn loom_two_clocks_leave_the_record_with_the_words_cycle() {
             entry.record.load(Ordering::Acquire),
             word::record_of(late, CYCLE)
         );
+    });
+}
+
+/// A worker on a key's old entry admitting while the participant closes it and makes its
+/// successor under other numbers (#690): the admission is carried over in the successor's
+/// count to report, or, after the close, not made — counted once either way, never lost.
+#[test]
+fn loom_an_admission_racing_a_replacement_is_carried_once() {
+    loom::model(|| {
+        let old = Arc::new(Entry::new(b"k"[..].into(), contract(1, 2), CYCLE, 0));
+        let worker = {
+            let old = Arc::clone(&old);
+            loom::thread::spawn(move || decide(&[&old], 0).local == Local::Admit)
+        };
+        let fields = close(&old);
+        let terms = Arc::new(Terms::new(contract(2, 2), CYCLE));
+        let carried = Entry::carried(terms, 0, &old, fields);
+        let admitted = worker.join().unwrap();
+        assert_eq!(carried.snapshot().unreported, u64::from(admitted));
+        assert!(!carried.snapshot().closed);
     });
 }

@@ -1,7 +1,8 @@
 //! Every interleaving of local mode's limiter, under loom
 //! (`RUSTFLAGS="--cfg loom" cargo test --release -p edgerush-ratelimit --lib loom`): workers
 //! racing on a key's last room, requests under two limits, and the sweep closing a key a
-//! request is using; each for a bucket and for a fixed window. And a rolling window's last
+//! request is using; each for a bucket and for a fixed window. A key replaced under new
+//! numbers while a worker on the old ones charges it. And a rolling window's last
 //! room, and its slot taken off under an admission between its two writes.
 
 #![cfg(loom)]
@@ -118,6 +119,26 @@ fn loom_a_key_forgotten_under_a_request_admits_it() {
         assert_eq!(local.evict(2_000 * MS), 0);
         let held = u64::try_from(local.key_count()).unwrap() * key_bytes(b"k", c.into());
         assert_eq!(local.holding(), local.tables() + held);
+    });
+}
+
+/// A worker on a limit's old numbers charging while another, on its new ones, replaces the
+/// key (#690): the charge is in the count carried over or on the replacement, never lost and
+/// never twice — of the two asking for the one request of room left, exactly one gets it.
+#[test]
+fn loom_a_charge_racing_a_replacement_counts_once() {
+    model(|| {
+        let local = Arc::new(Local::new(FixedState::default()));
+        let (old, new) = (contract(1, 2), contract(2, 2));
+        let mut handles = Handles::new(FixedState::default());
+        assert_eq!(
+            local.decide(&mut handles, &[(b"k", old)], 0),
+            Decision::Admit
+        );
+        let one = request(&local, &[b"k"], old, 0);
+        let other = request(&local, &[b"k"], new, 0);
+        let admitted = [one.join().unwrap(), other.join().unwrap()];
+        assert_eq!(admitted.iter().filter(|a| **a).count(), 1, "{admitted:?}");
     });
 }
 

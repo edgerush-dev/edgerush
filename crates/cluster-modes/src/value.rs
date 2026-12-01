@@ -133,10 +133,14 @@ mod tests {
                 window,
                 counted,
                 given,
+                basis: synchronous::Basis::default(),
             }
         });
-        let buckets = (0..100_u64, 0..3_u64)
-            .prop_map(|(due, given)| synchronous::Value::Bucket { due, given });
+        let buckets = (0..100_u64, 0..3_u64).prop_map(|(due, given)| synchronous::Value::Bucket {
+            due,
+            given,
+            basis: synchronous::Basis::default(),
+        });
         prop_oneof![
             proptest::collection::vec(counts, 1..6),
             proptest::collection::vec(buckets, 1..6),

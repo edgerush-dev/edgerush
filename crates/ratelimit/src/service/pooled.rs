@@ -15,6 +15,10 @@
 //! bucket. It is `DataPlane`'s protocol with the per-key state moved into the
 //! entries; `DataPlane` itself is kept as the reference it is tested against.
 //!
+//! A key met under other numbers than its entry's is replaced by one under them that carries
+//! over what the old one held (#690): its copy's count used, the hits it has not reported,
+//! and everything the participant keeps of it, its reports numbered on.
+//!
 //! No I/O: the time is passed in; the transport's messages are the caller's to carry.
 
 mod keys;
@@ -22,6 +26,8 @@ mod routing;
 mod sync;
 mod word;
 
+#[cfg(test)]
+mod carry_tests;
 #[cfg(test)]
 mod loom_tests;
 #[cfg(test)]
@@ -340,6 +346,20 @@ impl<S: BuildHasher> Registry<S> {
         self.replace_in(&mut shard, hash, Handle(entry));
     }
 
+    /// Closes `old` and puts in its place the entry `make` makes of what it held as it
+    /// closed, under the shard's lock, so that no worker meeting the key between the two
+    /// makes one of its own, full.
+    fn replace(&self, old: &Arc<Entry>, make: impl FnOnce(Fields) -> Entry) -> Arc<Entry> {
+        let hash = self.hash(&old.key);
+        let mut shard = self
+            .shard(hash)
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = Arc::new(make(close(old)));
+        self.replace_in(&mut shard, hash, Handle(Arc::clone(&entry)));
+        entry
+    }
+
     /// Removes `entry`, if it is still the one held for its key.
     fn remove(&self, entry: &Arc<Entry>) {
         let hash = self.hash(&entry.key);
@@ -573,6 +593,38 @@ impl Entry {
             retries: AtomicU64::new(0),
             signalled: AtomicBool::new(false),
         }
+    }
+
+    /// The entry replacing `old`, under `terms`' other contract, at `now`: what `old` held as
+    /// it closed, `fields`, carried over (#690). Its copy's count used — how far ahead of now
+    /// its arrival is, in units of a request under either contract — the same ahead under the
+    /// new one, and a unit more, since each conversion of `now` may be a unit late: a key
+    /// passed back and forth between two contracts never gives room back. A count beyond the
+    /// new bucket is owed, paid back at the new rate. The cycle's allowance, the hits not
+    /// reported and when the earliest was admitted, the sharing heard of and the last
+    /// request are counts and times, and carry as they are.
+    fn carried(terms: Arc<Terms>, now: u64, old: &Self, fields: Fields) -> Self {
+        let mut made = Self::with_terms(old.key.clone(), terms, now);
+        let (from, to) = (&old.terms.bucket, &made.terms.bucket);
+        let ahead = Rate::ahead(fields.arrival, from.units(now));
+        let arrival = if ahead == 0 {
+            Rate::full(to.units(now))
+        } else {
+            to.units(now).wrapping_add(ahead + 1) & crate::rate::MASK
+        };
+        made.word = AtomicU128::new(
+            Fields {
+                arrival,
+                closed: false,
+                ..fields
+            }
+            .pack(),
+        );
+        made.record = AtomicU32::new(old.record.load(Ordering::Acquire));
+        made.others = AtomicU64::new(old.others.load(Ordering::Acquire));
+        made.last_request = AtomicU64::new(old.last_request.load(Ordering::Relaxed));
+        made.started = AtomicU64::new(old.started.load(Ordering::Relaxed));
+        made
     }
 
     /// Claims its signal ([`Outcome::signal`]) for a worker to hand the transport: false if
@@ -873,6 +925,10 @@ struct Tracked<P, K> {
     /// When the earliest of it was admitted.
     unsent_since: u64,
     heard: Heard,
+    /// The latest exchange started before its entry was replaced under other numbers, until
+    /// one started after is answered: the owner answered those under the old ones, and their
+    /// buckets are not taken (#690).
+    replaced: Fence,
     /// Scheduled, whether it is to be visited at the next cycle.
     queued: bool,
     /// Whether it is among the keys left out of their owners' pieces, to be visited first
@@ -925,6 +981,35 @@ impl<P, K> Tracked<P, K> {
             && self.unsent == 0
             && self.unacknowledged.is_empty()
             && now.saturating_sub(last) > 2 * self.entry.terms.hold
+    }
+}
+
+/// An exchange's number, the low 48 bits of it, in six bytes that sit beside a key's two
+/// flags where the eight of a whole number would make its block a size larger: 0 for none.
+/// Wrapping takes 2^47 exchanges, centuries at thousands a second.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Fence([u8; 6]);
+
+impl Fence {
+    const MASK: u64 = (1 << 48) - 1;
+
+    /// At `exchange`: none if it is 0, as before the first, which holds nothing back.
+    fn at(exchange: u64) -> Self {
+        let bytes = (exchange & Self::MASK).to_le_bytes();
+        Self([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]])
+    }
+
+    fn get(self) -> u64 {
+        let [a, b, c, d, e, f] = self.0;
+        u64::from_le_bytes([a, b, c, d, e, f, 0, 0])
+    }
+
+    /// Whether an answer to `exchange` is held back: the fence is set, and `exchange` is not
+    /// after it.
+    fn holds_back(self, exchange: u64) -> bool {
+        let fence = self.get();
+        let after = (exchange & Self::MASK).wrapping_sub(fence) & Self::MASK;
+        fence != 0 && !(1..1 << 47).contains(&after)
     }
 }
 
@@ -1590,13 +1675,18 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             .collect()
     }
 
-    /// Makes sure `key` has a live entry under `contract`: a new key, or one whose contract
-    /// changed, starts afresh; the old entry, if any, is closed first.
+    /// Makes sure `key` has a live entry under `contract`: a new key starts afresh, and so
+    /// does one whose entry closed; one whose contract changed has its entry replaced by one
+    /// that carries over what it held ([`Self::replace`]).
     fn ensure(&mut self, key: &[u8], contract: Contract, now: u64) {
-        if self.keys.get(key).is_some_and(|tracked| {
-            tracked.entry.terms.contract == contract && !tracked.entry.snapshot().closed
-        }) {
-            return;
+        match self.keys.get(key) {
+            Some(tracked) if !tracked.entry.snapshot().closed => {
+                if tracked.entry.terms.contract != contract {
+                    self.replace(key, contract, now);
+                }
+                return;
+            }
+            _ => {}
         }
         if let Some(old) = self.keys.remove(key) {
             close(&old.entry);
@@ -1616,6 +1706,48 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             ))
         });
         self.track(entry);
+    }
+
+    /// Replaces the live entry of `key`, kept under another contract, by one under `contract`
+    /// carrying over what it held ([`Entry::carried`]), closed and replaced in one step with
+    /// the workers racing it: a request a worker admits on the old entry before it closes is
+    /// carried over, and one after it asks. What the participant keeps of the key stays —
+    /// its ledger, reports out and their numbers, its owner — as do its reports queued and
+    /// not yet sent, under the new contract: hits are a count, and the owner converts the key
+    /// to it. Answers to exchanges started before are not taken for its bucket.
+    fn replace(&mut self, key: &[u8], contract: Contract, now: u64) {
+        let terms = self.registry.terms(contract, self.cycle);
+        let exchanges = self.exchanges;
+        let Some(tracked) = self.keys.get_mut(key) else {
+            return;
+        };
+        let old = Arc::clone(&tracked.entry);
+        let entry = self
+            .registry
+            .replace(&old, |fields| Entry::carried(terms, now, &old, fields));
+        tracked.entry = Arc::clone(&entry);
+        tracked.replaced = Fence::at(exchanges);
+        let hash = self.keys.hash(key);
+        for queued in self.queued.values_mut() {
+            for (entry, (at, _)) in queued.entries.iter_mut().zip(&queued.keyed) {
+                if *at == hash && *entry.key == *key {
+                    entry.contract = contract;
+                }
+            }
+        }
+        // As let go of, but for what it took: its successor takes as much, and is held.
+        if self.scheduled {
+            self.stale += 1;
+        }
+        self.gone_held += entry_bytes(&old.key);
+        self.gone.push(old);
+        self.made += entry_bytes(key);
+        if self.scheduled {
+            self.evictions.push(Due {
+                at: idle_at(&entry),
+                entry,
+            });
+        }
     }
 
     /// A worker made `entry` in the registry ([`Registry::find_or_make`]): kept and reported
@@ -1709,6 +1841,7 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             unsent: 0,
             unsent_since: 0,
             heard: Heard::default(),
+            replaced: Fence::default(),
             queued: false,
             left_out: false,
         };
@@ -2022,12 +2155,20 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         } else {
             self.late += 1;
         }
-        self.take_reply(reply, current, acknowledges, now);
+        self.take_reply(exchange, reply, current, acknowledges, now);
     }
 
-    /// `reply` taken, its buckets too if `current`, its acknowledgements if
+    /// `reply` to exchange `exchange` taken, its buckets too if `current` — but those of keys
+    /// replaced under other numbers since the exchange started — its acknowledgements if
     /// `acknowledges`.
-    fn take_reply(&mut self, reply: Reply<R>, current: bool, acknowledges: bool, now: u64) {
+    fn take_reply(
+        &mut self,
+        exchange: u64,
+        reply: Reply<R>,
+        current: bool,
+        acknowledges: bool,
+        now: u64,
+    ) {
         let Reply {
             from,
             entries,
@@ -2054,6 +2195,12 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
                 continue;
             }
             tracked.entry.others.store(answer.others, Ordering::Release);
+            // Answered under the numbers the key had before it was replaced: how far from
+            // full under those, not these. The copy carries on from what it carried over.
+            if tracked.replaced.holds_back(exchange) {
+                continue;
+            }
+            tracked.replaced = Fence::default();
             let unseen: u64 = tracked
                 .unacknowledged
                 .as_slice()
@@ -2238,9 +2385,10 @@ fn close_if_quiet<P, K>(tracked: &Tracked<P, K>) -> bool {
     }
 }
 
-/// Closes an entry, whatever it holds: replaced, its contract changed, or evicted for
-/// capacity; the key starts afresh, what the old one had not reported dropped with it, as
-/// `DataPlane` drops such a key. What the entry held as it closed.
+/// Closes an entry, whatever it holds: replaced, its contract changed, what it held carried
+/// over to its successor ([`Entry::carried`]); or evicted for capacity, the key starting
+/// afresh, what it had not reported dropped with it, as `DataPlane` drops such a key. What
+/// the entry held as it closed.
 fn close(entry: &Entry) -> Fields {
     let mut current = entry.word.load(Ordering::Acquire);
     loop {

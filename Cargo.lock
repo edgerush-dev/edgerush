@@ -344,6 +344,7 @@ version = "0.0.0"
 dependencies = [
  "edgerush-cluster",
  "edgerush-memory",
+ "proptest",
 ]
 
 [[package]]

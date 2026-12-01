@@ -269,3 +269,117 @@ pub(super) fn sending(yaml: &str, version: &str) -> String {
         &format!("up: {{ proxy_protocol: {version}, load_balancer: p2c,"),
     )
 }
+
+/// A change a reload makes to a config.
+pub(super) type Change = Box<dyn Fn(&mut Config)>;
+
+/// What reloads do to a client's spent limit, by what they change of it (06 §2, #690): its
+/// limit as first written, each reload after it is spent, and the status of the client's
+/// next request after each.
+pub(super) struct Reload {
+    pub(super) what: &'static str,
+    pub(super) before: &'static str,
+    pub(super) steps: Vec<(Change, u16)>,
+}
+
+/// `config` with `limit`, as written, its only limit, and its first route's first rule under
+/// it.
+pub(super) fn under(config: &mut Config, limit: &str) {
+    let limits: edgerush_config::Limits =
+        serde_saphyr::from_str(&format!("limits:\n  - {limit}\n")).unwrap();
+    config.routes[0].rules[0].rate_limits = vec![limits.limits[0].name.clone()];
+    config.limits = Some(limits);
+}
+
+/// A reload to `limit`, as written.
+fn to(limit: &'static str) -> Change {
+    Box::new(move |config| under(config, limit))
+}
+
+/// Ten an hour for each client, a bucket of ten.
+pub(super) const BUCKET_PER_CLIENT: &str =
+    "{ name: per-client, key: client, model: { bucket: { rate: 10/h, burst: 10 } } }";
+/// Ten in each hour's window for each client.
+const FIXED: &str =
+    "{ name: per-client, key: client, model: { fixed_window: { limit: 10, window: 1h } } }";
+
+/// The reloads every mode is held to, of a client that spent ten of ten: its numbers changed
+/// carry over what it used — lowered, still refused; the bucket doubled, ten more — and so
+/// does a turn as a dry run, which refuses nothing while it lasts; its condition or name
+/// changed starts afresh. With `windows`, a mode that runs them: a fixed window lowered,
+/// still refused, and a bucket made a window, another model, afresh.
+pub(super) fn reloads(windows: bool) -> Vec<Reload> {
+    let mut reloads = vec![
+        Reload {
+            what: "its rate lowered",
+            before: BUCKET_PER_CLIENT,
+            steps: vec![(
+                to(
+                    "{ name: per-client, key: client, model: { bucket: { rate: 5/h, burst: 10 } } }",
+                ),
+                429,
+            )],
+        },
+        Reload {
+            what: "its bucket doubled",
+            before: BUCKET_PER_CLIENT,
+            steps: vec![(
+                to(
+                    "{ name: per-client, key: client, model: { bucket: { rate: 10/h, burst: 20 } } }",
+                ),
+                200,
+            )],
+        },
+        Reload {
+            what: "a turn as a dry run",
+            before: BUCKET_PER_CLIENT,
+            steps: vec![
+                (
+                    to(
+                        "{ name: per-client, key: client, model: { bucket: { rate: 10/h, burst: 10 } }, dry_run: true }",
+                    ),
+                    200,
+                ),
+                (to(BUCKET_PER_CLIENT), 429),
+            ],
+        },
+        Reload {
+            what: "its condition",
+            before: BUCKET_PER_CLIENT,
+            steps: vec![(
+                to(
+                    "{ name: per-client, match: { methods: [GET] }, key: client, model: { bucket: { rate: 10/h, burst: 10 } } }",
+                ),
+                200,
+            )],
+        },
+        Reload {
+            what: "its name",
+            before: BUCKET_PER_CLIENT,
+            steps: vec![(
+                to(
+                    "{ name: per-client-2, key: client, model: { bucket: { rate: 10/h, burst: 10 } } }",
+                ),
+                200,
+            )],
+        },
+    ];
+    if windows {
+        reloads.extend([
+            Reload {
+                what: "a fixed window's limit lowered",
+                before: FIXED,
+                steps: vec![(
+                    to("{ name: per-client, key: client, model: { fixed_window: { limit: 5, window: 1h } } }"),
+                    429,
+                )],
+            },
+            Reload {
+                what: "its model",
+                before: BUCKET_PER_CLIENT,
+                steps: vec![(to(FIXED), 200)],
+            },
+        ]);
+    }
+    reloads
+}
