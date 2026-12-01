@@ -17,6 +17,27 @@ pub(crate) const fn entry_bytes<V>() -> u64 {
     btree_entry::<Key, Kept<V>>() + btree_entry::<(Time, Key), ()>()
 }
 
+/// Puts a copy's part, cut in key order, in the order a pod takes its keys in: by their lower
+/// halves, a run of the keyed hash of their own ([`lower`](crate::key::lower)), so in no
+/// order of the keys'. Taken one by one in key order, they would fill their shard's B-tree as
+/// rising keys do, a full node split leaving six in the older half, where keys in no order
+/// leave seven and more, as a key's share of the maps is counted (#658).
+pub(crate) fn by_lower_half<V>(entries: &mut [(Key, Kept<V>)]) {
+    entries.sort_unstable_by_key(|(key, _)| key.rotate_left(64));
+}
+
+/// Where a key due in second `second` is placed in its shard's schedule: by the second, then
+/// by its lower half, not by the key, as [`by_lower_half`] says why. A copy brings a shard's
+/// keys in key order, which would bring each second's keys to the schedule rising.
+const fn place(second: Time, key: Key) -> (Time, Key) {
+    (second, key.rotate_left(64))
+}
+
+/// The key at `place` in a schedule, as [`place`] placed it.
+const fn placed((_, key): (Time, Key)) -> Key {
+    key.rotate_right(64)
+}
+
 /// The second `forget_at` falls in, rounded up: a key is looked at once that second has
 /// passed, so never before its time, and at most a second after it.
 const fn second_of(forget_at: Time) -> Time {
@@ -162,7 +183,7 @@ impl<V: Held> Keys<V> {
 
     /// Lets go of the key it may forget soonest of all, if that is due by second `by`: its
     /// shard, the key and what it held of it. Of the keys due in one second, a shard's go
-    /// before the next shard's, and within a shard the lowest first.
+    /// before the next shard's, and within a shard by their lower halves ([`place`]).
     pub(crate) fn pop_soonest(&mut self, by: Time) -> Option<(ShardId, Key, Kept<V>)> {
         let (second, shard) = *self.fronts.first()?;
         if second > by {
@@ -243,7 +264,8 @@ impl<V> DroppedShard<V> {
 #[derive(Clone, Debug)]
 struct ShardKeys<V> {
     held: BTreeMap<Key, Kept<V>>,
-    /// Each key held, by the second of its time to be forgotten, soonest first.
+    /// Each key held, by the second of its time to be forgotten, soonest first, as [`place`]
+    /// places it.
     due: BTreeSet<(Time, Key)>,
     /// What the keys take, each as [`bytes_of`] has it; and the same of each kind, with how
     /// many there are.
@@ -273,7 +295,7 @@ impl<V: Held> ShardKeys<V> {
         if let Some(old) = &old {
             self.take(key, old);
         }
-        self.due.insert((second, key));
+        self.due.insert(place(second, key));
         self.bytes = self.bytes.saturating_add(bytes);
         old
     }
@@ -302,12 +324,12 @@ impl<V: Held> ShardKeys<V> {
             // Its place unchanged, as for a key in use, its time moving on within a second.
             Some((was, _, _)) if was == second => false,
             Some((was, _, _)) => {
-                self.due.remove(&(was, key));
-                self.due.insert((second, key));
+                self.due.remove(&place(was, key));
+                self.due.insert(place(second, key));
                 true
             }
             None => {
-                self.due.insert((second, key));
+                self.due.insert(place(second, key));
                 true
             }
         };
@@ -322,7 +344,7 @@ impl<V: Held> ShardKeys<V> {
             let kept_on = keep(key, kept);
             if !kept_on {
                 let taken = bytes_of(kept);
-                due.remove(&(second_of(kept.forget_at), *key));
+                due.remove(&place(second_of(kept.forget_at), *key));
                 *bytes = bytes.saturating_sub(taken);
                 by_kind[kept.kind()].take(taken);
             }
@@ -335,10 +357,11 @@ impl<V: Held> ShardKeys<V> {
     }
 
     fn pop_due(&mut self, by: Time) -> Option<(Key, Kept<V>)> {
-        let (second, key) = *self.due.first()?;
-        if second > by {
+        let first = *self.due.first()?;
+        if first.0 > by {
             return None;
         }
+        let key = placed(first);
         let kept = self.remove(key)?;
         Some((key, kept))
     }
@@ -346,7 +369,7 @@ impl<V: Held> ShardKeys<V> {
     /// Counts out `kept`, held as `key` until now.
     fn take(&mut self, key: Key, kept: &Kept<V>) {
         let taken = bytes_of(kept);
-        self.due.remove(&(second_of(kept.forget_at), key));
+        self.due.remove(&place(second_of(kept.forget_at), key));
         self.bytes = self.bytes.saturating_sub(taken);
         self.by_kind[kept.kind()].take(taken);
     }
@@ -371,7 +394,7 @@ impl<V: Held> Keys<V> {
             let due: BTreeSet<(Time, Key)> = keys
                 .held
                 .iter()
-                .map(|(key, kept)| (second_of(kept.forget_at), *key))
+                .map(|(key, kept)| place(second_of(kept.forget_at), *key))
                 .collect();
             let shard_bytes: u64 = keys.held.values().map(bytes_of).sum();
             if due != keys.due || shard_bytes != keys.bytes || keys.first_due() != keys.front {
@@ -426,6 +449,34 @@ mod tests {
             "2 s, due at 2"
         );
         assert_eq!((keys.len(), keys.bytes()), (0, 0));
+    }
+
+    /// Of the keys due in one second, a shard's go by their lower halves, not in key order: a
+    /// copy brings a shard's keys in key order, and the schedule placing them so would fill
+    /// its nodes as rising keys do, fewer to a node than a key's share is counted at (#658).
+    #[test]
+    fn keys_due_in_one_second_go_by_their_lower_halves() {
+        let mut keys = Keys::default();
+        let (low, high) = ((1 << 64) | 2, (2 << 64) | 1);
+        keys.insert(0, low, kept(1, ms(1_000)));
+        keys.insert(0, high, kept(1, ms(1_000)));
+        assert_eq!(popped(&mut keys, 1), Some((0, high)));
+        assert_eq!(popped(&mut keys, 1), Some((0, low)));
+        assert!(keys.agrees());
+    }
+
+    /// A copy's part, cut in key order, is put in the order of its keys' lower halves.
+    #[test]
+    fn a_part_is_put_in_the_order_of_its_keys_lower_halves() {
+        let mut entries: Vec<(Key, Kept<Counts>)> = (1..=4_u128)
+            .map(|n| ((n << 64) | (5 - n), Kept::new(Counts::of(1))))
+            .collect();
+        by_lower_half(&mut entries);
+        let keys: Vec<Key> = entries.iter().map(|(key, _)| *key).collect();
+        assert_eq!(
+            keys,
+            [(4 << 64) | 1, (3 << 64) | 2, (2 << 64) | 3, (1 << 64) | 4]
+        );
     }
 
     /// A key counts its share of the store's maps — of its shard's keys, an entry of 16 bytes
