@@ -105,14 +105,19 @@ fn a_heap_at_a_chunks_edge_makes_and_frees_none() {
     assert_eq!(heap.items.chunks.len(), 1, "one spare left when empty");
 }
 
+/// A chunk of eviction times takes mimalloc's 64 KiB class, nearly all of it used: a whole
+/// 64 KiB, a power of two past 4 KiB, it takes from the 80 KiB class over it.
 #[test]
-fn a_chunk_holds_sixty_four_kib_of_eviction_times() {
+fn a_chunk_of_eviction_times_takes_sixty_four_kib() {
     let mut heap = MinHeap::<[u64; 2]>::new();
     heap.push([1, 0]);
+    let bytes = heap.items.chunks[0].capacity() * size_of::<[u64; 2]>();
     assert_eq!(
-        heap.items.chunks[0].capacity() * size_of::<[u64; 2]>(),
-        64 * 1024
+        allocation(bytes, align_of::<[u64; 2]>()),
+        64 * 1024,
+        "{bytes}"
     );
+    assert!(bytes > 64 * 1024 - size_of::<[u64; 2]>() * 2, "{bytes}");
 }
 
 proptest! {
@@ -174,12 +179,16 @@ fn a_list_counts_its_chunks_with_their_room() {
     assert_eq!(list.bytes(), 2 * chunk + outer(&list));
 }
 
+/// So does a chunk of handles.
 #[test]
-fn a_list_chunk_holds_sixty_four_kib_of_handles() {
+fn a_list_chunk_of_handles_takes_sixty_four_kib() {
     let mut list = List::<Rc<u32>>::new();
     list.push(Rc::new(1));
+    let bytes = list.items.chunks[0].capacity() * size_of::<Rc<u32>>();
     assert_eq!(
-        list.items.chunks[0].capacity() * size_of::<Rc<u32>>(),
-        64 * 1024
+        allocation(bytes, align_of::<Rc<u32>>()),
+        64 * 1024,
+        "{bytes}"
     );
+    assert!(bytes > 64 * 1024 - size_of::<Rc<u32>>() * 2, "{bytes}");
 }
