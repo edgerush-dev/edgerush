@@ -134,6 +134,7 @@ fn lease(pod: &mut Pod, now: Time) {
             wall: 0,
             hears: vec![(1, now), (2, now), (3, now)],
             leased: true,
+            lacking: 0,
         };
         let _ = pod.receive(peer, heard, now);
     }

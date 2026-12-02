@@ -83,6 +83,8 @@ struct Heard {
     echo: Option<Time>,
     /// Whether it held a lease when it sent it.
     leased: bool,
+    /// How many shards its table makes it a replica of that it holds no whole copy of.
+    lacking: u32,
 }
 
 /// A copy coming in parts, as far as its parts have come in turn.
@@ -730,9 +732,10 @@ impl<V: Held> Node<V> {
     }
 
     /// Whether it is ready, as its readiness probe says. It first becomes ready once its table
-    /// names it a member holding its share of shards, no moves outstanding, and it hears every
-    /// member: a rollout, taking its next step on a new pod's first ready, so waits out a
-    /// crash's failover. From then on it is ready while its table names it and it holds its
+    /// names it a member holding its share of shards, no moves outstanding, every replica
+    /// holding its whole copy, and it hears every member: a rollout, taking its next step on a
+    /// new pod's first ready, so waits out a crash's failover and the copies that balance the
+    /// cluster or refill a replica slot. From then on it is ready while its table names it and it holds its
     /// lease. Were every pod to need every member heard and no moves outstanding throughout,
     /// one member going quiet, or shards moving, would make every pod unready at once, and
     /// the service's DNS name answer with nobody.
@@ -755,6 +758,22 @@ impl<V: Held> Node<V> {
             && table.moves.is_empty()
             && table.owned_by(self.id).count() >= share
             && self.hears_every_member(now)
+            && self.every_replica_whole(table)
+    }
+
+    /// Whether every replica holds a whole copy of every shard its table makes it a replica of:
+    /// it lacks none, and every other member's latest heartbeat says it lacks none under the
+    /// same table. A replica slot refilled after a pod has left is no move: without this, a
+    /// rollout's next step could take another pod while shards were a replica short (#700).
+    fn every_replica_whole(&self, table: &Table) -> bool {
+        self.lacks().next().is_none()
+            && table.members.keys().all(|member| {
+                *member == self.id
+                    || self
+                        .heard
+                        .get(member)
+                        .is_some_and(|heard| heard.committed == table.stamp() && heard.lacking == 0)
+            })
     }
 
     /// Whether it has heard every other member of its table within two heartbeats: none gone
@@ -1018,6 +1037,7 @@ impl<V: Held> Node<V> {
                 .committed
                 .as_ref()
                 .is_some_and(|table| self.leased(table, now)),
+            lacking: u32::try_from(self.lacks().count()).unwrap_or(u32::MAX),
         }
     }
 
@@ -1436,6 +1456,7 @@ impl<V: Held> Node<V> {
             wall,
             hears,
             leased,
+            lacking,
             ..
         } = self.heartbeat(now)
         else {
@@ -1450,6 +1471,7 @@ impl<V: Held> Node<V> {
             wall,
             hears,
             leased,
+            lacking,
         };
         out.extend(self.peers.iter().map(|peer| (*peer, beat.clone())));
     }
@@ -1813,31 +1835,34 @@ impl<V: Held> Node<V> {
     /// holds nothing from that owner, that it lacks it — unasked, so that an owner that never
     /// saw it taken off and put back, no copy to send, learns it.
     fn say_lacking(&self, out: &mut Outbox<V>) {
-        let Some(table) = &self.committed else {
-            return;
-        };
-        for (index, entry) in table.shards.iter().enumerate() {
-            let Ok(shard) = ShardId::try_from(index) else {
-                continue;
-            };
-            let Some(owner) = entry.owner.filter(|owner| *owner != self.id) else {
-                continue;
-            };
+        for (shard, owner, term) in self.lacks() {
+            out.push((
+                owner,
+                Message::Lacking {
+                    shard,
+                    term,
+                    held: self.holding(shard, owner, term),
+                },
+            ));
+        }
+    }
+
+    /// Each shard its table makes it a replica of and of which it holds no whole copy from
+    /// that owner, with the owner and the shard term.
+    fn lacks(&self) -> impl Iterator<Item = (ShardId, NodeId, u64)> + '_ {
+        let shards = self
+            .committed
+            .as_deref()
+            .map_or(&[][..], |table| &table.shards[..]);
+        shards.iter().enumerate().filter_map(|(index, entry)| {
+            let shard = ShardId::try_from(index).ok()?;
+            let owner = entry.owner.filter(|owner| *owner != self.id)?;
             let holds = self
                 .have
                 .get(&shard)
                 .is_some_and(|(from, term, _, _)| (*from, *term) == (owner, entry.term));
-            if entry.replicas.contains(&self.id) && !holds {
-                out.push((
-                    owner,
-                    Message::Lacking {
-                        shard,
-                        term: entry.term,
-                        held: self.holding(shard, owner, entry.term),
-                    },
-                ));
-            }
-        }
+            (entry.replicas.contains(&self.id) && !holds).then_some((shard, owner, entry.term))
+        })
     }
 
     /// What it holds of `shard` from an owner other than `owner` under `term`, that a new
@@ -2455,6 +2480,7 @@ impl<V: Held> Node<V> {
                 wall,
                 hears,
                 leased,
+                lacking,
             } => {
                 let echo = hears
                     .iter()
@@ -2472,6 +2498,7 @@ impl<V: Held> Node<V> {
                         wall,
                         echo,
                         leased,
+                        lacking,
                     },
                     &mut out,
                 );
@@ -4307,6 +4334,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
+                    lacking: 0,
                 };
                 let _ = owner.receive(peer, heard, now);
             }
@@ -5927,6 +5955,7 @@ mod tests {
             wall: 0,
             hears: Vec::new(),
             leased: true,
+            lacking: 0,
         };
         let _ = node.receive(9, beat, ms(2));
         let sent_to = |out: &Outbox, to: NodeId| {
@@ -5955,6 +5984,7 @@ mod tests {
             wall: 0,
             hears: Vec::new(),
             leased: true,
+            lacking: 0,
         };
         let _ = node.receive(1, beat(ms(50)), ms(10));
         let _ = node.receive(1, beat(ms(20)), ms(11));
@@ -5985,6 +6015,7 @@ mod tests {
             wall,
             hears: vec![(2, echo)],
             leased: true,
+            lacking: 0,
         };
         let skew = |time: Time| i64::try_from(time).unwrap();
         // Its own heartbeat sent at 950 ms echoed at 1 s: its wall clock 10.975 s in between.
@@ -6088,6 +6119,7 @@ mod tests {
             wall: 0,
             hears: Vec::new(),
             leased: true,
+            lacking: 0,
         };
         let _ = node.receive(3, beat, ms(1));
         let stood = (2..500).any(|at| {
@@ -6112,6 +6144,7 @@ mod tests {
             wall: 0,
             hears: Vec::new(),
             leased: true,
+            lacking: 0,
         };
         let _ = node.receive(3, beat, ms(2));
         let asked = (3..3_000).any(|at| {
@@ -6273,6 +6306,7 @@ mod tests {
                 wall: 0,
                 hears: vec![(1, ms(5)), (2, ms(5)), (3, ms(5))],
                 leased: true,
+                lacking: 0,
             };
             let _ = node.receive(peer, beat, ms(5));
         }
@@ -6345,6 +6379,7 @@ mod tests {
                 wall: 0,
                 hears: vec![(1, ms(5)), (2, ms(5)), (3, ms(5))],
                 leased: true,
+                lacking: 0,
             };
             let _ = node.receive(peer, beat, ms(5));
         }
@@ -6453,6 +6488,7 @@ mod tests {
                 wall: 0,
                 hears: vec![(1, now), (2, now), (3, now)],
                 leased: true,
+                lacking: 0,
             };
             let _ = node.receive(from, beat, now);
         };
@@ -6500,6 +6536,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
+                    lacking: 0,
                 };
                 let _ = node.receive(peer, beat, now);
             }
@@ -6669,6 +6706,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
+                    lacking: 0,
                 };
                 let _ = node.receive(peer, beat, now);
             }
@@ -6755,6 +6793,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
+                    lacking: 0,
                 };
                 let _ = node.receive(peer, beat, now);
             }
@@ -6877,6 +6916,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
+                    lacking: 0,
                 };
                 let _ = node.receive(peer, beat, now);
             }
@@ -6964,6 +7004,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
+                    lacking: 0,
                 };
                 let _ = node.receive(peer, beat, now);
             }
@@ -7470,6 +7511,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
+                    lacking: 0,
                 };
                 let _ = owner.receive(peer, heard, now);
             }
@@ -7495,7 +7537,8 @@ mod tests {
     fn a_pod_left_out_and_taken_back_between_ticks_is_not_ready() {
         let mut three = config();
         three.shards = 3;
-        let first = table::first(&named(&[1, 2, 3]), 3, 2, 1);
+        // No replicas: a replica slot it is sent no copy for would keep it unready alone.
+        let first = table::first(&named(&[1, 2, 3]), 3, 0, 1);
         let mut node = Node::new(1, address(1), three, [2, 3, 4]);
         let _ = node.receive(
             3,
@@ -7515,6 +7558,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now)],
                     leased: true,
+                    lacking: 0,
                 };
                 let _ = node.receive(peer, beat, now);
             }
@@ -7524,7 +7568,7 @@ mod tests {
         assert!(node.ready(0));
         let live = [2, 3, 4].into_iter().collect();
         let joining = named(&[4]);
-        let Some(mut without) = table::repair(&first, &live, &live, &joining, 2) else {
+        let Some(mut without) = table::repair(&first, &live, &live, &joining, 0) else {
             panic!("pod 1 not left out");
         };
         without.version = 2;
@@ -7551,6 +7595,65 @@ mod tests {
         assert!(!node.ready(ms(5)), "ready again, a move to it outstanding");
     }
 
+    /// A new pod first becomes ready only once every replica holds its whole copy: not while a
+    /// member's latest heartbeat says it lacks one, or speaks of another table, nor while it
+    /// lacks one itself (#700).
+    #[test]
+    fn a_new_pod_is_not_ready_while_a_replica_lacks_its_copy() {
+        let mut three = config();
+        three.shards = 3;
+        let hear = |node: &mut Node, committed: Stamp, lacking: u32, now: Time| {
+            for peer in [2, 3] {
+                let beat = Message::Heartbeat {
+                    term: 1,
+                    leader: Some(3),
+                    committed,
+                    fresh: false,
+                    sent: now,
+                    wall: 0,
+                    hears: vec![(1, now)],
+                    leased: true,
+                    lacking: if peer == 3 { lacking } else { 0 },
+                };
+                let _ = node.receive(peer, beat, now);
+            }
+        };
+        let bare = table::first(&named(&[1, 2, 3]), 3, 0, 1);
+        let mut node = Node::new(1, address(1), three, [2, 3]);
+        let reply = |table: &Table| Message::TableReply {
+            table: table.clone(),
+        };
+        let _ = node.receive(3, reply(&bare), 0);
+        hear(&mut node, bare.stamp(), 1, 0);
+        let _ = node.tick(0);
+        assert!(!node.ready(0), "3 lacks a copy");
+        hear(&mut node, (1, 9), 0, ms(1));
+        let _ = node.tick(ms(1));
+        assert!(!node.ready(ms(1)), "3 speaks of another table");
+        hear(&mut node, bare.stamp(), 0, ms(2));
+        let _ = node.tick(ms(2));
+        assert!(node.ready(ms(2)), "every replica whole");
+        let replicated = table::first(&named(&[1, 2, 3]), 3, 2, 1);
+        let mut lacking = Node::new(1, address(1), three, [2, 3]);
+        let _ = lacking.receive(3, reply(&replicated), 0);
+        hear(&mut lacking, replicated.stamp(), 0, 0);
+        let _ = lacking.tick(0);
+        assert!(!lacking.ready(0), "it lacks the copies it replicates");
+        let said = lacking.tick(ms(500));
+        let counts: Vec<u32> = said
+            .iter()
+            .filter_map(|(_, message)| match message {
+                Message::Heartbeat { lacking, .. } => Some(*lacking),
+                _ => None,
+            })
+            .collect();
+        assert!(!counts.is_empty(), "no heartbeat");
+        assert!(
+            counts.iter().all(|count| *count == 2),
+            "it says it lacks two: {counts:?}"
+        );
+    }
+
     /// A replica that hears its owner but whose answers never come, under churning keys the
     /// cap evicts: the keys its owner keeps to send it again stay within what the shard holds
     /// and what a second adds, rather than growing with every key changed since, and the
@@ -7575,6 +7678,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
+                    lacking: 0,
                 };
                 let _ = owner.receive(peer, heard, now);
             }
@@ -7643,6 +7747,7 @@ mod tests {
                         wall: 0,
                         hears: vec![(1, now), (2, now), (3, now)],
                         leased: true,
+                        lacking: 0,
                     };
                     let _ = owner.receive(peer, heard, now);
                 }
@@ -8146,6 +8251,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
+                    lacking: 0,
                 };
                 queue.extend(node.receive(peer, beat, now));
             }
@@ -8214,6 +8320,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
+                    lacking: 0,
                 };
                 queue.extend(node.receive(peer, beat, now));
             }
@@ -8283,6 +8390,7 @@ mod tests {
             wall: 0,
             hears: vec![(1, ms(10)), (2, ms(10)), (3, ms(10))],
             leased: true,
+            lacking: 0,
         };
         let _ = node.receive(1, beat, ms(10));
         let ask = Message::PreVote {
