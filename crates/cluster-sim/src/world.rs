@@ -718,6 +718,16 @@ impl World {
         }
     }
 
+    /// Asks the leader to relocate `shard`'s replica `replacing` to `to`, as its planner will:
+    /// put in its next table if it stands. Whether a leader took it shows in the tables.
+    pub fn relocate(&mut self, shard: ShardId, to: NodeId, replacing: NodeId) {
+        if let Some(leader) = self.leader()
+            && let Some(pod) = self.pods.get_mut(&leader)
+        {
+            pod.node.store_mut().relocate(shard, to, replacing);
+        }
+    }
+
     /// Sets `id`'s clock running `ppm` parts per million fast, or slow if negative.
     pub fn set_clock_rate(&mut self, id: NodeId, ppm: i64) {
         let now = self.now;

@@ -16,6 +16,22 @@ pub struct Shard {
     pub term: u64,
 }
 
+/// A move the leader asks for: `to` takes `shard`, filled by its owner until caught up. An
+/// owner move hands it the shard; a relocation (`replacing` a replica) puts it in that
+/// replica's place, the owner serving throughout (#699).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Move {
+    /// The shard.
+    pub shard: ShardId,
+    /// The member taking it.
+    pub to: NodeId,
+    /// The replica it takes the place of; none for an owner move.
+    pub replacing: Option<NodeId>,
+    /// The number of the table it was planned from: a move dropped and asked for again is
+    /// another move.
+    pub from: (u64, u64),
+}
+
 /// The cluster's state as the leader publishes it, numbered by the leader's term and a version
 /// that rises with every table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,9 +49,9 @@ pub struct Table {
     /// The shards, by number.
     pub shards: Vec<Shard>,
     /// Shards to be handed by their owner to another member, a replica caught up: draining
-    /// members' shards, and those moved to even the load out. Each with the number of the
-    /// table it was planned from: a move dropped and asked for again is another move.
-    pub moves: Vec<(ShardId, NodeId, (u64, u64))>,
+    /// members' shards, and those moved to even the load out; and replicas to be relocated.
+    /// At most one a shard.
+    pub moves: Vec<Move>,
 }
 
 /// A table as what changed from the one before it: its number, its few lists whole, and the
@@ -54,7 +70,7 @@ pub struct Changes {
     /// Its members draining.
     pub draining: Vec<NodeId>,
     /// Its moves.
-    pub moves: Vec<(ShardId, NodeId, (u64, u64))>,
+    pub moves: Vec<Move>,
     /// The shards changed, by number.
     pub shards: Vec<(ShardId, Shard)>,
 }
@@ -160,10 +176,14 @@ impl Table {
     /// planned from.
     #[must_use]
     pub fn asked(&self, shard: ShardId) -> Option<(NodeId, (u64, u64))> {
-        self.moves
-            .iter()
-            .find(|(moving, _, _)| *moving == shard)
-            .map(|(_, to, from)| (*to, *from))
+        self.planned(shard)
+            .map(|planned| (planned.to, planned.from))
+    }
+
+    /// The move of `shard`, if one is asked for.
+    #[must_use]
+    pub fn planned(&self, shard: ShardId) -> Option<&Move> {
+        self.moves.iter().find(|planned| planned.shard == shard)
     }
 }
 
@@ -411,9 +431,20 @@ pub fn plan_moves(
             live.contains(member) && answering.contains(member) && !table.is_draining(*member)
         })
         .collect();
-    next.moves.retain(|(shard, to, _)| {
-        let owner = table.owner(*shard);
-        takers.contains(to) && owner.is_some_and(|owner| owner != *to && live.contains(&owner))
+    next.moves.retain(|planned| {
+        let Some(entry) = table.shards.get(usize::from(planned.shard)) else {
+            return false;
+        };
+        let owner_stands = entry
+            .owner
+            .is_some_and(|owner| owner != planned.to && live.contains(&owner));
+        let relocation_stands = planned.replacing.is_none_or(|replacing| {
+            // A draining owner's shard goes first, by a move of its own.
+            entry.owner.is_some_and(|owner| !table.is_draining(owner))
+                && entry.replicas.contains(&replacing)
+                && !entry.replicas.contains(&planned.to)
+        });
+        takers.contains(&planned.to) && owner_stands && relocation_stands
     });
     let mut owned: BTreeMap<NodeId, usize> = takers.iter().map(|member| (*member, 0)).collect();
     for shard in &table.shards {
@@ -421,12 +452,19 @@ pub fn plan_moves(
             *count += 1;
         }
     }
-    // A move already asked for counts as done.
-    for (shard, to, _) in &next.moves {
-        if let Some(count) = table.owner(*shard).and_then(|owner| owned.get_mut(&owner)) {
+    // An owner move already asked for counts as done; a relocation moves no ownership.
+    for planned in next
+        .moves
+        .iter()
+        .filter(|planned| planned.replacing.is_none())
+    {
+        if let Some(count) = table
+            .owner(planned.shard)
+            .and_then(|owner| owned.get_mut(&owner))
+        {
             *count = count.saturating_sub(1);
         }
-        if let Some(count) = owned.get_mut(to) {
+        if let Some(count) = owned.get_mut(&planned.to) {
             *count += 1;
         }
     }
@@ -455,7 +493,12 @@ pub fn plan_moves(
             .find(|replica| takers.contains(replica))
             .or_else(|| fewest(&owned));
         if let Some(to) = to {
-            next.moves.push((id, to, table.stamp()));
+            next.moves.push(Move {
+                shard: id,
+                to,
+                replacing: None,
+                from: table.stamp(),
+            });
             if let Some(count) = owned.get_mut(&to) {
                 *count += 1;
             }
@@ -492,7 +535,12 @@ pub fn plan_moves(
             })
             .or_else(|| candidates.first().copied());
         let Some(pick) = pick else { break };
-        next.moves.push((pick, light, table.stamp()));
+        next.moves.push(Move {
+            shard: pick,
+            to: light,
+            replacing: None,
+            from: table.stamp(),
+        });
         if let Some(count) = owned.get_mut(&heavy) {
             *count -= 1;
         }
@@ -526,19 +574,70 @@ pub fn moved(table: &Table, shard: ShardId, to: NodeId) -> Option<Table> {
     if was_replica && !table.is_draining(old) {
         entry.replicas.insert(0, old);
     }
-    next.moves.retain(|(moving, _, _)| *moving != shard);
+    next.moves.retain(|planned| planned.shard != shard);
     Some(next)
 }
 
-/// `table` with `shard` handed to `to`, as its owner reports `to` caught up on the move planned
-/// from table `from`: `None` unless the table asks for that move still, not one dropped since,
-/// or asked for again after, for which `to` may hold nothing.
+/// `table` asking for `shard`'s replica `replacing` to be relocated to `to`, planned from it:
+/// `None` unless that stands — no move of the shard asked for, `replacing` among its replicas,
+/// `to` a member not draining holding no copy, and the owner not draining, whose shard goes
+/// first by a move of its own.
 #[must_use]
-pub fn handed_on(table: &Table, shard: ShardId, to: NodeId, from: (u64, u64)) -> Option<Table> {
-    if table.asked(shard) != Some((to, from)) {
+pub fn relocate(table: &Table, shard: ShardId, to: NodeId, replacing: NodeId) -> Option<Table> {
+    let entry = table.shards.get(usize::from(shard))?;
+    let stands = table.planned(shard).is_none()
+        && table.has_member(to)
+        && !table.is_draining(to)
+        && entry
+            .owner
+            .is_some_and(|owner| owner != to && !table.is_draining(owner))
+        && entry.replicas.contains(&replacing)
+        && !entry.replicas.contains(&to);
+    if !stands {
         return None;
     }
-    moved(table, shard, to)
+    let mut next = table.clone();
+    next.moves.push(Move {
+        shard,
+        to,
+        replacing: Some(replacing),
+        from: table.stamp(),
+    });
+    next.moves.sort_unstable();
+    Some(next)
+}
+
+/// `table` with `to` in `replacing`'s place among `shard`'s replicas, its relocation done, the
+/// owner and term unchanged: `None` unless `replacing` is still one and `to` holds no copy.
+fn relocated(table: &Table, shard: ShardId, to: NodeId, replacing: NodeId) -> Option<Table> {
+    let mut next = table.clone();
+    let entry = next.shards.get_mut(usize::from(shard))?;
+    if entry.owner == Some(to) || entry.replicas.contains(&to) {
+        return None;
+    }
+    let slot = entry
+        .replicas
+        .iter_mut()
+        .find(|replica| **replica == replacing)?;
+    *slot = to;
+    next.moves.retain(|planned| planned.shard != shard);
+    Some(next)
+}
+
+/// `table` with `shard` handed to `to`, or `to` put in the place of the replica it relocates,
+/// as its owner reports `to` caught up on the move planned from table `from`: `None` unless the
+/// table asks for that move still, not one dropped since, or asked for again after, for which
+/// `to` may hold nothing.
+#[must_use]
+pub fn handed_on(table: &Table, shard: ShardId, to: NodeId, from: (u64, u64)) -> Option<Table> {
+    let planned = table.planned(shard)?;
+    if (planned.to, planned.from) != (to, from) {
+        return None;
+    }
+    match planned.replacing {
+        None => moved(table, shard, to),
+        Some(replacing) => relocated(table, shard, to, replacing),
+    }
 }
 
 #[cfg(test)]
@@ -555,6 +654,15 @@ mod tests {
             .iter()
             .map(|member| (*member, format!("pod-{member}:7000")))
             .collect()
+    }
+
+    fn owner_move(shard: ShardId, to: NodeId, from: (u64, u64)) -> Move {
+        Move {
+            shard,
+            to,
+            replacing: None,
+            from,
+        }
     }
 
     fn ids(table: &Table) -> Vec<NodeId> {
@@ -714,12 +822,12 @@ mod tests {
         let next = plan_moves(&table, &set(&[1, 2, 3, 4]), &set(&[1, 2, 3, 4]), 1).unwrap();
         assert_eq!(
             next.moves,
-            [(0, 2, table.stamp())],
+            [owner_move(0, 2, table.stamp())],
             "one at a time, to its first replica"
         );
         let all = plan_moves(&table, &set(&[1, 2, 3, 4]), &set(&[1, 2, 3, 4]), 16).unwrap();
-        assert!(all.moves.iter().any(|(shard, _, _)| *shard == 4));
-        for (shard, to, _) in &all.moves {
+        assert!(all.moves.iter().any(|planned| planned.shard == 4));
+        for Move { shard, to, .. } in &all.moves {
             assert_ne!(*to, 1);
             if table.owner(*shard) == Some(1) {
                 assert!(table.shards[usize::from(*shard)].replicas.contains(to));
@@ -757,6 +865,95 @@ mod tests {
         );
     }
 
+    /// A relocation is asked for only where it stands: `to` a member not draining holding no
+    /// copy, `replacing` a replica, the owner not draining, no move of the shard already. Done,
+    /// `to` takes `replacing`'s place among the replicas, the owner and term as they were; a
+    /// report on another move, or on one that no longer stands, completes nothing (#699).
+    #[test]
+    fn a_relocation_puts_its_taker_in_the_replicas_place() {
+        let mut table = first(&named(&[1, 2, 3]), 3, 2, 1);
+        table.members = named(&[1, 2, 3, 4, 5]);
+        assert_eq!(table.owner(0), Some(1));
+        assert_eq!(table.shards[0].replicas, [2, 3]);
+        assert_eq!(relocate(&table, 0, 4, 1), None, "the owner is no replica");
+        assert_eq!(relocate(&table, 0, 2, 3), None, "2 holds a copy");
+        assert_eq!(relocate(&table, 0, 1, 3), None, "1 owns it");
+        assert_eq!(relocate(&table, 0, 6, 3), None, "6 is no member");
+        let mut draining = table.clone();
+        draining.draining = vec![4];
+        assert_eq!(relocate(&draining, 0, 4, 3), None, "4 is draining");
+        draining.draining = vec![1];
+        assert_eq!(relocate(&draining, 0, 4, 3), None, "its owner is draining");
+        let asked = relocate(&table, 0, 4, 3).unwrap();
+        assert_eq!(
+            asked.moves,
+            [Move {
+                shard: 0,
+                to: 4,
+                replacing: Some(3),
+                from: table.stamp(),
+            }]
+        );
+        assert_eq!(asked.move_of(0), Some(4));
+        assert_eq!(relocate(&asked, 0, 5, 2), None, "one move a shard");
+        assert_eq!(handed_on(&asked, 0, 4, (9, 9)), None, "another move");
+        let done = handed_on(&asked, 0, 4, table.stamp()).unwrap();
+        assert_eq!(done.owner(0), Some(1));
+        assert_eq!(done.shards[0].replicas, [2, 4], "in 3's place");
+        assert_eq!(done.shards[0].term, 1, "no change of owner");
+        assert!(done.moves.is_empty());
+        let mut gone = asked.clone();
+        gone.shards[0].replicas = vec![2, 5];
+        assert_eq!(
+            handed_on(&gone, 0, 4, table.stamp()),
+            None,
+            "3 no longer a replica"
+        );
+        let mut filled = asked.clone();
+        filled.shards[0].replicas = vec![2, 3, 4];
+        assert_eq!(
+            handed_on(&filled, 0, 4, table.stamp()),
+            None,
+            "4 a replica already, filled in meanwhile"
+        );
+    }
+
+    /// The leader keeps a relocation while it stands, counting no ownership by it, and drops it
+    /// once it does not: `to` no longer answering or a replica already, `replacing` no longer
+    /// one, or the owner draining, whose shard then goes first by a move of its own (#699).
+    #[test]
+    fn a_relocation_is_kept_while_it_stands_and_moves_no_ownership() {
+        let all = set(&[1, 2, 3, 4]);
+        let table = first(&named(&[1, 2, 3, 4]), 8, 2, 1);
+        assert_eq!(table.owner(0), Some(1));
+        assert_eq!(table.shards[0].replicas, [2, 3]);
+        let asked = relocate(&table, 0, 4, 3).unwrap();
+        assert_eq!(
+            plan_moves(&asked, &all, &all, 16),
+            None,
+            "kept, and ownership even still"
+        );
+        let unanswering = plan_moves(&asked, &all, &set(&[1, 2, 3]), 16).unwrap();
+        assert!(unanswering.moves.is_empty(), "{:?}", unanswering.moves);
+        let mut filled = asked.clone();
+        filled.shards[0].replicas = vec![2, 3, 4];
+        assert!(
+            plan_moves(&filled, &all, &all, 16)
+                .unwrap()
+                .moves
+                .is_empty()
+        );
+        let mut lost = asked.clone();
+        lost.shards[0].replicas = vec![2];
+        assert!(plan_moves(&lost, &all, &all, 16).unwrap().moves.is_empty());
+        let mut draining = asked.clone();
+        draining.draining = vec![1];
+        let drained = plan_moves(&draining, &all, &all, 16).unwrap();
+        let planned = drained.planned(0).unwrap();
+        assert_eq!(planned.replacing, None, "the drain's own move");
+        assert_eq!(planned.to, 2, "to its first replica");
+    }
+
     #[test]
     fn a_member_joining_is_given_shards_until_no_two_differ_by_more_than_one() {
         let mut table = first(&named(&[1, 2, 3]), 9, 2, 1);
@@ -769,7 +966,7 @@ mod tests {
             };
             now = next;
             let moves = now.moves.clone();
-            for (shard, to, _) in moves {
+            for Move { shard, to, .. } in moves {
                 now = moved(&now, shard, to).unwrap();
             }
         }
@@ -806,7 +1003,7 @@ mod tests {
             "its first replica does not answer"
         );
         assert!(
-            next.moves.iter().all(|planned| planned.1 != 2),
+            next.moves.iter().all(|planned| planned.to != 2),
             "{:?}",
             next.moves
         );
@@ -826,7 +1023,12 @@ mod tests {
             next
         };
         let asked = publish(plan_moves(&table, &all, &all, 1).unwrap());
-        let (shard, to, before) = asked.moves[0];
+        let Move {
+            shard,
+            to,
+            from: before,
+            ..
+        } = asked.moves[0];
         let dropped = publish(plan_moves(&asked, &all, &set(&[1]), 1).unwrap());
         assert_eq!(dropped.move_of(shard), None);
         let again = publish(plan_moves(&dropped, &all, &all, 1).unwrap());

@@ -55,7 +55,7 @@ pub use key::{KIND_BIT, Kind};
 pub use keys::DroppedShard;
 pub use message::{Message, Stamp};
 pub use node::{Changed, Node, Outbox, Role};
-pub use table::{Shard, Table};
+pub use table::{Move, Shard, Table};
 
 /// A member: one pod in one life.
 pub type NodeId = u64;

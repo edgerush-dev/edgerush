@@ -32,7 +32,9 @@
 
 use bytes::Bytes;
 use edgerush_cluster::key::{joined, lower};
-use edgerush_cluster::table::{Changes as StoreChanges, Shard as StoreShard, Table as StoreTable};
+use edgerush_cluster::table::{
+    Changes as StoreChanges, Move as StoreMove, Shard as StoreShard, Table as StoreTable,
+};
 use edgerush_cluster::{Held, Kept, Key, Message, NodeId, ShardId, Stamp as StoreStamp};
 use edgerush_cluster_synchronous::{
     Answer as SyncAnswer, Basis as SyncBasis, MOST_SLOTS, Message as SyncMessage, Rule as SyncRule,
@@ -138,7 +140,7 @@ pub struct Shard {
     pub term: u64,
 }
 
-/// A shard to be handed on.
+/// A shard to be handed on, or one of its replicas relocated.
 #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
 pub struct Move {
     /// The shard.
@@ -150,6 +152,9 @@ pub struct Move {
     /// The table it was planned from.
     #[prost(message, optional, tag = "3")]
     pub from: Option<Stamp>,
+    /// The replica whose place it takes; none for the shard handed on.
+    #[prost(uint64, optional, tag = "4")]
+    pub replacing: Option<u64>,
 }
 
 /// A member, and where it is reached.
@@ -1657,26 +1662,28 @@ fn shard_from(shard: Shard) -> StoreShard {
     }
 }
 
-fn moves_to_wire(moves: Vec<(ShardId, NodeId, StoreStamp)>) -> Vec<Move> {
+fn moves_to_wire(moves: Vec<StoreMove>) -> Vec<Move> {
     moves
         .into_iter()
-        .map(|(shard, to, from)| Move {
-            shard: u32::from(shard),
-            to,
-            from: Some(stamp(from)),
+        .map(|planned| Move {
+            shard: u32::from(planned.shard),
+            to: planned.to,
+            from: Some(stamp(planned.from)),
+            replacing: planned.replacing,
         })
         .collect()
 }
 
-fn moves_from(moves: Vec<Move>) -> Result<Vec<(ShardId, NodeId, StoreStamp)>, Invalid> {
+fn moves_from(moves: Vec<Move>) -> Result<Vec<StoreMove>, Invalid> {
     moves
         .into_iter()
         .map(|planned| {
-            Ok((
-                shard_id(planned.shard)?,
-                planned.to,
-                stamp_from(planned.from)?,
-            ))
+            Ok(StoreMove {
+                shard: shard_id(planned.shard)?,
+                to: planned.to,
+                replacing: planned.replacing,
+                from: stamp_from(planned.from)?,
+            })
         })
         .collect()
 }
@@ -2072,8 +2079,27 @@ mod tests {
         prop::collection::btree_map(any::<u64>(), any::<String>(), 0..4)
     }
 
-    fn moves() -> impl Strategy<Value = Vec<(ShardId, NodeId, StoreStamp)>> {
-        prop::collection::vec((any::<ShardId>(), any::<u64>(), stamps()), 0..4)
+    fn moves() -> impl Strategy<Value = Vec<StoreMove>> {
+        prop::collection::vec(
+            (
+                any::<ShardId>(),
+                any::<u64>(),
+                any::<Option<u64>>(),
+                stamps(),
+            ),
+            0..4,
+        )
+        .prop_map(|moves| {
+            moves
+                .into_iter()
+                .map(|(shard, to, replacing, from)| StoreMove {
+                    shard,
+                    to,
+                    replacing,
+                    from,
+                })
+                .collect()
+        })
     }
 
     fn table() -> impl Strategy<Value = StoreTable> {
@@ -2606,6 +2632,7 @@ mod tests {
                 shard: past,
                 to: 2,
                 from: Some(Stamp::default()),
+                replacing: None,
             }],
             ..Table::default()
         };
