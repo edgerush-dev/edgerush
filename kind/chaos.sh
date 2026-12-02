@@ -2,11 +2,12 @@
 # The rate-limiting service under faults, end to end in a kind cluster (docs/06 §4, 10 §1):
 # kind/ratelimit.sh's cluster, service and load (kind/ratelimit-setup.sh), a fault struck
 # while both DataPlanes take load over one limit and within another, and what each admitted
-# and refused, and how long the service took to heal, written down, a line a run. It
-# measures: what kind's runs stay within is taken from its lines (#687), not judged here.
+# and refused, and how long the service took to heal, written down, a line a run; and each
+# run held to kind's envelope (kind/chaos-envelope.tsv, measured from such lines) and the
+# margins below, every run made before it fails. On the laptop alone, on demand: a long run.
 #
-#   kind/chaos.sh 1.37                       every fault once, then delete the cluster
-#   RUNS=5 kind/chaos.sh 1.37 F1 F7          F1 five times, then F7 five times
+#   kind/chaos.sh 1.37                       every fault three times, then delete the cluster
+#   RUNS=10 kind/chaos.sh 1.37 F1 F7         F1 ten times, then F7 ten times
 #   RESULTS=f1.tsv KEEP=1 kind/chaos.sh 1.37 F1
 #
 # The faults. "The key" is the Synchronous DataPlane's over the limit, "its owner" the
@@ -40,7 +41,8 @@
 # within the window are counted. Then, the fault over: the time until healed (three service
 # pods Ready, each serving one table, the same, unchanged for 3 s; the control plane and
 # both DataPlanes' pods Ready and answering), and 10 s over a limit of its own on each
-# DataPlane, admitted, to show each limiting as one again. Each run's three limits are its
+# DataPlane, admitted, to show each limiting as one again. Pods a run killed are replaced
+# after it, so that each kill strikes a container never restarted. Each run's three limits are its
 # own, from 20 kept for it in turn (a DataPlane takes at most 64): a key, quiet, is forgotten
 # within seconds, so one met again 20 runs on is new.
 #
@@ -54,7 +56,13 @@
 # then a line a run: the run, the fault, the pods struck, the owners of the four keys (so:
 # sync over, sw: sync within, ao and aw: async's; ? where none was told apart), each load's
 # answers in the window by status (200, 429 and any other, 000 for none), the seconds to
-# heal, the naming's generation after, and what each DataPlane admitted after.
+# heal, the naming's generation after, what each DataPlane admitted after, and what of the
+# run lay outside the envelope ("-" for nothing).
+#
+# The gate: each count may lie outside its fault's envelope by 5% of what the window's
+# limit takes (Lucas): admitted over the limit, either way, and unanswered there, by 30 of
+# 600; refused or unanswered within the other limit by 24, of the some 480 its load sends;
+# admitted after, either way, by 11 of 220; and the time to heal may be half again its most.
 
 set -euo pipefail
 
@@ -68,11 +76,22 @@ faults="${*:-$ALL}"
 for fault in $faults; do
     case " $ALL " in *" $fault "*) ;; *) echo "unknown fault $fault; known: $ALL" >&2; exit 2 ;; esac
 done
-RUNS=${RUNS:-1}
+RUNS=${RUNS:-3}
 RESULTS=${RESULTS:-target/kind/chaos-$(date +%Y%m%dT%H%M%S).tsv}
+ENVELOPE=kind/chaos-envelope.tsv
+for fault in $faults; do
+    awk -F'\t' -v fault="$fault" '$1 == fault { found = 1 } END { exit !found }' "$ENVELOPE" ||
+        { echo "no envelope for $fault in $ENVELOPE" >&2; exit 2; }
+done
 # Limits kept for runs in turn, three each.
 SLOTS=20
 WINDOW=30
+# The gate's margins, as the header has them.
+OVER_MARGIN=$((RATE * WINDOW * 5 / 100))
+WITHIN_MARGIN=24
+AFTER_MARGIN=$(((RATE * 10 + BURST) * 5 / 100))
+HEAL_FACTOR=1.5
+RUN_COLUMNS="run fault struck so sw ao aw s_over_200 s_over_429 s_over_other s_within_200 s_within_429 s_within_other a_over_200 a_over_429 a_over_other a_within_200 a_within_429 a_within_other heal_s generation after_s_200 after_a_200"
 
 SERVICE=app.kubernetes.io/component=ratelimit,gateway.edgerush.dev/control-plane=edge
 CONTROLLER=app.kubernetes.io/component=controller,gateway.edgerush.dev/control-plane=edge
@@ -250,9 +269,39 @@ heal() {
     return 1
 }
 
+# What of fault $1's run, its results line $2, lies outside the fault's envelope by more than
+# the margins: "<column> <value> outside <low>..<high>", comma-separated, or "-" for nothing.
+outside() {
+    awk -F'\t' -v fault="$1" -v line="$2" -v columns="$RUN_COLUMNS" -v over="$OVER_MARGIN" \
+        -v within="$WITHIN_MARGIN" -v after="$AFTER_MARGIN" -v heal="$HEAL_FACTOR" '
+        BEGIN {
+            n = split(columns, name, " ")
+            split(line, field, "\t")
+            for (i = 1; i <= n; i++) value[name[i]] = field[i]
+        }
+        /^#/ { next }
+        !header { for (i = 1; i <= NF; i++) column[i] = $i; header = NF; next }
+        $1 == fault {
+            found = 1
+            for (i = 2; i <= header; i++) {
+                c = column[i]
+                if (split($i, range, "-") == 1) range[2] = range[1]
+                if (c ~ /_over_200$/) { low = range[1] - over; high = range[2] + over }
+                else if (c ~ /_over_other$/) { low = 0; high = range[2] + over }
+                else if (c ~ /_within_/) { low = 0; high = range[2] + within }
+                else if (c == "heal_s") { low = 0; high = range[2] * heal }
+                else if (c ~ /^after_/) { low = range[1] - after; high = range[2] + after }
+                else { out = out (out == "" ? "" : ", ") "unknown envelope column " c; continue }
+                if (!(c in value) || value[c] + 0 < low || value[c] + 0 > high)
+                    out = out (out == "" ? "" : ", ") c " " value[c] " outside " low ".." high
+            }
+        }
+        END { if (!found) print "no envelope for " fault; else print (out == "" ? "-" : out) }
+    ' "$ENVELOPE"
+}
+
 mkdir -p "$(dirname "$RESULTS")"
-printf '%s\n' "run fault struck so sw ao aw s_over_200 s_over_429 s_over_other s_within_200 s_within_429 s_within_other a_over_200 a_over_429 a_over_other a_within_200 a_within_429 a_within_other heal_s generation after_s_200 after_a_200" |
-    tr ' ' '\t' >"$RESULTS"
+printf '%s\toutside\n' "$(tr ' ' '\t' <<<"$RUN_COLUMNS")" >"$RESULTS"
 echo "== results to $RESULTS"
 
 # Runs fault $1 as run $2.
@@ -288,7 +337,7 @@ run() {
         if [ "${#rose[@]}" = 1 ]; then owners+=("${rose[0]}"); else owners+=("?"); fi
     done
     [ "${owners[0]}" != "?" ] || fail "run $n ($fault): the key's owner not told apart"
-    local owner=${owners[0]} owner_name=${svc_names[${owners[0]}]} struck="-"
+    local owner=${owners[0]} owner_name=${svc_names[${owners[0]}]} struck="-" killed=()
 
     # A follower: owning none of the four keys if one does, else not the key.
     local follower=""
@@ -306,13 +355,15 @@ run() {
     t0=$(date +%s%N)
     case $fault in
         F0) ;;
-        F1) at 10; signal KILL "$owner_name"; struck=$owner_name ;;
-        F2) at 10; signal KILL "${svc_names[$follower]}"; struck=${svc_names[$follower]} ;;
+        F1) at 10; signal KILL "$owner_name"; struck=$owner_name; killed=("$owner_name") ;;
+        F2) at 10; signal KILL "${svc_names[$follower]}"; struck=${svc_names[$follower]}
+            killed=("${svc_names[$follower]}") ;;
         F3) at 10; k -n edge delete pod "$owner_name" --wait=false >/dev/null; struck=$owner_name ;;
         F4) at 10
             signal KILL "${sync_pod%% *}"
             signal KILL "${async_pod%% *}"
-            struck="${sync_pod%% *},${async_pod%% *}" ;;
+            struck="${sync_pod%% *},${async_pod%% *}"
+            killed=("${sync_pod%% *}" "${async_pod%% *}") ;;
         F5) at 10
             cut_off "$owner_name" "${sync_pod##* }"
             cut_off "${svc_names[$async_owner]}" "${async_pod##* }"
@@ -377,14 +428,29 @@ run() {
     line="$n	$fault	$struck	${name_of[0]}	${name_of[1]}	${name_of[2]}	${name_of[3]}"
     for key in so sw ao aw; do line+="	$(tally "$work/$key" "$t0" "$t_end")"; done
     line+="	$healed	$generation	$(grep -c ' 200$' "$work/as" || true)	$(grep -c ' 200$' "$work/aa" || true)"
-    echo "$line" >>"$RESULTS"
+    local verdict
+    verdict=$(outside "$fault" "$line")
+    echo "$line	$verdict" >>"$RESULTS"
     echo "   run $n $fault: struck $struck; sync over $(tally "$work/so" "$t0" "$t_end" | tr '\t' /), within $(tally "$work/sw" "$t0" "$t_end" | tr '\t' /); async over $(tally "$work/ao" "$t0" "$t_end" | tr '\t' /), within $(tally "$work/aw" "$t0" "$t_end" | tr '\t' /) (200/429/other); healed in ${healed} s, generation $generation"
+    if [ "$verdict" != "-" ]; then
+        echo "   OUTSIDE kind's envelope: $verdict"
+        outside_runs=$((outside_runs + 1))
+    fi
+
+    # Pods killed replaced, untimed: the kubelet restarts a container crashed again only after
+    # a wait doubling from 10 s to 5 min, so a pod killed a second time would heal at its pace,
+    # not the service's. A new pod's first restart is at once.
+    if [ "${#killed[@]}" -gt 0 ]; then
+        k -n edge delete pod "${killed[@]}" >/dev/null
+        heal >/dev/null || fail "run $n ($fault): the service never healed with its killed pods replaced"
+    fi
 
     # Quiet, so that this run's keys are forgotten before the next run's owners are told apart.
     sleep 5
 }
 
 n=0
+outside_runs=0
 for fault in $faults; do
     echo "== $fault"
     for _ in $(seq 1 "$RUNS"); do
@@ -392,4 +458,5 @@ for fault in $faults; do
         run "$fault" "$n"
     done
 done
-pass "every fault run, $n runs, written to $RESULTS"
+[ "$outside_runs" = 0 ] || fail "$outside_runs of $n runs outside kind's envelope, written to $RESULTS"
+pass "every fault run, $n runs, all within kind's envelope, written to $RESULTS"
