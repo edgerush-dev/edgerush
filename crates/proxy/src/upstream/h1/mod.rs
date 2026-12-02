@@ -78,10 +78,17 @@ pub struct H1Limits {
     /// the expectation is one that means to read the body anyway, and the client is
     /// waiting on both of them meanwhile.
     pub continue_wait: Duration,
-    /// How many idle connections a worker keeps to any one destination.
+    /// How many idle HTTP/1 connections a worker keeps to any one destination. One
+    /// coming back past it is kept, and the destination's oldest let go of.
+    ///
+    /// As many as the worker has places, so that no load it can carry finds its
+    /// connections closed after one answer and opened again for the next. The newest are
+    /// taken first, so those a burst left under them go unused and time out
+    /// ([13 §7](../../../../docs/13-http1-upstream.md)).
     pub idle_per_destination: usize,
-    /// How many it keeps in all. Workers do not share, so a pod's total is this times
-    /// the number of them.
+    /// How many it keeps in all, the worker's oldest let go of past it, whichever
+    /// destination it is for. Workers do not share, so a pod's total is this times the
+    /// number of them.
     pub idle_total: usize,
     /// How long a connection may sit unused before it is dropped rather than trusted.
     pub idle_timeout: Duration,
@@ -100,6 +107,8 @@ pub struct H1Limits {
     /// HTTP/2 connections a worker keeps to any one destination, being opened and closing
     /// ones included.
     pub h2_connections: usize,
+    /// HTTP/2 connections a worker keeps to all destinations together, the same way.
+    pub h2_connections_total: usize,
     /// Requests that may wait for a place on an HTTP/2 connection to any one destination.
     pub h2_waiting: usize,
     /// How many exchanges a worker will have in hand at once, counted from before a
@@ -138,14 +147,15 @@ impl Default for H1Limits {
             final_head: Duration::from_secs(60),
             idle: Duration::from_secs(30),
             continue_wait: Duration::from_secs(1),
-            idle_per_destination: 8,
-            idle_total: 256,
+            idle_per_destination: 1024,
+            idle_total: 1024,
             idle_timeout: Duration::from_secs(30),
             max_age: Duration::from_secs(5 * 60),
             sweep: Duration::from_secs(1),
             connect: Duration::from_secs(5),
             h2_streams: 100,
             h2_connections: 8,
+            h2_connections_total: 256,
             h2_waiting: 1024,
             exchanges: 1024,
             storage: crate::storage::LIMIT,

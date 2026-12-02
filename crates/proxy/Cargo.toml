@@ -134,6 +134,11 @@ harness = false
 required-features = ["fuzzing"]
 
 [[bench]]
+name = "pool"
+harness = false
+required-features = ["fuzzing"]
+
+[[bench]]
 name = "proxy_protocol"
 harness = false
 required-features = ["fuzzing"]
