@@ -24,7 +24,7 @@
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use edgerush_ratelimit::service::pooled::{
-    self, Entry, Levers, Outcome, Participant, Registry, Replied, Reply, Routing,
+    self, Entry, Outcome, Participant, Registry, Replied, Reply, Routing,
 };
 use edgerush_ratelimit::service::{Batch, Contract, Keyed, PodId, owner};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
@@ -168,7 +168,6 @@ fn held(burst: u64, admitted: usize) -> Arc<Entry> {
 /// As [`held`], for `key`.
 fn held_key(key: &[u8], burst: u64, admitted: usize) -> Arc<Entry> {
     let mut participant = participant();
-    participant.set_levers(Levers { poll_quiet: false });
     let contract = contract(burst);
     participant.decide_all(&[(key, contract)], 0);
     participant.on_cycle(10 * MS);

@@ -54,8 +54,8 @@
 #                                             client addresses (1000 unless said), each a
 #                                             quiet key of its own; by the levers:
 #                                             VARIANTS ours-rl-default (left out),
-#                                             ours-rl-protocol (quiet keys polled, every key
-#                                             visited), -nopoll and -sched, ours-local
+#                                             ours-rl-protocol (every key visited every
+#                                             cycle), ours-local
 #                                             (local mode: the
 #                                             process alone, no service), ours-sync
 #                                             (the synchronous mode: a pod of its own
@@ -794,18 +794,11 @@ rl_per_second() {
 # `$1` says.
 rl_config() { # levers
     local sharing
-    levers() { # poll_quiet_keys schedule_keys
-        printf ', poll_quiet_keys: %s, schedule_keys: %s' "$1" "$2"
-    }
     case "$1" in
     # As configured with its levers left out: the fastest.
     default) sharing= ;;
-    # Every lever said, so that a name keeps its meaning whatever the defaults: the
-    # protocol's (quiet keys polled, every key visited); quiet keys not polled; and quiet
-    # keys polled, visiting only the keys that need it.
-    protocol) sharing=$(levers true false) ;;
-    nopoll) sharing=$(levers false false) ;;
-    sched) sharing=$(levers true true) ;;
+    # The protocol's: every key visited every cycle, rather than only those that need it.
+    protocol) sharing=', schedule_keys: false' ;;
     # Local mode: no service, no levers; the synchronous mode has none either.
     local-mode | sync-mode) sharing= ;;
     *) echo "no levers $1" >&2; exit 2 ;;

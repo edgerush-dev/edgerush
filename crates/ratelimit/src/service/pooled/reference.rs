@@ -6,8 +6,9 @@
 
 use crate::reference::{Model, TokenBucket};
 use crate::service::{
-    Batch, CUT_OFF_CYCLES, Contract, Entry, FixedState, MOST_UNACKNOWLEDGED, PlaneId, PodId,
-    Queued, RESEND_AFTER_CYCLES, Report, Unseen, cut_off_from_owner, fnv1a, mix, taken_as_of,
+    Batch, CUT_OFF_CYCLES, Contract, Entry, FixedState, MOST_UNACKNOWLEDGED, POLL_AFTER_CYCLES,
+    PlaneId, PodId, Queued, RESEND_AFTER_CYCLES, Report, Unseen, cut_off_from_owner, fnv1a, mix,
+    taken_as_of,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::BuildHasher;
@@ -119,6 +120,8 @@ pub(super) struct PlaneKey {
     pub(super) last_request: Option<u64>,
     /// When a pod last answered about it.
     pub(super) heard: Option<u64>,
+    /// When the poll after its last report is due, until it is sent ([`POLL_AFTER_CYCLES`]).
+    pub(super) poll_at: Option<u64>,
 }
 
 impl PlaneKey {
@@ -139,6 +142,7 @@ impl PlaneKey {
             others: 0,
             last_request: None,
             heard: None,
+            poll_at: None,
         }
     }
 
@@ -368,7 +372,8 @@ impl<S: BuildHasher + Clone> DataPlane<S> {
     }
 
     /// The cycle's work at `now`: allowances set for the next cycle, batches and polls for
-    /// every owner.
+    /// every owner. A key polls its owner once, some cycles after a report, to hear what the
+    /// other data planes reported meanwhile, unless it reports again first.
     pub(super) fn on_cycle(&mut self, now: u64) {
         let resend_after = RESEND_AFTER_CYCLES * self.cycle;
         let cycle = self.cycle;
@@ -403,7 +408,12 @@ impl<S: BuildHasher + Clone> DataPlane<S> {
                 (sees / (at.others + 1)).max(1) + left.min(1)
             });
             at.spent = 0;
+            let poll_due = at.poll_at.is_some_and(|due| due <= now);
             let Some(owner) = at.owner else {
+                // No owner to poll.
+                if poll_due {
+                    at.poll_at = None;
+                }
                 continue;
             };
             // Ages count back from now, as the batch its entries join is made: every batch waiting
@@ -430,10 +440,16 @@ impl<S: BuildHasher + Clone> DataPlane<S> {
                 self.numbered += 1;
                 entries.push(entry);
                 reported = true;
+                // Its poll after any earlier report put off.
+                at.poll_at = Some(now.saturating_add(POLL_AFTER_CYCLES * cycle));
+            } else if poll_due {
+                // Sent now, or not needed: a report sent again is answered as the poll would
+                // be, and a key no longer in use has a full bucket at its owner too.
+                at.poll_at = None;
             }
             let in_use = at.last_request.is_some_and(|last| now - last <= hold)
                 || !at.unacknowledged.is_empty();
-            if !reported && in_use {
+            if !reported && in_use && poll_due {
                 entries.push(Entry {
                     key: key.clone(),
                     contract: at.contract,

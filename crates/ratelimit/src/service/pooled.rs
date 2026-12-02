@@ -43,8 +43,9 @@ pub use routing::{Replied, Reply, Routing};
 pub use word::fits;
 
 use super::{
-    Batch, CUT_OFF_CYCLES, Contract, Entry as BatchEntry, MOST_UNACKNOWLEDGED, PlaneId, Queued,
-    RESEND_AFTER_CYCLES, Report, Room, Unseen, cut_off_from_owner, encoded_entry_bytes,
+    Batch, CUT_OFF_CYCLES, Contract, Entry as BatchEntry, MOST_UNACKNOWLEDGED, POLL_AFTER_CYCLES,
+    PlaneId, Queued, RESEND_AFTER_CYCLES, Report, Room, Unseen, cut_off_from_owner,
+    encoded_entry_bytes,
 };
 use crate::chunked::{self, MinHeap};
 use crate::cutoff::{self, Count, First, Lately, Places};
@@ -91,23 +92,6 @@ pub enum Decision {
     Admit,
     /// Refused.
     Refuse,
-}
-
-/// What a participant may give up of accuracy for throughput, each the user's to choose.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Levers {
-    /// Whether a key with nothing to report is polled every cycle while it is in use, to
-    /// keep its copy fresh. Off, a quiet key's copy is as fresh as its last answer until it
-    /// has something to report again: messages no longer grow with the keys in use, only
-    /// with those admitting.
-    pub poll_quiet: bool,
-}
-
-impl Default for Levers {
-    /// The protocol as `DataPlane` keeps it: quiet keys polled.
-    fn default() -> Self {
-        Self { poll_quiet: true }
-    }
 }
 
 /// Shards of a [`Registry`]: so many that each holds few of the process's keys. A shard's
@@ -929,11 +913,7 @@ struct Tracked<P, K> {
     /// one started after is answered: the owner answered those under the old ones, and their
     /// buckets are not taken (#690).
     replaced: Fence,
-    /// Scheduled, whether it is to be visited at the next cycle.
-    queued: bool,
-    /// Whether it is among the keys left out of their owners' pieces, to be visited first
-    /// at the next cycle.
-    left_out: bool,
+    flags: Flags,
 }
 
 impl<P, K> Tracked<P, K> {
@@ -984,11 +964,46 @@ impl<P, K> Tracked<P, K> {
     }
 }
 
-/// An exchange's number, the low 48 bits of it, in six bytes that sit beside a key's two
-/// flags where the eight of a whole number would make its block a size larger: 0 for none.
+/// An exchange's number, the low 48 bits of it, in six bytes that sit beside a key's flags
+/// where the eight of a whole number would make its block a size larger: 0 for none.
 /// Wrapping takes 2^47 exchanges, centuries at thousands a second.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Fence([u8; 6]);
+
+/// A key's flags, in the one byte beside its fence that keeps its block a size smaller than
+/// a byte for each would.
+#[derive(Clone, Copy, Debug, Default)]
+struct Flags(u8);
+
+impl Flags {
+    /// Scheduled, whether it is to be visited at the next cycle.
+    const QUEUED: u8 = 1;
+    /// Whether it is among the keys left out of their owners' pieces, to be visited first at
+    /// the next cycle.
+    const LEFT_OUT: u8 = 1 << 1;
+    /// Whether the poll that follows its latest report has come due and is yet to be sent
+    /// ([`POLL_AFTER_CYCLES`]).
+    const POLL_DUE: u8 = 1 << 2;
+
+    fn has(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+
+    fn set(&mut self, flag: u8, on: bool) {
+        if on {
+            self.0 |= flag;
+        } else {
+            self.0 &= !flag;
+        }
+    }
+
+    /// Whether `flag` was set, cleared.
+    fn take(&mut self, flag: u8) -> bool {
+        let had = self.has(flag);
+        self.set(flag, false);
+        had
+    }
+}
 
 impl Fence {
     const MASK: u64 = (1 << 48) - 1;
@@ -1175,7 +1190,6 @@ pub struct Participant<S, R: Routing> {
     unanswered: BTreeMap<R::Pod, u64>,
     /// Answers whose buckets were not taken, a later one from the pod taken already.
     late: u64,
-    levers: Levers,
     /// The latest time it was given: an exchange's start.
     last_now: u64,
     polls: u64,
@@ -1217,6 +1231,11 @@ pub struct Participant<S, R: Routing> {
     /// one put back in its place when one comes due early; and one for each entry replaced
     /// or evicted, until it comes or is dropped ([`Self::stale`]), holding the entry.
     evictions: MinHeap<Due>,
+    /// When the poll after each report sent in the last few cycles is due
+    /// ([`POLL_AFTER_CYCLES`]): as many as the reports sent in that time, however many keys
+    /// are held. Made with its first chunk, so that what it is counted as taking does not
+    /// jump at the first report.
+    polls_after: MinHeap<PollDue, POLL_CHUNK>,
     /// Keys visited, all told.
     visits: u64,
     /// The keys the last cycle left out of their owners' pieces, to be visited first at the
@@ -1254,6 +1273,20 @@ impl Ord for Due {
     }
 }
 
+/// When the poll after a key's report is due: the key by its hash, as its answers name it,
+/// and the report by its number. It holds no entry, which would keep a key evicted meanwhile
+/// from being freed until it came.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PollDue {
+    at: u64,
+    hash: u64,
+    report: u64,
+}
+
+/// Polls' times, 24 bytes each, to a chunk of 65,520 bytes: mimalloc's 64 KiB class, as the
+/// eviction times' (`chunked`).
+const POLL_CHUNK: usize = 2_730;
+
 /// What visiting a key in a cycle reads and writes besides the key.
 struct Visit<'a, S, R: Routing> {
     now: u64,
@@ -1261,7 +1294,10 @@ struct Visit<'a, S, R: Routing> {
     /// How long a key's owner may go unanswered before it is cut off from it
     /// ([`cut_off_from_owner`]).
     cut_off_after: u64,
-    poll_quiet: bool,
+    /// How long after a key's report its poll is due ([`POLL_AFTER_CYCLES`]).
+    poll_after: u64,
+    /// When keys' polls are due ([`Participant::polls_after`]).
+    polls_after: &'a mut MinHeap<PollDue, POLL_CHUNK>,
     hasher: &'a S,
     routing: &'a R,
     unanswered: &'a BTreeMap<R::Pod, u64>,
@@ -1294,10 +1330,10 @@ impl<S: BuildHasher, R: Routing> Visit<'_, S, R> {
     }
 
     /// The cycle's work on one key, as `DataPlane::on_cycle` does it on each: its count
-    /// drained into the ledger, its reports sent or sent again, a poll if it is in use with
-    /// nothing to report. Whether it needs visiting at the next cycle too: a ledger it could
-    /// not send, its owner's exchange in flight or its piece full; reports not yet
-    /// acknowledged; a poll due every cycle. A key its owner's piece
+    /// drained into the ledger, its reports sent or sent again, and its poll after a report,
+    /// come due, if it is in use with nothing to report. Whether it needs visiting at the
+    /// next cycle too: a ledger it could not send, its owner's exchange in flight or its piece
+    /// full; reports not yet acknowledged. A key its owner's piece
     /// has no room for is treated as one whose owner is busy: what it has not sent stays in
     /// its ledger, unnumbered, and reports due to go again stay due.
     fn key(&mut self, tracked: &mut Tracked<R::Pod, R::Key>) -> bool {
@@ -1315,6 +1351,8 @@ impl<S: BuildHasher, R: Routing> Visit<'_, S, R> {
             entry.others.store(0, Ordering::Release);
         }
         let Some(owner) = tracked.owner else {
+            // No owner to poll.
+            tracked.flags.set(Flags::POLL_DUE, false);
             return false;
         };
         let free = |pod: &R::Pod| !self.sending.contains_key(pod);
@@ -1339,6 +1377,7 @@ impl<S: BuildHasher, R: Routing> Visit<'_, S, R> {
             *self.forgiven += unseen.empty_if_stale(hold, now);
         }
         let mut reported = false;
+        let mut fresh = false;
         for unseen in tracked.unacknowledged.as_mut_slice() {
             if now - unseen.last >= self.resend_after {
                 if !room.take(bytes) {
@@ -1362,13 +1401,14 @@ impl<S: BuildHasher, R: Routing> Visit<'_, S, R> {
             *self.numbered += 1;
             entries.push(report);
             reported = true;
+            fresh = true;
         }
         let entry = &tracked.entry;
         let key = &entry.key;
         let last = entry.last_request.load(Ordering::Relaxed);
         let in_use = now.saturating_sub(last) <= hold || !tracked.unacknowledged.is_empty();
-        let polled = in_use && self.poll_quiet;
-        if !reported && polled {
+        let poll_due = tracked.flags.has(Flags::POLL_DUE);
+        if !reported && in_use && poll_due {
             if room.take(bytes) {
                 entries.push(BatchEntry {
                     key: key.clone(),
@@ -1379,6 +1419,12 @@ impl<S: BuildHasher, R: Routing> Visit<'_, S, R> {
                 left_out = true;
             }
         }
+        // Its poll sent, or not needed: a report sent again at the same visit is answered as
+        // one would be, and a key no longer in use has a full bucket at its owner too. Left
+        // out of its owner's piece, it stays due, for the next cycle's first visits.
+        if poll_due && !left_out {
+            tracked.flags.set(Flags::POLL_DUE, false);
+        }
         self.cut_off |= in_use
             && tracked
                 .heard
@@ -1387,6 +1433,16 @@ impl<S: BuildHasher, R: Routing> Visit<'_, S, R> {
         if !entries.is_empty() {
             // Hashed once a visit, for every entry it queues.
             let keyed = (keys::hash(self.hasher, key), tracked.routed);
+            // A report's answer is made as it reaches the owner, perhaps before the other
+            // data planes' reports of the same moments: a poll a few cycles on hears them, put
+            // off by any report before then (#137).
+            if fresh {
+                self.polls_after.push(PollDue {
+                    at: now.saturating_add(self.poll_after),
+                    hash: keyed.0,
+                    report: tracked.sent,
+                });
+            }
             if let Some(also) = also {
                 let queued = self.queued.entry(also).or_default().at(now);
                 for entry in &entries {
@@ -1400,7 +1456,7 @@ impl<S: BuildHasher, R: Routing> Visit<'_, S, R> {
         }
         self.left_out = left_out;
         self.keys_left_out += u64::from(left_out);
-        !tracked.unacknowledged.is_empty() || polled || left_out
+        !tracked.unacknowledged.is_empty() || left_out
     }
 
     /// Visits `tracked`, `handle`'s, and lists it to go first at the next cycle if it was
@@ -1414,11 +1470,11 @@ impl<S: BuildHasher, R: Routing> Visit<'_, S, R> {
         next: &mut Vec<Handle>,
     ) {
         let again = self.key(tracked);
-        tracked.left_out = self.left_out;
-        tracked.queued = scheduled && again;
+        tracked.flags.set(Flags::LEFT_OUT, self.left_out);
+        tracked.flags.set(Flags::QUEUED, scheduled && again);
         if self.left_out {
             left_out.push(handle);
-        } else if tracked.queued {
+        } else if tracked.flags.has(Flags::QUEUED) {
             next.push(handle);
         }
     }
@@ -1435,8 +1491,8 @@ fn listed<'a, S: BuildHasher, P, K>(
 
 /// Queues `tracked` to be visited at the next cycle, unless it is already.
 fn queue<P, K>(tracked: &mut Tracked<P, K>, runnable: &mut Vec<Handle>) {
-    if !tracked.queued {
-        tracked.queued = true;
+    if !tracked.flags.has(Flags::QUEUED) {
+        tracked.flags.set(Flags::QUEUED, true);
         runnable.push(Handle::new(Arc::clone(&tracked.entry)));
     }
 }
@@ -1466,7 +1522,6 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             taken: BTreeMap::new(),
             unanswered: BTreeMap::new(),
             late: 0,
-            levers: Levers::default(),
             last_now: 0,
             polls: 0,
             exchange_timeout: RESEND_AFTER_CYCLES * cycle.max(1),
@@ -1485,6 +1540,7 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             runnable: Vec::new(),
             next_runnable: Vec::new(),
             evictions: MinHeap::new(),
+            polls_after: MinHeap::with_chunk(),
             visits: 0,
             left_out: Vec::new(),
             spare_left_out: Vec::new(),
@@ -1512,9 +1568,9 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             entry.unclaim_signal();
             if let Some(tracked) = self.keys.get_mut(&entry.key)
                 && Arc::ptr_eq(&tracked.entry, &entry)
-                && !tracked.queued
+                && !tracked.flags.has(Flags::QUEUED)
             {
-                tracked.queued = true;
+                tracked.flags.set(Flags::QUEUED, true);
                 self.runnable.push(Handle::new(entry));
             }
         }
@@ -1584,12 +1640,6 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         self.exchange_timeout = timeout.max(1);
     }
 
-    /// What it gives up of accuracy for throughput ([`Levers`]): the defaults unless set.
-    /// Set before it holds any key.
-    pub fn set_levers(&mut self, levers: Levers) {
-        self.levers = levers;
-    }
-
     /// One exchange in flight to a service pod at a time: while a pod has one, nothing new
     /// goes to it — what is admitted gathers in each key's ledger, and its keys are neither
     /// polled nor sent again (the exchange in flight refreshes them) — and the next batch
@@ -1637,10 +1687,12 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
     }
 
     /// What the tables holding its keys take, as mimalloc allocates them: its own, of what it
-    /// keeps of each key, and its registry's and workers' handles' ([`Registry::tables`]).
+    /// keeps of each key, its registry's and workers' handles' ([`Registry::tables`]), and the
+    /// times the polls after its reports are due, one for each report sent in the last few
+    /// cycles, in chunks of 64 KiB, the first made with the participant.
     #[must_use]
     pub fn tables(&self) -> u64 {
-        self.keys.bytes() + self.registry.tables()
+        self.keys.bytes() + self.registry.tables() + self.polls_after.bytes()
     }
 
     /// Keys evicted to stay within its capacity, all told.
@@ -1842,8 +1894,7 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             unsent_since: 0,
             heard: Heard::default(),
             replaced: Fence::default(),
-            queued: false,
-            left_out: false,
+            flags: Flags::default(),
         };
         self.registry.insert(Arc::clone(&tracked.entry));
         self.holding += Self::key_bytes(&tracked.entry.key);
@@ -1902,11 +1953,13 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             }
             waiting
         });
+        self.polls_due(now);
         let mut visit = Visit {
             now,
             resend_after,
             cut_off_after: CUT_OFF_CYCLES * self.cycle,
-            poll_quiet: self.levers.poll_quiet,
+            poll_after: POLL_AFTER_CYCLES * self.cycle,
+            polls_after: &mut self.polls_after,
             hasher: &self.hasher,
             routing: &self.routing,
             unanswered: &self.unanswered,
@@ -1934,11 +1987,11 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
                     visit.listed(handle, tracked, scheduled, &mut left_out, &mut next);
                     // Marked visited for the walk below, left out again or not; those
                     // that were are marked so again after it.
-                    tracked.left_out = true;
+                    tracked.flags.set(Flags::LEFT_OUT, true);
                 }
             }
             for tracked in self.keys.iter_mut() {
-                if std::mem::take(&mut tracked.left_out) {
+                if tracked.flags.take(Flags::LEFT_OUT) {
                     continue;
                 }
                 visits += 1;
@@ -1947,7 +2000,7 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             }
             for handle in &left_out {
                 if let Some(tracked) = listed(&mut self.keys, handle) {
-                    tracked.left_out = true;
+                    tracked.flags.set(Flags::LEFT_OUT, true);
                 }
             }
         } else {
@@ -2064,6 +2117,30 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         self.evicted += evicted;
         if self.scheduled {
             self.stale += evicted;
+        }
+    }
+
+    /// The polls come due at `now`: each marked on its key, to be sent at this cycle's visit,
+    /// and the key queued for it if scheduled; dropped if the key has reported since, its own
+    /// poll to come later, or is no longer kept. Looked up by hash and report, as answers are,
+    /// not entry: a key replaced under other numbers keeps its poll (#690). A key made again
+    /// since may share the number before its first report: polled once more, which costs a
+    /// poll and nothing else.
+    fn polls_due(&mut self, now: u64) {
+        while self.polls_after.peek().is_some_and(|due| due.at <= now) {
+            let Some(due) = self.polls_after.pop() else {
+                break;
+            };
+            let Some(tracked) = self.keys.by_hash_mut(due.hash) else {
+                continue;
+            };
+            if tracked.sent != due.report {
+                continue;
+            }
+            tracked.flags.set(Flags::POLL_DUE, true);
+            if self.scheduled {
+                queue(tracked, &mut self.runnable);
+            }
         }
     }
 
@@ -2245,8 +2322,8 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
                 continue;
             }
             tracked.owner = owner;
-            if self.scheduled && !tracked.queued {
-                tracked.queued = true;
+            if self.scheduled && !tracked.flags.has(Flags::QUEUED) {
+                tracked.flags.set(Flags::QUEUED, true);
                 self.runnable.push(Handle::new(Arc::clone(&tracked.entry)));
             }
             let Some(owner) = owner else {

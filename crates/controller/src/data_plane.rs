@@ -677,7 +677,6 @@ fn rate_limiting(limiting: &DataPlaneRateLimiting) -> Result<PlaneRateLimiting, 
         PlaneRateLimitMode::Synchronous => Some(RateLimitService {
             addresses: Vec::new(),
             cycle_ms: None,
-            poll_quiet_keys: None,
             schedule_keys: None,
             tls: None,
             key_secret: None,
@@ -697,7 +696,6 @@ fn rate_limiting(limiting: &DataPlaneRateLimiting) -> Result<PlaneRateLimiting, 
                         })
                     })
                     .transpose()?,
-                poll_quiet_keys: levers.poll_quiet_keys,
                 schedule_keys: levers.schedule_keys,
                 tls: None,
                 key_secret: None,

@@ -16,8 +16,9 @@
 //!   while the others' hits under it are still on their way, gets its share of the refill
 //!   only, and keeps what it left unspent.
 //! - Every cycle it sends each owner, in one batch over all the keys that owner holds, the
-//!   hits it admitted, numbered, with how long ago the earliest of them was; or, with none to
-//!   send while the key is in use and quiet keys polled, a poll. Each is answered with the
+//!   hits it admitted, numbered, with how long ago the earliest of them was; and three cycles
+//!   after a key's report, with nothing more to send while the key is in use, a poll, to hear
+//!   what the other data planes reported meanwhile. Each is answered with the
 //!   bucket as it stands, which the copy takes as of when the batch was made: the batch's trip
 //!   cancels out the lateness of the owner's charge, with no clock shared. A batch not seen
 //!   applied is sent again after four cycles; one older than a bucket's refill time is sent
@@ -45,6 +46,16 @@ use std::num::NonZeroU64;
 
 /// How many cycles a data plane waits to see a batch applied before sending it again.
 pub const RESEND_AFTER_CYCLES: u64 = 4;
+
+/// How many cycles after a key's report a data plane polls its owner once, to hear what the
+/// other data planes reported meanwhile: the answer to the report itself is made as the report
+/// arrives, before the others' reports of the same moments do — each sent at its own data
+/// plane's next cycle — and a key with nothing more to report would otherwise not hear of them
+/// until it next does (#137). Three cycles, 30 ms at a 10 ms cycle: one was too soon in the
+/// cluster simulator, its poll landing before the others' reports; two to five held whole
+/// buckets on every data plane at once alike, on 1 and 5 ms links and with one packet in 50
+/// lost, and more sends fewer polls on a busy key, whose next report puts its poll off.
+pub const POLL_AFTER_CYCLES: u64 = 3;
 
 /// For how many cycles before the latest admission the owner knows of a data plane counts
 /// as admitting the key: 300 ms at a 10 ms cycle, longer than TCP takes to send a lost

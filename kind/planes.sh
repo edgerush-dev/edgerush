@@ -297,7 +297,7 @@ reconnect=$(k apply --dry-run=server -o jsonpath='{.spec.rateLimiting.synchronou
 pass "a synchronous wait left to its default reconnects after two timeouts in a row"
 admitted "a synchronous wait reconnecting after one timeout" "$(limiting '{ mode: Synchronous, synchronous: { timeoutMs: 20, whenUnreachable: Allow, timeoutsBeforeReconnect: 1, healthCheck: { intervalMs: 100, timeoutMs: 1000, misses: 3 } } }')"
 admitted "a DataPlane limiting asynchronously, of every default" "$(limiting '{ mode: Asynchronous }')"
-admitted "a DataPlane limiting asynchronously, of each setting" "$(limiting '{ mode: Asynchronous, asynchronous: { cycleMs: 20, pollQuietKeys: true, scheduleKeys: false } }')"
+admitted "a DataPlane limiting asynchronously, of each setting" "$(limiting '{ mode: Asynchronous, asynchronous: { cycleMs: 20, scheduleKeys: false } }')"
 refused "a rate-limiting mode the DataPlane does not take" "spec.rateLimiting.mode" "$(limiting '{ mode: Off }')"
 refused "rate limiting of no mode" "spec.rateLimiting.mode" "$(limiting '{ global: [] }')"
 refused "a bound on keys with rate limiting disabled" "not Disabled" "$(limiting '{ mode: Disabled, maxKeyBytes: 1048576 }')"

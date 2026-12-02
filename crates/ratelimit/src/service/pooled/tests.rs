@@ -322,8 +322,7 @@ proptest! {
 
     /// No admission goes uncounted unless forgiven, and no answer's buckets are taken over
     /// a later answer's ([`Pooled::take`]), whether the participant visits every
-    /// key each cycle or only those that need it, quiet keys polled or not, one exchange in
-    /// flight or more:
+    /// key each cycle or only those that need it, one exchange in flight or more:
     /// over a schedule of requests, cycles and answers — late, out
     /// of order, twice — and batches lost, sent again, and then everything delivered and
     /// settled, each key's count at its owner is what was admitted under it. Now
@@ -335,7 +334,6 @@ proptest! {
     #[test]
     fn no_admission_goes_uncounted_scheduled_or_not(
         events in prop::collection::vec((event_or_loss(), 0u64..4, prop::bool::weighted(0.1)), 1..300),
-        poll_quiet: bool,
         one_in_flight: bool,
     ) {
         let keys: [(&[u8], Contract); 3] = [
@@ -345,7 +343,6 @@ proptest! {
         ];
         for scheduled in [false, true] {
             let mut pooled = Pooled::numbered(scheduled);
-            pooled.participant.set_levers(Levers { poll_quiet });
             pooled.participant.set_one_in_flight(one_in_flight);
             let mut admitted = [0u64; 3];
             let mut now = 0;
@@ -910,7 +907,6 @@ fn decided_over_round_trips_at(
 ) -> Vec<Option<bool>> {
     let mut participant = Participant::new(7, cycle, Pods::one(), FixedState::default()).unwrap();
     participant.set_one_in_flight(true);
-    participant.set_levers(Levers { poll_quiet: false });
     let mut pod: Owner = Owner::new(0, cycle);
     pod.set_life(1);
     let key: &[u8] = b"k";
@@ -1169,7 +1165,8 @@ fn a_worker_finds_the_pods_entry_without_asking() {
 /// The handles to a key's entry count as their tables are allocated: the registry's shard
 /// and a worker's set as each grows, a worker's given back when its handles go — so that a
 /// process's cap bounds its workers' handles too, and counts only those of workers that
-/// met the key. They find an entry by its key without a copy of it.
+/// met the key. They find an entry by its key without a copy of it. The participant's
+/// tables hold the first chunk of its polls' times besides, from the start.
 #[test]
 fn handles_count_as_their_tables_are_allocated() {
     let mut participant = Participant::new(7, CYCLE, Pods::none(), FixedState::default()).unwrap();
@@ -1183,7 +1180,7 @@ fn handles_count_as_their_tables_are_allocated() {
             .allocation_size(),
     );
     assert_eq!(registry.tables(), shard, "one shard's table");
-    let own = participant.keys.bytes();
+    let own = participant.keys.bytes() + participant.polls_after.bytes();
     assert_eq!(participant.tables(), own + shard);
     assert_eq!(participant.holding(), kept_bytes(b"k") + own + shard);
     let before = participant.holding();
@@ -1314,11 +1311,10 @@ fn slow() -> Contract {
     }
 }
 
-/// A participant with one exchange in flight, quiet keys not polled.
+/// A participant with one exchange in flight.
 fn one_in_flight() -> Participant<FixedState, Pods> {
     let mut participant = participant();
     participant.set_one_in_flight(true);
-    participant.set_levers(Levers { poll_quiet: false });
     participant
 }
 
@@ -1434,7 +1430,6 @@ fn a_pod_no_longer_named_leaves_no_timeouts_counted() {
     };
     let mut participant = Participant::new(7, CYCLE, routing, FixedState::default()).unwrap();
     participant.set_one_in_flight(true);
-    participant.set_levers(Levers { poll_quiet: false });
     let c = slow();
     for key in [b"k".as_slice(), b"j"] {
         assert_eq!(participant.decide_all(&[(key, c)], 0), Decision::Admit);
@@ -1680,7 +1675,6 @@ fn an_earlier_lifes_answer_to_a_later_exchange_is_not_taken() {
 #[test]
 fn an_earlier_lifes_late_answer_acknowledges_nothing() {
     let mut participant = one_in_flight();
-    participant.set_levers(Levers { poll_quiet: true });
     let mut before = pod(1);
     let mut after = pod(2);
     let (key, c): (&[u8], Contract) = (b"k", slow());
@@ -1782,29 +1776,69 @@ fn a_worker_makes_a_local_key_and_the_participant_adopts_it() {
     assert_eq!(reported, 2, "the worker's and the participant's");
 }
 
-/// With quiet keys not polled, a key in use with nothing to report sends nothing with the
-/// cycle; with them polled, a poll.
+/// The keys polled in `batches`, as often as each is.
+fn polled(batches: &[(PodId, Batch)]) -> Vec<Box<[u8]>> {
+    batches
+        .iter()
+        .flat_map(|(_, batch)| &batch.entries)
+        .filter(|e| matches!(e.report, Report::Poll))
+        .map(|e| e.key.clone())
+        .collect()
+}
+
+/// A key that reported polls its owner once, [`POLL_AFTER_CYCLES`] cycles after the report,
+/// to hear what the other data planes reported meanwhile (#137) — whether the participant
+/// visits every key each cycle or only those that need it, these visited for the poll and
+/// not between. A report before then puts it off, to as many cycles after that one; a key in
+/// use that reported nothing polls nothing. Nothing is kept of a poll once it is sent, and
+/// what the polls' times are counted as taking is the same from the start.
 #[test]
-fn quiet_keys_are_polled_only_when_asked_to_be() {
-    for poll_quiet in [true, false] {
+fn a_key_polls_once_some_cycles_after_its_report() {
+    assert_eq!(POLL_AFTER_CYCLES, 3, "the cycles below");
+    for scheduled in [false, true] {
         let mut participant = participant();
-        participant.set_levers(Levers { poll_quiet });
+        participant.set_scheduled(scheduled);
         let mut pod: Owner = Owner::new(0, CYCLE);
-        let (key, c): (&[u8], Contract) = (b"k", contract(100, 100));
+        let c = contract(100, 100);
+        let (key, quiet): (&[u8], &[u8]) = (b"k", b"q");
         assert_eq!(participant.decide_all(&[(key, c)], 0), Decision::Admit);
-        // Its admission reported and answered; then a cycle with nothing to report.
-        participant.on_cycle(CYCLE);
-        for (_, batch) in participant.take_outgoing() {
-            participant.on_answers(pod.on_batch(batch, CYCLE), CYCLE);
+        participant.ensure(quiet, c, 0);
+        let quiet = participant.entries(&[(quiet, c)]).remove(0);
+        let tables = participant.tables();
+        let mut polls = Vec::new();
+        let mut visits = Vec::new();
+        for n in 1..=14 {
+            let now = n * CYCLE;
+            // Reported at cycles 1, 5 and 7; the quiet key in use throughout.
+            if [5, 7].contains(&n) {
+                assert_eq!(
+                    participant.decide_all(&[(key, c)], now - 1),
+                    Decision::Admit
+                );
+            }
+            quiet.last_request.store(now - 1, Ordering::Relaxed);
+            let before = participant.visits();
+            participant.on_cycle(now);
+            visits.push(participant.visits() - before);
+            let batches = participant.take_outgoing();
+            polls.extend(polled(&batches).into_iter().map(|polled| (n, polled)));
+            for (_, batch) in batches {
+                participant.on_answers(pod.on_batch(batch, now), now);
+            }
         }
-        participant.on_cycle(2 * CYCLE);
-        let polls = participant
-            .take_outgoing()
-            .iter()
-            .flat_map(|(_, batch)| &batch.entries)
-            .filter(|e| matches!(e.report, Report::Poll))
-            .count();
-        assert_eq!(polls, usize::from(poll_quiet), "poll_quiet {poll_quiet}");
+        let expected: Vec<(u64, Box<[u8]>)> = vec![(4, key.into()), (10, key.into())];
+        assert_eq!(polls, expected, "scheduled {scheduled}");
+        assert!(participant.polls_after.is_empty(), "scheduled {scheduled}");
+        assert_eq!(participant.tables(), tables, "scheduled {scheduled}");
+        if scheduled {
+            // The first report's cycle, with the quiet key's first visit; the cycle after
+            // each answer, to take it; the first poll's, and the second's: none between.
+            assert_eq!(
+                visits,
+                [2, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0],
+                "{visits:?}"
+            );
+        }
     }
 }
 
@@ -1935,20 +1969,34 @@ fn keys_chosen_to_share_a_shard_spread_under_another_processs_hash() {
 /// store's, whose pod ids are twice as long and which keeps the second half of its 128-bit
 /// key: the batches it has not seen acknowledged, which between cycles it almost never has,
 /// kept apart behind a pointer, when its copy was last heard of in eight bytes, and the
-/// exchange before it was last replaced under other numbers in six beside its two flags
-/// (#690). It is a block of its own, counted as mimalloc allocates it, and the key's slot in
-/// its table a pointer to it, the table holding up to three times the room its keys take
-/// (#613).
+/// exchange before it was last replaced under other numbers in six beside its flags, three in
+/// one byte (#690, #137). It is a block of its own, counted as mimalloc allocates it, and the
+/// key's slot in its table a pointer to it, the table holding up to three times the room its
+/// keys take (#613).
 #[test]
 fn a_keys_slot_is_small() {
     assert_eq!(size_of::<Tracked<PodId, ()>>(), 72);
     assert_eq!(size_of::<Tracked<u64, u64>>(), 88);
     assert_eq!(Keys::<FixedState, PodId, ()>::KEY_BYTES, 80);
+    assert_eq!(Keys::<FixedState, u64, u64>::KEY_BYTES, 96);
     assert_eq!(
         size_of::<Box<Tracked<PodId, ()>>>(),
         size_of::<usize>(),
         "a slot is a pointer"
     );
+}
+
+/// A chunk of polls' times takes mimalloc's 64 KiB class, nearly all of it used, as a chunk
+/// of eviction times does.
+#[test]
+fn a_chunk_of_polls_takes_sixty_four_kib() {
+    let bytes = POLL_CHUNK * size_of::<PollDue>();
+    assert_eq!(
+        allocation(bytes, align_of::<PollDue>()),
+        64 * 1024,
+        "{bytes}"
+    );
+    assert!(bytes > 64 * 1024 - size_of::<PollDue>() * 2, "{bytes}");
 }
 
 /// When a key's copy was last heard of, kept in eight bytes, reads back as it was set:
@@ -2203,7 +2251,8 @@ fn replay_a_failure() {
     ]);
 }
 
-/// A scheduled participant, nothing polled: what each test of scheduling starts from, with `keys` keys made at 0 and their first cycle's visit done.
+/// A scheduled participant: what each test of scheduling starts from, with `keys` keys made at
+/// 0 and their first cycle's visit done.
 fn scheduled(keys: u64) -> (Participant<FixedState, Pods>, Vec<Arc<Entry>>) {
     scheduled_under(keys, contract(100, 10))
 }
@@ -2212,7 +2261,6 @@ fn scheduled(keys: u64) -> (Participant<FixedState, Pods>, Vec<Arc<Entry>>) {
 fn scheduled_under(keys: u64, c: Contract) -> (Participant<FixedState, Pods>, Vec<Arc<Entry>>) {
     let mut participant = participant();
     participant.set_scheduled(true);
-    participant.set_levers(Levers { poll_quiet: false });
     let names: Vec<Vec<u8>> = (0..keys).map(|n| format!("k{n}").into_bytes()).collect();
     for name in &names {
         participant.ensure(name, c, 0);
@@ -2431,21 +2479,28 @@ fn a_key_evicted_for_capacity_is_freed_at_once() {
 
 /// Past its cap with entries evicted earlier still held by a worker, a participant does not
 /// evict again for them each cycle: they count in what it holds until the worker lets go,
-/// but the cap is held by the keys kept — not a tenth more each cycle (#602).
+/// but the cap is held by the keys kept — not a tenth more each cycle (#602). Keys of 8,000
+/// bytes, so that a tenth of the cap, which holds the polls' first chunk, is not more than
+/// seven of them.
 #[test]
 fn entries_evicted_and_still_held_are_not_evicted_for_again() {
     let mut participant = participant();
     let c = contract(100, 10);
     let mut handles = Handles::new(participant.registry(), FixedState::default());
+    let name = |n: usize| {
+        let mut name = format!("k{n}").into_bytes();
+        name.resize(8_000, b'.');
+        name
+    };
     for n in 0..10 {
-        let name = format!("k{n}").into_bytes();
+        let name = name(n);
         participant.ensure(&name, c, 0);
         let entry = participant.entries(&[(&name, c)]).remove(0);
         handles.replace(Handle::new(entry));
     }
     participant.on_cycle(CYCLE);
     let _ = participant.take_outgoing();
-    let each = kept_bytes(b"k0");
+    let each = kept_bytes(&name(0));
     let tables = participant.tables();
     participant.set_capacity(tables + 7 * each);
     participant.on_cycle(2 * CYCLE);
@@ -2570,7 +2625,6 @@ fn an_idle_entry_evicted_counts_until_the_workers_let_go() {
     for scheduled in [false, true] {
         let mut participant = participant();
         participant.set_scheduled(scheduled);
-        participant.set_levers(Levers { poll_quiet: false });
         let c = contract(100, 10);
         participant.ensure(b"k", c, 0);
         participant.on_cycle(CYCLE);
@@ -2814,29 +2868,6 @@ fn a_refused_request_signals_a_key_it_brings_back_into_use() {
     assert_eq!(decide(&[busy, quiet], at + 1).signal, 0);
 }
 
-/// With quiet keys polled, a key in use is visited every cycle while it is, and no longer
-/// once it is not.
-#[test]
-fn a_polled_key_is_visited_while_in_use() {
-    let mut participant = participant();
-    participant.set_scheduled(true);
-    let c = contract(100, 10);
-    participant.ensure(b"k", c, 0);
-    participant.on_cycle(CYCLE);
-    let _ = participant.take_outgoing();
-    let mut visited = Vec::new();
-    for cycle in 2..40 {
-        let before = participant.visits();
-        participant.on_cycle(cycle * CYCLE);
-        let _ = participant.take_outgoing();
-        visited.push(participant.visits() - before);
-    }
-    // In use for its refill time (some 105 ms) from its making: polled every cycle until
-    // then, not after.
-    assert!(visited[..8].iter().all(|v| *v == 1), "{visited:?}");
-    assert!(visited[12..].iter().all(|v| *v == 0), "{visited:?}");
-}
-
 /// Scheduled, a report never acknowledged is sent again, as it is unscheduled: its key is
 /// visited every cycle until it is.
 #[test]
@@ -2864,7 +2895,6 @@ fn a_backlog_goes_a_piece_an_exchange_and_none_starves(scheduled: bool) {
     let c = contract(100, 1_000);
     let mut participant = one_in_flight();
     participant.set_scheduled(scheduled);
-    participant.set_levers(Levers { poll_quiet: false });
     let mut pod = pod(1);
     // 300 bytes a key: some 2,400 to a piece, two and a half pieces for every key.
     let names: Vec<Vec<u8>> = (0..KEYS)
@@ -2955,6 +2985,69 @@ fn a_scheduled_backlog_goes_a_piece_an_exchange_and_none_starves() {
 #[test]
 fn a_scanned_backlog_goes_a_piece_an_exchange_and_none_starves() {
     a_backlog_goes_a_piece_an_exchange_and_none_starves(false);
+}
+
+/// Keys too many for one piece, each admitting once, one exchange in flight: their reports go
+/// a piece an exchange, and so do their polls after them (#137), the first polls due while
+/// reports still wait — a poll left out of its owner's piece stays due for the next — each
+/// key polled once, no sooner than [`POLL_AFTER_CYCLES`] after its report, some later.
+#[test]
+fn polls_left_out_of_a_piece_stay_due() {
+    // Five pieces of reports, the first polls due at the fourth.
+    const KEYS: usize = 12_000;
+    for scheduled in [false, true] {
+        let c = contract(100, 1_000);
+        let mut participant = one_in_flight();
+        participant.set_scheduled(scheduled);
+        let mut pod = pod(1);
+        // 300 bytes a key: some 2,400 to a piece.
+        let names: Vec<Vec<u8>> = (0..KEYS)
+            .map(|n| {
+                let mut name = format!("k{n}").into_bytes();
+                name.resize(300, b'.');
+                name
+            })
+            .collect();
+        for name in &names {
+            assert_eq!(participant.decide_all(&[(name, c)], 0), Decision::Admit);
+        }
+        let mut reported = HashMap::new();
+        let mut polls: HashMap<Box<[u8]>, Vec<u64>> = HashMap::new();
+        for cycle in 1..=30 {
+            let now = cycle * CYCLE;
+            participant.on_cycle(now);
+            for (_, number, batch) in participant.take_exchanges() {
+                assert!(batch.bytes() <= PIECE_BYTES, "{}", batch.bytes());
+                for entry in &batch.entries {
+                    match entry.report {
+                        Report::Poll => polls.entry(entry.key.clone()).or_default().push(cycle),
+                        Report::Hits { .. } => {
+                            reported.insert(entry.key.clone(), cycle);
+                        }
+                    }
+                }
+                let answers = pod.on_batch(in_order(batch), now + 1);
+                participant.on_answers_to(number, answers, now + 1);
+            }
+        }
+        assert!(participant.keys_left_out() > 0, "scheduled {scheduled}");
+        assert_eq!(reported.len(), KEYS);
+        for (key, at) in &reported {
+            let polled = &polls[key];
+            assert_eq!(polled.len(), 1, "scheduled {scheduled}: {polled:?}");
+            assert!(
+                polled[0] >= at + POLL_AFTER_CYCLES,
+                "scheduled {scheduled}: reported at {at}, polled at {}",
+                polled[0]
+            );
+        }
+        assert!(
+            reported
+                .iter()
+                .any(|(key, at)| polls[key][0] > at + POLL_AFTER_CYCLES),
+            "scheduled {scheduled}: some poll left out"
+        );
+    }
 }
 
 /// 10,000 a second, a bucket of one cycle's refill: 100.
@@ -3294,12 +3387,20 @@ fn a_key_refused_for_its_share_waits_for_the_next_cycle() {
 
 /// As `DataPlane`'s: past its capacity, a participant evicts the keys it used least recently
 /// down to nine tenths of it, even one with hits still to be acknowledged, which are
-/// forgiven.
+/// forgiven. Keys of 8,000 bytes, each more than a twentieth of the tables, which hold the
+/// first chunk of the polls' heap from the start: with smaller, no cap would be passed by all
+/// five and have nine tenths of it hold two and not three.
 #[test]
 fn a_participant_past_its_capacity_evicts_the_least_recently_used() {
     let mut participant = participant();
     let mut pod = Owner::new(0, CYCLE);
-    let keys: Vec<Vec<u8>> = (0..5).map(|at| format!("k{at}").into_bytes()).collect();
+    let keys: Vec<Vec<u8>> = (0..5)
+        .map(|at| {
+            let mut key = format!("k{at}").into_bytes();
+            key.resize(8_000, b'.');
+            key
+        })
+        .collect();
     for (at, key) in keys.iter().enumerate() {
         let now = at as u64 * MS;
         assert_eq!(

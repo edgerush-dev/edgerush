@@ -18,9 +18,7 @@ use boring::ssl::SslConnector;
 use edgerush_cluster::Message as StoreMessage;
 use edgerush_cluster_asynchronous::{Message as AsyncMessage, Routed};
 use edgerush_config::CompiledRateLimitService;
-use edgerush_ratelimit::service::pooled::{
-    Decision as Pooled, Entry, Levers, Participant, Registry,
-};
+use edgerush_ratelimit::service::pooled::{Decision as Pooled, Entry, Participant, Registry};
 use edgerush_ratelimit::service::{Contract, Keyed};
 use edgerush_ratelimit_service::cluster::link::Dial;
 use edgerush_ratelimit_service::cluster::plane::NodeId;
@@ -405,7 +403,6 @@ impl Hub {
             && self.service.key_secret == service.key_secret
             && self.service.tls.is_some() == service.tls.is_some()
             && self.service.cycle == service.cycle
-            && self.service.poll_quiet_keys == service.poll_quiet_keys
             && self.service.schedule_keys == service.schedule_keys
     }
 
@@ -544,9 +541,6 @@ fn run(
     // One exchange in flight to each service pod, what comes meanwhile gathered for the
     // next.
     participant.set_one_in_flight(true);
-    participant.set_levers(Levers {
-        poll_quiet: service.poll_quiet_keys,
-    });
     participant.set_scheduled(service.schedule_keys);
     if made.send(Ok(participant.registry())).is_err() {
         return;

@@ -38,6 +38,14 @@ impl<T, const CHUNK: usize> Chunks<T, CHUNK> {
         }
     }
 
+    /// Empty, its first chunk made.
+    fn with_chunk() -> Self {
+        Self {
+            chunks: vec![Vec::with_capacity(CHUNK)],
+            len: 0,
+        }
+    }
+
     fn push(&mut self, item: T) {
         let chunk = self.len / CHUNK;
         if chunk == self.chunks.len() {
@@ -78,6 +86,16 @@ impl<T, const CHUNK: usize> Chunks<T, CHUNK> {
         self.chunks.truncate(self.len.div_ceil(CHUNK) + 1);
     }
 
+    /// What it takes in memory, as mimalloc allocates it: its chunks, each with its room, and
+    /// the list of them.
+    fn bytes(&self) -> u64 {
+        let chunk = allocation(CHUNK.saturating_mul(size_of::<T>()), align_of::<T>());
+        let chunks = u64::try_from(self.chunks.len()).unwrap_or(u64::MAX);
+        chunks
+            .saturating_mul(chunk)
+            .saturating_add(vec::<Vec<T>>(self.chunks.capacity()))
+    }
+
     fn at(&self, i: usize) -> &T {
         &self.chunks[i / CHUNK][i % CHUNK]
     }
@@ -106,6 +124,14 @@ impl<T: Ord, const CHUNK: usize> MinHeap<T, CHUNK> {
     pub(crate) const fn new() -> Self {
         Self {
             items: Chunks::new(),
+        }
+    }
+
+    /// Empty, made with its first chunk, which it keeps: what it takes in memory is the same
+    /// from the start until its first chunk is full ([`Self::bytes`]).
+    pub(crate) fn with_chunk() -> Self {
+        Self {
+            items: Chunks::with_chunk(),
         }
     }
 
@@ -144,6 +170,12 @@ impl<T: Ord, const CHUNK: usize> MinHeap<T, CHUNK> {
         for i in (0..self.items.len / 2).rev() {
             self.sift_down(i);
         }
+    }
+
+    /// What it takes in memory, as mimalloc allocates it: its chunks, each with its room —
+    /// emptied, one spare kept — and the list of them.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.items.bytes()
     }
 
     fn less(&self, a: usize, b: usize) -> bool {
@@ -222,10 +254,6 @@ impl<T, const CHUNK: usize> List<T, CHUNK> {
     /// What it takes in memory, as mimalloc allocates it: its chunks, each with its room, and
     /// the list of them.
     pub(crate) fn bytes(&self) -> u64 {
-        let chunk = allocation(CHUNK.saturating_mul(size_of::<T>()), align_of::<T>());
-        let chunks = u64::try_from(self.items.chunks.len()).unwrap_or(u64::MAX);
-        chunks
-            .saturating_mul(chunk)
-            .saturating_add(vec::<Vec<T>>(self.items.chunks.capacity()))
+        self.items.bytes()
     }
 }
