@@ -1,0 +1,23 @@
+# kind's envelope for kind/chaos.sh (docs/06 §4): each fault's least and most of each count,
+# over 10 runs on the laptop (kind 1.37, one node), "least-most" or one value. Columns as in
+# its results: s_ and a_ the Synchronous and the Asynchronous DataPlane; over_200 admitted
+# over the limit, over_other unanswered there, within_429 refused within the other limit,
+# within_other unanswered there, all in the 30 s window; heal_s the seconds to heal;
+# after_*_200 admitted in the 10 s after. chaos.sh fails a run outside it by more than its
+# margins. Measured again, and this rewritten, when the service's behaviour under faults is
+# meant to change.
+fault	s_over_200	s_over_other	s_within_429	s_within_other	a_over_200	a_over_other	a_within_429	a_within_other	heal_s	after_s_200	after_a_200
+F0	599-601	0	0	0	599-601	0	0	0	1.6	221-222	219-221
+F1	612-632	0	0	0	599-601	0	0	0	1.6-1.7	221-222	219-220
+F2	599-601	0	0	0	598-601	0	0	0	1.6-1.7	220-222	218-220
+F3	599-601	0	0	0	598-601	0	0	0	1.6-1.7	221-223	219-220
+F4	599-601	1-16	0	1-6	598-601	7-24	0	2-11	1.6-1.7	220-222	219-222
+F5	610-619	0	0	0	598-601	0	0	0	1.6-1.7	220-222	220-221
+F6	796-811	0	0	0	748-783	0	4-17	0	1.6-1.7	221-222	219-221
+F7	614-628	0	0	0	599-604	0	0	0	1.6-1.7	221-222	219-220
+F8-stopped	599-601	0	0	0	598-601	0	0	0	22.9-23.9	220-222	219-221
+F8-hung	599-601	0	0	0	599-601	0	0	0	1.9-2.0	220-222	219-221
+F9-stopped	600-602	0	0	0	599-601	0	0	0	17.4-19.3	221-222	219-221
+F9-hung	599-601	0	0	0	599-601	0	0	0	1.6-1.7	220-222	219-222
+F10-short	604-608	0	0	0	598-601	0	0	0	1.6	221-222	219-221
+F10-long	622-628	0	0	0	599-602	0	0	0	1.6-1.7	220-222	219-221
