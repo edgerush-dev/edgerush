@@ -499,7 +499,7 @@ async fn a_request_waiting_for_a_retired_destination_gets_a_secured_connection()
             let proxy = Arc::new(Proxy::new(secured(&[kept, dropped]), NonZeroUsize::MIN).unwrap());
             // One HTTP/2 connection a worker, let go of at any sweep that finds it idle.
             let limits = H1Limits {
-                idle_total: 1,
+                h2_connections_total: 1,
                 idle_timeout: Duration::ZERO,
                 ..H1Limits::default()
             };

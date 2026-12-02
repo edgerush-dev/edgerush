@@ -1495,7 +1495,7 @@ fn h2_settings(limits: &H1Limits) -> H2Settings {
         pool: H2Limits {
             streams: limits.h2_streams,
             connections: limits.h2_connections,
-            connections_total: limits.idle_total,
+            connections_total: limits.h2_connections_total,
             waiting: limits.h2_waiting,
             // One connection opened at a time for a destination; demand queued meanwhile
             // is served by it, or has the next opened (15 §4).

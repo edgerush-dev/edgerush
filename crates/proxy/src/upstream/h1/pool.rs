@@ -45,22 +45,59 @@ struct Idle<S> {
     since: Instant,
 }
 
-/// The idle connections of one worker, by destination.
+/// Where a kept connection sits in the two orders it is in, each running from the one put
+/// back before it to the one put back after: the worker's, across destinations, and its
+/// destination's alone.
+#[derive(Debug)]
+struct Slot<S> {
+    /// The connection; none while the slot is vacant.
+    idle: Option<Idle<S>>,
+    older: Option<usize>,
+    newer: Option<usize>,
+    /// The same, among its destination's.
+    below: Option<usize>,
+    above: Option<usize>,
+}
+
+/// The two ends of one order, and how many are in it.
+#[derive(Debug, Default, Clone, Copy)]
+struct Ends {
+    oldest: Option<usize>,
+    newest: Option<usize>,
+    len: usize,
+}
+
+/// The idle connections of one worker.
 ///
-/// Filed under the destination's key and nothing else — not an address, not a position in
-/// a config ([`ReuseIdentity`]).
+/// Each destination's are filed under its key and nothing else — not an address, not a
+/// position in a config ([`ReuseIdentity`]) — and taken newest first. A connection coming
+/// back to a pool without room for it is kept, and the oldest is let go of instead: the
+/// destination's own, where that destination holds as many as it may, else the worker's,
+/// whichever destination it is for. Kept in the two orders together, so that taking one
+/// out, putting one back and letting the oldest go each cost the same however many are
+/// kept, and the connections a burst left behind, unused under the ones taken and put
+/// back, are the ones that time out.
 #[derive(Debug)]
 pub struct Pool<S> {
-    idle: HashMap<u64, Vec<Idle<S>>, BuildHasherDefault<Keyed>>,
-    /// Kept as a number so the whole-worker bound costs no walking.
-    total: usize,
+    /// Every connection kept, and the vacant slots of ones gone, which the next one put
+    /// back takes, so that a busy destination's take and put allocate nothing.
+    slots: Vec<Slot<S>>,
+    vacant: Vec<usize>,
+    /// Each destination's order. One left empty stays until the sweep, for the
+    /// connection that comes back: a busy destination's is empty between nearly every
+    /// take and put.
+    destinations: HashMap<u64, Ends, BuildHasherDefault<Keyed>>,
+    /// The worker's order.
+    all: Ends,
 }
 
 impl<S> Default for Pool<S> {
     fn default() -> Self {
         Self {
-            idle: HashMap::default(),
-            total: 0,
+            slots: Vec::new(),
+            vacant: Vec::new(),
+            destinations: HashMap::default(),
+            all: Ends::default(),
         }
     }
 }
@@ -81,13 +118,9 @@ impl<S: Close> Pool<S> {
             return None;
         }
         let now = Instant::now();
-        let held = self.idle.get_mut(&identity.key())?;
-        // From the back: the one put back last is the one most recently known to work.
-        // A bucket left empty stays, with its room, for the connection that comes back:
-        // a busy destination's is empty between nearly every take and put, and making it
-        // again each time is an allocation a request. The sweep takes empty ones away.
-        while let Some(connection) = held.pop() {
-            self.total -= 1;
+        // Newest first: the one put back last is the one most recently known to work.
+        while let Some(at) = self.destinations.get(&identity.key())?.newest {
+            let connection = self.remove(at)?;
             if is_fit(&connection, now, limits) {
                 return Some((connection.socket, connection.opened));
             }
@@ -96,10 +129,12 @@ impl<S: Close> Pool<S> {
         None
     }
 
-    /// Puts a connection back, if there is room for it and it is still worth keeping.
+    /// Puts a connection back, if it is still worth keeping, letting the oldest go where
+    /// there is no room for it.
     ///
-    /// Gives it back when there is not: a connection the pool will not hold is one the
-    /// caller must close, and saying so is how it comes to be closed rather than leaked.
+    /// Gives it back when it is not worth keeping, or bounds of none leave no room to
+    /// make: a connection the pool will not hold is one the caller must close, and saying
+    /// so is how it comes to be closed rather than leaked.
     pub fn put(
         &mut self,
         identity: &Arc<ReuseIdentity>,
@@ -111,20 +146,31 @@ impl<S: Close> Pool<S> {
         if identity.is_retired() || now.saturating_duration_since(opened) >= limits.max_age {
             return Some(socket);
         }
-        if self.total >= limits.idle_total {
+        if limits.idle_per_destination == 0 || limits.idle_total == 0 {
             return Some(socket);
         }
-        let held = self.idle.entry(identity.key()).or_default();
-        if held.len() >= limits.idle_per_destination {
-            return Some(socket);
+        let key = identity.key();
+        while let Some(ends) = self.destinations.get(&key).copied()
+            && ends.len >= limits.idle_per_destination
+        {
+            if !self.let_go(ends.oldest) {
+                return Some(socket);
+            }
         }
-        held.push(Idle {
-            socket,
-            identity: Arc::clone(identity),
-            opened,
-            since: now,
-        });
-        self.total += 1;
+        while self.all.len >= limits.idle_total {
+            if !self.let_go(self.all.oldest) {
+                return Some(socket);
+            }
+        }
+        self.push(
+            key,
+            Idle {
+                socket,
+                identity: Arc::clone(identity),
+                opened,
+                since: now,
+            },
+        );
         None
     }
 
@@ -132,57 +178,153 @@ impl<S: Close> Pool<S> {
     /// old, and everything held for a destination that a config no longer has.
     ///
     /// One sweep for the whole worker rather than a timer per connection, and it is what
-    /// clears out a destination that stopped receiving traffic the moment it went.
+    /// clears out a destination that stopped receiving traffic the moment it went. It also
+    /// gives back the room a burst left: slots mostly vacant are made again for what is
+    /// still kept.
     pub fn sweep(&mut self, limits: &H1Limits) -> usize {
         let now = Instant::now();
-        let before = self.total;
-        self.idle.retain(|_, held| {
-            // Every connection in a bucket is for the one destination, so one of them
-            // answers for all of them.
-            if held
-                .first()
-                .is_some_and(|first| first.identity.is_retired())
-            {
-                held.drain(..)
-                    .for_each(|connection| connection.socket.close());
-                return false;
+        let before = self.all.len;
+        let mut next = self.all.oldest;
+        while let Some(at) = next {
+            let Some(slot) = self.slots.get(at) else {
+                break;
+            };
+            next = slot.newer;
+            let stale = slot.idle.as_ref().is_none_or(|connection| {
+                connection.identity.is_retired() || !is_fit(connection, now, limits)
+            });
+            if stale && let Some(connection) = self.remove(at) {
+                connection.socket.close();
             }
-            held.extract_if(.., |connection| !is_fit(connection, now, limits))
-                .for_each(|connection| connection.socket.close());
-            !held.is_empty()
-        });
-        self.total = self.idle.values().map(Vec::len).sum();
-        before - self.total
+        }
+        self.destinations.retain(|_, ends| ends.len > 0);
+        self.compact();
+        before - self.all.len
     }
 
-    /// Closes one idle connection, the longest kept of its destination's, to give its open
-    /// file to a socket the worker has none for (03 §9); says whether there was one.
+    /// Closes the longest kept idle connection of the worker's, to give its open file to
+    /// a socket the worker has none for (03 §9); says whether there was one.
     pub fn close_one(&mut self) -> bool {
-        let Some((&key, held)) = self.idle.iter_mut().find(|(_, held)| !held.is_empty()) else {
-            return false;
-        };
-        let closed = held.remove(0);
-        let emptied = held.is_empty();
-        if emptied {
-            self.idle.remove(&key);
-        }
-        self.total -= 1;
-        closed.socket.close();
-        true
+        self.let_go(self.all.oldest)
     }
 
     /// How many connections are idle here.
     pub fn idle(&self) -> usize {
-        self.total
+        self.all.len
     }
 
-    /// Throws away everything held for a destination, and the bucket with it, so that the
+    /// Throws away everything held for a destination, and its order with it, so that the
     /// churn of many reloads cannot leave a map full of nothing.
     fn forget(&mut self, key: u64) {
-        if let Some(held) = self.idle.remove(&key) {
-            self.total -= held.len();
-            held.into_iter()
-                .for_each(|connection| connection.socket.close());
+        while let Some(at) = self.destinations.get(&key).and_then(|ends| ends.newest) {
+            if !self.let_go(Some(at)) {
+                break;
+            }
+        }
+        self.destinations.remove(&key);
+    }
+
+    /// Closes the connection at `at`; says whether there was one.
+    fn let_go(&mut self, at: Option<usize>) -> bool {
+        match at.and_then(|at| self.remove(at)) {
+            Some(connection) => {
+                connection.socket.close();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl<S> Pool<S> {
+    /// Keeps `idle` as the newest of the worker's and of its destination's.
+    fn push(&mut self, key: u64, idle: Idle<S>) {
+        let ends = self.destinations.entry(key).or_default();
+        let (below, older) = (ends.newest, self.all.newest);
+        let slot = Slot {
+            idle: Some(idle),
+            older,
+            newer: None,
+            below,
+            above: None,
+        };
+        let at = match self.vacant.pop() {
+            Some(at) if at < self.slots.len() => {
+                self.slots[at] = slot;
+                at
+            }
+            _ => {
+                self.slots.push(slot);
+                self.slots.len() - 1
+            }
+        };
+        if let Some(below) = below.and_then(|below| self.slots.get_mut(below)) {
+            below.above = Some(at);
+        }
+        if let Some(older) = older.and_then(|older| self.slots.get_mut(older)) {
+            older.newer = Some(at);
+        }
+        ends.newest = Some(at);
+        ends.oldest.get_or_insert(at);
+        ends.len += 1;
+        self.all.newest = Some(at);
+        self.all.oldest.get_or_insert(at);
+        self.all.len += 1;
+    }
+
+    /// Takes the connection at `at` out of both orders, leaving its slot vacant.
+    fn remove(&mut self, at: usize) -> Option<Idle<S>> {
+        let slot = self.slots.get_mut(at)?;
+        let idle = slot.idle.take()?;
+        let (older, newer, below, above) = (
+            slot.older.take(),
+            slot.newer.take(),
+            slot.below.take(),
+            slot.above.take(),
+        );
+        match older.and_then(|older| self.slots.get_mut(older)) {
+            Some(older) => older.newer = newer,
+            None => self.all.oldest = newer,
+        }
+        match newer.and_then(|newer| self.slots.get_mut(newer)) {
+            Some(newer) => newer.older = older,
+            None => self.all.newest = older,
+        }
+        self.all.len = self.all.len.saturating_sub(1);
+        if let Some(ends) = self.destinations.get_mut(&idle.identity.key()) {
+            match below.and_then(|below| self.slots.get_mut(below)) {
+                Some(below) => below.above = above,
+                None => ends.oldest = above,
+            }
+            match above.and_then(|above| self.slots.get_mut(above)) {
+                Some(above) => above.below = below,
+                None => ends.newest = below,
+            }
+            ends.len = ends.len.saturating_sub(1);
+        }
+        self.vacant.push(at);
+        Some(idle)
+    }
+
+    /// Makes the slots again for what is kept, once more than half of them are vacant,
+    /// so that the room a burst needed is not held for ever after it.
+    fn compact(&mut self) {
+        if self.vacant.len() * 2 <= self.slots.len() {
+            return;
+        }
+        let mut slots = std::mem::replace(&mut self.slots, Vec::with_capacity(self.all.len));
+        let mut next = self.all.oldest;
+        self.vacant = Vec::new();
+        self.all = Ends::default();
+        self.destinations
+            .values_mut()
+            .for_each(|ends| *ends = Ends::default());
+        // Oldest first, so both orders come out as they were.
+        while let Some(slot) = next.and_then(|at| slots.get_mut(at)) {
+            next = slot.newer;
+            if let Some(idle) = slot.idle.take() {
+                self.push(idle.identity.key(), idle);
+            }
         }
     }
 }
@@ -375,26 +517,32 @@ mod tests {
         assert!(high.len() >= 100, "{}", high.len());
     }
 
-    /// A destination's bucket outlives a moment of being empty, with the room it had, and
-    /// the sweep is what takes an empty one away.
+    /// A destination's order outlives a moment of being empty, and the slot its
+    /// connection left is the one the next takes, so a busy destination's take and put
+    /// make nothing new. The sweep is what takes an empty order away.
     #[tokio::test(start_paused = true)]
-    async fn an_emptied_bucket_is_kept_until_the_sweep() {
+    async fn an_emptied_destination_is_kept_until_the_sweep() {
         let keys = Keys::default();
         let (_held, identity) = one(&keys);
         let limits = H1Limits::default();
         let mut pool = Pool::default();
 
         pool.put(&identity, 7, Instant::now(), &limits);
-        let room = pool.idle[&identity.key()].capacity();
         assert_eq!(pool.take(&identity, &limits).map(|(s, _)| s), Some(7));
-        let bucket = pool.idle.get(&identity.key()).expect("the bucket went");
-        assert!(bucket.is_empty());
-        assert_eq!(bucket.capacity(), room, "the room went with the socket");
+        let ends = pool
+            .destinations
+            .get(&identity.key())
+            .expect("the order went");
+        assert_eq!(ends.len, 0);
         assert!(pool.put(&identity, 8, Instant::now(), &limits).is_none());
+        assert_eq!(pool.slots.len(), 1, "the vacant slot was not taken again");
         assert_eq!(pool.take(&identity, &limits).map(|(s, _)| s), Some(8));
 
         assert_eq!(pool.sweep(&limits), 0);
-        assert!(pool.idle.is_empty(), "the sweep left an empty bucket");
+        assert!(
+            pool.destinations.is_empty(),
+            "the sweep left an empty order"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -446,6 +594,8 @@ mod tests {
         assert_eq!(pool.take(&first, &limits).map(|(s, _)| s), Some(1));
     }
 
+    /// A destination holding as many as it may lets its oldest go for the one coming
+    /// back, which is the one most recently known to work.
     #[tokio::test(start_paused = true)]
     async fn no_more_are_kept_for_one_destination_than_are_allowed() {
         let keys = Keys::default();
@@ -458,11 +608,15 @@ mod tests {
 
         assert!(pool.put(&identity, 1, Instant::now(), &limits).is_none());
         assert!(pool.put(&identity, 2, Instant::now(), &limits).is_none());
-        // The third is handed straight back, for the caller to close.
-        assert_eq!(pool.put(&identity, 3, Instant::now(), &limits), Some(3));
+        assert!(pool.put(&identity, 3, Instant::now(), &limits).is_none());
+        assert_eq!(closed(), [1], "the oldest was not the one let go");
         assert_eq!(pool.idle(), 2);
+        assert_eq!(pool.take(&identity, &limits).map(|(s, _)| s), Some(3));
+        assert_eq!(pool.take(&identity, &limits).map(|(s, _)| s), Some(2));
     }
 
+    /// A worker holding as many as it may lets its oldest go, whichever destination that
+    /// is for: connections a burst left to one destination do not keep another's out.
     #[tokio::test(start_paused = true)]
     async fn no_more_are_kept_by_one_worker_than_are_allowed() {
         let keys = Keys::default();
@@ -479,8 +633,127 @@ mod tests {
 
         pool.put(&first, 1, Instant::now(), &limits);
         pool.put(&second, 2, Instant::now(), &limits);
-        assert_eq!(pool.put(&second, 3, Instant::now(), &limits), Some(3));
+        assert!(pool.put(&second, 3, Instant::now(), &limits).is_none());
+        assert_eq!(closed(), [1], "the oldest was not the one let go");
         assert_eq!(pool.idle(), 2);
+        assert!(pool.take(&first, &limits).is_none());
+    }
+
+    /// The worker's oldest is the oldest across destinations, taken and put back ones in
+    /// between, and not the oldest of whichever destination comes first.
+    #[tokio::test(start_paused = true)]
+    async fn the_oldest_goes_whichever_destination_it_is_for() {
+        let keys = Keys::default();
+        let held = destinations(
+            &[
+                ("a", &["127.0.0.1:1"]),
+                ("b", &["127.0.0.1:2"]),
+                ("c", &["127.0.0.1:3"]),
+            ],
+            &keys,
+        );
+        let at = |upstream| Arc::clone(held.at(upstream, 0).unwrap());
+        let (a, b, c) = (at(0), at(1), at(2));
+        let limits = H1Limits {
+            idle_total: 3,
+            ..H1Limits::default()
+        };
+        let mut pool = Pool::default();
+
+        pool.put(&a, 1, Instant::now(), &limits);
+        pool.put(&b, 2, Instant::now(), &limits);
+        pool.put(&a, 3, Instant::now(), &limits);
+        // Taken and put back: now the newest, where it was older than a's 3.
+        let (two, opened) = pool.take(&b, &limits).unwrap();
+        pool.put(&b, two, opened, &limits);
+
+        pool.put(&c, 4, Instant::now(), &limits);
+        pool.put(&c, 5, Instant::now(), &limits);
+        assert_eq!(closed(), [1, 3]);
+        assert_eq!(pool.take(&b, &limits).map(|(s, _)| s), Some(2));
+        assert_eq!(pool.take(&c, &limits).map(|(s, _)| s), Some(5));
+        assert_eq!(pool.take(&c, &limits).map(|(s, _)| s), Some(4));
+        assert_eq!(pool.idle(), 0);
+    }
+
+    /// Bounds of none keep none, with nothing to let go of to make room: the one coming
+    /// back is handed back, for the caller to close.
+    #[tokio::test(start_paused = true)]
+    async fn bounds_of_none_keep_none() {
+        let keys = Keys::default();
+        let (_held, identity) = one(&keys);
+        let mut pool = Pool::default();
+
+        for limits in [
+            H1Limits {
+                idle_per_destination: 0,
+                ..H1Limits::default()
+            },
+            H1Limits {
+                idle_total: 0,
+                ..H1Limits::default()
+            },
+        ] {
+            assert_eq!(pool.put(&identity, 1, Instant::now(), &limits), Some(1));
+            assert_eq!(pool.idle(), 0);
+        }
+    }
+
+    /// Room among the open files is made by closing the worker's longest kept idle
+    /// connection, whichever destination it is for (03 §9).
+    #[tokio::test(start_paused = true)]
+    async fn room_among_the_files_is_made_by_the_oldest() {
+        let keys = Keys::default();
+        let held = destinations(&[("a", &["127.0.0.1:1"]), ("b", &["127.0.0.1:2"])], &keys);
+        let (a, b) = (
+            Arc::clone(held.at(0, 0).unwrap()),
+            Arc::clone(held.at(1, 0).unwrap()),
+        );
+        let limits = H1Limits::default();
+        let mut pool = Pool::default();
+
+        pool.put(&a, 1, Instant::now(), &limits);
+        pool.put(&b, 2, Instant::now(), &limits);
+        pool.put(&a, 3, Instant::now(), &limits);
+        assert!(pool.close_one());
+        assert!(pool.close_one());
+        assert_eq!(closed(), [1, 2]);
+        assert_eq!(pool.take(&a, &limits).map(|(s, _)| s), Some(3));
+        assert!(!pool.close_one(), "closed one where there was none");
+    }
+
+    /// The sweep takes connections out of the middle of both orders and leaves the rest
+    /// in them as they were, and gives back the slots a burst left vacant.
+    #[tokio::test(start_paused = true)]
+    async fn the_sweep_leaves_both_orders_whole() {
+        let keys = Keys::default();
+        let held = destinations(&[("a", &["127.0.0.1:1"]), ("b", &["127.0.0.1:2"])], &keys);
+        let (a, b) = (
+            Arc::clone(held.at(0, 0).unwrap()),
+            Arc::clone(held.at(1, 0).unwrap()),
+        );
+        let limits = H1Limits::default();
+        let mut pool = Pool::default();
+
+        // A burst's worth for a, idle from the start.
+        for socket in 10..20 {
+            pool.put(&a, socket, Instant::now(), &limits);
+        }
+        tokio::time::sleep(limits.idle_timeout / 2).await;
+        pool.put(&a, 1, Instant::now(), &limits);
+        pool.put(&b, 2, Instant::now(), &limits);
+        pool.put(&a, 3, Instant::now(), &limits);
+        tokio::time::sleep(limits.idle_timeout / 2).await;
+
+        assert_eq!(pool.sweep(&limits), 10);
+        assert_eq!(closed(), (10..20).collect::<Vec<_>>());
+        assert!(pool.slots.len() < 13, "the burst's slots were kept");
+        // The worker's order is 1, 2, 3; a's is 1, 3.
+        assert!(pool.close_one());
+        assert_eq!(closed(), [1]);
+        assert_eq!(pool.take(&a, &limits).map(|(s, _)| s), Some(3));
+        assert!(pool.take(&a, &limits).is_none());
+        assert_eq!(pool.take(&b, &limits).map(|(s, _)| s), Some(2));
     }
 
     #[tokio::test(start_paused = true)]
@@ -620,9 +893,9 @@ mod tests {
         }
         assert_eq!(pool.idle(), 1);
         assert_eq!(
-            pool.idle.len(),
+            pool.destinations.len(),
             1,
-            "a bucket was left behind for every reload"
+            "an order was left behind for every reload"
         );
     }
 
@@ -723,17 +996,15 @@ mod tests {
     async fn a_connection_the_pool_refuses_is_not_kept_anywhere() {
         let keys = Keys::default();
         let (_held, identity) = one(&keys);
-        let limits = H1Limits {
-            idle_per_destination: 1,
-            ..H1Limits::default()
-        };
+        let limits = H1Limits::default();
         let pool = Rc::new(RefCell::new(Pool::default()));
 
-        Lease::new(1, Arc::clone(&identity), Instant::now(), &pool).keep(1, &limits);
-        Lease::new(2, Arc::clone(&identity), Instant::now(), &pool).keep(2, &limits);
+        let lease = Lease::new(1, Arc::clone(&identity), Instant::now(), &pool);
+        tokio::time::sleep(limits.max_age * 2).await;
+        lease.keep(1, &limits);
 
-        assert_eq!(pool.borrow().idle(), 1, "the second was kept as well");
-        assert_eq!(closed(), [2], "not closed in good order");
+        assert_eq!(pool.borrow().idle(), 0, "one too old was kept");
+        assert_eq!(closed(), [1], "not closed in good order");
     }
 
     /// Taking the socket out is not putting it back: a lease unwrapped for an exchange
@@ -747,6 +1018,105 @@ mod tests {
         let mut lease = Lease::new(9, Arc::clone(&identity), Instant::now(), &pool);
         assert_eq!(lease.take_socket(), Some(9));
         assert_eq!(pool.borrow().idle(), 0);
+    }
+
+    /// What can be done to a pool, among three destinations.
+    #[derive(Debug, Clone)]
+    enum Step {
+        Put(usize),
+        Take(usize),
+        CloseOne,
+    }
+
+    fn step() -> impl proptest::strategy::Strategy<Value = Step> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (0..3usize).prop_map(Step::Put),
+            (0..3usize).prop_map(Step::Take),
+            Just(Step::CloseOne),
+        ]
+    }
+
+    proptest::proptest! {
+        /// The pool keeps what a plain list in the order things were put back would
+        /// keep: taken newest first for a destination, the oldest let go to make room
+        /// for a destination and then for the worker, and the worker's oldest closed to
+        /// make room among the files. Nothing grows old here: the bounds of time have
+        /// tests of their own.
+        #[test]
+        fn the_pool_keeps_what_a_list_in_put_order_would(
+            per_destination in 0..4usize,
+            total in 0..6usize,
+            steps in proptest::collection::vec(step(), 0..64),
+        ) {
+            let keys = Keys::default();
+            let held = destinations(
+                &[("a", &["127.0.0.1:1"]), ("b", &["127.0.0.1:2"]), ("c", &["127.0.0.1:3"])],
+                &keys,
+            );
+            let identities: Vec<_> =
+                (0..3).map(|upstream| Arc::clone(held.at(upstream, 0).unwrap())).collect();
+            let limits = H1Limits {
+                idle_per_destination: per_destination,
+                idle_total: total,
+                idle_timeout: Duration::from_secs(3600),
+                max_age: Duration::from_secs(3600),
+                ..H1Limits::default()
+            };
+            let mut pool = Pool::default();
+            // The reference: (destination, socket), oldest first.
+            let mut list: Vec<(usize, i32)> = Vec::new();
+            let mut next = 0;
+            closed();
+
+            for step in steps {
+                match step {
+                    Step::Put(to) => {
+                        next += 1;
+                        let refused = pool.put(&identities[to], next, Instant::now(), &limits);
+                        let mut gone = Vec::new();
+                        let expected = if per_destination == 0 || total == 0 {
+                            Some(next)
+                        } else {
+                            if list.iter().filter(|(d, _)| *d == to).count() >= per_destination {
+                                let first = list.iter().position(|(d, _)| *d == to).unwrap();
+                                gone.push(list.remove(first).1);
+                            }
+                            if list.len() >= total {
+                                gone.push(list.remove(0).1);
+                            }
+                            list.push((to, next));
+                            None
+                        };
+                        proptest::prop_assert_eq!(refused, expected);
+                        proptest::prop_assert_eq!(closed(), gone);
+                    }
+                    Step::Take(from) => {
+                        let taken = pool.take(&identities[from], &limits).map(|(s, _)| s);
+                        let expected = list
+                            .iter()
+                            .rposition(|(d, _)| *d == from)
+                            .map(|last| list.remove(last).1);
+                        proptest::prop_assert_eq!(taken, expected);
+                    }
+                    Step::CloseOne => {
+                        let closed_one = pool.close_one();
+                        let expected = (!list.is_empty()).then(|| list.remove(0).1);
+                        proptest::prop_assert_eq!(closed_one, expected.is_some());
+                        proptest::prop_assert_eq!(closed(), expected.into_iter().collect::<Vec<_>>());
+                    }
+                }
+                proptest::prop_assert_eq!(pool.idle(), list.len());
+            }
+            // A sweep with nothing stale keeps every one, in the same orders.
+            proptest::prop_assert_eq!(pool.sweep(&limits), 0);
+            while let Some((_, socket)) = list.first().copied() {
+                proptest::prop_assert!(pool.close_one());
+                proptest::prop_assert_eq!(closed(), vec![socket]);
+                list.remove(0);
+            }
+            proptest::prop_assert_eq!(pool.idle(), 0);
+        }
     }
 
     /// The socket a lease is holding, for a test that means to hand it straight back.

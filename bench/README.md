@@ -194,10 +194,6 @@ with sudo; `0` leaves it alone) and put back when the run ends. At the loopback'
 8 MiB answer where a 1,500-byte path needs over 6,000 — and the scenarios would measure
 that rather than the proxies. `environment.txt` records the MTU a run had.
 
-Run every comparison at `IDLE_PER_DESTINATION=1024 IDLE_TOTAL=1024`: at the defaults a few
-hundred requests in flight keep EdgeRush opening upstream connections, and that is what
-gets measured.
-
 `TLS=1` has the clients reach the proxy over TLS — EdgeRush, NGINX and HAProxy, one
 self-signed ECDSA P-256 certificate made for the run — for `saturation`, `latency`
 (whose churn is then a full handshake for every request), `h2`, `grpc` and `handshakes`.
@@ -215,12 +211,11 @@ first line kept as `<turn>.access-log`, and the file removed.
 `UPSTREAM_H2=1` has the proxy speak HTTP/2 to the backend by prior knowledge: EdgeRush
 and HAProxy. NGINX's proxy cannot, but its gRPC proxy (`grpc_pass`) does, and the `grpc`
 mode gives that the gRPC service. Compare with other runs at the same
-`IDLE_PER_DESTINATION` and `IDLE_TOTAL`: at 8 and 256 a few hundred clients make EdgeRush
-open upstream connections all the time, which NGINX's `keepalive 1024` does not.
+`IDLE_PER_DESTINATION` and `IDLE_TOTAL`.
 
 `IDLE_PER_DESTINATION` and `IDLE_TOTAL` are the bounds of
 [13 §7](../../docs/13-http1-upstream.md) on how many idle upstream connections a worker
-keeps — 8 and 256. Whichever client carries a request is held to them, so comparing the
+keeps — 1,024 of each, as many as a worker has places. Whichever client carries a request is held to them, so comparing the
 two is comparing them at the same bounds; every run writes what they were into
 `environment.txt`, because a gain that came of loosening a bound is not a gain.
 

@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6dc8ad67c4260a0053e1af5a5698b6cb8ebbd6851c965565927656eb409d21af # shrinks to per_destination = 1, total = 1, steps = [Put(0), Put(0)]
+cc 92992f0894d698704fd56ad1a1810734586c825e5a6c9f39525a51eb6fb3660b # shrinks to per_destination = 1, total = 2, steps = [Put(0), Put(1), Put(0)]
+cc 268470c401d39d4aa50b7ce2ddbe1d5792c47e736595f6e35428fc959e82ae2e # shrinks to per_destination = 2, total = 3, steps = [Put(0), Put(1), Put(1), Take(1)]

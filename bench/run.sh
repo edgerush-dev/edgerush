@@ -102,13 +102,13 @@ repo=$(dirname "$here")
 : "${BACKEND_CPUS:=3,7}"
 : "${DURATION:=30}"          # seconds of every measurement
 : "${REPS:=3}"
-# How many idle upstream connections a worker keeps, which 13 §7 puts at 8 per
-# destination and 256 in all. Whichever client carries the request is held to them,
+# How many idle upstream connections a worker keeps, which 13 §7 puts at 1,024 per
+# destination and 1,024 in all. Whichever client carries the request is held to them,
 # so a comparison of the two is a comparison at the same bounds — and a run that
 # moves them says so in environment.txt, because a gain that came of loosening a
 # bound is not a gain.
-: "${IDLE_PER_DESTINATION:=8}"
-: "${IDLE_TOTAL:=256}"
+: "${IDLE_PER_DESTINATION:=1024}"
+: "${IDLE_TOTAL:=1024}"
 # A body big enough that neither end holds it whole, for the streamed scenarios,
 # and how many connections are left idle for the one that weighs them.
 : "${STREAMED:=8388608}"

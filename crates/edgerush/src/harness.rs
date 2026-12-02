@@ -82,8 +82,8 @@ Options:
       --idle-per-destination <N>
                            How many idle connections a worker keeps to one destination.
                            For benchmarks at stated bounds; there is no configuration
-                           for these [default: 8]
-      --idle-total <N>     How many it keeps in all, the same way [default: 256]
+                           for these [default: 1024]
+      --idle-total <N>     How many it keeps in all, the same way [default: 1024]
       --accept-batch <N>   How many connections a worker accepts before its other work
                            goes first, the same way [default: 1]
   -h, --help               Print help
