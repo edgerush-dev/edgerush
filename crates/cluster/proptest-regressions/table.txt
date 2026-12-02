@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8ff7361091d9ec8c274790be00bf0de6927cf95cf1078261399ca2b69c5877c0 # shrinks to members = 5, shards = 9, replicas = 3, events = [(Join, 3), (Crash(14), 1), (Join, 1), (Join, 0)]
+cc 818a380e5e8f11aa179ffab4d916911ba665394db2d03f7157d26039575849b8 # shrinks to members = 1, shards = 6, replicas = 1, events = [(Join, 1), (Join, 0), (Join, 1), (Join, 0), (Crash(0), 0)]

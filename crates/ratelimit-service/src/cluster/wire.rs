@@ -270,6 +270,9 @@ pub struct Heartbeat {
     /// none.
     #[prost(uint64, tag = "8")]
     pub wall: u64,
+    /// How many shards its table makes it a replica of that it holds no whole copy of.
+    #[prost(uint32, tag = "9")]
+    pub lacking: u32,
 }
 
 /// Nothing more than what the message is.
@@ -1022,6 +1025,7 @@ pub fn wire<V: Value>(from: NodeId, message: Message<V>) -> Outgoing<V::Wire> {
             wall,
             hears,
             leased,
+            lacking,
         } => coordinate(Control::Heartbeat(Heartbeat {
             term,
             leader,
@@ -1034,6 +1038,7 @@ pub fn wire<V: Value>(from: NodeId, message: Message<V>) -> Outgoing<V::Wire> {
                 .collect(),
             leased,
             wall,
+            lacking,
         })),
         Message::TableRequest => coordinate(Control::TableRequest(Empty {})),
         Message::TableReply { table } => coordinate(Control::TableReply(table_to_wire(table))),
@@ -1199,6 +1204,7 @@ pub fn from_peer<V: Value>(sent: ToPeer<V::Wire>) -> Result<(NodeId, Message<V>)
                 .map(|heard| (heard.pod, heard.sent))
                 .collect(),
             leased: beat.leased,
+            lacking: beat.lacking,
         },
         Control::TableRequest(_) => Message::TableRequest,
         Control::TableReply(table) => Message::TableReply {
@@ -2156,10 +2162,10 @@ mod tests {
                 any::<bool>(),
                 any::<(u64, u64)>(),
                 prop::collection::vec(any::<(u64, u64)>(), 0..4),
-                any::<bool>(),
+                (any::<bool>(), any::<u32>()),
             )
                 .prop_map(
-                    |(term, leader, committed, fresh, (sent, wall), hears, leased)| {
+                    |(term, leader, committed, fresh, (sent, wall), hears, (leased, lacking))| {
                         Message::Heartbeat {
                             term,
                             leader,
@@ -2169,6 +2175,7 @@ mod tests {
                             wall,
                             hears,
                             leased,
+                            lacking,
                         }
                     },
                 ),

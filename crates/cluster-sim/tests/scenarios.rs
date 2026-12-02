@@ -308,9 +308,9 @@ fn a_pod_back_in_the_table_earns_ready_again() {
 }
 
 /// A rollout of three pods over 256 shards publishes each table to the pods holding the one
-/// before as what changed, sixteen moves a table: under 1.5 MB of publishes, where whole
-/// tables took ~9.5 MB, nearly all of a table being its shards, and four moves a table
-/// ~2.4 MB.
+/// before as what changed, sixteen moves a table: under 2.2 MB of publishes (1.7-1.9 MB over
+/// these seeds), where whole tables took ~9.5 MB, nearly all of a table being its shards,
+/// before replicas were relocated too (#700), which takes more tables (under 1.5 MB then).
 #[test]
 fn a_rollout_publishes_tables_as_what_changed() {
     for seed in 1..=3 {
@@ -322,7 +322,7 @@ fn a_rollout_publishes_tables_as_what_changed() {
         sound(&report);
         let published = report.bytes_by_kind.get("publish").copied().unwrap_or(0);
         assert!(
-            published < 1_500_000,
+            published < 2_200_000,
             "seed {seed}: {published} bytes published"
         );
     }

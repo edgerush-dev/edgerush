@@ -410,7 +410,8 @@ fn fill_replicas(table: &mut Table, replicas: usize) {
 
 /// The moves the leader asks for, at most `most` at once: each shard of a draining owner to a
 /// live replica not draining (or else the live member owning fewest), then shards from the
-/// live members owning most to those owning fewest, until no two differ by more than one.
+/// live members owning most to those owning fewest, until no two differ by more than one, then
+/// replicas relocated from the members holding most copies to those holding fewest, likewise.
 /// Moves already asked for stay while their shard's owner and target still stand; the rest go.
 /// A shard is moved only to a member that has answered the leader's heartbeats within a lease
 /// (`answering`): one the leader hears but that does not hear it may hold no lease, and never
@@ -548,8 +549,128 @@ pub fn plan_moves(
             *count += 1;
         }
     }
+    relocate_copies(table, &mut next, &takers, live, most);
     next.moves.sort_unstable();
     (next.moves != table.moves).then_some(next)
+}
+
+/// Last, copies: replicas relocated from the members holding most copies, owned and
+/// replicated together, to those holding fewest, each to one lacking the shard, until no two
+/// differ by more than one (#700). Only between members that answer and are not
+/// draining: a draining member's replica slots are refilled once it has left, not relocated.
+/// Every move asked for counts as done: a relocation takes a copy from the replica it replaces
+/// and gives it to its taker, as does an owner move to a member holding no copy, its old owner
+/// leaving the shard; one to a replica swaps the two, which hold a copy each still.
+fn relocate_copies(
+    table: &Table,
+    next: &mut Table,
+    takers: &[NodeId],
+    live: &BTreeSet<NodeId>,
+    most: usize,
+) {
+    let mut held: BTreeMap<NodeId, usize> = takers.iter().map(|member| (*member, 0)).collect();
+    for shard in &table.shards {
+        for member in shard.owner.iter().chain(&shard.replicas) {
+            if let Some(count) = held.get_mut(member) {
+                *count += 1;
+            }
+        }
+    }
+    for planned in &next.moves {
+        let Some(entry) = table.shards.get(usize::from(planned.shard)) else {
+            continue;
+        };
+        let from = match planned.replacing {
+            Some(replacing) => Some(replacing),
+            None if entry.replicas.contains(&planned.to) => continue,
+            None => entry.owner,
+        };
+        if let Some(count) = from.and_then(|from| held.get_mut(&from)) {
+            *count = count.saturating_sub(1);
+        }
+        if let Some(count) = held.get_mut(&planned.to) {
+            *count += 1;
+        }
+    }
+    while next.moves.len() < most {
+        // Most first, then fewest first; ties by the lowest id, as ownership is evened.
+        let mut order: Vec<(usize, NodeId)> = held
+            .iter()
+            .map(|(member, count)| (*count, *member))
+            .collect();
+        order.sort_unstable_by_key(|(count, member)| (std::cmp::Reverse(*count), *member));
+        let mut lights = order.clone();
+        lights.sort_unstable();
+        // The heaviest member with a shard to give the lightest it can give one to, two or
+        // more copies apart: the heaviest and lightest of all may have none between them —
+        // every shard the one replicates the other holds already — while others do.
+        let pick = order.iter().find_map(|(most_held, heavy)| {
+            lights
+                .iter()
+                .take_while(|(fewest, _)| fewest + 1 < *most_held)
+                .find_map(|(_, light)| {
+                    giveable(table, next, live, *heavy, *light).map(|shard| (shard, *heavy, *light))
+                })
+        });
+        // None between any two members two or more apart: by way of a member one fewer than
+        // the heavy one, which gives a shard on to the light one in the next round.
+        let pick = pick.or_else(|| {
+            order.iter().find_map(|(most_held, heavy)| {
+                order
+                    .iter()
+                    .filter(|(count, middle)| count + 1 == *most_held && middle != heavy)
+                    .find_map(|(_, middle)| {
+                        let onward = lights
+                            .iter()
+                            .take_while(|(fewest, _)| fewest + 1 < *most_held)
+                            .any(|(_, light)| {
+                                giveable(table, next, live, *middle, *light).is_some()
+                            });
+                        if !onward {
+                            return None;
+                        }
+                        giveable(table, next, live, *heavy, *middle)
+                            .map(|shard| (shard, *heavy, *middle))
+                    })
+            })
+        });
+        let Some((shard, heavy, light)) = pick else {
+            break;
+        };
+        next.moves.push(Move {
+            shard,
+            to: light,
+            replacing: Some(heavy),
+            from: table.stamp(),
+        });
+        if let Some(count) = held.get_mut(&heavy) {
+            *count -= 1;
+        }
+        if let Some(count) = held.get_mut(&light) {
+            *count += 1;
+        }
+    }
+}
+
+/// A shard `heavy` replicates and `light` lacks, not moving yet, its owner live and not
+/// draining: a relocation from the one to the other that stands, as `plan_moves` keeps it.
+fn giveable(
+    table: &Table,
+    next: &Table,
+    live: &BTreeSet<NodeId>,
+    heavy: NodeId,
+    light: NodeId,
+) -> Option<ShardId> {
+    table.shards.iter().enumerate().find_map(|(index, entry)| {
+        let shard = ShardId::try_from(index).ok()?;
+        let stands = next.planned(shard).is_none()
+            && entry.owner.is_some_and(|owner| {
+                owner != light && live.contains(&owner) && !table.is_draining(owner)
+            })
+            && entry.replicas.contains(&heavy)
+            && !entry.replicas.contains(&light);
+        stands.then_some(shard)
+    })
 }
 
 /// `table` with `shard` handed to `to`: its owner, its term raised, its move done. If `to` was
@@ -928,10 +1049,18 @@ mod tests {
         assert_eq!(table.owner(0), Some(1));
         assert_eq!(table.shards[0].replicas, [2, 3]);
         let asked = relocate(&table, 0, 4, 3).unwrap();
-        assert_eq!(
-            plan_moves(&asked, &all, &all, 16),
-            None,
-            "kept, and ownership even still"
+        // It leaves 4 holding two copies more than 3, which the leader evens out by other
+        // relocations (#700); no owner move.
+        let kept = plan_moves(&asked, &all, &all, 16).unwrap();
+        assert!(
+            kept.moves.contains(&asked.moves[0]),
+            "kept: {:?}",
+            kept.moves
+        );
+        assert!(
+            kept.moves.iter().all(|planned| planned.replacing.is_some()),
+            "ownership even still: {:?}",
+            kept.moves
         );
         let unanswering = plan_moves(&asked, &all, &set(&[1, 2, 3]), 16).unwrap();
         assert!(unanswering.moves.is_empty(), "{:?}", unanswering.moves);
@@ -960,16 +1089,20 @@ mod tests {
         table.members = named(&[1, 2, 3, 4]);
         let mut live = set(&[1, 2, 3, 4]);
         let mut now = table;
-        for _ in 0..10 {
+        for _ in 0..20 {
             let Some(next) = plan_moves(&now, &live, &live, 2) else {
                 break;
             };
             now = next;
             let moves = now.moves.clone();
-            for Move { shard, to, .. } in moves {
-                now = moved(&now, shard, to).unwrap();
+            for Move {
+                shard, to, from, ..
+            } in moves
+            {
+                now = handed_on(&now, shard, to, from).unwrap();
             }
         }
+        assert!(now.moves.is_empty(), "settled: {:?}", now.moves);
         let counts: Vec<usize> = [1, 2, 3, 4]
             .iter()
             .map(|member| now.owned_by(*member).count())
@@ -987,6 +1120,340 @@ mod tests {
             None,
             "nothing moves to a member gone"
         );
+    }
+
+    /// How many shard copies each member holds, owned and replicated together.
+    fn copies(table: &Table) -> BTreeMap<NodeId, usize> {
+        let mut held: BTreeMap<NodeId, usize> =
+            table.members.keys().map(|member| (*member, 0)).collect();
+        for shard in &table.shards {
+            for member in shard.owner.iter().chain(&shard.replicas) {
+                *held.entry(*member).or_default() += 1;
+            }
+        }
+        held
+    }
+
+    /// The most and fewest of `counts`.
+    fn spread(counts: impl Iterator<Item = usize> + Clone) -> (usize, usize) {
+        (counts.clone().max().unwrap_or(0), counts.min().unwrap_or(0))
+    }
+
+    /// One step of the leader's, with every member live and answering: repair, then plan, then
+    /// every other move asked for done (by the round's parity) or the one alone, so that moves
+    /// are planned while others are on their way. Each move done is checked: it stood still, and leaves its
+    /// shard with no fewer replicas than it had (B2) and no more than `replicas` (B5). `None`
+    /// once nothing changes.
+    fn step(
+        table: &Table,
+        live: &BTreeSet<NodeId>,
+        replicas: usize,
+        round: usize,
+    ) -> Option<Table> {
+        let joining = named(&live.iter().copied().collect::<Vec<_>>());
+        let repaired = repair(table, live, live, &joining, replicas);
+        let mut next = repaired.clone().unwrap_or_else(|| table.clone());
+        let planned = plan_moves(&next, live, live, 16);
+        next = planned.clone().unwrap_or(next);
+        let mut done = false;
+        let moves = next.moves.clone();
+        for (index, planned) in moves.iter().copied().enumerate() {
+            if moves.len() > 1 && (index + round) % 2 == 1 {
+                continue;
+            }
+            let before = next.shards[usize::from(planned.shard)].replicas.len();
+            next = handed_on(&next, planned.shard, planned.to, planned.from)
+                .unwrap_or_else(|| panic!("{planned:?} stands"));
+            let after = next.shards[usize::from(planned.shard)].replicas.len();
+            assert!(after >= before, "{planned:?} left its shard short");
+            assert!(after <= replicas, "{planned:?} left its shard a surplus");
+            done = true;
+        }
+        (repaired.is_some() || planned.is_some() || done).then_some(next)
+    }
+
+    /// `table` stepped until nothing changes.
+    fn settle(mut table: Table, live: &BTreeSet<NodeId>, replicas: usize) -> Table {
+        for round in 0..1_000 {
+            match step(&table, live, replicas, round) {
+                Some(next) => table = next,
+                None => return table,
+            }
+        }
+        panic!("never settled: {table:?}");
+    }
+
+    /// Once settled: no move outstanding, no two members differing by more than one in shards
+    /// owned or in copies held (B1), every shard with `replicas` replicas where there are
+    /// members for them and no member holding two copies of one.
+    fn assert_even(table: &Table, replicas: usize) {
+        assert!(table.moves.is_empty(), "{:?}", table.moves);
+        let members = table.members.len();
+        let (most, fewest) = spread(
+            table
+                .members
+                .keys()
+                .map(|member| table.owned_by(*member).count()),
+        );
+        assert!(most <= fewest + 1, "owned {most} and {fewest}: {table:?}");
+        let held = copies(table);
+        let (most, fewest) = spread(held.values().copied());
+        assert!(most <= fewest + 1, "copies {held:?}: {table:?}");
+        for shard in &table.shards {
+            assert_eq!(
+                shard.replicas.len(),
+                replicas.min(members.saturating_sub(1)),
+                "{shard:?}"
+            );
+            let holders: BTreeSet<NodeId> =
+                shard.owner.iter().chain(&shard.replicas).copied().collect();
+            assert_eq!(holders.len(), shard.replicas.len() + 1, "{shard:?}");
+        }
+    }
+
+    /// A member joining an even cluster is moved its share of copies, owned and replicated,
+    /// and every other member only gives: no copy goes anywhere but to it (#700).
+    #[test]
+    fn a_member_joining_an_even_cluster_takes_its_share_of_copies_and_only_it() {
+        let table = first(&named(&[1, 2, 3]), 12, 2, 1);
+        assert_eq!(
+            copies(&table).values().copied().collect::<Vec<_>>(),
+            [12, 12, 12]
+        );
+        let before: Vec<BTreeSet<NodeId>> = table
+            .shards
+            .iter()
+            .map(|shard| shard.owner.iter().chain(&shard.replicas).copied().collect())
+            .collect();
+        // The first plan asks for exactly its share, 9 copies: its shards owned, each to it
+        // holding no copy, and relocations, counted together, none to be given back later.
+        let all = set(&[1, 2, 3, 4]);
+        let joined = repair(&table, &all, &all, &named(&[1, 2, 3, 4]), 2).unwrap();
+        let planned = plan_moves(&joined, &all, &all, 16).unwrap();
+        assert!(
+            planned.moves.iter().all(|planned| planned.to == 4),
+            "{:?}",
+            planned.moves
+        );
+        assert_eq!(planned.moves.len(), 9, "{:?}", planned.moves);
+        let settled = settle(table, &all, 2);
+        assert_even(&settled, 2);
+        assert_eq!(
+            copies(&settled).values().copied().collect::<Vec<_>>(),
+            [9, 9, 9, 9]
+        );
+        for (shard, before) in settled.shards.iter().zip(&before) {
+            for holder in shard.owner.iter().chain(&shard.replicas) {
+                assert!(*holder == 4 || before.contains(holder), "{shard:?}");
+            }
+        }
+    }
+
+    /// A relocation is planned only from a member holding at least two copies more than its
+    /// taker, of a shard its owner is not draining, and is counted as done: two members two
+    /// apart are evened by one relocation, not two (#700).
+    #[test]
+    fn copies_are_evened_by_relocations_counted_as_done() {
+        let all = set(&[1, 2, 3, 4]);
+        let mut table = first(&named(&[1, 2, 3, 4]), 8, 2, 1);
+        assert_eq!(
+            copies(&table).values().copied().collect::<Vec<_>>(),
+            [6, 6, 6, 6]
+        );
+        assert_eq!(
+            plan_moves(&table, &all, &all, 16),
+            None,
+            "even: nothing to do"
+        );
+        // Shard 0 (owner 1, replicas 2 and 3) relocated by hand from 3 to 4, and done: 4
+        // holds 7 copies, 3 holds 5.
+        let asked = relocate(&table, 0, 4, 3).unwrap();
+        table = handed_on(&asked, 0, 4, table.stamp()).unwrap();
+        assert_eq!(
+            copies(&table).values().copied().collect::<Vec<_>>(),
+            [6, 6, 5, 7]
+        );
+        let next = plan_moves(&table, &all, &all, 16).unwrap();
+        assert_eq!(next.moves.len(), 1, "{:?}", next.moves);
+        let planned = next.moves[0];
+        assert_eq!((planned.to, planned.replacing), (3, Some(4)));
+        assert!(
+            table.shards[usize::from(planned.shard)]
+                .replicas
+                .contains(&4)
+        );
+        assert!(
+            !table.shards[usize::from(planned.shard)]
+                .replicas
+                .contains(&3)
+        );
+        assert_eq!(plan_moves(&next, &all, &all, 16), None, "counted as done");
+        // Its owner draining, the shard goes by the drain's own move: no relocation of it.
+        let mut draining = table.clone();
+        draining.draining = vec![table.owner(planned.shard).unwrap()];
+        let drained = plan_moves(&draining, &all, &all, 16).unwrap();
+        assert!(
+            drained
+                .moves
+                .iter()
+                .all(|planned| !(planned.replacing.is_some()
+                    && draining.is_draining(draining.owner(planned.shard).unwrap()))),
+            "{:?}",
+            drained.moves
+        );
+        // Only to a member answering.
+        let quiet = plan_moves(&table, &all, &set(&[1, 2, 4]), 16);
+        assert!(
+            quiet.is_none_or(|quiet| quiet.moves.iter().all(|planned| planned.to != 3)),
+            "3 does not answer"
+        );
+    }
+
+    /// The heaviest and lightest members two copies apart with no shard between them — every
+    /// shard the heavy one replicates the light one owns or holds — while another member as
+    /// heavy has one: it gives it, one copy, rather than two by way of a third.
+    #[test]
+    fn copies_go_between_any_two_members_two_apart() {
+        let all = set(&[1, 2, 4, 5, 6, 7, 8]);
+        let mut table = first(&named(&[1, 2, 4, 5, 6, 7, 8]), 9, 3, 1);
+        let shard = |owner, replicas: [NodeId; 3]| Shard {
+            owner: Some(owner),
+            replicas: replicas.to_vec(),
+            term: 1,
+        };
+        table.shards = vec![
+            shard(6, [2, 4, 7]),
+            shard(8, [6, 5, 7]),
+            shard(6, [5, 1, 7]),
+            shard(7, [8, 5, 6]),
+            shard(5, [1, 2, 7]),
+            shard(1, [2, 4, 7]),
+            shard(2, [4, 6, 8]),
+            shard(4, [8, 1, 6]),
+            shard(4, [5, 1, 2]),
+        ];
+        assert_eq!(
+            copies(&table).values().copied().collect::<Vec<_>>(),
+            [5, 5, 5, 5, 6, 6, 4]
+        );
+        let next = plan_moves(&table, &all, &all, 16).unwrap();
+        assert_eq!(
+            next.moves,
+            [Move {
+                shard: 0,
+                to: 8,
+                replacing: Some(7),
+                from: table.stamp(),
+            }]
+        );
+    }
+
+    /// Two members two copies apart with no shard between them — the light one owns every
+    /// shard the heavy one replicates — are evened by way of a third, one copy fewer than the
+    /// heavy one: it takes a shard from the heavy one and gives another on to the light one.
+    #[test]
+    fn copies_stuck_between_two_members_are_evened_by_way_of_a_third() {
+        let all = set(&[2, 3, 4, 5]);
+        let mut table = first(&named(&[2, 3, 4, 5]), 6, 1, 1);
+        let shard = |owner, replica| Shard {
+            owner: Some(owner),
+            replicas: vec![replica],
+            term: 1,
+        };
+        table.shards = vec![
+            shard(5, 4),
+            shard(4, 5),
+            shard(2, 3),
+            shard(3, 4),
+            shard(3, 5),
+            shard(2, 3),
+        ];
+        assert_eq!(
+            copies(&table).values().copied().collect::<Vec<_>>(),
+            [2, 4, 3, 3]
+        );
+        let next = plan_moves(&table, &all, &all, 16).unwrap();
+        assert_eq!(
+            next.moves,
+            [
+                Move {
+                    shard: 0,
+                    to: 2,
+                    replacing: Some(4),
+                    from: table.stamp(),
+                },
+                Move {
+                    shard: 2,
+                    to: 4,
+                    replacing: Some(3),
+                    from: table.stamp(),
+                },
+            ]
+        );
+        let settled = settle(next, &all, 1);
+        assert_even(&settled, 1);
+    }
+
+    /// Whatever members join and crash, and however moves interleave with planning, once
+    /// membership is still the cluster settles even in shards owned and copies held, every
+    /// shard with its replicas, and no move ever leaves a shard short or with a surplus (#700).
+    mod settles {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Clone, Debug)]
+        enum Event {
+            Join,
+            /// The member at this index among those live, wrapped.
+            Crash(usize),
+        }
+
+        fn event() -> impl Strategy<Value = (Event, usize)> {
+            (
+                prop_oneof![
+                    2 => Just(Event::Join),
+                    1 => (0..16_usize).prop_map(Event::Crash),
+                ],
+                0..4_usize,
+            )
+        }
+
+        proptest! {
+            #[test]
+            fn the_cluster_settles_even(
+                members in 1..=6_u64,
+                shards in 1..=48_u16,
+                replicas in 0..=3_usize,
+                events in proptest::collection::vec(event(), 0..6),
+            ) {
+                let mut live: BTreeSet<NodeId> = (1..=members).collect();
+                let ids: Vec<NodeId> = live.iter().copied().collect();
+                let mut table = first(&named(&ids), shards, replicas, 1);
+                let mut next_id = members + 1;
+                let mut round = 0;
+                for (event, steps) in events {
+                    match event {
+                        Event::Join => {
+                            live.insert(next_id);
+                            next_id += 1;
+                        }
+                        Event::Crash(index) if live.len() > 1 => {
+                            let gone = *live.iter().nth(index % live.len()).unwrap();
+                            live.remove(&gone);
+                        }
+                        Event::Crash(_) => {}
+                    }
+                    for _ in 0..steps {
+                        round += 1;
+                        if let Some(next) = step(&table, &live, replicas, round) {
+                            table = next;
+                        }
+                    }
+                }
+                let settled = settle(table, &live, replicas);
+                assert_even(&settled, replicas);
+            }
+        }
     }
 
     /// A shard is moved only to a member that has answered the leader's latest heartbeats: one

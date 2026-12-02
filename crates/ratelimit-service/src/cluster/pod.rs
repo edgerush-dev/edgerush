@@ -2191,6 +2191,7 @@ mod tests {
             wall,
             hears: vec![(1, ms(950))],
             leased: false,
+            lacking: 0,
         };
         let _ = running
             .node
