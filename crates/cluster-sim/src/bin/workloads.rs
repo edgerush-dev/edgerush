@@ -4,13 +4,13 @@
 //! (`two-limits`).
 //!
 //! `cargo run --release -p edgerush-cluster-sim --bin workloads -- pooled [seeds] [workers]
-//! [scheduled|every] [no-poll|poll]`: four data planes of 8 workers unless said, the proxy's
-//! levers unless said (keys scheduled, quiet keys not polled).
+//! [scheduled|every]`: four data planes of 8 workers unless said, keys scheduled unless said,
+//! as the proxy's are.
 //!
 //! `cargo run --release -p edgerush-cluster-sim --bin workloads -- two-limits [seeds]
 //! [none|owner-lost|owner-restart|restart|rolling|partition] [data planes, as 2,8] [lost in
-//! 1,000] [no-poll|poll]`: one worker a data plane, keys scheduled, quiet keys not polled
-//! unless said; `RETRANSMIT_MS=200` carries messages as TCP does.
+//! 1,000]`: one worker a data plane, keys scheduled; `RETRANSMIT_MS=200` carries messages as
+//! TCP does.
 //!
 //! Lost packets fall between the data planes and the pods only: one in ten lost between the
 //! pods is a broken network, which the store does not ride out (06 §4).
@@ -417,19 +417,17 @@ fn pooled() {
     let seeds: u64 = arg(2).and_then(|arg| arg.parse().ok()).unwrap_or(200);
     let w: usize = arg(3).and_then(|arg| arg.parse().ok()).unwrap_or(8).max(1);
     let scheduled = arg(4).as_deref() != Some("every");
-    let poll_quiet = arg(5).as_deref() == Some("poll");
     println!(
         "{PLANES} data planes on the store's three pods; runs of ten seconds, {seeds} seeds \
          each; messages take 1 ms, give or take 0.5 ms (TCP rows: one packet in ten lost \
          between the data planes and the pods, sent again after 200 ms); a 10 ms cycle; the \
-         participant {}, quiet keys {}. \"{w} workers\": each data plane's workers deciding \
+         participant {}. \"{w} workers\": each data plane's workers deciding \
          from the entries they share; \"1 worker\": one a data plane.\n",
         if scheduled {
             "visiting only the keys that need it"
         } else {
             "visiting every key every cycle"
         },
-        if poll_quiet { "polled" } else { "not polled" },
     );
     let mut table: Vec<(String, [Totals; 2])> = Vec::new();
     for case in cases() {
@@ -455,7 +453,6 @@ fn pooled() {
                     },
                     seed,
                     scheduled,
-                    poll_quiet,
                 };
                 totals.add(runs::run_over(&fleet, reliable(), planes_link, fault));
             }
@@ -588,7 +585,6 @@ fn two_limits() {
         .filter(|planes: &Vec<usize>| !planes.is_empty())
         .unwrap_or_else(|| vec![2, 8]);
     let per_mille: u32 = arg(5).and_then(|arg| arg.parse().ok()).unwrap_or(0);
-    let poll_quiet = arg(6).as_deref() == Some("poll");
     let planes_link = Link {
         loss_per_million: per_mille * 1_000,
         retransmit: std::env::var("RETRANSMIT_MS")
@@ -635,7 +631,7 @@ fn two_limits() {
     ];
     println!(
         "The store's three pods; runs of ten seconds, {seeds} seeds each; one worker a data \
-         plane, keys scheduled, quiet keys {}; messages take 1 ms, give or take 0.5 \
+         plane, keys scheduled; messages take 1 ms, give or take 0.5 \
          ms, {per_mille} in 1,000 lost between the data planes and the pods; fault: \
          {fault_name}. Each cell, for the run's limit: share of requests refused / admitted \
          against one bucket holding it, over the whole run (how many more a run, on average) \
@@ -643,7 +639,6 @@ fn two_limits() {
          own limit) / share of admissions some owner never counted / share counted twice / \
          share the key's owner does not hold at the end (lost in a takeover, or forgotten \
          with the key, quiet for its refill time and full again), over every limit.\n",
-        if poll_quiet { "polled" } else { "not polled" },
     );
     for (title, limit, beside) in scenarios {
         let routes = match beside {
@@ -731,7 +726,6 @@ fn two_limits() {
                             },
                             seed,
                             scheduled: true,
-                            poll_quiet,
                         };
                         let run = runs::run_over(&fleet, reliable(), planes_link, fault(p));
                         cell.add(run, under.and(routes));

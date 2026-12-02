@@ -94,23 +94,6 @@ pub enum Decision {
     Refuse,
 }
 
-/// What a participant may give up of accuracy for throughput, each the user's to choose.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Levers {
-    /// Whether a key with nothing to report is polled every cycle while it is in use, to
-    /// keep its copy fresh. Off, a quiet key's copy is as fresh as its last answer until it
-    /// has something to report again: messages no longer grow with the keys in use, only
-    /// with those admitting.
-    pub poll_quiet: bool,
-}
-
-impl Default for Levers {
-    /// The protocol as `DataPlane` keeps it: quiet keys polled.
-    fn default() -> Self {
-        Self { poll_quiet: true }
-    }
-}
-
 /// Shards of a [`Registry`]: so many that each holds few of the process's keys. A shard's
 /// table grows by rehashing all of it under the shard's lock, some 70 ns a key it holds,
 /// which the worker making the key waits for, and any other wanting the shard: at 4,096,
@@ -1207,7 +1190,6 @@ pub struct Participant<S, R: Routing> {
     unanswered: BTreeMap<R::Pod, u64>,
     /// Answers whose buckets were not taken, a later one from the pod taken already.
     late: u64,
-    levers: Levers,
     /// The latest time it was given: an exchange's start.
     last_now: u64,
     polls: u64,
@@ -1312,7 +1294,6 @@ struct Visit<'a, S, R: Routing> {
     /// How long a key's owner may go unanswered before it is cut off from it
     /// ([`cut_off_from_owner`]).
     cut_off_after: u64,
-    poll_quiet: bool,
     /// How long after a key's report its poll is due ([`POLL_AFTER_CYCLES`]).
     poll_after: u64,
     /// When keys' polls are due ([`Participant::polls_after`]).
@@ -1349,11 +1330,10 @@ impl<S: BuildHasher, R: Routing> Visit<'_, S, R> {
     }
 
     /// The cycle's work on one key, as `DataPlane::on_cycle` does it on each: its count
-    /// drained into the ledger, its reports sent or sent again, a poll if it is in use with
-    /// nothing to report and quiet keys are polled, or its poll after a report has come due.
-    /// Whether it needs visiting at the next cycle too: a ledger it could
-    /// not send, its owner's exchange in flight or its piece full; reports not yet
-    /// acknowledged; a poll due every cycle. A key its owner's piece
+    /// drained into the ledger, its reports sent or sent again, and its poll after a report,
+    /// come due, if it is in use with nothing to report. Whether it needs visiting at the
+    /// next cycle too: a ledger it could not send, its owner's exchange in flight or its piece
+    /// full; reports not yet acknowledged. A key its owner's piece
     /// has no room for is treated as one whose owner is busy: what it has not sent stays in
     /// its ledger, unnumbered, and reports due to go again stay due.
     fn key(&mut self, tracked: &mut Tracked<R::Pod, R::Key>) -> bool {
@@ -1427,9 +1407,8 @@ impl<S: BuildHasher, R: Routing> Visit<'_, S, R> {
         let key = &entry.key;
         let last = entry.last_request.load(Ordering::Relaxed);
         let in_use = now.saturating_sub(last) <= hold || !tracked.unacknowledged.is_empty();
-        let polled = in_use && self.poll_quiet;
         let poll_due = tracked.flags.has(Flags::POLL_DUE);
-        if !reported && (polled || (in_use && poll_due)) {
+        if !reported && in_use && poll_due {
             if room.take(bytes) {
                 entries.push(BatchEntry {
                     key: key.clone(),
@@ -1477,7 +1456,7 @@ impl<S: BuildHasher, R: Routing> Visit<'_, S, R> {
         }
         self.left_out = left_out;
         self.keys_left_out += u64::from(left_out);
-        !tracked.unacknowledged.is_empty() || polled || left_out
+        !tracked.unacknowledged.is_empty() || left_out
     }
 
     /// Visits `tracked`, `handle`'s, and lists it to go first at the next cycle if it was
@@ -1543,7 +1522,6 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             taken: BTreeMap::new(),
             unanswered: BTreeMap::new(),
             late: 0,
-            levers: Levers::default(),
             last_now: 0,
             polls: 0,
             exchange_timeout: RESEND_AFTER_CYCLES * cycle.max(1),
@@ -1660,12 +1638,6 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
     /// a lost segment is sent again only after some 200 ms.
     pub fn set_exchange_timeout(&mut self, timeout: u64) {
         self.exchange_timeout = timeout.max(1);
-    }
-
-    /// What it gives up of accuracy for throughput ([`Levers`]): the defaults unless set.
-    /// Set before it holds any key.
-    pub fn set_levers(&mut self, levers: Levers) {
-        self.levers = levers;
     }
 
     /// One exchange in flight to a service pod at a time: while a pod has one, nothing new
@@ -1986,7 +1958,6 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             now,
             resend_after,
             cut_off_after: CUT_OFF_CYCLES * self.cycle,
-            poll_quiet: self.levers.poll_quiet,
             poll_after: POLL_AFTER_CYCLES * self.cycle,
             polls_after: &mut self.polls_after,
             hasher: &self.hasher,

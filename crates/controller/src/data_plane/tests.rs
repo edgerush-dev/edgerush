@@ -887,7 +887,6 @@ fn a_data_plane_sharing_counts_is_given_its_control_planes_service() {
         Some(RateLimitService {
             addresses: vec!["edgerush-ratelimit-edge.edge.svc.cluster.example:7000".to_owned()],
             cycle_ms: None,
-            poll_quiet_keys: None,
             schedule_keys: None,
             tls: Some(RateLimitServiceTls {
                 authorities: vec![identity.bundle.clone()],
@@ -929,7 +928,7 @@ fn a_data_plane_sharing_counts_is_given_its_control_planes_service() {
     edgerush_config::compile(&config).unwrap();
     // The asynchronous mode's levers, as its DataPlane states them.
     let service = settings(
-        &sharing_web("{ mode: Asynchronous, asynchronous: { cycleMs: 20, pollQuietKeys: true, scheduleKeys: false } }"),
+        &sharing_web("{ mode: Asynchronous, asynchronous: { cycleMs: 20, scheduleKeys: false } }"),
         &own,
     )
     .unwrap()
@@ -939,12 +938,8 @@ fn a_data_plane_sharing_counts_is_given_its_control_planes_service() {
     .service
     .unwrap();
     assert_eq!(
-        (
-            service.cycle_ms,
-            service.poll_quiet_keys,
-            service.schedule_keys
-        ),
-        (Some(20), Some(true), Some(false))
+        (service.cycle_ms, service.schedule_keys),
+        (Some(20), Some(false))
     );
     assert!(service.tls.is_some() && service.key_secret.is_some());
 }

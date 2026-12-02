@@ -16,8 +16,9 @@
 //!   while the others' hits under it are still on their way, gets its share of the refill
 //!   only, and keeps what it left unspent.
 //! - Every cycle it sends each owner, in one batch over all the keys that owner holds, the
-//!   hits it admitted, numbered, with how long ago the earliest of them was; or, with none to
-//!   send while the key is in use and quiet keys polled, a poll. Each is answered with the
+//!   hits it admitted, numbered, with how long ago the earliest of them was; and three cycles
+//!   after a key's report, with nothing more to send while the key is in use, a poll, to hear
+//!   what the other data planes reported meanwhile. Each is answered with the
 //!   bucket as it stands, which the copy takes as of when the batch was made: the batch's trip
 //!   cancels out the lateness of the owner's charge, with no clock shared. A batch not seen
 //!   applied is sent again after four cycles; one older than a bucket's refill time is sent

@@ -242,8 +242,6 @@ pub struct CompiledRateLimitService {
     /// The bytes the keys may hold on the data plane, held once by its process; none when
     /// left out, for the data plane to work out from its memory ([`crate::memory`]).
     pub max_key_bytes: Option<u64>,
-    /// Whether quiet keys are polled every cycle while in use.
-    pub poll_quiet_keys: bool,
     /// Whether each cycle visits only the keys that need it.
     pub schedule_keys: bool,
     /// Mutual TLS to the pods, if they are reached so.
@@ -891,7 +889,6 @@ fn rate_limiting(config: &Config, errors: &mut Vec<ConfigError>) -> CompiledRate
             // would be ignored, as if it did something.
             let asynchronous = [
                 ("cycle_ms", service.cycle_ms.is_some()),
-                ("poll_quiet_keys", service.poll_quiet_keys.is_some()),
                 ("schedule_keys", service.schedule_keys.is_some()),
             ];
             for (field, said) in asynchronous {
@@ -977,7 +974,6 @@ fn rate_limiting(config: &Config, errors: &mut Vec<ConfigError>) -> CompiledRate
                         .cycle_ms
                         .map_or(CompiledRateLimitService::CYCLE, Duration::from_millis),
                     max_key_bytes,
-                    poll_quiet_keys: service.poll_quiet_keys.unwrap_or(false),
                     schedule_keys: service.schedule_keys.unwrap_or(true),
                     tls,
                 })
@@ -7558,11 +7554,7 @@ rate_limiting: {{ mode: {mode}, service: {{ addresses: ["rl-0:7000"]{tls}, key_s
                 )]
             );
         }
-        for (field, value) in [
-            ("cycle_ms", "10"),
-            ("poll_quiet_keys", "false"),
-            ("schedule_keys", "true"),
-        ] {
+        for (field, value) in [("cycle_ms", "10"), ("schedule_keys", "true")] {
             let service = format!(
                 r#"service: {{ addresses: ["rl-0:7000", "rl-1:7000", "rl-2:7000"], key_secret: {SECRET}, {field}: {value} }}"#
             );
@@ -7656,13 +7648,13 @@ rate_limiting: {{ mode: {mode}, service: {{ addresses: ["rl-0:7000"]{tls}, key_s
         }
         let addresses = with(r#"{ addresses: ["10.0.0.1:7000", "[::1]:7000"] }"#);
         assert_eq!(addresses.unwrap().unwrap().addresses.len(), 2);
-        let levers = with(r#"{ addresses: ["a:1"], poll_quiet_keys: true, schedule_keys: false }"#)
+        let levers = with(r#"{ addresses: ["a:1"], schedule_keys: false }"#)
             .unwrap()
             .unwrap();
-        assert!(levers.poll_quiet_keys && !levers.schedule_keys);
+        assert!(!levers.schedule_keys);
         assert!(
-            !service.poll_quiet_keys && service.schedule_keys,
-            "when left out, the fastest: quiet keys not polled, keys scheduled"
+            service.schedule_keys,
+            "when left out, the fastest: keys scheduled"
         );
         let capped = compile(&config(
             "listeners: {}\nroutes: []\nupstreams: {}\nrate_limiting: { mode: asynchronous, max_key_bytes: 1000, service: { addresses: [\"a:1\"], key_secret: 00112233445566778899aabbccddeeff } }\n",

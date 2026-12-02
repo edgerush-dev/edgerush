@@ -4,7 +4,7 @@
 //! each key's owner as the table names it; its pods apply them on the store and answer with
 //! the buckets. A data plane runs as the proxy runs it: one exchange in flight to each pod, an
 //! exchange unanswered for 300 ms taken as failed, only the keys that need it visited each
-//! cycle, quiet keys not polled. An owner that has left a batch unanswered for four cycles
+//! cycle, a key's owner polled once three cycles after its report. An owner that has left a batch unanswered for four cycles
 //! has its keys' entries sent through one of the shard's replicas too, which forwards them,
 //! until the owner answers directly again.
 
@@ -16,9 +16,7 @@ use edgerush_cluster::Message as StoreMessage;
 use edgerush_cluster::table::{Table, shard_of};
 use edgerush_cluster::{KEY_BYTES, Key, NodeId, Time, ms};
 use edgerush_cluster_asynchronous::{Answers, Routed};
-use edgerush_ratelimit::service::pooled::{
-    self, Decision, Entry, Levers, Local, Participant, Routing,
-};
+use edgerush_ratelimit::service::pooled::{self, Decision, Entry, Local, Participant, Routing};
 use edgerush_ratelimit::service::{Contract, Keyed};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -96,9 +94,7 @@ struct Fed {
     /// Requests whose decision waited for the participant, and the time they waited in all.
     waited: u64,
     waited_for: Time,
-    /// Its participant's levers, for a process restarted to start alike: quiet keys polled,
-    /// keys scheduled.
-    poll_quiet: bool,
+    /// Whether its participant's keys are scheduled, for a process restarted to start alike.
     scheduled: bool,
 }
 
@@ -131,9 +127,6 @@ pub struct Fleet {
     /// Whether each participant visits only the keys that need it each cycle, as the proxy's
     /// do unless `schedule_keys` is off, rather than every key.
     pub scheduled: bool,
-    /// Whether each participant polls a key in use that has nothing to report
-    /// ([`Levers::poll_quiet`]).
-    pub poll_quiet: bool,
 }
 
 /// A key's bytes as a client sends it: the world's key, little-endian. The data plane hashes
@@ -209,7 +202,6 @@ impl World {
                 .expect("native 128-bit atomics");
             data.set_one_in_flight(true);
             data.set_exchange_timeout(EXCHANGE_TIMEOUT);
-            data.set_levers(Levers { poll_quiet: false });
             data.set_scheduled(true);
             let plane = Plane {
                 data,
@@ -331,7 +323,7 @@ impl World {
         for _ in 0..fleet.planes.max(1) {
             let id = self.next_client;
             self.next_client += 1;
-            let data = fed_participant(id, table.clone(), fleet.poll_quiet, fleet.scheduled);
+            let data = fed_participant(id, table.clone(), fleet.scheduled);
             planes.push((id, data));
         }
         // The run's key, and each beside it the first after it whose owner is another pod.
@@ -396,7 +388,6 @@ impl World {
                 pending: Vec::new(),
                 waited: 0,
                 waited_for: 0,
-                poll_quiet: fleet.poll_quiet,
                 scheduled: fleet.scheduled,
             };
             self.clients.insert(
@@ -443,7 +434,7 @@ impl World {
         };
         let failed = fed.pending.len() as u64;
         let workers = fed.handles.len();
-        let data = fed_participant(new, table, fed.poll_quiet, fed.scheduled);
+        let data = fed_participant(new, table, fed.scheduled);
         let fresh = Fed {
             arrivals: std::mem::take(&mut fed.arrivals),
             kinds: Arc::clone(&fed.kinds),
@@ -453,7 +444,6 @@ impl World {
             pending: Vec::new(),
             waited: 0,
             waited_for: 0,
-            poll_quiet: fed.poll_quiet,
             scheduled: fed.scheduled,
         };
         fed.pending.clear();
@@ -894,14 +884,12 @@ impl World {
 fn fed_participant(
     id: NodeId,
     table: Option<edgerush_cluster::table::Table>,
-    poll_quiet: bool,
     scheduled: bool,
 ) -> Participant<Keyed, Routed> {
     let mut data = Participant::new(id, CYCLE, routed(table), Keyed::new(SECRET))
         .expect("native 128-bit atomics");
     data.set_one_in_flight(true);
     data.set_exchange_timeout(EXCHANGE_TIMEOUT);
-    data.set_levers(Levers { poll_quiet });
     data.set_scheduled(scheduled);
     data
 }

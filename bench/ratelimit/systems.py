@@ -545,7 +545,7 @@ def build_edgerush(n, workers=1, sharing="", cpus=None):
     service's example program as the controller will, and proxies of `workers` workers each
     on as many CPUs (or `cpus`), each proxy one participant of the service, its workers
     deciding from the entries it keeps; `sharing` is more of the service's settings
-    (", poll_quiet_keys: true", say)."""
+    (", schedule_keys: false", say)."""
     services = {}
     files = {}
     for pod in range(3):

@@ -273,7 +273,6 @@ fn limited(mut config: Config, service: &[String]) -> Config {
         service: Some(edgerush_config::RateLimitService {
             addresses: service.to_vec(),
             cycle_ms: Some(10),
-            poll_quiet_keys: None,
             schedule_keys: None,
             tls: None,
             key_secret: Some(SECRET.to_owned()),
@@ -477,16 +476,12 @@ async fn statuses_from(version: Version, trusted: &[&str], forwarded_for: &[&str
 
 /// Two workers of one data plane share a client's bucket through each key's one entry: a
 /// client with a connection to each is held to the one bucket, refusals say when to come
-/// back, and the process's keys are counted once — with the levers left out, and with the
-/// protocol's (quiet keys polled, every key visited).
+/// back, and the process's keys are counted once — with the levers left out, and with every
+/// key visited every cycle.
 #[tokio::test]
 async fn workers_share_a_clients_bucket() {
     two_workers_share_a_clients_bucket(|_| {}).await;
-    two_workers_share_a_clients_bucket(|service| {
-        service.poll_quiet_keys = Some(true);
-        service.schedule_keys = Some(false);
-    })
-    .await;
+    two_workers_share_a_clients_bucket(|service| service.schedule_keys = Some(false)).await;
 }
 
 /// Pooled, a new key is decided at once, by the worker, from an entry it makes with a full
@@ -530,8 +525,8 @@ async fn a_cold_key_decided_locally_does_not_wait_for_the_service() {
 }
 
 /// Pooled, keys visited only when they need it: a key the process has reported and heard
-/// back about, nothing polled, is left alone; a worker's next admission under it signals
-/// it, and that reaches the process, which reports it.
+/// back about, and polled once after, is left alone; a worker's next admission under it
+/// signals it, and that reaches the process, which reports it.
 #[tokio::test]
 async fn scheduled_a_workers_admission_reaches_the_service() {
     use crate::ratelimit::{Hub, Limited, Limiter};
@@ -541,7 +536,6 @@ async fn scheduled_a_workers_admission_reaches_the_service() {
             let service = service().await;
             let mut config = limited(everything_config("127.0.0.1:9".parse().unwrap()), &service);
             if let Some(service) = service_of(&mut config) {
-                service.poll_quiet_keys = Some(false);
                 service.schedule_keys = Some(true);
             }
             let compiled = compile(&config).unwrap();
@@ -611,7 +605,6 @@ async fn scheduled_a_signal_with_no_room_leaves_the_next_free_to_go() {
             let service = service().await;
             let mut config = limited(everything_config("127.0.0.1:9".parse().unwrap()), &service);
             if let Some(service) = service_of(&mut config) {
-                service.poll_quiet_keys = Some(false);
                 service.schedule_keys = Some(true);
             }
             let compiled = compile(&config).unwrap();
@@ -762,7 +755,6 @@ async fn a_data_plane_cut_off_from_an_owner_reaches_it_through_a_replica() {
         key_secret: KeySecret::parse(SECRET).unwrap(),
         cycle: Duration::from_millis(10),
         max_key_bytes: Some(1 << 20),
-        poll_quiet_keys: false,
         schedule_keys: true,
         tls: None,
     };
@@ -850,7 +842,6 @@ async fn a_data_plane_hears_the_table_from_the_replica_it_sends_through() {
         key_secret: secret,
         cycle: Duration::from_millis(10),
         max_key_bytes: Some(1 << 20),
-        poll_quiet_keys: false,
         schedule_keys: true,
         tls: None,
     };
@@ -965,8 +956,7 @@ async fn a_changed_service_starts_the_process_afresh() {
     }
     proxy.reload(compile(&bigger).unwrap()).unwrap();
     assert!(Arc::ptr_eq(&first, &hub_of(&proxy)), "only its keys' bytes");
-    let changes: [fn(&mut edgerush_config::RateLimitService); 5] = [
-        |service| service.poll_quiet_keys = Some(true),
+    let changes: [fn(&mut edgerush_config::RateLimitService); 4] = [
         |service| service.schedule_keys = Some(false),
         |service| service.cycle_ms = Some(20),
         |service| service.addresses.push("127.0.0.1:2".to_owned()),
@@ -1635,7 +1625,6 @@ async fn an_ask_gone_or_out_of_time_when_taken_is_not_asked_of_the_service() {
         // A cycle longer than the test: nothing is reported in it.
         cycle: Duration::from_secs(60),
         max_key_bytes: Some(1 << 20),
-        poll_quiet_keys: true,
         schedule_keys: false,
         tls: None,
     };
@@ -1784,7 +1773,6 @@ async fn a_failed_rate_limiting_thread_tells_once() {
             key_secret: KeySecret::parse(SECRET).unwrap(),
             cycle: Duration::from_millis(10),
             max_key_bytes: Some(1 << 20),
-            poll_quiet_keys: true,
             schedule_keys: false,
             tls: None,
         };

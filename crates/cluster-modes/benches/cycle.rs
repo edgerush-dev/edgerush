@@ -1,7 +1,7 @@
 //! Instruction counts for a data plane's cycle on the store: the proxy's participant routed by
-//! the table ([`Routed`]) — keys scheduled, quiet ones not polled — its hits for a hundred keys
-//! of the ten thousand it holds reported to their owner, the batch made with the keys' hashes,
-//! and the owner's answers to it taken in, each key found by its hash.
+//! the table ([`Routed`]) — keys scheduled — its hits for a hundred keys of the ten thousand it
+//! holds reported to their owner, the batch made with the keys' hashes, and the owner's answers
+//! to it taken in, each key found by its hash.
 //!
 //! Linux only (valgrind): `cargo bench -p edgerush-cluster-modes --bench cycle`, see
 //! the repository README.
@@ -24,7 +24,7 @@ use edgerush_bench_support::warmed;
 use edgerush_cluster::{Config, Message as StoreMessage, NodeId, Time, table};
 use edgerush_cluster_asynchronous::{Answers, Routed};
 use edgerush_cluster_modes::Pod;
-use edgerush_ratelimit::service::pooled::{Levers, Participant};
+use edgerush_ratelimit::service::pooled::Participant;
 use edgerush_ratelimit::service::{Contract, Keyed};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use std::hint::black_box;
@@ -104,7 +104,6 @@ fn admitted() -> (Plane, Box<Pod>, u64) {
         Participant::new(1, CYCLE, routed, Keyed::new(secret))
             .expect("native 128-bit atomics on Linux"),
     );
-    plane.set_levers(Levers { poll_quiet: false });
     plane.set_scheduled(true);
     admit(&mut plane, 0..HELD, MS);
     let mut now = CYCLE;

@@ -1339,16 +1339,6 @@ pub struct DataPlaneRateLimitingAsynchronous {
     #[serde(rename = "cycleMs")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cycle_ms: Option<i64>,
-    /// PollQuietKeys is whether a key with nothing to report is polled every
-    /// cycle while in use, to keep its copy fresh. Off, a quiet key's copy is
-    /// as fresh as its last answer until it has something to report again:
-    /// messages grow with the keys admitting, not with all those in use. On, a
-    /// key counts as in use for its refill time after its last request, so
-    /// under a limit refilling over an hour or a day every key of every client
-    /// seen in that time is polled every cycle. Off unless said, the faster.
-    #[serde(rename = "pollQuietKeys")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub poll_quiet_keys: Option<bool>,
     /// ScheduleKeys is whether each cycle a proxy visits only the keys that
     /// need it, rather than every key it holds, so that quiet keys cost nothing
     /// between their uses. Off, every cycle visits every key held, and a key is

@@ -53,7 +53,6 @@ fn fleet(planes: usize, workers: usize, workload: Workload, seed: u64) -> Fleet 
         workload,
         seed,
         scheduled: true,
-        poll_quiet: false,
     }
 }
 
@@ -207,81 +206,75 @@ fn a_data_plane_decides_alike_whatever_its_workers_and_refuses_nothing_conformin
 }
 
 /// Visiting only the keys that need it each cycle, as the proxy does unless `schedule_keys` is
-/// off, keeps the guarantees of visiting every key, with quiet keys polled or not: bursts on
-/// every data plane admitted as when every key is visited, within 5%; a conforming client moving
-/// between a data plane's workers never refused; steady overload admitted as when every key is
-/// visited, within 2%. Every admission is counted once.
+/// off, keeps the guarantees of visiting every key: bursts on every data plane admitted as when
+/// every key is visited, within 5%; a conforming client moving between a data plane's workers
+/// never refused; steady overload admitted as when every key is visited, within 2%. Every
+/// admission is counted once.
 #[test]
 fn visiting_only_the_keys_that_need_it_keeps_the_guarantees_of_visiting_every_key() {
-    for poll_quiet in [true, false] {
-        let with = |scheduled, workload, seed| Fleet {
-            scheduled,
-            poll_quiet,
-            ..fleet(4, 8, workload, seed)
+    let with = |scheduled, workload, seed| Fleet {
+        scheduled,
+        ..fleet(4, 8, workload, seed)
+    };
+    for seed in 0..3 {
+        let bursts = workload(Shape::Bursts { each: 100 / 8 }, 6 * SECOND);
+        let scheduled = run(&with(true, bursts, seed), link(500_000), Fault::None);
+        let every = run(&with(false, bursts, seed), link(500_000), Fault::None);
+        assert!(
+            scheduled.admitted[0] <= every.admitted[0] + every.admitted[0] / 20,
+            "{seed}: {} against {}",
+            scheduled.admitted[0],
+            every.admitted[0]
+        );
+        counted_once(&scheduled, "bursts");
+        let moving = Workload {
+            shape: Shape::Migrating {
+                per_window: 100,
+                last: 4,
+                to: 8,
+            },
+            span: 6 * SECOND,
+            conforming: true,
         };
-        for seed in 0..3 {
-            let bursts = workload(Shape::Bursts { each: 100 / 8 }, 6 * SECOND);
-            let scheduled = run(&with(true, bursts, seed), link(500_000), Fault::None);
-            let every = run(&with(false, bursts, seed), link(500_000), Fault::None);
-            assert!(
-                scheduled.admitted[0] <= every.admitted[0] + every.admitted[0] / 20,
-                "{poll_quiet} {seed}: {} against {}",
-                scheduled.admitted[0],
-                every.admitted[0]
-            );
-            counted_once(&scheduled, "bursts");
-            let moving = Workload {
-                shape: Shape::Migrating {
-                    per_window: 100,
-                    last: 4,
-                    to: 8,
-                },
-                span: 6 * SECOND,
-                conforming: true,
-            };
-            let moving = run(&with(true, moving, seed), link(500_000), Fault::None);
-            assert_eq!(moving.refused, 0, "{poll_quiet} {seed}");
-            counted_once(&moving, "moving");
-            let overload = workload(Shape::Spread { per_window: 300 }, 6 * SECOND);
-            let scheduled = run(&with(true, overload, seed), link(500_000), Fault::None);
-            let every = run(&with(false, overload, seed), link(500_000), Fault::None);
-            assert!(
-                scheduled.admitted[0].abs_diff(every.admitted[0]) <= every.admitted[0] / 50,
-                "{poll_quiet} {seed}: {} against {}",
-                scheduled.admitted[0],
-                every.admitted[0]
-            );
-        }
+        let moving = run(&with(true, moving, seed), link(500_000), Fault::None);
+        assert_eq!(moving.refused, 0, "{seed}");
+        counted_once(&moving, "moving");
+        let overload = workload(Shape::Spread { per_window: 300 }, 6 * SECOND);
+        let scheduled = run(&with(true, overload, seed), link(500_000), Fault::None);
+        let every = run(&with(false, overload, seed), link(500_000), Fault::None);
+        assert!(
+            scheduled.admitted[0].abs_diff(every.admitted[0]) <= every.admitted[0] / 50,
+            "{seed}: {} against {}",
+            scheduled.admitted[0],
+            every.admitted[0]
+        );
     }
 }
 
 /// Visiting only the keys that need it sends no more batches than visiting every key, within
-/// 2%, under steady overload, with quiet keys polled or not. Not exactly as many: every key is
-/// busy, so both visit the same keys, but the two decide a little apart and their hits fall
-/// into a few different cycles, a batch going in each cycle a data plane has hits for.
+/// 2%, under steady overload. Not exactly as many: every key is busy, so both visit the same
+/// keys, but the two decide a little apart and their hits fall into a few different cycles, a
+/// batch going in each cycle a data plane has hits for.
 #[test]
 fn visiting_only_the_keys_that_need_it_sends_no_more_batches_than_visiting_every_key() {
-    for poll_quiet in [true, false] {
-        for seed in 0..3 {
-            let overload = |scheduled| Fleet {
-                scheduled,
-                poll_quiet,
-                ..fleet(
-                    4,
-                    8,
-                    workload(Shape::Spread { per_window: 300 }, 6 * SECOND),
-                    seed,
-                )
-            };
-            let scheduled = run(&overload(true), link(500_000), Fault::None);
-            let every = run(&overload(false), link(500_000), Fault::None);
-            assert!(
-                scheduled.batches <= every.batches + every.batches / 50,
-                "{poll_quiet} {seed}: {} batches against {}",
-                scheduled.batches,
-                every.batches
-            );
-        }
+    for seed in 0..3 {
+        let overload = |scheduled| Fleet {
+            scheduled,
+            ..fleet(
+                4,
+                8,
+                workload(Shape::Spread { per_window: 300 }, 6 * SECOND),
+                seed,
+            )
+        };
+        let scheduled = run(&overload(true), link(500_000), Fault::None);
+        let every = run(&overload(false), link(500_000), Fault::None);
+        assert!(
+            scheduled.batches <= every.batches + every.batches / 50,
+            "{seed}: {} batches against {}",
+            scheduled.batches,
+            every.batches
+        );
     }
 }
 
@@ -355,36 +348,20 @@ fn a_limit_held_over_a_minute_lets_through_no_more_than_allowed() {
     }
 }
 
-/// A whole bucket on every data plane at once, every second, quiet keys polled: no more admitted
-/// than is allowed, and every admission counted once — with the key's owner lost half way too.
+/// Four data planes of one worker each taking a whole bucket at once every second: no more
+/// admitted than is allowed, held by the poll that follows each report (#137), and every
+/// admission counted once, with the key's owner lost half way and without.
 #[test]
 fn bursts_on_every_data_plane_hold_to_what_is_allowed() {
-    bursts_on_every_data_plane(true);
-}
-
-/// As [`bursts_on_every_data_plane_hold_to_what_is_allowed`], at the proxy's levers, quiet keys
-/// not polled: held by the poll that follows each report (#137).
-#[test]
-fn bursts_on_every_data_plane_hold_to_what_is_allowed_with_quiet_keys_not_polled() {
-    bursts_on_every_data_plane(false);
-}
-
-/// Four data planes of one worker each taking a whole bucket at once every second, quiet keys
-/// polled or not, held to what is allowed and every admission counted once, with the key's owner
-/// lost half way and without.
-fn bursts_on_every_data_plane(poll_quiet: bool) {
     for fault in [Fault::None, Fault::OwnerLost { at: 3 * SECOND }] {
         for seed in 0..3 {
             let outcome = run(
-                &Fleet {
-                    poll_quiet,
-                    ..fleet(
-                        4,
-                        1,
-                        workload(Shape::Bursts { each: 100 }, 6 * SECOND),
-                        seed,
-                    )
-                },
+                &fleet(
+                    4,
+                    1,
+                    workload(Shape::Bursts { each: 100 }, 6 * SECOND),
+                    seed,
+                ),
                 link(500_000),
                 fault,
             );
@@ -519,26 +496,13 @@ fn bursts_arriving_over_a_few_cycles_hold_to_what_is_allowed() {
 /// Over TCP a lost message holds back what follows it on its connection for a retransmission
 /// timeout: a data plane whose reports are held up must still count as admitting, or every
 /// other one's share grows while it is stalled. At one packet in ten lost between the data
-/// planes and the store, quiet keys polled, whole buckets arriving at once on every data plane
-/// still stay within what is allowed — each spends at most its full copy — and within 5% of
-/// the same bursts without loss, and every admission is counted once.
+/// planes and the store, whole buckets arriving at once on eight data planes of one worker
+/// still stay within what is allowed — each spends at most its full copy, and the poll that
+/// follows each report hears the others' (#137) — and within 5% of the same bursts without
+/// loss, over ten seeds, and every admission is counted once. The store's pods hear each other
+/// without loss.
 #[test]
 fn bursts_hold_with_one_packet_in_ten_lost_over_tcp() {
-    bursts_over_tcp(true);
-}
-
-/// As [`bursts_hold_with_one_packet_in_ten_lost_over_tcp`], at the proxy's levers, quiet keys
-/// not polled: held by the poll that follows each report (#137).
-#[test]
-fn bursts_hold_with_one_packet_in_ten_lost_over_tcp_with_quiet_keys_not_polled() {
-    bursts_over_tcp(false);
-}
-
-/// Eight data planes of one worker each taking a whole bucket at once every second, one packet
-/// in ten lost between them and the store over TCP, quiet keys polled or not: held, over ten
-/// seeds, to what is allowed and within 5% of the same bursts without loss, and every
-/// admission counted once. The store's pods hear each other without loss.
-fn bursts_over_tcp(poll_quiet: bool) {
     let tcp = Link {
         loss_per_million: 100_000,
         retransmit: Some(ms(200)),
@@ -546,15 +510,12 @@ fn bursts_over_tcp(poll_quiet: bool) {
     };
     let (mut admitted, mut lossless, mut one_bucket) = (0, 0, 0);
     for seed in 0..10 {
-        let bursts = Fleet {
-            poll_quiet,
-            ..fleet(
-                8,
-                1,
-                workload(Shape::Bursts { each: 100 }, 6 * SECOND),
-                seed,
-            )
-        };
+        let bursts = fleet(
+            8,
+            1,
+            workload(Shape::Bursts { each: 100 }, 6 * SECOND),
+            seed,
+        );
         let outcome = run_over(&bursts, link(500_000), tcp, Fault::None);
         counted_once(&outcome, &format!("{seed}"));
         admitted += outcome.admitted[0];
