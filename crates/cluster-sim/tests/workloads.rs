@@ -291,7 +291,10 @@ fn visiting_only_the_keys_that_need_it_sends_no_more_batches_than_visiting_every
 /// whole bucket on every data plane at once each second: no more gets through than is allowed,
 /// and no less than one bucket admits, but for the few a data plane refuses while its copy has
 /// yet to hear what others gave back. A minute, so that a leak past 5% shows beside the fixed
-/// bucket per data plane.
+/// bucket per data plane. Every admission is counted once; in bursts a second apart, past the
+/// half second the bucket refills in, a key whose copy knows its debt can sit a burst out (#137),
+/// full again by the next and forgotten with its count (06 §4), so there only that every hit
+/// was applied once.
 #[test]
 fn a_limit_held_over_a_minute_lets_through_no_more_than_allowed() {
     let contract = limit(200, 100);
@@ -319,15 +322,12 @@ fn a_limit_held_over_a_minute_lets_through_no_more_than_allowed() {
         for (index, shape) in shapes.iter().enumerate() {
             for per_second in [200, 300, 600] {
                 for workers in [1, 8] {
+                    let shape = shape(per_second, 4 * workers as u64);
+                    let bursts = matches!(shape, Shape::SpreadBursts { .. } | Shape::Bursts { .. });
                     let outcome = run(
                         &Fleet {
                             contract,
-                            ..fleet(
-                                4,
-                                workers,
-                                workload(shape(per_second, 4 * workers as u64), 60 * SECOND),
-                                seed,
-                            )
+                            ..fleet(4, workers, workload(shape, 60 * SECOND), seed)
                         },
                         link(500_000),
                         Fault::None,
@@ -344,7 +344,11 @@ fn a_limit_held_over_a_minute_lets_through_no_more_than_allowed() {
                         outcome.admitted[0] * 100 >= outcome.one_bucket * 99,
                         "{said}"
                     );
-                    counted_once(&outcome, &said);
+                    if bursts {
+                        applied_once(&outcome, &said);
+                    } else {
+                        counted_once(&outcome, &said);
+                    }
                 }
             }
         }
@@ -358,11 +362,9 @@ fn bursts_on_every_data_plane_hold_to_what_is_allowed() {
     bursts_on_every_data_plane(true);
 }
 
-/// As [`bursts_on_every_data_plane_hold_to_what_is_allowed`], at the proxy's levers: quiet keys
-/// not polled, four data planes of one worker admit some 1,053 against the 1,030 allowed (#137),
-/// where polled they admit about 805.
+/// As [`bursts_on_every_data_plane_hold_to_what_is_allowed`], at the proxy's levers, quiet keys
+/// not polled: held by the poll that follows each report (#137).
 #[test]
-#[ignore = "over what is allowed with quiet keys not polled, the proxy's default (#137)"]
 fn bursts_on_every_data_plane_hold_to_what_is_allowed_with_quiet_keys_not_polled() {
     bursts_on_every_data_plane(false);
 }
@@ -399,9 +401,11 @@ fn bursts_on_every_data_plane(poll_quiet: bool) {
 }
 
 /// A request under a limit over every data plane too is decided under both: the tighter binds,
-/// whichever of the two is the run's, and every admission is counted once under each. Links
-/// take a fixed delay: the second key, owned by another pod, sends more messages, and the runs
-/// compared must see the same network.
+/// whichever of the two is the run's, and every admission is counted once under each — but
+/// for the wider key's held count: it admits nothing while the run's key sits a burst out
+/// (#137), and, quiet for its refill time, is forgotten full with its count (06 §4), so only
+/// that its hits were applied once. Links take a fixed delay: the second key, owned by another
+/// pod, sends more messages, and the runs compared must see the same network.
 #[test]
 fn a_request_under_a_second_limit_is_held_to_the_tighter() {
     for seed in 0..3 {
@@ -425,7 +429,11 @@ fn a_request_under_a_second_limit_is_held_to_the_tighter() {
             wider.admitted[0], alone.admitted[0],
             "{seed}: the run's binds"
         );
-        counted_once(&wider, "wider");
+        applied_once(&wider, "wider");
+        assert_eq!(
+            wider.held[0], wider.admitted[0],
+            "{seed}: the run's key held"
+        );
         let tighter = under(limit(10, 10));
         let other_alone = run(
             &Fleet {
@@ -445,7 +453,9 @@ fn a_request_under_a_second_limit_is_held_to_the_tighter() {
 
 /// Two routes under one limit over every data plane, their own limits smaller, bursts on every
 /// data plane at once: every limit decided from the data plane's copies, the shared limit is
-/// held as it would be alone. Every admission is counted once under each limit.
+/// held as it would be alone. Every admission is applied once under each limit, and the shared
+/// key's owner holds them all; a route's key admits nothing while the shared key sits a burst
+/// out (#137), and, quiet for its refill time, is forgotten full with its count (06 §4).
 #[test]
 fn routes_sharing_a_limit_hold_it_as_alone() {
     for seed in 0..3 {
@@ -465,7 +475,11 @@ fn routes_sharing_a_limit_hold_it_as_alone() {
             Fault::None,
         );
         assert_eq!(under.worst_excess[0], alone.worst_excess[0], "{seed}");
-        counted_once(&under, "routes");
+        applied_once(&under, "routes");
+        assert_eq!(
+            under.held[0], under.admitted[0],
+            "{seed}: the shared key held"
+        );
     }
 }
 
@@ -513,11 +527,9 @@ fn bursts_hold_with_one_packet_in_ten_lost_over_tcp() {
     bursts_over_tcp(true);
 }
 
-/// As [`bursts_hold_with_one_packet_in_ten_lost_over_tcp`], at the proxy's levers: quiet keys
-/// not polled, 10 seeds admit some 15,900 against the 14,300 allowed (#137), where polled they
-/// admit about 12,300.
+/// As [`bursts_hold_with_one_packet_in_ten_lost_over_tcp`], at the proxy's levers, quiet keys
+/// not polled: held by the poll that follows each report (#137).
 #[test]
-#[ignore = "over what is allowed with quiet keys not polled, the proxy's default (#137)"]
 fn bursts_hold_with_one_packet_in_ten_lost_over_tcp_with_quiet_keys_not_polled() {
     bursts_over_tcp(false);
 }

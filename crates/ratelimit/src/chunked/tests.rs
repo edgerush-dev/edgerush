@@ -179,6 +179,42 @@ fn a_list_counts_its_chunks_with_their_room() {
     assert_eq!(list.bytes(), 2 * chunk + outer(&list));
 }
 
+/// A heap counts its chunks alike, and emptied keeps one spare, which it counts: a heap of
+/// times that comes and goes with a burst makes and frees none.
+#[test]
+fn a_heap_counts_its_chunks_with_their_room() {
+    let mut heap = MinHeap::<u64, SMALL>::new();
+    assert_eq!(heap.bytes(), 0);
+    let chunk = allocation(SMALL * size_of::<u64>(), align_of::<u64>());
+    let outer = |heap: &MinHeap<u64, SMALL>| vec::<Vec<u64>>(heap.items.chunks.capacity());
+    for n in 0..=SMALL as u64 {
+        heap.push(n);
+    }
+    assert_eq!(heap.bytes(), 2 * chunk + outer(&heap));
+    while heap.pop().is_some() {}
+    assert_eq!(heap.items.chunks.len(), 1);
+    assert_eq!(heap.bytes(), chunk + outer(&heap));
+}
+
+/// A heap made with its first chunk counts it from the start, and no more until it is full.
+#[test]
+fn a_heap_made_with_its_chunk_counts_it_from_the_start() {
+    let mut heap = MinHeap::<u64, SMALL>::with_chunk();
+    let made = heap.bytes();
+    assert_eq!(
+        made,
+        allocation(SMALL * size_of::<u64>(), align_of::<u64>()) + vec::<Vec<u64>>(1)
+    );
+    assert_chunks(&heap.items);
+    for n in 0..SMALL as u64 {
+        heap.push(n);
+        assert_eq!(heap.bytes(), made);
+        assert_chunks(&heap.items);
+    }
+    while heap.pop().is_some() {}
+    assert_eq!(heap.bytes(), made, "emptied, its chunk kept");
+}
+
 /// So does a chunk of handles.
 #[test]
 fn a_list_chunk_of_handles_takes_sixty_four_kib() {
