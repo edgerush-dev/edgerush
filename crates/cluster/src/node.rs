@@ -352,6 +352,9 @@ pub struct Node<V> {
     /// Takers reported caught up, each on the move planned from which table: waiting to be
     /// published, kept by every voter, as the leader may change before it acts.
     handed: BTreeMap<ShardId, (NodeId, Stamp)>,
+    /// As leader: relocations asked of it, each a shard, the member to take it and the
+    /// replica it replaces, put in its next table where they stand.
+    relocations: Vec<(ShardId, NodeId, NodeId)>,
     /// Whether it has been told to stop, its shards to be handed on first.
     draining: bool,
     /// Whether it has become ready since its table last named it: see [`ready`](Self::ready).
@@ -437,6 +440,7 @@ impl<V: Held> Node<V> {
             joining: BTreeMap::new(),
             draining_asked: BTreeMap::new(),
             handed: BTreeMap::new(),
+            relocations: Vec::new(),
             draining: false,
             became_ready: false,
             tabled: None,
@@ -842,6 +846,15 @@ impl<V: Held> Node<V> {
     /// [`drained`](Self::drained).
     pub fn drain(&mut self) {
         self.draining = true;
+    }
+
+    /// As leader, asked to relocate `shard`'s replica `replacing` to `to`: put in its next
+    /// table if it stands there ([`table::relocate`]), dropped if not. Kept for its next lead
+    /// only; asked of a pod that is not leading, it comes to nothing.
+    pub fn relocate(&mut self, shard: ShardId, to: NodeId, replacing: NodeId) {
+        if self.is_leader() {
+            self.relocations.push((shard, to, replacing));
+        }
     }
 
     /// Whether it may now stop without anyone noticing: told to drain, and its table has it
@@ -1271,6 +1284,12 @@ impl<V: Held> Node<V> {
                 next = Some(done);
             }
         }
+        for (shard, to, replacing) in std::mem::take(&mut self.relocations) {
+            let current = next.as_ref().unwrap_or(&table);
+            if let Some(asked) = table::relocate(current, shard, to, replacing) {
+                next = Some(asked);
+            }
+        }
         if let Some(moves) = table::plan_moves(
             next.as_ref().unwrap_or(&table),
             &heard,
@@ -1480,15 +1499,17 @@ impl<V: Held> Node<V> {
                 self.taken_from.remove(&id);
                 continue;
             }
-            // A replica new to this shard is sent all it holds. Taking the shard, every replica
-            // is, its copies numbered afresh; but taking it from an owner it held it from, it
-            // numbers them on from where it held it, and may go on from where each replica
-            // holds it, once that one says, or a move's old owner says of it (#616).
+            // A replica new to this shard is sent all it holds: one it was not copying to
+            // before, as a replica or as a taker filled to take a replica's place — a relocation
+            // done, the taker caught up, which a whole copy would set back as long as it took
+            // (#699). Taking the shard, every replica is new, its copies numbered afresh; but
+            // taking it from an owner it held it from, it numbers them on from where it held it,
+            // and may go on from where each replica holds it, once that one says, or a move's
+            // old owner says of it (#616).
             let had: Option<Vec<NodeId>> = before
-                .as_ref()
-                .and_then(|before| before.shards.get(index))
-                .filter(|before| before.owner == Some(self.id))
-                .map(|before| before.replicas.clone());
+                .as_deref()
+                .filter(|before| before.owner(id) == Some(self.id))
+                .map(|before| copies_to(before, id));
             let mut waits = false;
             if had.is_none() {
                 self.versions.insert(id, 1);
@@ -2265,10 +2286,11 @@ impl<V: Held> Node<V> {
         let moves: Vec<(ShardId, NodeId, Stamp)> = table
             .moves
             .iter()
-            .copied()
-            .filter(|(shard, _, _)| {
-                table.owner(*shard) == Some(self.id) && !self.awaiting.contains_key(shard)
+            .filter(|planned| {
+                table.owner(planned.shard) == Some(self.id)
+                    && !self.awaiting.contains_key(&planned.shard)
             })
+            .map(|planned| (planned.shard, planned.to, planned.from))
             .collect();
         for (shard, to, from) in moves {
             let copy = (shard, to);
@@ -3664,6 +3686,16 @@ const PER_CYCLE: usize = 1_024;
 mod tests {
     use super::*;
     use crate::kept::Counts;
+
+    /// An owner move of `shard` to `to`, planned from table `from`.
+    fn handing(shard: ShardId, to: NodeId, from: Stamp) -> table::Move {
+        table::Move {
+            shard,
+            to,
+            replacing: None,
+            from,
+        }
+    }
     use crate::keys::bytes_of;
 
     type Node = super::Node<Counts>;
@@ -5457,7 +5489,7 @@ mod tests {
         let table = node.committed().cloned().unwrap();
         let mut moving = table.clone();
         moving.version = 2;
-        moving.moves = vec![(shard, 2, moving.stamp())];
+        moving.moves = vec![handing(shard, 2, moving.stamp())];
         let _ = node.receive(
             1,
             Message::TableReply {
@@ -5556,7 +5588,7 @@ mod tests {
         let table = node.committed().cloned().unwrap();
         let mut moving = table.clone();
         moving.version = 2;
-        moving.moves = vec![(shard, 2, moving.stamp())];
+        moving.moves = vec![handing(shard, 2, moving.stamp())];
         let _ = node.receive(
             1,
             Message::TableReply {
@@ -6246,7 +6278,7 @@ mod tests {
         }
         let mut moving = node.committed().cloned().unwrap();
         moving.version = 2;
-        moving.moves = vec![(shard, 3, moving.stamp())];
+        moving.moves = vec![handing(shard, 3, moving.stamp())];
         let _ = node.receive(
             1,
             Message::TableReply {
@@ -6293,6 +6325,108 @@ mod tests {
                 .any(|(to, message)| *to == 3 && matches!(message, Message::Handoff { .. })),
             "the taker never sent the last changes: {out:?}"
         );
+    }
+
+    /// An owner fills a relocation's taker as it fills a move's, and tells it once caught up;
+    /// the table putting the taker in the replaced replica's place, it copies to the taker on
+    /// under the assignment it filled it under — not whole again, which would copy every
+    /// relocated shard twice and set the taker back as long as that took — and no longer to the
+    /// replica replaced (#699).
+    #[test]
+    fn an_owner_goes_on_copying_to_a_relocations_taker_once_it_is_a_replica() {
+        let mut node = member();
+        for peer in [1, 3] {
+            let beat = Message::Heartbeat {
+                term: 1,
+                leader: Some(1),
+                committed: (1, 1),
+                fresh: false,
+                sent: ms(5),
+                wall: 0,
+                hears: vec![(1, ms(5)), (2, ms(5)), (3, ms(5))],
+                leased: true,
+            };
+            let _ = node.receive(peer, beat, ms(5));
+        }
+        let mut asking = node.committed().cloned().unwrap();
+        let shard = (0..4)
+            .find(|shard| asking.owner(*shard) == Some(2))
+            .unwrap();
+        let replaced = asking.shards[usize::from(shard)].replicas[0];
+        asking.members = named(&[1, 2, 3, 4]);
+        asking.version = 3;
+        let asking = table::relocate(&asking, shard, 4, replaced).unwrap();
+        let _ = node.receive(
+            1,
+            Message::TableReply {
+                table: asking.clone(),
+            },
+            ms(7),
+        );
+        let assignment = node.assignments.get(&(shard, 4)).copied().unwrap();
+        let version = node.versions.get(&shard).copied().unwrap_or(1);
+        let caught_up = Message::Replicated {
+            shard,
+            term: 1,
+            assignment,
+            version,
+            senders: 0,
+        };
+        let _ = node.receive(4, caught_up, ms(9));
+        let out = node.tick(ms(30));
+        assert!(
+            out.iter()
+                .any(|(to, message)| *to == 4 && matches!(message, Message::CaughtUp { .. })),
+            "the taker never told: {out:?}"
+        );
+        let Some(mut done) = table::handed_on(&asking, shard, 4, asking.stamp()) else {
+            panic!("not relocated");
+        };
+        done.version = 4;
+        let out = node.receive(1, Message::TableReply { table: done }, ms(32));
+        assert!(node.serves(shard, ms(33)), "its owner still");
+        assert_eq!(
+            node.assignments.get(&(shard, 4)),
+            Some(&assignment),
+            "a new assignment for the taker"
+        );
+        assert!(
+            !node.sending.contains_key(&(4, shard)),
+            "the taker copied whole again: {out:?}"
+        );
+        assert!(!node.assignments.contains_key(&(shard, replaced)));
+    }
+
+    /// The replica a relocation replaces lets go of the shard once the table puts the taker in
+    /// its place, as a replica taken off any shard does (#699).
+    #[test]
+    fn a_replica_relocated_away_lets_go_of_the_shard() {
+        let mut node = member();
+        let mut asking = node.committed().cloned().unwrap();
+        let shard = (0..4)
+            .find(|shard| asking.shards[usize::from(*shard)].replicas.contains(&2))
+            .unwrap();
+        let key = key_in(shard);
+        node.load(key, Counts::of(3));
+        assert_eq!(node.keys_of(shard).len(), 1);
+        asking.members = named(&[1, 2, 3, 4]);
+        asking.version = 3;
+        let asking = table::relocate(&asking, shard, 4, 2).unwrap();
+        let _ = node.receive(
+            1,
+            Message::TableReply {
+                table: asking.clone(),
+            },
+            ms(7),
+        );
+        assert_eq!(node.keys_of(shard).len(), 1, "a replica until it is done");
+        let Some(mut done) = table::handed_on(&asking, shard, 4, asking.stamp()) else {
+            panic!("not relocated");
+        };
+        done.version = 4;
+        let _ = node.receive(1, Message::TableReply { table: done }, ms(9));
+        assert!(node.keys_of(shard).is_empty());
+        assert_eq!(node.take_dropped().len(), 1, "handed out to be freed");
     }
 
     /// A replica updates its copy of a key only once it has not heard the shard's owner for
@@ -6372,7 +6506,7 @@ mod tests {
         };
         let mut moving = table;
         moving.version = 2;
-        moving.moves = vec![(shard, 2, moving.stamp())];
+        moving.moves = vec![handing(shard, 2, moving.stamp())];
         let _ = node.receive(
             1,
             Message::TableReply {
@@ -6442,7 +6576,7 @@ mod tests {
         between.version = 2;
         let mut asking = between.clone();
         asking.version = 3;
-        asking.moves = vec![(shard, 2, asking.stamp())];
+        asking.moves = vec![handing(shard, 2, asking.stamp())];
         let Some(mut handed) = table::moved(&asking, shard, 2) else {
             panic!("not moved");
         };
@@ -6489,7 +6623,7 @@ mod tests {
         };
         let mut asking = table;
         asking.version = 2;
-        asking.moves = vec![(shard, 3, asking.stamp())];
+        asking.moves = vec![handing(shard, 3, asking.stamp())];
         let Some(mut elsewhere) = table::moved(&asking, shard, 3) else {
             panic!("not moved");
         };
@@ -6548,7 +6682,7 @@ mod tests {
         lease(&mut owner, ms(2));
         let mut moving = table;
         moving.version = 2;
-        moving.moves = vec![(shard, 3, moving.stamp())];
+        moving.moves = vec![handing(shard, 3, moving.stamp())];
         let _ = owner.receive(1, Message::TableReply { table: moving }, ms(3));
         let stop = ms(800);
         let mut answers: Vec<(Time, Message<Counts>)> = Vec::new();
@@ -6667,7 +6801,7 @@ mod tests {
         lease(&mut owner, ms(2));
         let mut moving = table;
         moving.version = 2;
-        moving.moves = vec![(shard, taker, moving.stamp())];
+        moving.moves = vec![handing(shard, taker, moving.stamp())];
         let whole_in = |out: &Outbox| {
             out.iter().find_map(|(to, message)| {
                 let whole = matches!(message, Message::Replicate { after: None, .. });
@@ -6756,7 +6890,7 @@ mod tests {
         lease(&mut owner, ms(5));
         let mut moving = table.clone();
         moving.version = 2;
-        moving.moves = vec![(shard, 3, moving.stamp())];
+        moving.moves = vec![handing(shard, 3, moving.stamp())];
         let _ = owner.receive(1, Message::TableReply { table: moving }, ms(7));
         let caught_up = Message::Replicated {
             shard,
@@ -6791,7 +6925,7 @@ mod tests {
         };
         let mut moving = table;
         moving.version = 2;
-        moving.moves = vec![(shard, 2, moving.stamp())];
+        moving.moves = vec![handing(shard, 2, moving.stamp())];
         let _ = taker.receive(1, Message::TableReply { table: moving }, ms(2));
         let Some(mut moved) = table::moved(taker.committed().unwrap(), shard, 2) else {
             panic!("not moved");
@@ -6836,7 +6970,7 @@ mod tests {
         };
         let mut moving = table;
         moving.version = 2;
-        moving.moves = vec![(shard, 2, moving.stamp())];
+        moving.moves = vec![handing(shard, 2, moving.stamp())];
         let _ = node.receive(
             1,
             Message::TableReply {
@@ -6852,7 +6986,7 @@ mod tests {
         let mut onward = moved.clone();
         let _ = node.receive(1, Message::TableReply { table: moved }, ms(3));
         onward.version = 4;
-        onward.moves = vec![(shard, 3, onward.stamp())];
+        onward.moves = vec![handing(shard, 3, onward.stamp())];
         let _ = node.receive(1, Message::TableReply { table: onward }, ms(4));
         lease(&mut node, ms(5));
         // Pod 3, a replica already, holds all the shard does: caught up at once.
@@ -7404,7 +7538,7 @@ mod tests {
         let mut back = without.clone();
         back.members = named(&[1, 2, 3, 4]);
         back.version = 3;
-        back.moves.push((0, 1, without.stamp()));
+        back.moves.push(handing(0, 1, without.stamp()));
         let _ = node.receive(
             3,
             Message::TableReply {
