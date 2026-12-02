@@ -631,12 +631,18 @@ async fn a_naming_is_dropped_once_no_service_is_declared() {
         named: [(1, pods.address(1))].into(),
         latest: (0, 0),
     };
-    let (fake, said) = run(
+    // Done once the drop is said, not once it is applied: it is said only when the apply is
+    // answered, and a run ended between the two would never say it.
+    let (fake, _) = run(
         &pods,
         control_plane(false, "7", Some(&kept)),
         true,
         |_, _| answer(200, "{}"),
-        async |_, fake, _| !applied(fake).is_empty(),
+        async |shelled, _, _| {
+            shelled.said.borrow().iter().any(|line| {
+                line.contains("naming dropped from the status of ControlPlane edge/payments")
+            })
+        },
     )
     .await;
     assert_eq!(
@@ -649,10 +655,4 @@ async fn a_naming_is_dropped_once_no_service_is_declared() {
         })
     );
     assert!(pods.tables().await.iter().all(Option::is_none));
-    assert!(
-        said.iter()
-            .any(|line| line
-                .contains("naming dropped from the status of ControlPlane edge/payments")),
-        "{said:?}"
-    );
 }
