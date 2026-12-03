@@ -48,7 +48,7 @@ use super::wire::{
 };
 use crate::grpc::{Boxed, Client, MAX_MESSAGE, Prost, limited};
 use crate::secure::{Caller, refused};
-use edgerush_cluster::{Config, DroppedShard, Message, Node, NodeId, Stamp, Table, Time};
+use edgerush_cluster::{Builder, Config, DroppedShard, Message, Node, NodeId, Stamp, Table, Time};
 use edgerush_cluster_modes::{Message as PodMessage, Pod, Value as PodValue};
 use http::uri::PathAndQuery;
 use prost::Message as _;
@@ -443,6 +443,7 @@ impl StorePod {
             busy: Duration::ZERO,
             wire,
             freeing: freeing()?,
+            builder: Builder::default(),
         };
         Ok((pod, running, received))
     }
@@ -699,6 +700,8 @@ struct Running {
     wire: Handle,
     /// Where what its store lets go of is sent, to be freed on its [`FREEING`] thread.
     freeing: std::sync::mpsc::Sender<LetGo>,
+    /// What builds the whole copies its store hands out to be built apart (#701).
+    builder: Builder<PodValue>,
 }
 
 /// When each peer whose wall clock is off past `skew_warning` was last told of in the log.
@@ -811,6 +814,7 @@ impl Running {
                 }
             }
         }
+        self.build(began);
         self.free_dropped();
         if ticked || waiting == 0 || self.taken >= HAND_OVER_AFTER {
             self.hand_over();
@@ -826,6 +830,22 @@ impl Running {
             self.busy = Duration::ZERO;
         }
         if drained { Turned::Drained } else { Turned::On }
+    }
+
+    /// Builds the parts of whole copies its store handed out in this turn, at `at`, and gives
+    /// them back to it, here on its store's thread.
+    fn build(&mut self, at: Instant) {
+        let work = self.node.store_mut().take_builds();
+        if work.is_empty() {
+            return;
+        }
+        let now = self.now(at);
+        for work in work {
+            if let Some(built) = self.builder.run(work) {
+                let out = self.node.built(built, now);
+                self.hold(out);
+            }
+        }
     }
 
     /// Sends the shards its store let go of in this turn to its [`FREEING`] thread, so that
@@ -1666,6 +1686,7 @@ mod tests {
             busy: Duration::ZERO,
             wire: Handle::current(),
             freeing,
+            builder: Builder::default(),
         }
     }
 

@@ -3,7 +3,7 @@
 //! the store's messages its own.
 
 use crate::{Kind, Store, Value};
-use edgerush_cluster::{Config, NodeId, Time};
+use edgerush_cluster::{Built, Config, NodeId, Time};
 use edgerush_cluster_asynchronous::{self as asynchronous, Applier, TurnedAway};
 use edgerush_cluster_synchronous::{self as synchronous, Answer, Decider};
 
@@ -156,6 +156,12 @@ impl Pod {
                 .map(|(to, message)| (to, message.into())),
         );
         out
+    }
+
+    /// A part of a whole copy its store handed out to be built ([`Store::take_builds`]),
+    /// built, at `now`: as its store's [`built`](Store::built).
+    pub fn built(&mut self, built: Built<Value>, now: Time) -> Outbox {
+        from_store(self.node.built(built, now))
     }
 
     /// `message` from `from` at `now`: the store's taken by the store, each mode's by that

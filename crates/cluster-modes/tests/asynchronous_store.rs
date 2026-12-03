@@ -10,11 +10,11 @@
 )]
 
 use edgerush_cluster::table::{self, shard_of};
-use edgerush_cluster::{Config, Kept, Kind, Message, NodeId, Time, ms};
+use edgerush_cluster::{Builder, Config, Kept, Kind, Message, NodeId, Time, ms};
 use edgerush_cluster_asynchronous::{self as asynchronous, apply};
 use edgerush_cluster_modes::{Store, Value};
 use edgerush_ratelimit::service::{Contract, Report};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
 
 const SHARDS: u16 = 4;
@@ -38,23 +38,46 @@ fn mine(value: &Value) -> &asynchronous::Value {
     }
 }
 
+/// The pods, and what builds each one's whole copies apart, at once (#701).
+struct Pods {
+    stores: Vec<Store>,
+    builders: BTreeMap<NodeId, Builder<Value>>,
+}
+
+impl std::ops::Deref for Pods {
+    type Target = Vec<Store>;
+
+    fn deref(&self) -> &Vec<Store> {
+        &self.stores
+    }
+}
+
+impl std::ops::DerefMut for Pods {
+    fn deref_mut(&mut self) -> &mut Vec<Store> {
+        &mut self.stores
+    }
+}
+
 /// Pods 1, 2 and 3 given their first table, as the control plane forms them, and what they
 /// send then delivered: the first copies among it.
-fn pods() -> Vec<Store> {
+fn pods() -> Pods {
     let mut config = Config::defaults();
     config.shards = SHARDS;
     let ids: [NodeId; 3] = [1, 2, 3];
     let members = ids.map(|id| (id, format!("pod-{id}:7000"))).into();
     let first = table::first(&members, SHARDS, 2, 1);
-    let mut pods: Vec<Store> = ids
-        .iter()
-        .map(|&id| {
-            let peers = ids.iter().copied().filter(|peer| *peer != id);
-            Store::new(id, format!("pod-{id}:7000"), config, peers)
-        })
-        .collect();
+    let mut pods = Pods {
+        stores: ids
+            .iter()
+            .map(|&id| {
+                let peers = ids.iter().copied().filter(|peer| *peer != id);
+                Store::new(id, format!("pod-{id}:7000"), config, peers)
+            })
+            .collect(),
+        builders: BTreeMap::new(),
+    };
     let mut going = VecDeque::new();
-    for pod in &mut pods {
+    for pod in pods.iter_mut() {
         let from = pod.id();
         let reply = Message::TableReply {
             table: first.clone(),
@@ -70,7 +93,7 @@ fn pods() -> Vec<Store> {
 }
 
 /// Each pod ticks at `now`, and everything sent is delivered at once, until nothing more is.
-fn step(pods: &mut [Store], now: Time) {
+fn step(pods: &mut Pods, now: Time) {
     let mut going: VecDeque<(NodeId, NodeId, Message<Value>)> = VecDeque::new();
     for pod in pods.iter_mut() {
         let from = pod.id();
@@ -79,17 +102,21 @@ fn step(pods: &mut [Store], now: Time) {
     deliver(pods, going, now);
 }
 
-/// Delivers what is `going`, and what each delivery sends, at `now`, until nothing more is.
-fn deliver(pods: &mut [Store], mut going: VecDeque<(NodeId, NodeId, Message<Value>)>, now: Time) {
+/// Delivers what is `going`, and what each delivery sends, at `now`, until nothing more is:
+/// each whole copy a pod hands out to be built built at once.
+fn deliver(pods: &mut Pods, mut going: VecDeque<(NodeId, NodeId, Message<Value>)>, now: Time) {
     while let Some((from, to, message)) = going.pop_front() {
-        let Some(pod) = pods.iter_mut().find(|pod| pod.id() == to) else {
+        let Some(pod) = pods.stores.iter_mut().find(|pod| pod.id() == to) else {
             continue;
         };
-        going.extend(
-            pod.receive(from, message, now)
-                .into_iter()
-                .map(|(next, m)| (to, next, m)),
-        );
+        let mut out = pod.receive(from, message, now);
+        let builder = pods.builders.entry(to).or_default();
+        for work in pod.take_builds() {
+            if let Some(built) = builder.run(work) {
+                out.extend(pod.built(built, now));
+            }
+        }
+        going.extend(out.into_iter().map(|(next, m)| (to, next, m)));
     }
 }
 

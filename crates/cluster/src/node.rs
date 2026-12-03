@@ -1,5 +1,6 @@
 //! One pod's part of the cluster: a state machine fed messages and its clock.
 
+use crate::build::{Built, Work};
 use crate::keys::{DroppedShard, Keys, by_lower_half, seconds_passed};
 use crate::message::{Message, Stamp};
 use crate::table::{self, Table, is_quorum, shard_of};
@@ -98,6 +99,21 @@ struct Taking {
     named: BTreeSet<Key>,
     /// Whether its last part is in: kept so that, sent again, it is answered again.
     done: bool,
+    /// How many of its parts are answered: those taken in, for a copy taken in place; those
+    /// built, for one built apart, which a part sent again is answered as far as.
+    answered: u32,
+    /// Of a whole copy built apart, its build, until put in place (#701).
+    build: Option<u64>,
+}
+
+/// A whole copy being built apart: its shard, the pod sending it, the table it goes under,
+/// and what its keys built so far take (#701).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Building {
+    shard: ShardId,
+    from: NodeId,
+    under: Stamp,
+    bytes: u64,
 }
 
 /// A move's word of one other replica: it, the copy it said it holds every one up to, and the
@@ -294,6 +310,15 @@ pub struct Node<V> {
     copied_under: BTreeMap<ShardId, Stamp>,
     /// As replica: each copy of a shard coming in parts, by the shard and the pod sending it.
     taking: BTreeMap<(ShardId, NodeId), Taking>,
+    /// Whole copies being built apart, by build, and what they take in all; the work of
+    /// building them handed out, held until taken; the next build's number (#701).
+    building: BTreeMap<u64, Building>,
+    building_bytes: u64,
+    builds: Vec<Work<V>>,
+    next_build: u64,
+    /// What its tests build its builds with, at once.
+    #[cfg(test)]
+    builder: crate::Builder<V>,
     /// As owner: each copy going to a replica part by part, by the replica and the shard.
     sending: BTreeMap<(NodeId, ShardId), Sending>,
     /// As owner: when the pace lets the next part of a whole copy or a repair go, to any
@@ -421,6 +446,12 @@ impl<V: Held> Node<V> {
             have: BTreeMap::new(),
             copied_under: BTreeMap::new(),
             taking: BTreeMap::new(),
+            building: BTreeMap::new(),
+            building_bytes: 0,
+            builds: Vec::new(),
+            next_build: 0,
+            #[cfg(test)]
+            builder: crate::Builder::default(),
             sending: BTreeMap::new(),
             paced_until: 0,
             paced_to: BTreeMap::new(),
@@ -477,10 +508,11 @@ impl<V: Held> Node<V> {
     }
 
     /// About the bytes its keys take, owned and copies, with what it keeps to know when each
-    /// may be forgotten: what `max_key_bytes` caps. A sum over its shards, not its keys.
+    /// may be forgotten, and those of whole copies built apart as far as built: what
+    /// `max_key_bytes` caps. A sum over its shards and builds, not its keys.
     #[must_use]
     pub fn key_bytes(&self) -> u64 {
-        self.data.bytes()
+        self.data.bytes().saturating_add(self.building_bytes)
     }
 
     /// The bytes of whole copies and copies in parts it has sent, as owner, parts sent again
@@ -683,6 +715,103 @@ impl<V: Held> Node<V> {
     #[must_use]
     pub fn take_dropped(&mut self) -> Vec<DroppedShard<V>> {
         std::mem::take(&mut self.dropped)
+    }
+
+    /// Whether it is building a whole copy of `shard` apart, not yet in place (#701).
+    #[must_use]
+    pub fn is_building(&self, shard: ShardId) -> bool {
+        self.building
+            .values()
+            .any(|building| building.shard == shard)
+    }
+
+    /// The work of building whole copies apart handed out since this was last asked, in
+    /// order: for one [`Builder`](crate::Builder) to run in that order, wherever its pod runs
+    /// it, and what it builds given back to [`built`](Self::built), so that taking a whole copy
+    /// costs the thread running this pod nothing per key (#701). Held until taken.
+    #[must_use]
+    pub fn take_builds(&mut self) -> Vec<Work<V>> {
+        std::mem::take(&mut self.builds)
+    }
+
+    /// A part of a whole copy built apart, at `now`: answered; the last, its shard put in
+    /// place of what it held of it in one step, the old keys handed out to be freed
+    /// ([`take_dropped`](Self::take_dropped)), and the copy said held. A part of a build given
+    /// up is let go of, a shard handed out to be freed.
+    pub fn built(&mut self, built: Built<V>, now: Time) -> Outbox<V> {
+        let mut out = Outbox::<V>::new();
+        let Built {
+            build,
+            shard,
+            part,
+            bytes,
+            made,
+            whole,
+        } = built;
+        let Some(building) = self.building.get_mut(&build) else {
+            self.dropped
+                .extend(whole.map(|keys| DroppedShard::new(shard, keys)));
+            return out;
+        };
+        self.building_bytes = self
+            .building_bytes
+            .saturating_sub(building.bytes)
+            .saturating_add(bytes);
+        building.bytes = bytes;
+        self.made = self.made.saturating_add(made);
+        let Building { from, under, .. } = *building;
+        let senders = self.senders(now);
+        // A build stands only with its copy: one ended is given up as it ends.
+        let Some(taken) = self
+            .taking
+            .get_mut(&(shard, from))
+            .filter(|taken| taken.build == Some(build))
+        else {
+            return out;
+        };
+        taken.answered = part.saturating_add(1);
+        let (term, assignment, after, version) = taken.copy;
+        // A copy of one part is answered by its being held alone.
+        let alone = part == 0 && whole.is_some();
+        if !alone {
+            out.push((
+                from,
+                Message::Took {
+                    shard,
+                    term,
+                    assignment,
+                    after,
+                    version,
+                    part,
+                    senders,
+                },
+            ));
+        }
+        if let Some(keys) = whole {
+            // A copy of many parts is kept, so that its parts sent again are answered again;
+            // one of one part is not, as one taken in place is not.
+            if alone {
+                self.taking.remove(&(shard, from));
+            } else {
+                taken.build = None;
+            }
+            self.building.remove(&build);
+            self.building_bytes = self.building_bytes.saturating_sub(bytes);
+            self.dropped.extend(self.data.put_shard(shard, keys));
+            self.beyond.remove(&shard);
+            let held = self.hold_whole(shard, from, (term, assignment, version), under, true);
+            out.push((
+                from,
+                Message::Replicated {
+                    shard,
+                    term,
+                    assignment,
+                    version: held,
+                    senders,
+                },
+            ));
+        }
+        out
     }
 
     /// How many keys it holds of the shards its committed table names it the owner of: none
@@ -1673,6 +1802,7 @@ impl<V: Held> Node<V> {
             self.became_ready = false;
         }
         self.committed = Some(table);
+        self.end_builds_gone();
         // A move it is asked for starts now, not at its next cycle.
         self.hand_on(now, out);
     }
@@ -2244,12 +2374,20 @@ impl<V: Held> Node<V> {
                 .and_then(|table| table.shards.get(usize::from(shard)))
                 .map_or(0, |entry| entry.term)
         };
-        self.taking.retain(|(shard, from), taking| {
-            taking.copy.0 >= known(*shard)
-                && table.is_some_and(|table| table.owner(*shard) == Some(*from))
-        });
+        let ended: Vec<(ShardId, NodeId)> = self
+            .taking
+            .iter()
+            .filter(|((shard, from), taking)| {
+                taking.copy.0 < known(*shard)
+                    || table.is_none_or(|table| table.owner(*shard) != Some(*from))
+            })
+            .map(|(taking, _)| *taking)
+            .collect();
         self.handing_in
             .retain(|(shard, _), (term, _)| *term >= known(*shard));
+        for taking in ended {
+            self.end_taking(taking);
+        }
     }
 
     /// Past `max_key_bytes`, evicts keys, owned or copies, those it may forget soonest first,
@@ -2269,14 +2407,16 @@ impl<V: Held> Node<V> {
         let Some(cap) = self.config.max_key_bytes else {
             return;
         };
-        self.evicting = self.data.bytes() > cap;
+        // Keys being built count, but only keys in place are evicted (#701).
+        let building = self.building_bytes;
+        self.evicting = self.data.bytes().saturating_add(building) > cap;
         if !self.evicting {
             return;
         }
         let table = self.committed.as_deref();
         let most = (PER_CYCLE as u64).saturating_add(made);
         let mut evicted = 0;
-        while evicted < most && self.data.bytes() > cap {
+        while evicted < most && self.data.bytes().saturating_add(building) > cap {
             let Some((shard, key, kept)) = self.data.pop_soonest(Time::MAX) else {
                 break;
             };
@@ -2287,7 +2427,7 @@ impl<V: Held> Node<V> {
             self.evicted_by_kind[kept.kind()] += 1;
         }
         self.evicted += evicted;
-        self.evicting = self.data.bytes() > cap;
+        self.evicting = self.data.bytes().saturating_add(building) > cap;
     }
 
     /// Of `keys` of `shard`, those it holds, with their values, and those it no longer holds,
@@ -2682,63 +2822,38 @@ impl<V: Held> Node<V> {
                 let senders = self.senders(now);
                 // A first part starts the copy, unless it is the first of the copy it is taking,
                 // sent again: the parts after it it has answered for, and its owner sends on
-                // from them.
-                let going = self
-                    .taking
-                    .get(&taking)
-                    .is_some_and(|taken| taken.copy == copy && !taken.done);
+                // from them. A copy still being built is taking still (#701).
+                let going = self.taking.get(&taking).is_some_and(|taken| {
+                    taken.copy == copy && (!taken.done || taken.build.is_some())
+                });
+                // A copy of one part sent again while it is built is answered once built.
+                if alone && going {
+                    return out;
+                }
                 if part == 0 && more && !going {
                     let first = Taking {
                         copy,
                         next: 0,
                         named: BTreeSet::new(),
                         done: false,
+                        answered: 0,
+                        build: None,
                     };
-                    self.taking.insert(taking, first);
+                    self.start_taking(taking, first);
                 }
-                let next = self
+                let held = self
                     .taking
                     .get(&taking)
                     .filter(|taken| taken.copy == copy)
-                    .map(|taken| taken.next);
-                if !alone && next != Some(part) {
+                    .map(|taken| (taken.next, taken.answered));
+                if !alone && held.map(|(next, _)| next) != Some(part) {
+                    let answered = held.map(|(_, answered)| answered);
                     out.extend(
-                        Self::answer_again(shard, copy, part, next, senders)
+                        Self::answer_again(shard, copy, part, answered, senders)
                             .map(|took| (from, took)),
                     );
                     return out;
                 }
-                let named = |entries: &[(Key, Kept<V>)]| -> BTreeSet<Key> {
-                    if after.is_none() {
-                        entries.iter().map(|(key, _)| *key).collect()
-                    } else {
-                        BTreeSet::new()
-                    }
-                };
-                let whole = if alone {
-                    Some(Taking {
-                        copy,
-                        next: 1,
-                        named: named(&entries),
-                        done: true,
-                    })
-                } else {
-                    if let Some(taken) = self.taking.get_mut(&taking) {
-                        taken.next = part.saturating_add(1);
-                        taken.named.extend(named(&entries));
-                    }
-                    // The last kept, its keys' names taken, so that, sent again, it is answered
-                    // again.
-                    self.taking.get_mut(&taking).filter(|_| !more).map(|taken| {
-                        taken.done = true;
-                        Taking {
-                            copy,
-                            next: taken.next,
-                            named: std::mem::take(&mut taken.named),
-                            done: true,
-                        }
-                    })
-                };
                 // It holds the shard without a gap as far as this copy if it is whole, or
                 // follows the last it so held from the same owner in the same assignment; it
                 // says how far in that assignment, either way. A deletion is taken only from a
@@ -2760,9 +2875,80 @@ impl<V: Held> Node<V> {
                         .committed
                         .as_ref()
                         .is_some_and(|table| table.owner(shard) == Some(from));
+                // One that replaces is built apart, its parts handed out as they come in turn,
+                // each answered once built, the shard put in place whole once the last is: the
+                // thread running this pod pays nothing per key (#701), if it stands. One
+                // started in place goes on in place.
+                let build = if part == 0 && replace && self.build_stands(shard, from, term, under) {
+                    Some(self.new_build(shard, from, under))
+                } else if alone {
+                    None
+                } else {
+                    self.taking.get(&taking).and_then(|taken| taken.build)
+                };
+                if let Some(build) = build {
+                    if !replace || !self.build_stands(shard, from, term, under) {
+                        self.end_taking(taking);
+                        return out;
+                    }
+                    if alone {
+                        let whole = Taking {
+                            copy,
+                            next: 1,
+                            named: BTreeSet::new(),
+                            done: true,
+                            answered: 0,
+                            build: Some(build),
+                        };
+                        self.start_taking(taking, whole);
+                    } else if let Some(taken) = self.taking.get_mut(&taking) {
+                        taken.next = part.saturating_add(1);
+                        taken.done = !more;
+                        taken.build = Some(build);
+                    }
+                    self.builds
+                        .push(Work::part(build, shard, part, entries, !more));
+                    return out;
+                }
+                let named = |entries: &[(Key, Kept<V>)]| -> BTreeSet<Key> {
+                    if after.is_none() {
+                        entries.iter().map(|(key, _)| *key).collect()
+                    } else {
+                        BTreeSet::new()
+                    }
+                };
+                let whole = if alone {
+                    Some(Taking {
+                        copy,
+                        next: 1,
+                        named: named(&entries),
+                        done: true,
+                        answered: 1,
+                        build: None,
+                    })
+                } else {
+                    if let Some(taken) = self.taking.get_mut(&taking) {
+                        taken.next = part.saturating_add(1);
+                        taken.answered = taken.next;
+                        taken.named.extend(named(&entries));
+                    }
+                    // The last kept, its keys' names taken, so that, sent again, it is answered
+                    // again.
+                    self.taking.get_mut(&taking).filter(|_| !more).map(|taken| {
+                        taken.done = true;
+                        Taking {
+                            copy,
+                            next: taken.next,
+                            named: std::mem::take(&mut taken.named),
+                            done: true,
+                            answered: taken.answered,
+                            build: None,
+                        }
+                    })
+                };
                 let dropped = if follows { dropped } else { Vec::new() };
                 if !self.on_copy(shard, term, entries, &dropped, replace) {
-                    self.taking.remove(&taking);
+                    self.end_taking(taking);
                     return out;
                 }
                 // Keys taken from a copy that does not follow what it holds go past it: it says
@@ -2795,21 +2981,8 @@ impl<V: Held> Node<V> {
                     if replace {
                         self.keep_only(shard, &whole.named);
                     }
-                    let latest = self.copied_under.entry(shard).or_default();
-                    *latest = (*latest).max(under);
-                    let further = have.is_none_or(|(owner, had, given, held)| {
-                        (owner, had, given) != (from, term, assignment) || held < version
-                    });
-                    if follows && further {
-                        self.have.insert(shard, (from, term, assignment, version));
-                    }
-                    let held = self
-                        .have
-                        .get(&shard)
-                        .filter(|(owner, had, given, _)| {
-                            (*owner, *had, *given) == (from, term, assignment)
-                        })
-                        .map_or(0, |(_, _, _, held)| *held);
+                    let held =
+                        self.hold_whole(shard, from, (term, assignment, version), under, follows);
                     out.push((
                         from,
                         Message::Replicated {
@@ -3295,6 +3468,109 @@ impl<V: Held> Node<V> {
             self.data.retain(shard, |key, _| named.contains(key));
         }
     }
+
+    /// A whole copy of `shard` from `from` taken, or the last part of a copy, its shard term,
+    /// assignment and number `copy`, sent under table `under`: how far it holds the shard
+    /// without a gap, if it `follows` what it held and goes further; what it says it holds of
+    /// it from that owner in that assignment.
+    fn hold_whole(
+        &mut self,
+        shard: ShardId,
+        from: NodeId,
+        (term, assignment, version): (u64, u64, u64),
+        under: Stamp,
+        follows: bool,
+    ) -> u64 {
+        let latest = self.copied_under.entry(shard).or_default();
+        *latest = (*latest).max(under);
+        let further = self
+            .have
+            .get(&shard)
+            .is_none_or(|(owner, had, given, held)| {
+                (*owner, *had, *given) != (from, term, assignment) || *held < version
+            });
+        if follows && further {
+            self.have.insert(shard, (from, term, assignment, version));
+        }
+        self.have
+            .get(&shard)
+            .filter(|(owner, had, given, _)| (*owner, *had, *given) == (from, term, assignment))
+            .map_or(0, |(_, _, _, held)| *held)
+    }
+
+    /// A build for a whole copy of `shard` from `from`, sent under table `under` (#701).
+    fn new_build(&mut self, shard: ShardId, from: NodeId, under: Stamp) -> u64 {
+        let build = self.next_build;
+        self.next_build = self.next_build.saturating_add(1);
+        let building = Building {
+            shard,
+            from,
+            under,
+            bytes: 0,
+        };
+        self.building.insert(build, building);
+        build
+    }
+
+    /// Takes the copy `taken` of a shard from a pod, in place of any it was taking of it from
+    /// that pod, whose build is given up.
+    fn start_taking(&mut self, taking: (ShardId, NodeId), taken: Taking) {
+        if let Some(ended) = self.taking.insert(taking, taken) {
+            self.give_up(ended.build);
+        }
+    }
+
+    /// Ends the copy of a shard it was taking from a pod, its build given up.
+    fn end_taking(&mut self, taking: (ShardId, NodeId)) {
+        if let Some(ended) = self.taking.remove(&taking) {
+            self.give_up(ended.build);
+        }
+    }
+
+    /// Gives up `build`, if it is one: out of its count, and handed out to be let go of where
+    /// it is built (#701).
+    fn give_up(&mut self, build: Option<u64>) {
+        if let Some(build) = build
+            && let Some(building) = self.building.remove(&build)
+        {
+            self.building_bytes = self.building_bytes.saturating_sub(building.bytes);
+            self.builds.push(Work::give_up(build));
+        }
+    }
+
+    /// Whether a whole copy of `shard` from `from` in shard term `term`, sent under table
+    /// `under`, stands to be built apart: its table names `from` the owner, the shard term is
+    /// not past the copy's, and this pod is a replica of the shard or its taker, or the copy
+    /// came under a later table, which may name it so (#701).
+    fn build_stands(&self, shard: ShardId, from: NodeId, term: u64, under: Stamp) -> bool {
+        self.committed.as_deref().is_some_and(|table| {
+            table
+                .shards
+                .get(usize::from(shard))
+                .is_some_and(|entry| entry.owner == Some(from) && term >= entry.term)
+                && (under > table.stamp() || copies_to(table, shard).contains(&self.id))
+        })
+    }
+
+    /// Ends each copy being built apart that no longer stands, its build given up at once:
+    /// its sender no longer the shard's owner by its table, the shard term past the copy's, or
+    /// this pod no longer a replica of it nor its taker, unless the copy came under a later
+    /// table. A pod made the owner of a shard it is building serves what it holds in place
+    /// (#701).
+    fn end_builds_gone(&mut self) {
+        let gone: Vec<(ShardId, NodeId)> = self
+            .taking
+            .iter()
+            .filter_map(|(&(shard, from), taken)| {
+                let building = self.building.get(&taken.build?)?;
+                let stands = self.build_stands(shard, from, taken.copy.0, building.under);
+                (!stands).then_some((shard, from))
+            })
+            .collect();
+        for taking in gone {
+            self.end_taking(taking);
+        }
+    }
 }
 
 /// Pushes `message`, a [`Message::Replicate`] or [`Message::Handoff`] with all its keys, to
@@ -3756,6 +4032,28 @@ mod tests {
             self.value(key).map(|value| value.total())
         }
     }
+
+    impl Node {
+        /// As [`receive`](super::Node::receive), each build it hands out built at once, as by a
+        /// pod whose builder never lags: what a copy built apart leaves it holding is what one
+        /// taken in place would (#701).
+        fn receive_built(&mut self, from: NodeId, message: Message<Counts>, now: Time) -> Outbox {
+            let mut out = self.receive(from, message, now);
+            out.extend(self.build_all(now));
+            out
+        }
+
+        /// Builds what it has handed out, at `now`: what it gives back.
+        fn build_all(&mut self, now: Time) -> Outbox {
+            let mut out = Outbox::new();
+            for work in self.take_builds() {
+                if let Some(built) = self.builder.run(work) {
+                    out.extend(self.built(built, now));
+                }
+            }
+            out
+        }
+    }
     use crate::ms;
 
     /// What a key of one part takes by the store's count: its share of the maps and its
@@ -3795,7 +4093,7 @@ mod tests {
         let mut node = Node::new(2, address(2), config, [1, 3]);
         let members = named(&[1, 2, 3]);
         let table = table::first(&members, 4, 2, 1);
-        let _ = node.receive(1, Message::TableReply { table }, ms(1));
+        let _ = node.receive_built(1, Message::TableReply { table }, ms(1));
         node
     }
 
@@ -3836,7 +4134,7 @@ mod tests {
             }
             for (from, to, message) in std::mem::take(&mut sent) {
                 if let Some(node) = nodes.get_mut(&to) {
-                    let out = node.receive(from, message, now);
+                    let out = node.receive_built(from, message, now);
                     sent.extend(out.into_iter().map(|(next, message)| (to, next, message)));
                 }
             }
@@ -3868,7 +4166,7 @@ mod tests {
             let mut node = Node::new(2, address(2), config(), [1, 3]);
             let mut table = table::first(&named(&members), 4, 2, 1);
             table.draining.clone_from(&draining);
-            let _ = node.receive(1, Message::TableReply { table }, ms(1));
+            let _ = node.receive_built(1, Message::TableReply { table }, ms(1));
             node.drain();
             assert!(
                 node.committed()
@@ -3897,9 +4195,9 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(1, copy(0), ms(2));
+        let _ = node.receive_built(1, copy(0), ms(2));
         assert_eq!(node.count(key), None, "term 0, below the shard's 1");
-        let _ = node.receive(1, copy(1), ms(3));
+        let _ = node.receive_built(1, copy(1), ms(3));
         assert_eq!(node.count(key), Some(5));
     }
 
@@ -3914,7 +4212,7 @@ mod tests {
         let mut node = Node::new(1, address(1), capped, [2, 3]);
         let members = named(&[1, 2, 3]);
         let table = table::first(&members, 4, 2, 1);
-        let sent = node.receive(2, Message::TableReply { table }, ms(1));
+        let sent = node.receive_built(2, Message::TableReply { table }, ms(1));
         // Each replica holding its whole copy, so that what changes goes to it.
         for (replica, copy) in sent {
             if let Message::Replicate {
@@ -3932,7 +4230,7 @@ mod tests {
                     version,
                     senders: 0,
                 };
-                let _ = node.receive(replica, held, ms(1));
+                let _ = node.receive_built(replica, held, ms(1));
             }
         }
         let keys: Vec<Key> = (0..).filter(|key| shard_of(*key, 4) == 0).take(3).collect();
@@ -4005,7 +4303,7 @@ mod tests {
         let mut node = Node::new(2, address(2), capped, [1, 3]);
         let members = named(&[1, 2, 3]);
         let table = table::first(&members, 4, 2, 1);
-        let _ = node.receive(1, Message::TableReply { table }, ms(1));
+        let _ = node.receive_built(1, Message::TableReply { table }, ms(1));
         let keys: Vec<Key> = (0..).filter(|key| shard_of(*key, 4) == 0).take(3).collect();
         let kept = |forget_at| Kept {
             value: Counts::of(1),
@@ -4027,7 +4325,7 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(1, copy, ms(2));
+        let _ = node.receive_built(1, copy, ms(2));
         // Three keys, their own bytes and their places in the schedule, against a cap of two
         // and a half: one evicted brings them to two, under the cap.
         let _ = node.tick(ms(3));
@@ -4056,9 +4354,9 @@ mod tests {
             more: false,
         };
         node.load(other, Counts::of(7));
-        let _ = node.receive(3, whole(1), ms(2));
+        let _ = node.receive_built(3, whole(1), ms(2));
         assert_eq!((node.count(key), node.count(other)), (Some(5), Some(7)));
-        let _ = node.receive(1, whole(2), ms(3));
+        let _ = node.receive_built(1, whole(2), ms(3));
         assert_eq!((node.count(key), node.count(other)), (Some(5), None));
         assert_agrees(&node);
     }
@@ -4091,8 +4389,8 @@ mod tests {
             more: false,
         };
         let firsts = vec![(first[0], kept(ms(20_000))), (first[1], kept(ms(30_000)))];
-        let _ = node.receive(1, copy(0, firsts), ms(2));
-        let _ = node.receive(1, copy(1, vec![(soonest, kept(ms(10_000)))]), ms(2));
+        let _ = node.receive_built(1, copy(0, firsts), ms(2));
+        let _ = node.receive_built(1, copy(1, vec![(soonest, kept(ms(10_000)))]), ms(2));
         assert_eq!(node.key_count(), 3, "every key held before the sweep");
         let _ = node.tick(ms(3));
         assert_eq!(node.count(soonest), None, "the soonest, in shard 1, kept");
@@ -4130,7 +4428,7 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(1, copy, ms(2));
+        let _ = node.receive_built(1, copy, ms(2));
         let _ = node.tick(ms(3));
         assert_eq!(node.keys_of(0), [keys[0]].into_iter().collect());
         assert_eq!(node.evicted(), 2);
@@ -4162,7 +4460,7 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(1, whole, ms(3));
+        let _ = node.receive_built(1, whole, ms(3));
         assert_eq!(node.count(key), Some(5), "replaced by the owner's");
         let _ = node.tick(ms(2_000));
         assert_eq!(node.count(key), None, "kept past its new time");
@@ -4321,7 +4619,7 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(3, copy, ms(5));
+        let _ = node.receive_built(3, copy, ms(5));
         assert_eq!(
             node.key_count(),
             20_000 - PER_CYCLE + 1_000,
@@ -4354,7 +4652,7 @@ mod tests {
                     leased: true,
                     lacking: Vec::new(),
                 };
-                let _ = owner.receive(peer, heard, now);
+                let _ = owner.receive_built(peer, heard, now);
             }
         };
         leased(&mut owner, ms(2));
@@ -4436,7 +4734,7 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(1, copy, ms(2));
+        let _ = node.receive_built(1, copy, ms(2));
         assert_eq!(
             node.key_bytes(),
             one_key(),
@@ -4448,7 +4746,7 @@ mod tests {
             .replicas
             .retain(|replica| *replica != 2);
         assert!(node.take_dropped().is_empty(), "nothing dropped yet");
-        let _ = node.receive(1, Message::TableReply { table: off }, ms(3));
+        let _ = node.receive_built(1, Message::TableReply { table: off }, ms(3));
         assert_eq!(node.keys_of(shard), BTreeSet::new());
         assert_eq!(node.key_bytes(), 0);
         let dropped = node.take_dropped();
@@ -4495,9 +4793,9 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(1, whole.clone(), ms(2));
-        let _ = node.receive(1, next, ms(3));
-        let _ = node.receive(1, whole, ms(4));
+        let _ = node.receive_built(1, whole.clone(), ms(2));
+        let _ = node.receive_built(1, next, ms(3));
+        let _ = node.receive_built(1, whole, ms(4));
         assert_eq!(
             node.count(later),
             Some(1),
@@ -4532,10 +4830,10 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(1, copy(None, 1, Vec::new()), ms(2));
-        let _ = node.receive(1, copy(Some(3), 4, vec![other]), ms(3));
+        let _ = node.receive_built(1, copy(None, 1, Vec::new()), ms(2));
+        let _ = node.receive_built(1, copy(Some(3), 4, vec![other]), ms(3));
         assert_eq!(node.count(other), Some(7), "dropped out of order");
-        let _ = node.receive(1, copy(Some(1), 2, vec![key]), ms(4));
+        let _ = node.receive_built(1, copy(Some(1), 2, vec![key]), ms(4));
         assert_eq!(node.count(key), None);
     }
 
@@ -4619,8 +4917,9 @@ mod tests {
 
     /// A whole copy in parts leaves a replica holding what the same copy taken whole would:
     /// each key at the owner's value, one it held higher among them, and a key the owner has
-    /// since evicted dropped, at the last part only, so that midway no key is lost. It says
-    /// it holds the copy once, at its last part.
+    /// since evicted dropped. Midway it holds what it held, the copy built apart and put in
+    /// place at its last part (#701), so that no key is lost. It says it holds the copy once,
+    /// at its last part.
     #[test]
     fn a_whole_copy_in_parts_ends_as_the_copy_whole_does() {
         let keys = keys_in_0(4);
@@ -4635,7 +4934,7 @@ mod tests {
         let mut whole = member();
         holding(&mut whole);
         for (_, part) in whole_in_parts(entries.clone(), u64::MAX) {
-            let _ = whole.receive(1, part, ms(2));
+            let _ = whole.receive_built(1, part, ms(2));
         }
         let mut parted = member();
         holding(&mut parted);
@@ -4643,9 +4942,9 @@ mod tests {
         assert_eq!(parts.len(), 3);
         let mut said = Vec::new();
         for (index, (_, part)) in parts.into_iter().enumerate() {
-            said.extend(said_held(&parted.receive(1, part, ms(2))));
+            said.extend(said_held(&parted.receive_built(1, part, ms(2))));
             if index == 0 {
-                assert_eq!(parted.count(keys[0]), Some(5), "not set to the owner's");
+                assert_eq!(parted.count(keys[0]), Some(9), "put in place midway");
                 assert_eq!(parted.count(keys[3]), Some(7), "lost midway");
             }
         }
@@ -4654,6 +4953,567 @@ mod tests {
         }
         assert_eq!(parted.count(keys[3]), None, "kept, evicted by the owner");
         assert_eq!(said, [1]);
+    }
+
+    /// Whole copies that replace what a replica holds, built apart and put in place whole
+    /// (#701).
+    mod built_apart {
+        use super::*;
+        use crate::{Builder, Built, Shard, Work};
+        use proptest::prelude::*;
+        use std::collections::VecDeque;
+
+        /// The parts it answered, by number.
+        fn took(out: &Outbox) -> Vec<u32> {
+            out.iter()
+                .filter_map(|(_, message)| match message {
+                    Message::Took { part, .. } => Some(*part),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// What goes between owner 1 and replica 2, and the replica's builds, each step taken
+        /// in the turn a test chooses: so that builds come back at any point between parts,
+        /// their answers and parts sent again.
+        struct Between {
+            owner: Node,
+            replica: Node,
+            builder: Builder<Counts>,
+            to_replica: VecDeque<Message<Counts>>,
+            to_owner: VecDeque<Message<Counts>>,
+            work: VecDeque<Work<Counts>>,
+            now: Time,
+        }
+
+        impl Between {
+            fn new(owner: Node, replica: Node, sent: Outbox) -> Self {
+                let mut between = Self {
+                    owner,
+                    replica,
+                    builder: Builder::default(),
+                    to_replica: VecDeque::new(),
+                    to_owner: VecDeque::new(),
+                    work: VecDeque::new(),
+                    now: ms(2),
+                };
+                between.owner_sent(sent);
+                between
+            }
+
+            fn owner_sent(&mut self, out: Outbox) {
+                self.to_replica
+                    .extend(out.into_iter().filter_map(|(to, message)| {
+                        (to == 2 && matches!(message, Message::Replicate { .. })).then_some(message)
+                    }));
+            }
+
+            fn replica_sent(&mut self, out: Outbox) {
+                self.to_owner
+                    .extend(out.into_iter().filter_map(|(to, message)| {
+                        (to == 1
+                            && matches!(message, Message::Took { .. } | Message::Replicated { .. }))
+                        .then_some(message)
+                    }));
+                self.work.extend(self.replica.take_builds());
+            }
+
+            /// Takes a step: 0 a part to the replica, 1 a build run and given back, 2 an
+            /// answer to the owner, else time passing for the owner to send its unanswered
+            /// parts again. Whether there was one to take.
+            fn step(&mut self, kind: u8) -> bool {
+                match kind {
+                    0 => self.to_replica.pop_front().is_some_and(|part| {
+                        let out = self.replica.receive(1, part, self.now);
+                        self.replica_sent(out);
+                        true
+                    }),
+                    1 => self.work.pop_front().is_some_and(|work| {
+                        if let Some(built) = self.builder.run(work) {
+                            let out = self.replica.built(built, self.now);
+                            self.replica_sent(out);
+                        }
+                        true
+                    }),
+                    2 => self.to_owner.pop_front().is_some_and(|answer| {
+                        let out = self.owner.receive(2, answer, self.now);
+                        self.owner_sent(out);
+                        true
+                    }),
+                    _ => {
+                        self.now += ms(260);
+                        let out = self.owner.tick(self.now);
+                        self.owner_sent(out);
+                        true
+                    }
+                }
+            }
+
+            /// Takes every step left, builds first.
+            fn settle(&mut self) {
+                while self.step(1) || self.step(0) || self.step(2) {}
+            }
+        }
+
+        fn kinds() -> impl Strategy<Value = Vec<u8>> {
+            proptest::collection::vec(
+                prop_oneof![3 => Just(0_u8), 3 => Just(1_u8), 3 => Just(2_u8), 1 => Just(3_u8)],
+                0..300,
+            )
+        }
+
+        proptest! {
+            /// G1: whole copies built apart, their builds coming back at any point between
+            /// their parts, the parts' answers and parts sent again, leave a replica holding
+            /// what the owner holds, as copies taken in place do: keys it held at other values
+            /// replaced, keys the owner does not hold dropped; its count agreeing with its
+            /// keys; nothing left building, its builder holding nothing; every copy in.
+            #[test]
+            fn copies_built_apart_at_any_pace_end_as_the_owner_holds_them(
+                per in 1_usize..30,
+                kinds in kinds(),
+            ) {
+                let (owner, mut replica, sent) = owner_copying_over(4, per);
+                let shards: Vec<ShardId> = owned_by_1(&owner);
+                for shard in &shards {
+                    let mut keys = (0..).filter(|key| shard_of(*key, 4) == *shard);
+                    let (first, stray) = (keys.next().unwrap_or(0), keys.nth(per).unwrap_or(0));
+                    replica.load(first, Counts::of(9));
+                    replica.load(stray, Counts::of(7));
+                }
+                let mut between = Between::new(owner, replica, sent);
+                for kind in kinds {
+                    between.step(kind);
+                }
+                between.settle();
+                let Between { owner, replica, builder, .. } = &between;
+                for shard in shards {
+                    prop_assert_eq!(counts_of(replica, shard), counts_of(owner, shard));
+                }
+                prop_assert!(replica.building.is_empty(), "{:?}", replica.building);
+                prop_assert_eq!(replica.key_bytes(), replica.data.bytes());
+                prop_assert!(builder.is_empty());
+                prop_assert!(!owner.sending.keys().any(|(to, _)| *to == 2), "a copy not in");
+            }
+        }
+
+        /// The first part to 2 of a copy of `shard`, of those sent.
+        fn first_to_2(sent: &Outbox, shard: ShardId) -> Message<Counts> {
+            sent.iter()
+                .find_map(|(to, message)| match message {
+                    Message::Replicate {
+                        shard: copied,
+                        part: 0,
+                        ..
+                    } if *to == 2 && *copied == shard => Some(message.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no first part of shard {shard}: {sent:?}"))
+        }
+
+        /// The one part `work` builds, given back.
+        fn build_one(builder: &mut Builder<Counts>, work: Vec<Work<Counts>>) -> Built<Counts> {
+            assert_eq!(work.len(), 1, "handed out {work:?}");
+            work.into_iter()
+                .find_map(|work| builder.run(work))
+                .unwrap_or_else(|| panic!("nothing built"))
+        }
+
+        /// G2, G4: a part of a whole copy that replaces is handed out to be built, not taken
+        /// in place, and answered once built; sent again before, it is not answered, and
+        /// after, it is answered again. What the replica holds is as it was until the copy
+        /// is in.
+        #[test]
+        fn a_part_is_built_apart_and_answered_once_built() {
+            let (owner, mut replica, sent) = owner_of_many_parts(10);
+            let shard = owned_by_1(&owner)[0];
+            let first = first_to_2(&sent, shard);
+            let key = owner.keys_of(shard).into_iter().next().unwrap_or(0);
+            replica.load(key, Counts::of(9));
+            let out = replica.receive(1, first.clone(), ms(2));
+            assert_eq!(took(&out), Vec::<u32>::new(), "answered before built");
+            assert_eq!(replica.count(key), Some(9), "taken in place");
+            let work = replica.take_builds();
+            let again = replica.receive(1, first.clone(), ms(3));
+            assert_eq!(
+                took(&again),
+                Vec::<u32>::new(),
+                "answered again before built"
+            );
+            assert!(replica.take_builds().is_empty(), "handed out twice");
+            let mut builder = Builder::default();
+            let out = replica.built(build_one(&mut builder, work), ms(4));
+            assert_eq!(took(&out), [0]);
+            assert_eq!(
+                replica.count(key),
+                Some(9),
+                "put in place before its last part"
+            );
+            let again = replica.receive(1, first, ms(5));
+            assert_eq!(took(&again), [0], "not answered again once built");
+        }
+
+        /// A whole copy of one part that replaces is said held once built, not before, and
+        /// once only though sent again meanwhile.
+        #[test]
+        fn a_copy_of_one_part_is_said_held_once_built() {
+            let mut replica = member();
+            let table = replica
+                .committed()
+                .cloned()
+                .unwrap_or_else(|| panic!("no table"));
+            let shard = table.owned_by(1).next().unwrap_or(0);
+            let key = (0..).find(|key| shard_of(*key, 4) == shard).unwrap_or(0);
+            let entries = vec![(key, Kept::new(Counts::of(5)))];
+            let copy = copy_in_parts(
+                shard,
+                table.shards[usize::from(shard)].term,
+                (0, 0),
+                entries,
+                u64::MAX,
+            );
+            assert_eq!(copy.len(), 1);
+            let whole = copy[0].1.clone();
+            assert_eq!(
+                said_held(&replica.receive(1, whole.clone(), ms(2))),
+                Vec::<u64>::new()
+            );
+            assert_eq!(
+                said_held(&replica.receive(1, whole, ms(3))),
+                Vec::<u64>::new()
+            );
+            assert_eq!(replica.count(key), None);
+            let mut builder = Builder::default();
+            let work = replica.take_builds();
+            let out = replica.built(build_one(&mut builder, work), ms(4));
+            assert_eq!(said_held(&out), [1]);
+            assert_eq!(
+                took(&out),
+                Vec::<u32>::new(),
+                "a copy of one part answered by a part"
+            );
+            assert_eq!(replica.count(key), Some(5));
+        }
+
+        /// A copy whose parts are all in but not yet built is not started again by its first
+        /// part sent again, as builds slower than the owner's wait for an answer would then
+        /// never end: the part is answered as far as built, and the copy goes on to be held.
+        #[test]
+        fn a_copy_being_built_is_not_started_again_by_its_first_part_sent_again() {
+            let (mut replica, shard, held, built, mut builder, second) = building();
+            let _ = replica.receive(1, second, ms(3));
+            let work = replica.take_builds();
+            assert_eq!(work.len(), 1);
+            let table = replica
+                .committed()
+                .cloned()
+                .unwrap_or_else(|| panic!("no table"));
+            let term = table.shards[usize::from(shard)].term;
+            let entries = vec![(held, Kept::new(Counts::of(5)))];
+            let mut parts = copy_in_parts(shard, term, table.stamp(), entries, u64::MAX);
+            let Some((_, mut first_again)) = parts.pop() else {
+                panic!("no part");
+            };
+            if let Message::Replicate { more, .. } = &mut first_again {
+                *more = true;
+            }
+            let again = replica.receive(1, first_again, ms(4));
+            assert_eq!(took(&again), Vec::<u32>::new(), "answered before built");
+            assert!(replica.take_builds().is_empty(), "started again");
+            let mut out = replica.built(built, ms(5));
+            out.extend(replica.built(build_one(&mut builder, work), ms(5)));
+            assert_eq!((took(&out), said_held(&out)), (vec![0, 1], vec![1]));
+        }
+
+        /// The parts of a whole copy of `shard` in shard term `term`, sent under `under`, of
+        /// `entries`, each within `most` bytes.
+        fn copy_in_parts(
+            shard: ShardId,
+            term: u64,
+            under: Stamp,
+            entries: Vec<(Key, Kept<Counts>)>,
+            most: u64,
+        ) -> Outbox {
+            let whole = Message::Replicate {
+                shard,
+                term,
+                assignment: 1,
+                after: None,
+                version: 1,
+                under,
+                entries,
+                dropped: Vec::new(),
+                part: 0,
+                more: false,
+            };
+            let mut out = Vec::new();
+            send_in_parts(&mut out, 2, whole, most);
+            out
+        }
+
+        /// G3: keys being built count toward the cap as built, and eviction takes only keys
+        /// in place: past the cap, a pod evicts its own keys, never a build's, and stays over
+        /// it by at most what it builds.
+        #[test]
+        fn keys_being_built_count_toward_the_cap_and_are_never_evicted() {
+            let (owner, mut replica, sent) = owner_of_many_parts(10);
+            let shard = owned_by_1(&owner)[0];
+            let other = (0..8).find(|other| *other != shard).unwrap_or(0);
+            for key in (0..).filter(|key| shard_of(*key, 8) == other).take(5) {
+                replica.load(key, Counts::of(1));
+            }
+            let live = replica.data.bytes();
+            let _ = replica.receive(1, first_to_2(&sent, shard), ms(2));
+            let mut builder = Builder::default();
+            let work = replica.take_builds();
+            let _ = replica.built(build_one(&mut builder, work), ms(2));
+            let built = replica.key_bytes() - live;
+            assert!(built > 0, "not counted");
+            replica.config.max_key_bytes = Some(live + built - 1);
+            let _ = replica.tick(ms(3));
+            assert!(replica.evicted() > 0, "nothing evicted");
+            assert_eq!(
+                replica.key_bytes() - replica.data.bytes(),
+                built,
+                "a build's keys evicted"
+            );
+            assert!(replica.key_bytes() < live + built);
+            replica.config.max_key_bytes = Some(built / 2);
+            let _ = replica.tick(ms(1_000));
+            assert_eq!(
+                replica.data.len_of(other),
+                0,
+                "its own keys kept over the cap"
+            );
+            assert_eq!(
+                replica.key_bytes(),
+                built,
+                "over the cap by more than it builds"
+            );
+        }
+
+        /// Replica 2 of a shard 1 owns, taking a copy of it in two parts, the first built but
+        /// not yet given back: it, the shard, a key it held of it at 9, what was built and the
+        /// copy's second part.
+        fn building() -> (
+            Node,
+            ShardId,
+            Key,
+            Built<Counts>,
+            Builder<Counts>,
+            Message<Counts>,
+        ) {
+            let mut replica = member();
+            let table = replica
+                .committed()
+                .cloned()
+                .unwrap_or_else(|| panic!("no table"));
+            let shard = table
+                .owned_by(1)
+                .find(|shard| table.shards[usize::from(*shard)].replicas.contains(&2))
+                .unwrap_or_else(|| panic!("no shard of 1's copied to 2"));
+            let mut keys = (0..).filter(|key| shard_of(*key, 4) == shard);
+            let held = keys.next().unwrap_or(0);
+            replica.load(held, Counts::of(9));
+            let entries = vec![
+                (held, Kept::new(Counts::of(5))),
+                (keys.next().unwrap_or(0), Kept::new(Counts::of(5))),
+            ];
+            let one = Kept::new(Counts::of(5)).bytes();
+            let term = table.shards[usize::from(shard)].term;
+            let mut parts = copy_in_parts(shard, term, table.stamp(), entries, one).into_iter();
+            let (Some((_, first)), Some((_, second))) = (parts.next(), parts.next()) else {
+                panic!("not two parts");
+            };
+            let _ = replica.receive(1, first, ms(2));
+            let mut builder = Builder::default();
+            let built = build_one(&mut builder, replica.take_builds());
+            (replica, shard, held, built, builder, second)
+        }
+
+        /// What `replica` holds as a table changed by `change` from its own, a version on.
+        fn told_table(replica: &mut Node, change: impl FnOnce(&mut Shard)) -> Outbox {
+            let mut table = replica
+                .committed()
+                .cloned()
+                .unwrap_or_else(|| panic!("no table"));
+            let shard = building_shard(&table);
+            change(&mut table.shards[usize::from(shard)]);
+            table.version += 1;
+            replica.receive(1, Message::TableReply { table }, ms(3))
+        }
+
+        fn building_shard(table: &Table) -> ShardId {
+            table
+                .owned_by(1)
+                .find(|shard| table.shards[usize::from(*shard)].replicas.contains(&2))
+                .unwrap_or(0)
+        }
+
+        /// G6: a copy being built that no longer stands — its sender no longer the owner, the
+        /// shard term moved on, the replica off the shard — has its build given up at once,
+        /// handed out to be let go of where it is built, out of the pod's count; what was
+        /// built of it, given back after, is answered for nothing and changes nothing it holds.
+        #[test]
+        fn a_build_whose_copy_no_longer_stands_is_given_up() {
+            type Change = Box<dyn FnOnce(&mut Shard)>;
+            let changes: [(&str, Change); 3] = [
+                (
+                    "another owner",
+                    Box::new(|entry: &mut Shard| {
+                        entry.owner = Some(3);
+                        entry.replicas = vec![2];
+                        entry.term += 1;
+                    }),
+                ),
+                (
+                    "a later term",
+                    Box::new(|entry: &mut Shard| entry.term += 1),
+                ),
+                (
+                    "off the shard",
+                    Box::new(|entry: &mut Shard| entry.replicas = vec![3]),
+                ),
+            ];
+            for (case, change) in changes {
+                let (mut replica, _, held, built, mut builder, _) = building();
+                let _ = told_table(&mut replica, change);
+                let work = replica.take_builds();
+                assert_eq!(work.len(), 1, "{case}: {work:?}");
+                assert!(
+                    work.into_iter().all(|work| builder.run(work).is_none()),
+                    "{case}"
+                );
+                assert!(builder.is_empty(), "{case}: not let go of");
+                assert!(replica.building.is_empty(), "{case}: still building");
+                assert_eq!(
+                    replica.key_bytes(),
+                    replica.data.bytes(),
+                    "{case}: still counted"
+                );
+                let before = replica.count(held);
+                let out = replica.built(built, ms(4));
+                assert_eq!(took(&out), Vec::<u32>::new(), "{case}: answered");
+                assert_eq!(replica.count(held), before, "{case}");
+            }
+        }
+
+        /// Q1b: a replica made the owner of a shard it is still building drops the build and
+        /// serves what it holds in place: what it held before the copy came.
+        #[test]
+        fn a_pod_made_owner_of_a_shard_it_builds_drops_the_build() {
+            let (mut replica, _, held, built, mut builder, _) = building();
+            let _ = told_table(&mut replica, |entry| {
+                entry.owner = Some(2);
+                entry.replicas = vec![3];
+                entry.term += 1;
+            });
+            let work = replica.take_builds();
+            assert!(work.into_iter().all(|work| builder.run(work).is_none()));
+            assert!(builder.is_empty() && replica.building.is_empty());
+            let _ = replica.built(built, ms(4));
+            assert_eq!(replica.count(held), Some(9));
+        }
+
+        /// A newer whole copy from the owner, started while one is built, gives up the older
+        /// one's build and is built in its place.
+        #[test]
+        fn a_newer_copy_gives_up_the_build_of_the_one_it_follows() {
+            let (mut replica, shard, held, _, _, _) = building();
+            let table = replica
+                .committed()
+                .cloned()
+                .unwrap_or_else(|| panic!("no table"));
+            let entry = &table.shards[usize::from(shard)];
+            let entries = vec![
+                (held, Kept::new(Counts::of(6))),
+                (held + 1, Kept::new(Counts::of(6))),
+            ];
+            let mut newer = copy_in_parts(shard, entry.term, table.stamp(), entries, 1);
+            if let Some((_, Message::Replicate { assignment, .. })) = newer.first_mut() {
+                *assignment = 2;
+            }
+            let _ = replica.receive(1, newer.remove(0).1, ms(3));
+            let work = replica.take_builds();
+            let mut builder = Builder::default();
+            let built: Vec<Built<Counts>> = work
+                .into_iter()
+                .filter_map(|work| builder.run(work))
+                .collect();
+            assert_eq!(built.len(), 1, "the newer's part built, the older given up");
+            assert_eq!(replica.building.len(), 1);
+            assert!(replica.building.contains_key(&built[0].build));
+        }
+
+        /// A copy sent under a later table than the replica's, naming it there, is built and
+        /// goes on through tables before that one that do not name it; one from that table on
+        /// that does not gives it up.
+        #[test]
+        fn a_copy_under_a_later_table_is_built_until_a_table_from_then_leaves_it_out() {
+            let mut replica = member();
+            let table = replica
+                .committed()
+                .cloned()
+                .unwrap_or_else(|| panic!("no table"));
+            let shard = building_shard(&table);
+            let entry = &table.shards[usize::from(shard)];
+            let later = (table.stamp().0, table.stamp().1 + 5);
+            let key = (0..).find(|key| shard_of(*key, 4) == shard).unwrap_or(0);
+            let entries = vec![
+                (key, Kept::new(Counts::of(5))),
+                (key + 4, Kept::new(Counts::of(5))),
+            ];
+            let first = copy_in_parts(shard, entry.term, later, entries, 1)
+                .remove(0)
+                .1;
+            let _ = told_table(&mut replica, |entry| entry.replicas = vec![3]);
+            let _ = replica.receive(1, first, ms(3));
+            assert_eq!(replica.take_builds().len(), 1, "not built");
+            let _ = told_table(&mut replica, |_| {});
+            assert!(
+                replica.take_builds().is_empty(),
+                "given up before the table it came under"
+            );
+            assert_eq!(replica.building.len(), 1);
+            let mut past = replica
+                .committed()
+                .cloned()
+                .unwrap_or_else(|| panic!("no table"));
+            past.version = later.1;
+            let _ = replica.receive(1, Message::TableReply { table: past }, ms(4));
+            assert_eq!(replica.take_builds().len(), 1, "not given up");
+            assert!(replica.building.is_empty());
+        }
+
+        /// A copy whose last part was built, given up before the shard came back, has the
+        /// shard handed out to be freed, nothing put in place, nothing said held.
+        #[test]
+        fn a_shard_built_for_a_copy_given_up_is_handed_out_to_be_freed() {
+            let (mut replica, shard, held, built, mut builder, second) = building();
+            let _ = replica.built(built, ms(3));
+            let _ = replica.receive(1, second, ms(3));
+            let work = replica.take_builds();
+            let whole = build_one(&mut builder, work);
+            let _ = told_table(&mut replica, |entry| entry.term += 1);
+            assert!(
+                replica
+                    .take_builds()
+                    .into_iter()
+                    .all(|work| builder.run(work).is_none())
+            );
+            let _ = replica.take_dropped();
+            let out = replica.built(whole, ms(4));
+            assert_eq!(said_held(&out), Vec::<u64>::new());
+            let dropped = replica.take_dropped();
+            assert_eq!(
+                dropped
+                    .iter()
+                    .map(|dropped| (dropped.shard(), dropped.key_count()))
+                    .collect::<Vec<_>>(),
+                [(shard, 2)]
+            );
+            assert_eq!(replica.count(held), Some(9));
+        }
     }
 
     /// A copy with a part lost on the way is not said held, nor are the keys the owner
@@ -4670,7 +5530,7 @@ mod tests {
         let mut said = Vec::new();
         for (index, (_, part)) in whole_in_parts(entries.clone(), 1).into_iter().enumerate() {
             if index != 1 {
-                said.extend(said_held(&node.receive(1, part, ms(2))));
+                said.extend(said_held(&node.receive_built(1, part, ms(2))));
             }
         }
         assert_eq!(said, Vec::<u64>::new());
@@ -4680,7 +5540,7 @@ mod tests {
             "dropped by a copy it lacks a part of"
         );
         for (_, part) in whole_in_parts(entries, 1) {
-            said.extend(said_held(&node.receive(1, part, ms(3))));
+            said.extend(said_held(&node.receive_built(1, part, ms(3))));
         }
         assert_eq!(said, [1]);
         assert_eq!(node.count(keys[3]), None);
@@ -4700,7 +5560,7 @@ mod tests {
             let mut node = member();
             let mut said = Vec::new();
             for (index, (_, part)) in whole_in_parts(entries.clone(), 1).into_iter().enumerate() {
-                said.extend(said_held(&node.receive(3, part, ms(2))));
+                said.extend(said_held(&node.receive_built(3, part, ms(2))));
                 if index == 0 && sweep {
                     let _ = node.tick(ms(2));
                 }
@@ -4718,7 +5578,7 @@ mod tests {
         let keys = keys_in_0(3);
         let mut node = member();
         for (_, part) in whole_in_parts(vec![(keys[2], Kept::new(Counts::of(1)))], u64::MAX) {
-            let _ = node.receive(1, part, ms(2));
+            let _ = node.receive_built(1, part, ms(2));
         }
         let changes = Message::Replicate {
             shard: 0,
@@ -4740,7 +5600,7 @@ mod tests {
         assert_eq!(parts.len(), 3);
         let said: Vec<Vec<u64>> = parts
             .into_iter()
-            .map(|(_, part)| said_held(&node.receive(1, part, ms(3))))
+            .map(|(_, part)| said_held(&node.receive_built(1, part, ms(3))))
             .collect();
         assert_eq!(said, [vec![], vec![], vec![2]]);
         assert_eq!(node.count(keys[2]), None);
@@ -4770,13 +5630,13 @@ mod tests {
         assert_eq!(parts.len(), 3);
         let mut taker = member();
         for (index, (_, part)) in parts.iter().cloned().enumerate() {
-            let _ = taker.receive(1, part, ms(2));
+            let _ = taker.receive_built(1, part, ms(2));
             assert_eq!(taker.handed_in.contains_key(&0), index == 2, "part {index}");
         }
         let mut lacking = member();
         for (index, (_, part)) in parts.into_iter().enumerate() {
             if index != 1 {
-                let _ = lacking.receive(1, part, ms(2));
+                let _ = lacking.receive_built(1, part, ms(2));
             }
         }
         assert!(!lacking.handed_in.contains_key(&0), "in without a part");
@@ -4815,8 +5675,8 @@ mod tests {
         let reply = Message::TableReply {
             table: first.clone(),
         };
-        let _ = replica.receive(1, reply, ms(1));
-        let sent = owner.receive(2, Message::TableReply { table: first }, ms(1));
+        let _ = replica.receive_built(1, reply, ms(1));
+        let sent = owner.receive_built(2, Message::TableReply { table: first }, ms(1));
         (owner, replica, sent)
     }
 
@@ -4839,7 +5699,7 @@ mod tests {
             (16, 0),
             "no table"
         );
-        let _ = node.receive(2, Message::TableReply { table: first }, ms(1));
+        let _ = node.receive_built(2, Message::TableReply { table: first }, ms(1));
         let owned = owned_by_1(&node).len();
         assert!(
             0 < owned && owned < 8,
@@ -4888,11 +5748,11 @@ mod tests {
             if !keep(&copy) {
                 continue;
             }
-            let answers = replica.receive(1, copy, now);
+            let answers = replica.receive_built(1, copy, now);
             said.extend(said_held(&answers));
             for (to, answer) in answers {
                 if to == 1 && matches!(answer, Message::Took { .. } | Message::Replicated { .. }) {
-                    going.extend(copies(owner.receive(2, answer, now)));
+                    going.extend(copies(owner.receive_built(2, answer, now)));
                     most = most.max(unanswered_to_2(owner));
                 }
             }
@@ -4984,7 +5844,7 @@ mod tests {
         let Some((_, first)) = first else {
             panic!("no first part of shard {shard}: {sent:?}");
         };
-        let answers = replica.receive(1, first, ms(2));
+        let answers = replica.receive_built(1, first, ms(2));
         owner.data.insert(shard, keys[0], Kept::new(Counts::of(9)));
         owner.data.insert(shard, added, Kept::new(Counts::of(4)));
         owner.data.remove(shard, keys[9]);
@@ -4998,7 +5858,7 @@ mod tests {
             .filter(|(_, message)| {
                 !matches!(message, Message::Replicate { shard: copied, part: 0, .. } if *copied == shard)
             })
-            .chain(answers.into_iter().flat_map(|(_, answer)| owner.receive(2, answer, ms(2))))
+            .chain(answers.into_iter().flat_map(|(_, answer)| owner.receive_built(2, answer, ms(2))))
             .collect();
         let _ = exchange(&mut owner, &mut replica, rest, ms(2), |_| true);
         assert_eq!(replica.count(keys[9]), None, "kept, evicted by the owner");
@@ -5068,10 +5928,10 @@ mod tests {
             let reply = Message::TableReply {
                 table: first.clone(),
             };
-            let _ = replica.receive(1, reply, ms(1));
+            let _ = replica.receive_built(1, reply, ms(1));
             replicas.push(replica);
         }
-        let sent = owner.receive(2, Message::TableReply { table: first }, ms(1));
+        let sent = owner.receive_built(2, Message::TableReply { table: first }, ms(1));
         (owner, replicas, sent, config.part_bytes)
     }
 
@@ -5098,7 +5958,7 @@ mod tests {
                 if let Some(part) = paced_part(&message) {
                     *bytes.entry(to).or_default() += part;
                 }
-                for (back, mut answer) in replica.receive(1, message, now) {
+                for (back, mut answer) in replica.receive_built(1, message, now) {
                     if back != 1 {
                         continue;
                     }
@@ -5109,7 +5969,7 @@ mod tests {
                     {
                         *senders = said;
                     }
-                    going.extend(owner.receive(to, answer, now));
+                    going.extend(owner.receive_built(to, answer, now));
                 }
             }
         }
@@ -5198,9 +6058,9 @@ mod tests {
                     continue;
                 }
                 if to == 2 {
-                    for (back, answer) in replicas[0].receive(1, message, now) {
+                    for (back, answer) in replicas[0].receive_built(1, message, now) {
                         if back == 1 {
-                            going.extend(owner.receive(2, answer, now));
+                            going.extend(owner.receive_built(2, answer, now));
                         }
                     }
                 }
@@ -5252,9 +6112,9 @@ mod tests {
                     continue;
                 }
                 if to == 2 {
-                    for (back, answer) in replicas[0].receive(1, message, now) {
+                    for (back, answer) in replicas[0].receive_built(1, message, now) {
                         if back == 1 {
-                            going.extend(owner.receive(2, answer, now));
+                            going.extend(owner.receive_built(2, answer, now));
                         }
                     }
                 }
@@ -5290,7 +6150,7 @@ mod tests {
         };
         let (of_1, of_3) = (shard_of_owner(1), shard_of_owner(3));
         let mut replica = Node::new(2, address(2), config, [1, 3]);
-        let _ = replica.receive(
+        let _ = replica.receive_built(
             1,
             Message::TableReply {
                 table: table.clone(),
@@ -5321,26 +6181,26 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            said(&replica.receive(1, part(of_1, None, 0, true), ms(10))),
+            said(&replica.receive_built(1, part(of_1, None, 0, true), ms(10))),
             [1]
         );
         assert_eq!(
-            said(&replica.receive(3, part(of_3, None, 0, true), ms(11))),
+            said(&replica.receive_built(3, part(of_3, None, 0, true), ms(11))),
             [2]
         );
         assert_eq!(
-            said(&replica.receive(1, part(of_1, None, 1, true), ms(31))),
+            said(&replica.receive_built(1, part(of_1, None, 1, true), ms(31))),
             [2],
             "within 20 ms"
         );
         assert_eq!(
-            said(&replica.receive(1, part(of_1, None, 2, true), ms(32))),
+            said(&replica.receive_built(1, part(of_1, None, 2, true), ms(32))),
             [1],
             "3 left out"
         );
         let changes = part(of_3, Some(1), 0, false);
         assert_eq!(
-            said(&replica.receive(3, changes, ms(33))),
+            said(&replica.receive_built(3, changes, ms(33))),
             [1],
             "a copy of changes"
         );
@@ -5366,7 +6226,7 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(1, whole, ms(2));
+        let _ = node.receive_built(1, whole, ms(2));
         (node, shard, key)
     }
 
@@ -5416,7 +6276,7 @@ mod tests {
         let table = node.committed().cloned().unwrap();
         let failed = failed_over(&table, shard, 3, &[2]);
         let term = failed.shards[usize::from(shard)].term;
-        let _ = node.receive(3, Message::TableReply { table: failed }, ms(3));
+        let _ = node.receive_built(3, Message::TableReply { table: failed }, ms(3));
         let said = |out: &Outbox| -> Vec<Option<(NodeId, u64, u64)>> {
             out.iter()
                 .filter_map(|(to, message)| match message {
@@ -5438,7 +6298,7 @@ mod tests {
             version: 3,
             holding: (1, 1, 3),
         };
-        let out = node.receive(3, go_on, ms(201));
+        let out = node.receive_built(3, go_on, ms(201));
         assert!(
             out.iter().any(|(to, message)| *to == 3
                 && matches!(
@@ -5467,9 +6327,9 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(1, late, ms(3));
+        let _ = node.receive_built(1, late, ms(3));
         let failed = failed_over(&node.committed().cloned().unwrap(), shard, 3, &[2]);
-        let _ = node.receive(3, Message::TableReply { table: failed }, ms(4));
+        let _ = node.receive_built(3, Message::TableReply { table: failed }, ms(4));
         assert_eq!(said(&node.tick(ms(200))), [None], "past what it held");
     }
 
@@ -5489,10 +6349,10 @@ mod tests {
             let table = node.committed().cloned().unwrap();
             let failed = failed_over(&table, shard, 2, &[3]);
             let term = failed.shards[usize::from(shard)].term;
-            let out = node.receive(1, Message::TableReply { table: failed }, ms(3));
+            let out = node.receive_built(1, Message::TableReply { table: failed }, ms(3));
             assert_eq!(told(&out, 3, shard), (Vec::new(), Vec::new()), "at once");
             let word = Message::Lacking { shard, term, held };
-            let out = node.receive(3, word, ms(4));
+            let out = node.receive_built(3, word, ms(4));
             let expected = if goes_on {
                 (Vec::new(), vec![3])
             } else {
@@ -5504,7 +6364,7 @@ mod tests {
         let (mut node, shard, _) = holding_from_1(3);
         let table = node.committed().cloned().unwrap();
         let failed = failed_over(&table, shard, 2, &[3, 4]);
-        let out = node.receive(1, Message::TableReply { table: failed }, ms(3));
+        let out = node.receive_built(1, Message::TableReply { table: failed }, ms(3));
         assert_eq!(told(&out, 4, shard), (vec![None], Vec::new()), "new to it");
         assert_eq!(
             told(&out, 3, shard),
@@ -5514,7 +6374,7 @@ mod tests {
         let (mut node, shard, _) = holding_from_1(3);
         let table = node.committed().cloned().unwrap();
         let failed = failed_over(&table, shard, 2, &[3]);
-        let _ = node.receive(1, Message::TableReply { table: failed }, ms(3));
+        let _ = node.receive_built(1, Message::TableReply { table: failed }, ms(3));
         let early: Outbox = (4..250).flat_map(|at| node.tick(ms(at))).collect();
         assert_eq!(
             told(&early, 3, shard).0,
@@ -5536,7 +6396,7 @@ mod tests {
         let mut moving = table.clone();
         moving.version = 2;
         moving.moves = vec![handing(shard, 2, moving.stamp())];
-        let _ = node.receive(
+        let _ = node.receive_built(
             1,
             Message::TableReply {
                 table: moving.clone(),
@@ -5553,10 +6413,10 @@ mod tests {
             replicas.contains(&1) && replicas.contains(&3),
             "{replicas:?}"
         );
-        let out = node.receive(1, Message::TableReply { table: moved }, ms(4));
+        let out = node.receive_built(1, Message::TableReply { table: moved }, ms(4));
         assert_eq!(told(&out, 3, shard), (Vec::new(), Vec::new()), "at once");
         let word = |held| Message::Lacking { shard, term, held };
-        let out = node.receive(3, word(Some((1, 1, 3))), ms(5));
+        let out = node.receive_built(3, word(Some((1, 1, 3))), ms(5));
         assert_eq!(
             told(&out, 3, shard),
             (Vec::new(), Vec::new()),
@@ -5572,8 +6432,8 @@ mod tests {
             more: false,
             behind: vec![(3, 2, vec![other]), (1, 4, Vec::new())],
         };
-        let _ = node.receive(1, last, ms(6));
-        let out = node.receive(3, word(Some((1, 1, 3))), ms(7));
+        let _ = node.receive_built(1, last, ms(6));
+        let out = node.receive_built(3, word(Some((1, 1, 3))), ms(7));
         assert_eq!(told(&out, 3, shard), (Vec::new(), vec![3]));
         let assignment = node.assignments.get(&(shard, 3)).copied().unwrap();
         let held = Message::Replicated {
@@ -5583,16 +6443,16 @@ mod tests {
             version: 3,
             senders: 0,
         };
-        let out = node.receive(3, held, ms(8));
+        let out = node.receive_built(3, held, ms(8));
         let repaired = out.iter().any(|(to, message)| {
             *to == 3
                 && matches!(message, Message::Replicate { after: Some(3), entries, .. }
                     if entries.iter().any(|(named, _)| *named == other))
         });
         assert!(repaired, "not repaired over what it lacked: {out:?}");
-        let out = node.receive(1, word(Some((1, 1, 4))), ms(9));
+        let out = node.receive_built(1, word(Some((1, 1, 4))), ms(9));
         assert_eq!(told(&out, 1, shard), (Vec::new(), vec![3]), "the old owner");
-        let out = node.receive(1, word(Some((1, 1, 2))), ms(10));
+        let out = node.receive_built(1, word(Some((1, 1, 2))), ms(10));
         assert_eq!(
             told(&out, 1, shard),
             (vec![None], Vec::new()),
@@ -5621,13 +6481,13 @@ mod tests {
                 part: 0,
                 more: false,
             };
-            let _ = node.receive(1, late, ms(2));
+            let _ = node.receive_built(1, late, ms(2));
         };
         let (mut node, shard, key) = holding_from_1(3);
         past(&mut node, shard, key);
         let table = node.committed().cloned().unwrap();
         let failed = failed_over(&table, shard, 2, &[3]);
-        let out = node.receive(1, Message::TableReply { table: failed }, ms(3));
+        let out = node.receive_built(1, Message::TableReply { table: failed }, ms(3));
         assert_eq!(told(&out, 3, shard), (vec![None], Vec::new()), "a failover");
         let (mut node, shard, key) = holding_from_1(3);
         past(&mut node, shard, key);
@@ -5635,7 +6495,7 @@ mod tests {
         let mut moving = table.clone();
         moving.version = 2;
         moving.moves = vec![handing(shard, 2, moving.stamp())];
-        let _ = node.receive(
+        let _ = node.receive_built(
             1,
             Message::TableReply {
                 table: moving.clone(),
@@ -5647,7 +6507,7 @@ mod tests {
         };
         moved.version = 3;
         let term = moved.shards[usize::from(shard)].term;
-        let out = node.receive(1, Message::TableReply { table: moved }, ms(4));
+        let out = node.receive_built(1, Message::TableReply { table: moved }, ms(4));
         assert_eq!(
             told(&out, 3, shard),
             (Vec::new(), Vec::new()),
@@ -5662,13 +6522,13 @@ mod tests {
             more: false,
             behind: vec![(3, 3, vec![key])],
         };
-        let _ = node.receive(1, last, ms(5));
+        let _ = node.receive_built(1, last, ms(5));
         let word = Message::Lacking {
             shard,
             term,
             held: Some((1, 1, 3)),
         };
-        let out = node.receive(3, word, ms(6));
+        let out = node.receive_built(3, word, ms(6));
         assert_eq!(
             told(&out, 3, shard),
             (Vec::new(), vec![3]),
@@ -5773,13 +6633,13 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(took(&node.receive(1, parts[0].1.clone(), ms(2))), [0]);
-        assert_eq!(took(&node.receive(1, parts[1].1.clone(), ms(2))), [1]);
-        assert_eq!(took(&node.receive(1, parts[1].1.clone(), ms(2))), [1]);
+        assert_eq!(took(&node.receive_built(1, parts[0].1.clone(), ms(2))), [0]);
+        assert_eq!(took(&node.receive_built(1, parts[1].1.clone(), ms(2))), [1]);
+        assert_eq!(took(&node.receive_built(1, parts[1].1.clone(), ms(2))), [1]);
         assert_eq!(node.taking.get(&(0, 1)).map(|taken| taken.next), Some(2));
-        let last = node.receive(1, parts[2].1.clone(), ms(2));
+        let last = node.receive_built(1, parts[2].1.clone(), ms(2));
         assert_eq!((took(&last), said_held(&last)), (vec![2], vec![1]));
-        let again = node.receive(1, parts[2].1.clone(), ms(3));
+        let again = node.receive_built(1, parts[2].1.clone(), ms(3));
         assert_eq!((took(&again), said_held(&again)), (vec![2], vec![]));
         for key in keys {
             assert_eq!(node.count(key), Some(5));
@@ -5806,11 +6666,11 @@ mod tests {
                 })
                 .collect()
         };
-        let _ = node.receive(1, parts[0].1.clone(), ms(2));
-        let _ = node.receive(1, parts[1].1.clone(), ms(2));
-        assert_eq!(took(&node.receive(1, parts[0].1.clone(), ms(3))), [1]);
-        assert_eq!(took(&node.receive(1, parts[2].1.clone(), ms(4))), [2]);
-        let last = node.receive(1, parts[3].1.clone(), ms(4));
+        let _ = node.receive_built(1, parts[0].1.clone(), ms(2));
+        let _ = node.receive_built(1, parts[1].1.clone(), ms(2));
+        assert_eq!(took(&node.receive_built(1, parts[0].1.clone(), ms(3))), [1]);
+        assert_eq!(took(&node.receive_built(1, parts[2].1.clone(), ms(4))), [2]);
+        let last = node.receive_built(1, parts[3].1.clone(), ms(4));
         assert_eq!((took(&last), said_held(&last)), (vec![3], vec![1]));
     }
 
@@ -5857,12 +6717,12 @@ mod tests {
         let changes = copy(Some(1), counted(&keys[..2], 5));
         assert_eq!(changes.len(), 2);
         for (_, part) in changes {
-            let _ = node.receive(1, part, ms(2));
+            let _ = node.receive_built(1, part, ms(2));
         }
         // The repair, all the shard holds, under the same number: its first part lost.
         let repair = copy(None, counted(&keys[2..], 7));
         assert_eq!(repair.len(), 3);
-        let out = node.receive(1, repair[1].1.clone(), ms(3));
+        let out = node.receive_built(1, repair[1].1.clone(), ms(3));
         assert_eq!(
             took(&out),
             Vec::<u32>::new(),
@@ -5870,7 +6730,7 @@ mod tests {
         );
         let mut said = Vec::new();
         for (index, (_, part)) in repair.into_iter().enumerate() {
-            let out = node.receive(1, part, ms(4));
+            let out = node.receive_built(1, part, ms(4));
             assert_eq!(took(&out), [part_number(index)]);
             said.extend(said_held(&out));
         }
@@ -5921,9 +6781,9 @@ mod tests {
                 .unwrap_or_default()
         };
         let going = unanswered(&owner);
-        let _ = owner.receive(2, took(Some(version - 1)), ms(2));
+        let _ = owner.receive_built(2, took(Some(version - 1)), ms(2));
         assert_eq!(unanswered(&owner), going, "another copy's answer counted");
-        let _ = owner.receive(2, took(None), ms(2));
+        let _ = owner.receive_built(2, took(None), ms(2));
         assert!(
             unanswered(&owner).iter().all(|sent| *sent > part),
             "its own answer not counted: {:?}",
@@ -5941,7 +6801,7 @@ mod tests {
             .collect();
         let parts = whole_in_parts(entries, 1);
         let mut node = member();
-        let _ = node.receive(1, parts[0].1.clone(), ms(2));
+        let _ = node.receive_built(1, parts[0].1.clone(), ms(2));
         let changes = Message::Replicate {
             shard: 0,
             term: 1,
@@ -5954,9 +6814,12 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(1, changes, ms(2));
-        let _ = node.receive(1, parts[1].1.clone(), ms(2));
-        assert_eq!(said_held(&node.receive(1, parts[2].1.clone(), ms(2))), [1]);
+        let _ = node.receive_built(1, changes, ms(2));
+        let _ = node.receive_built(1, parts[1].1.clone(), ms(2));
+        assert_eq!(
+            said_held(&node.receive_built(1, parts[2].1.clone(), ms(2))),
+            [1]
+        );
     }
 
     /// A pod no table names, heard once and then not for two silences — gone, or restarted as
@@ -5975,7 +6838,7 @@ mod tests {
             leased: true,
             lacking: Vec::new(),
         };
-        let _ = node.receive(9, beat, ms(2));
+        let _ = node.receive_built(9, beat, ms(2));
         let sent_to = |out: &Outbox, to: NodeId| {
             out.iter()
                 .any(|(peer, message)| *peer == to && matches!(message, Message::Heartbeat { .. }))
@@ -6004,8 +6867,8 @@ mod tests {
             leased: true,
             lacking: Vec::new(),
         };
-        let _ = node.receive(1, beat(ms(50)), ms(10));
-        let _ = node.receive(1, beat(ms(20)), ms(11));
+        let _ = node.receive_built(1, beat(ms(50)), ms(10));
+        let _ = node.receive_built(1, beat(ms(20)), ms(11));
         let out = node.tick(ms(12));
         let echoed = out.iter().find_map(|(to, message)| match message {
             Message::Heartbeat { hears, .. } if *to == 3 => hears
@@ -6037,15 +6900,15 @@ mod tests {
         };
         let skew = |time: Time| i64::try_from(time).unwrap();
         // Its own heartbeat sent at 950 ms echoed at 1 s: its wall clock 10.975 s in between.
-        let _ = node.receive(1, beat(ms(10), ms(11_275), ms(950)), ms(1_000));
-        let _ = node.receive(3, beat(ms(10), ms(10_775), ms(950)), ms(1_000));
+        let _ = node.receive_built(1, beat(ms(10), ms(11_275), ms(950)), ms(1_000));
+        let _ = node.receive_built(3, beat(ms(10), ms(10_775), ms(950)), ms(1_000));
         assert_eq!(node.skewed(), BTreeMap::from([(1, skew(ms(300)))]));
         // A round trip of three heartbeats, and no wall clock, leave what it had.
-        let _ = node.receive(1, beat(ms(20), ms(10_850), ms(700)), ms(1_000));
-        let _ = node.receive(1, beat(ms(30), 0, ms(990)), ms(1_000));
+        let _ = node.receive_built(1, beat(ms(20), ms(10_850), ms(700)), ms(1_000));
+        let _ = node.receive_built(1, beat(ms(30), 0, ms(990)), ms(1_000));
         assert_eq!(node.skewed(), BTreeMap::from([(1, skew(ms(300)))]));
         // Back in step.
-        let _ = node.receive(1, beat(ms(40), ms(11_095), ms(1_090)), ms(1_100));
+        let _ = node.receive_built(1, beat(ms(40), ms(11_095), ms(1_090)), ms(1_100));
         assert!(node.skewed().is_empty());
     }
 
@@ -6056,8 +6919,8 @@ mod tests {
         let mut node = member();
         let mut table = node.committed().unwrap().clone();
         table.version += 1;
-        let _ = node.receive(1, Message::Publish { table }, ms(1_000));
-        let out = node.receive(
+        let _ = node.receive_built(1, Message::Publish { table }, ms(1_000));
+        let out = node.receive_built(
             3,
             Message::PreVote {
                 term: 5,
@@ -6094,20 +6957,20 @@ mod tests {
                 _ => None,
             })
         };
-        let out = node.receive(1, changes(&committed, &accepted), ms(10));
+        let out = node.receive_built(1, changes(&committed, &accepted), ms(10));
         assert_eq!(acked(&out), Some(accepted.stamp()));
         let mut next = accepted.clone();
         next.version += 1;
         next.shards[2].term += 1;
-        let out = node.receive(1, changes(&accepted, &next), ms(11));
+        let out = node.receive_built(1, changes(&accepted, &next), ms(11));
         assert_eq!(acked(&out), Some(next.stamp()), "from the table accepted");
         let mut elsewhere = committed.clone();
         elsewhere.version += 7;
         let mut after = elsewhere.clone();
         after.version += 1;
-        let out = node.receive(1, changes(&elsewhere, &after), ms(12));
+        let out = node.receive_built(1, changes(&elsewhere, &after), ms(12));
         assert_eq!(acked(&out), None, "from a table it never held");
-        let _ = node.receive(
+        let _ = node.receive_built(
             1,
             Message::Commit {
                 stamp: next.stamp(),
@@ -6127,7 +6990,7 @@ mod tests {
             voters: named(&[3, 4, 5]),
             latest: (0, 0),
         };
-        let _ = node.receive(99, form, ms(1));
+        let _ = node.receive_built(99, form, ms(1));
         let beat = Message::Heartbeat {
             term: first_term(2),
             leader: None,
@@ -6139,7 +7002,7 @@ mod tests {
             leased: true,
             lacking: Vec::new(),
         };
-        let _ = node.receive(3, beat, ms(1));
+        let _ = node.receive_built(3, beat, ms(1));
         let stood = (2..500).any(|at| {
             node.tick(ms(at))
                 .iter()
@@ -6164,7 +7027,7 @@ mod tests {
             leased: true,
             lacking: Vec::new(),
         };
-        let _ = node.receive(3, beat, ms(2));
+        let _ = node.receive_built(3, beat, ms(2));
         let asked = (3..3_000).any(|at| {
             node.tick(ms(at))
                 .iter()
@@ -6190,9 +7053,9 @@ mod tests {
                     .any(|(_, message)| matches!(message, Message::StartJoin { .. }))
             })
         };
-        let _ = node.receive(99, form.clone(), ms(1));
+        let _ = node.receive_built(99, form.clone(), ms(1));
         assert!(!stands(&mut node, 700), "stood on a naming not repeated");
-        let _ = node.receive(99, form, ms(1_800));
+        let _ = node.receive_built(99, form, ms(1_800));
         assert!(stands(&mut node, 1_801));
     }
 
@@ -6207,7 +7070,7 @@ mod tests {
         let behind = table::first(&members, 4, 2, 1);
         let shard = 2;
         assert!(!behind.shards[usize::from(shard)].replicas.contains(&2));
-        let _ = node.receive(
+        let _ = node.receive_built(
             1,
             Message::TableReply {
                 table: behind.clone(),
@@ -6227,7 +7090,7 @@ mod tests {
             part: 0,
             more: false,
         };
-        let said = node.receive(1, copy, ms(2));
+        let said = node.receive_built(1, copy, ms(2));
         assert!(
             said.iter()
                 .any(|(_, message)| matches!(message, Message::Replicated { .. })),
@@ -6235,7 +7098,7 @@ mod tests {
         );
         let mut later = behind;
         later.version = 2;
-        let _ = node.receive(3, Message::TableReply { table: later }, ms(3));
+        let _ = node.receive_built(3, Message::TableReply { table: later }, ms(3));
         assert_eq!(node.count(key), Some(7), "dropped what it said it holds");
     }
 
@@ -6245,14 +7108,14 @@ mod tests {
         let mut node = member();
         let accepted = node.accepted();
         let ask = Message::StartJoin { term: 5, accepted };
-        let first = node.receive(1, ask.clone(), ms(2));
+        let first = node.receive_built(1, ask.clone(), ms(2));
         assert!(
             matches!(first.as_slice(), [(1, Message::Join { term: 5, .. })]),
             "{first:?}"
         );
-        let second = node.receive(3, ask, ms(3));
+        let second = node.receive_built(3, ask, ms(3));
         assert!(second.is_empty(), "{second:?}");
-        let later = node.receive(3, Message::StartJoin { term: 6, accepted }, ms(4));
+        let later = node.receive_built(3, Message::StartJoin { term: 6, accepted }, ms(4));
         assert!(
             matches!(later.as_slice(), [(3, Message::Join { term: 6, .. })]),
             "{later:?}"
@@ -6267,10 +7130,10 @@ mod tests {
         let accepted = node.accepted();
         let behind = (accepted.0, accepted.1 - 1);
         let ask = |term, accepted| Message::StartJoin { term, accepted };
-        let refused = node.receive(1, ask(5, behind), ms(2));
+        let refused = node.receive_built(1, ask(5, behind), ms(2));
         assert!(refused.is_empty(), "{refused:?}");
         assert_eq!(node.term(), 5);
-        let level = node.receive(3, ask(6, accepted), ms(3));
+        let level = node.receive_built(3, ask(6, accepted), ms(3));
         assert!(
             matches!(level.as_slice(), [(3, Message::Join { term: 6, .. })]),
             "{level:?}"
@@ -6289,7 +7152,7 @@ mod tests {
                 voters: named(&[3, 4, 5]),
                 latest,
             };
-            let _ = node.receive(99, form, ms(1));
+            let _ = node.receive_built(99, form, ms(1));
             (2..1_000).any(|at| {
                 node.tick(ms(at))
                     .iter()
@@ -6326,12 +7189,12 @@ mod tests {
                 leased: true,
                 lacking: Vec::new(),
             };
-            let _ = node.receive(peer, beat, ms(5));
+            let _ = node.receive_built(peer, beat, ms(5));
         }
         let mut moving = node.committed().cloned().unwrap();
         moving.version = 2;
         moving.moves = vec![handing(shard, 3, moving.stamp())];
-        let _ = node.receive(
+        let _ = node.receive_built(
             1,
             Message::TableReply {
                 table: moving.clone(),
@@ -6351,7 +7214,7 @@ mod tests {
             version,
             senders: 0,
         };
-        let _ = node.receive(3, caught_up, ms(9));
+        let _ = node.receive_built(3, caught_up, ms(9));
         let out = node.tick(ms(30));
         assert!(
             out.iter()
@@ -6367,7 +7230,7 @@ mod tests {
         };
         let mut moved = moved;
         moved.version = 3;
-        let out = node.receive(1, Message::TableReply { table: moved }, ms(32));
+        let out = node.receive_built(1, Message::TableReply { table: moved }, ms(32));
         assert!(
             !node.serves(shard, ms(33)),
             "served though its taker is the owner"
@@ -6399,7 +7262,7 @@ mod tests {
                 leased: true,
                 lacking: Vec::new(),
             };
-            let _ = node.receive(peer, beat, ms(5));
+            let _ = node.receive_built(peer, beat, ms(5));
         }
         let mut asking = node.committed().cloned().unwrap();
         let shard = (0..4)
@@ -6409,7 +7272,7 @@ mod tests {
         asking.members = named(&[1, 2, 3, 4]);
         asking.version = 3;
         let asking = table::relocate(&asking, shard, 4, replaced).unwrap();
-        let _ = node.receive(
+        let _ = node.receive_built(
             1,
             Message::TableReply {
                 table: asking.clone(),
@@ -6425,7 +7288,7 @@ mod tests {
             version,
             senders: 0,
         };
-        let _ = node.receive(4, caught_up, ms(9));
+        let _ = node.receive_built(4, caught_up, ms(9));
         let out = node.tick(ms(30));
         assert!(
             out.iter()
@@ -6436,7 +7299,7 @@ mod tests {
             panic!("not relocated");
         };
         done.version = 4;
-        let out = node.receive(1, Message::TableReply { table: done }, ms(32));
+        let out = node.receive_built(1, Message::TableReply { table: done }, ms(32));
         assert!(node.serves(shard, ms(33)), "its owner still");
         assert_eq!(
             node.assignments.get(&(shard, 4)),
@@ -6465,7 +7328,7 @@ mod tests {
         asking.members = named(&[1, 2, 3, 4]);
         asking.version = 3;
         let asking = table::relocate(&asking, shard, 4, 2).unwrap();
-        let _ = node.receive(
+        let _ = node.receive_built(
             1,
             Message::TableReply {
                 table: asking.clone(),
@@ -6477,7 +7340,7 @@ mod tests {
             panic!("not relocated");
         };
         done.version = 4;
-        let _ = node.receive(1, Message::TableReply { table: done }, ms(9));
+        let _ = node.receive_built(1, Message::TableReply { table: done }, ms(9));
         assert!(node.keys_of(shard).is_empty());
         assert_eq!(node.take_dropped().len(), 1, "handed out to be freed");
     }
@@ -6508,7 +7371,7 @@ mod tests {
                 leased: true,
                 lacking: Vec::new(),
             };
-            let _ = node.receive(from, beat, now);
+            let _ = node.receive_built(from, beat, now);
         };
         let add = |kept: &mut Kept<Counts>, _| {
             kept.value.add(0);
@@ -6556,13 +7419,13 @@ mod tests {
                     leased: true,
                     lacking: Vec::new(),
                 };
-                let _ = node.receive(peer, beat, now);
+                let _ = node.receive_built(peer, beat, now);
             }
         };
         let mut moving = table;
         moving.version = 2;
         moving.moves = vec![handing(shard, 2, moving.stamp())];
-        let _ = node.receive(
+        let _ = node.receive_built(
             1,
             Message::TableReply {
                 table: moving.clone(),
@@ -6574,7 +7437,7 @@ mod tests {
         };
         moved.version = 3;
         let term = moved.shards[usize::from(shard)].term;
-        let _ = node.receive(1, Message::TableReply { table: moved }, ms(3));
+        let _ = node.receive_built(1, Message::TableReply { table: moved }, ms(3));
         lease(&mut node, ms(4));
         assert!(
             !node.serves(shard, ms(4)),
@@ -6589,7 +7452,7 @@ mod tests {
             more: false,
             behind: Vec::new(),
         };
-        let _ = node.receive(1, last, ms(5));
+        let _ = node.receive_built(1, last, ms(5));
         assert!(
             node.serves(shard, ms(5)),
             "not served with the last changes"
@@ -6597,7 +7460,7 @@ mod tests {
         // Another, the last changes reaching it before the table naming it the owner: served
         // as soon as the table does.
         let mut early = member();
-        let _ = early.receive(
+        let _ = early.receive_built(
             1,
             Message::TableReply {
                 table: moving.clone(),
@@ -6617,8 +7480,8 @@ mod tests {
             more: false,
             behind: Vec::new(),
         };
-        let _ = early.receive(1, last, ms(3));
-        let _ = early.receive(1, Message::TableReply { table: moved }, ms(4));
+        let _ = early.receive_built(1, last, ms(3));
+        let _ = early.receive_built(1, Message::TableReply { table: moved }, ms(4));
         lease(&mut early, ms(5));
         assert!(early.serves(shard, ms(5)), "waited for what it had");
         // Another, further behind (#281): the last changes reaching it before it has the table
@@ -6645,21 +7508,21 @@ mod tests {
             more: false,
             behind: Vec::new(),
         };
-        let _ = behind.receive(1, last, ms(2));
+        let _ = behind.receive_built(1, last, ms(2));
         for (at, table) in [(3, between), (4, asking), (5, handed)] {
-            let _ = behind.receive(1, Message::TableReply { table }, ms(at));
+            let _ = behind.receive_built(1, Message::TableReply { table }, ms(at));
         }
         lease(&mut behind, ms(6));
         assert!(behind.serves(shard, ms(6)), "dropped what it had, behind");
         assert_eq!(behind.count(key_in(shard)), Some(3));
         // Another, its last changes never coming: served after the wait.
         let mut waiting = member();
-        let _ = waiting.receive(1, Message::TableReply { table: moving }, ms(2));
+        let _ = waiting.receive_built(1, Message::TableReply { table: moving }, ms(2));
         let Some(mut moved) = table::moved(waiting.committed().unwrap(), shard, 2) else {
             panic!("not moved");
         };
         moved.version = 3;
-        let _ = waiting.receive(1, Message::TableReply { table: moved }, ms(3));
+        let _ = waiting.receive_built(1, Message::TableReply { table: moved }, ms(3));
         lease(&mut waiting, ms(60));
         let _ = waiting.tick(ms(60));
         assert!(waiting.serves(shard, ms(60)), "never served without them");
@@ -6692,13 +7555,13 @@ mod tests {
             more: false,
             behind: Vec::new(),
         };
-        let _ = node.receive(1, last, ms(2));
-        let _ = node.receive(1, Message::TableReply { table: asking }, ms(3));
+        let _ = node.receive_built(1, last, ms(2));
+        let _ = node.receive_built(1, Message::TableReply { table: asking }, ms(3));
         assert!(
             node.handed_in.contains_key(&shard),
             "dropped before its table"
         );
-        let _ = node.receive(1, Message::TableReply { table: elsewhere }, ms(4));
+        let _ = node.receive_built(1, Message::TableReply { table: elsewhere }, ms(4));
         assert!(
             !node.handed_in.contains_key(&shard),
             "kept, the shard handed to another"
@@ -6726,7 +7589,7 @@ mod tests {
                     leased: true,
                     lacking: Vec::new(),
                 };
-                let _ = node.receive(peer, beat, now);
+                let _ = node.receive_built(peer, beat, now);
             }
         };
         let mut owner = member();
@@ -6739,7 +7602,7 @@ mod tests {
         let mut moving = table;
         moving.version = 2;
         moving.moves = vec![handing(shard, 3, moving.stamp())];
-        let _ = owner.receive(1, Message::TableReply { table: moving }, ms(3));
+        let _ = owner.receive_built(1, Message::TableReply { table: moving }, ms(3));
         let stop = ms(800);
         let mut answers: Vec<(Time, Message<Counts>)> = Vec::new();
         let mut told = Vec::new();
@@ -6753,7 +7616,7 @@ mod tests {
                 .collect();
             answers.retain(|(at, _)| *at > now);
             for answer in due {
-                let _ = owner.receive(3, answer, now);
+                let _ = owner.receive_built(3, answer, now);
             }
             let _ = owner.update(key, now, |kept, _| {
                 kept.value.add(1);
@@ -6813,7 +7676,7 @@ mod tests {
                     leased: true,
                     lacking: Vec::new(),
                 };
-                let _ = node.receive(peer, beat, now);
+                let _ = node.receive_built(peer, beat, now);
             }
         };
         let answer = |message: &Message<Counts>, shard| match message {
@@ -6835,7 +7698,7 @@ mod tests {
         // One replica a shard, so that a shard of pod 2's has a peer that does not copy it.
         let mut owner = Node::new(2, address(2), config(), [1, 3]);
         let first = table::first(&named(&[1, 2, 3]), 4, 1, 1);
-        let _ = owner.receive(1, Message::TableReply { table: first }, ms(1));
+        let _ = owner.receive_built(1, Message::TableReply { table: first }, ms(1));
         let table = owner.committed().cloned().unwrap();
         // A taker that does not copy the shard yet, so that it takes it whole.
         let Some((shard, taker)) = (0..4)
@@ -6867,7 +7730,8 @@ mod tests {
                     .flatten()
             })
         };
-        let mut whole = whole_in(&owner.receive(1, Message::TableReply { table: moving }, ms(3)));
+        let mut whole =
+            whole_in(&owner.receive_built(1, Message::TableReply { table: moving }, ms(3)));
         let cycle = owner.config.cycle;
         let at = |step: u64| ms(3) + step * cycle;
         for step in 1..=12 {
@@ -6884,7 +7748,7 @@ mod tests {
         let Some(whole) = whole else {
             panic!("no whole copy to the taker");
         };
-        let _ = owner.receive(taker, whole, at(13));
+        let _ = owner.receive_built(taker, whole, at(13));
         // The repair goes once it has been behind `REPAIR_AFTER` cycles.
         let repaired = 13 + REPAIR_AFTER + 2;
         let mut repair = None;
@@ -6907,7 +7771,7 @@ mod tests {
         let Some(repair) = repair else {
             panic!("no repair after the whole copy");
         };
-        let _ = owner.receive(taker, repair, at(repaired + 1));
+        let _ = owner.receive_built(taker, repair, at(repaired + 1));
         let caught_up = (repaired + 1..=repaired + 5).any(|step| {
             lease(&mut owner, at(step));
             told(&owner.tick(at(step)))
@@ -6936,7 +7800,7 @@ mod tests {
                     leased: true,
                     lacking: Vec::new(),
                 };
-                let _ = node.receive(peer, beat, now);
+                let _ = node.receive_built(peer, beat, now);
             }
         };
         // An owner, its taker caught up, the table never moving the shard.
@@ -6949,7 +7813,7 @@ mod tests {
         let mut moving = table.clone();
         moving.version = 2;
         moving.moves = vec![handing(shard, 3, moving.stamp())];
-        let _ = owner.receive(1, Message::TableReply { table: moving }, ms(7));
+        let _ = owner.receive_built(1, Message::TableReply { table: moving }, ms(7));
         let caught_up = Message::Replicated {
             shard,
             term: 1,
@@ -6957,7 +7821,7 @@ mod tests {
             version: owner.versions.get(&shard).copied().unwrap_or(1),
             senders: 0,
         };
-        let _ = owner.receive(3, caught_up, ms(9));
+        let _ = owner.receive_built(3, caught_up, ms(9));
         let told: Vec<Time> = (10..600)
             .map(ms)
             .filter(|now| {
@@ -6984,12 +7848,12 @@ mod tests {
         let mut moving = table;
         moving.version = 2;
         moving.moves = vec![handing(shard, 2, moving.stamp())];
-        let _ = taker.receive(1, Message::TableReply { table: moving }, ms(2));
+        let _ = taker.receive_built(1, Message::TableReply { table: moving }, ms(2));
         let Some(mut moved) = table::moved(taker.committed().unwrap(), shard, 2) else {
             panic!("not moved");
         };
         moved.version = 3;
-        let _ = taker.receive(1, Message::TableReply { table: moved }, ms(3));
+        let _ = taker.receive_built(1, Message::TableReply { table: moved }, ms(3));
         let served = (4..300).map(ms).find(|now| {
             lease(&mut taker, *now);
             let _ = taker.tick(*now);
@@ -7024,13 +7888,13 @@ mod tests {
                     leased: true,
                     lacking: Vec::new(),
                 };
-                let _ = node.receive(peer, beat, now);
+                let _ = node.receive_built(peer, beat, now);
             }
         };
         let mut moving = table;
         moving.version = 2;
         moving.moves = vec![handing(shard, 2, moving.stamp())];
-        let _ = node.receive(
+        let _ = node.receive_built(
             1,
             Message::TableReply {
                 table: moving.clone(),
@@ -7043,10 +7907,10 @@ mod tests {
         moved.version = 3;
         let term = moved.shards[usize::from(shard)].term;
         let mut onward = moved.clone();
-        let _ = node.receive(1, Message::TableReply { table: moved }, ms(3));
+        let _ = node.receive_built(1, Message::TableReply { table: moved }, ms(3));
         onward.version = 4;
         onward.moves = vec![handing(shard, 3, onward.stamp())];
-        let _ = node.receive(1, Message::TableReply { table: onward }, ms(4));
+        let _ = node.receive_built(1, Message::TableReply { table: onward }, ms(4));
         lease(&mut node, ms(5));
         // Pod 3, a replica already, holds all the shard does: caught up at once.
         let assignment = node.assignments.get(&(shard, 3)).copied().unwrap_or(0);
@@ -7058,7 +7922,7 @@ mod tests {
             version,
             senders: 0,
         };
-        let _ = node.receive(3, said, ms(5));
+        let _ = node.receive_built(3, said, ms(5));
         let hands_on = |out: &Outbox| {
             out.iter().any(|(to, message)| {
                 *to == 3
@@ -7076,7 +7940,7 @@ mod tests {
             more: false,
             behind: Vec::new(),
         };
-        let _ = node.receive(1, last, ms(20));
+        let _ = node.receive_built(1, last, ms(20));
         lease(&mut node, ms(21));
         let later: Outbox = (21..40).flat_map(|at| node.tick(ms(at))).collect();
         assert!(hands_on(&later), "never handed on: {later:?}");
@@ -7098,7 +7962,7 @@ mod tests {
         }) else {
             panic!("no shard of 1 copied to 2");
         };
-        let sent = owner.receive(2, Message::TableReply { table: first }, ms(1));
+        let sent = owner.receive_built(2, Message::TableReply { table: first }, ms(1));
         let Some((assignment, version)) = sent.iter().find_map(|(to, message)| match message {
             Message::Replicate {
                 shard: copied,
@@ -7163,8 +8027,8 @@ mod tests {
             version,
             senders: 0,
         };
-        let _ = owner.receive(2, said(version), ms(2));
-        let _ = owner.receive(2, said(0), ms(3));
+        let _ = owner.receive_built(2, said(version), ms(2));
+        let _ = owner.receive_built(2, said(0), ms(3));
         let again = (1..40).any(|at| {
             owner.tick(ms(3 + at * 5)).iter().any(|(to, message)| {
                 *to == 2
@@ -7190,7 +8054,7 @@ mod tests {
             version,
             senders: 0,
         };
-        let _ = owner.receive(2, said(version), ms(2));
+        let _ = owner.receive_built(2, said(version), ms(2));
         let key = (0..).find(|key| shard_of(*key, 4) == shard).unwrap_or(0);
         owner.data.insert(shard, key, Kept::new(Counts::of(1)));
         owner.dirty.entry(shard).or_default().insert(key);
@@ -7209,7 +8073,7 @@ mod tests {
             .filter(|at| sent_to_2(&owner.tick(ms(2 + at * 5)), false))
             .count();
         assert!(following >= 2, "changes and a repair: {following}");
-        let _ = owner.receive(2, said(0), ms(153));
+        let _ = owner.receive_built(2, said(0), ms(153));
         let whole = (1..40).any(|at| sent_to_2(&owner.tick(ms(153 + at * 5)), true));
         assert!(whole, "never sent the shard whole");
     }
@@ -7253,7 +8117,7 @@ mod tests {
             version,
             senders: 0,
         };
-        let _ = owner.receive(2, held, ms(100));
+        let _ = owner.receive_built(2, held, ms(100));
         let following = (1..30).any(|at| {
             changes_to_2(&owner.tick(ms(100 + at * 5)), shard)
                 .iter()
@@ -7294,7 +8158,7 @@ mod tests {
             version,
             senders: 0,
         };
-        let _ = owner.receive(2, held, ms(1_005));
+        let _ = owner.receive_built(2, held, ms(1_005));
         let mut repaired = BTreeSet::new();
         for at in 1..30 {
             for (to, message) in owner.tick(ms(1_005 + at * 5)) {
@@ -7328,7 +8192,7 @@ mod tests {
             version,
             senders: 0,
         };
-        let _ = owner.receive(2, held, ms(2));
+        let _ = owner.receive_built(2, held, ms(2));
         let key = (0..).find(|key| shard_of(*key, 4) == shard).unwrap_or(0);
         owner.data.insert(shard, key, Kept::new(Counts::of(1)));
         owner.dirty.entry(shard).or_default().insert(key);
@@ -7376,7 +8240,7 @@ mod tests {
             version,
             senders: 0,
         };
-        let _ = owner.receive(2, held, ms(2));
+        let _ = owner.receive_built(2, held, ms(2));
         // A shard of more keys than ever go unanswered, so that it is never sent whole again.
         let keys: Vec<Key> = (0..)
             .filter(|key| shard_of(*key, 4) == shard)
@@ -7531,7 +8395,7 @@ mod tests {
                     leased: true,
                     lacking: Vec::new(),
                 };
-                let _ = owner.receive(peer, heard, now);
+                let _ = owner.receive_built(peer, heard, now);
             }
             let _ = owner.update(key, now, |kept, _| {
                 kept.value.add(0);
@@ -7558,7 +8422,7 @@ mod tests {
         // No replicas: a replica slot it is sent no copy for would keep it unready alone.
         let first = table::first(&named(&[1, 2, 3]), 3, 0, 1);
         let mut node = Node::new(1, address(1), three, [2, 3, 4]);
-        let _ = node.receive(
+        let _ = node.receive_built(
             3,
             Message::TableReply {
                 table: first.clone(),
@@ -7578,7 +8442,7 @@ mod tests {
                     leased: true,
                     lacking: Vec::new(),
                 };
-                let _ = node.receive(peer, beat, now);
+                let _ = node.receive_built(peer, beat, now);
             }
         };
         hear(&mut node, &first, 0);
@@ -7591,7 +8455,7 @@ mod tests {
             panic!("pod 1 not left out");
         };
         without.version = 2;
-        let _ = node.receive(
+        let _ = node.receive_built(
             3,
             Message::TableReply {
                 table: without.clone(),
@@ -7602,7 +8466,7 @@ mod tests {
         back.members = named(&[1, 2, 3, 4]);
         back.version = 3;
         back.moves.push(handing(0, 1, without.stamp()));
-        let _ = node.receive(
+        let _ = node.receive_built(
             3,
             Message::TableReply {
                 table: back.clone(),
@@ -7638,7 +8502,7 @@ mod tests {
                         Vec::new()
                     },
                 };
-                let _ = node.receive(peer, beat, now);
+                let _ = node.receive_built(peer, beat, now);
             }
         };
         let bare = table::first(&named(&[1, 2, 3]), 3, 0, 1);
@@ -7646,7 +8510,7 @@ mod tests {
         let reply = |table: &Table| Message::TableReply {
             table: table.clone(),
         };
-        let _ = node.receive(3, reply(&bare), 0);
+        let _ = node.receive_built(3, reply(&bare), 0);
         hear(&mut node, bare.stamp(), &[0], 0);
         let _ = node.tick(0);
         assert!(!node.ready(0), "3 lacks a copy");
@@ -7658,7 +8522,7 @@ mod tests {
         assert!(node.ready(ms(2)), "every replica whole");
         let replicated = table::first(&named(&[1, 2, 3]), 3, 2, 1);
         let mut lacking = Node::new(1, address(1), three, [2, 3]);
-        let _ = lacking.receive(3, reply(&replicated), 0);
+        let _ = lacking.receive_built(3, reply(&replicated), 0);
         hear(&mut lacking, replicated.stamp(), &[], 0);
         let _ = lacking.tick(0);
         assert!(!lacking.ready(0), "it lacks the copies it replicates");
@@ -7704,7 +8568,7 @@ mod tests {
         let first = table::first(&named(&[1, 2, 3, 4]), 4, 2, 1);
         assert_eq!(first.shards[3].owner, Some(4));
         assert_eq!(first.shards[3].replicas, [1, 2]);
-        let _ = node.receive(2, Message::TableReply { table: first }, ms(1));
+        let _ = node.receive_built(2, Message::TableReply { table: first }, ms(1));
         let mut now = ms(1);
         while now < ms(3_000) {
             now += ms(10);
@@ -7726,7 +8590,7 @@ mod tests {
                     leased: true,
                     lacking,
                 };
-                queue.extend(node.receive(peer, beat, now));
+                queue.extend(node.receive_built(peer, beat, now));
             }
             while let Some((to, message)) = queue.pop() {
                 let answer = match message {
@@ -7743,7 +8607,7 @@ mod tests {
                     },
                     _ => continue,
                 };
-                queue.extend(node.receive(to, answer, now));
+                queue.extend(node.receive_built(to, answer, now));
             }
         }
         assert!(node.is_leader());
@@ -7776,7 +8640,7 @@ mod tests {
                     leased: true,
                     lacking: Vec::new(),
                 };
-                let _ = owner.receive(peer, heard, now);
+                let _ = owner.receive_built(peer, heard, now);
             }
             let _ = owner.update(keys.next().unwrap_or(0), now, |kept, _| {
                 kept.value.add(0);
@@ -7827,7 +8691,7 @@ mod tests {
                 version,
                 senders: 0,
             };
-            let _ = owner.receive(2, held, ms(2));
+            let _ = owner.receive_built(2, held, ms(2));
             let key = (0..).find(|key| shard_of(*key, 4) == shard).unwrap_or(0);
             let mut served = false;
             let mut copied = None;
@@ -7845,7 +8709,7 @@ mod tests {
                         leased: true,
                         lacking: Vec::new(),
                     };
-                    let _ = owner.receive(peer, heard, now);
+                    let _ = owner.receive_built(peer, heard, now);
                 }
                 if !served {
                     served = changes
@@ -7894,7 +8758,7 @@ mod tests {
         }) else {
             panic!("no shard of 1 copied to 2");
         };
-        let sent = owner.receive(
+        let sent = owner.receive_built(
             2,
             Message::TableReply {
                 table: first.clone(),
@@ -7919,13 +8783,13 @@ mod tests {
         off.shards[usize::from(shard)]
             .replicas
             .retain(|replica| *replica != 2);
-        let _ = owner.receive(2, Message::TableReply { table: off.clone() }, ms(2));
+        let _ = owner.receive_built(2, Message::TableReply { table: off.clone() }, ms(2));
         let mut back = off;
         back.version = 3;
         back.shards[usize::from(shard)].replicas.push(2);
-        let _ = owner.receive(2, Message::TableReply { table: back }, ms(3));
+        let _ = owner.receive_built(2, Message::TableReply { table: back }, ms(3));
         // Its answer to the first copy, sent before it was taken off, arrives now.
-        let _ = owner.receive(
+        let _ = owner.receive_built(
             2,
             Message::Replicated {
                 shard,
@@ -7976,18 +8840,18 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(1, copy(None, 1), ms(2));
+        let _ = node.receive_built(1, copy(None, 1), ms(2));
         let mut off = table.clone();
         off.version = 2;
         off.shards[usize::from(shard)]
             .replicas
             .retain(|replica| *replica != 2);
-        let _ = node.receive(1, Message::TableReply { table: off.clone() }, ms(3));
+        let _ = node.receive_built(1, Message::TableReply { table: off.clone() }, ms(3));
         let mut back = off;
         back.version = 3;
         back.shards[usize::from(shard)].replicas.push(2);
-        let _ = node.receive(1, Message::TableReply { table: back }, ms(4));
-        let answer = node.receive(1, copy(Some(1), 2), ms(5));
+        let _ = node.receive_built(1, Message::TableReply { table: back }, ms(4));
+        let answer = node.receive_built(1, copy(Some(1), 2), ms(5));
         let said = answer.iter().find_map(|(_, message)| match message {
             Message::Replicated { version, .. } => Some(*version),
             _ => None,
@@ -8021,7 +8885,7 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(1, whole, ms(2));
+        let _ = node.receive_built(1, whole, ms(2));
         let lacking = |out: &Outbox| {
             out.iter().any(|(to, message)| {
                 *to == 1
@@ -8037,11 +8901,11 @@ mod tests {
         off.shards[usize::from(shard)]
             .replicas
             .retain(|replica| *replica != 2);
-        let _ = node.receive(1, Message::TableReply { table: off.clone() }, ms(300));
+        let _ = node.receive_built(1, Message::TableReply { table: off.clone() }, ms(300));
         let mut back = off;
         back.version = 3;
         back.shards[usize::from(shard)].replicas.push(2);
-        let _ = node.receive(1, Message::TableReply { table: back }, ms(301));
+        let _ = node.receive_built(1, Message::TableReply { table: back }, ms(301));
         assert!(
             (1..40).any(|at| lacking(&node.tick(ms(301 + at * 5)))),
             "never said so"
@@ -8060,8 +8924,8 @@ mod tests {
             version,
             senders: 0,
         };
-        let _ = owner.receive(2, said, ms(2));
-        let _ = owner.receive(
+        let _ = owner.receive_built(2, said, ms(2));
+        let _ = owner.receive_built(
             2,
             Message::Lacking {
                 shard,
@@ -8103,8 +8967,8 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(1, copy(None, 1, 5), ms(2));
-        let answer = node.receive(4, copy(Some(1), 2, 7), ms(3));
+        let _ = node.receive_built(1, copy(None, 1, 5), ms(2));
+        let answer = node.receive_built(4, copy(Some(1), 2, 7), ms(3));
         let said = answer.iter().find_map(|(_, message)| match message {
             Message::Replicated { version, .. } => Some(*version),
             _ => None,
@@ -8140,10 +9004,10 @@ mod tests {
             part: 0,
             more: false,
         };
-        let _ = node.receive(1, copy(1, None, 1, 5), ms(2));
-        let _ = node.receive(1, copy(1, Some(1), 2, 6), ms(3));
+        let _ = node.receive_built(1, copy(1, None, 1, 5), ms(2));
+        let _ = node.receive_built(1, copy(1, Some(1), 2, 6), ms(3));
         // The new assignment's whole copy is lost; its next copy follows number 2.
-        let answer = node.receive(1, copy(2, Some(2), 3, 7), ms(4));
+        let answer = node.receive_built(1, copy(2, Some(2), 3, 7), ms(4));
         let said = answer.iter().find_map(|(_, message)| match message {
             Message::Replicated { version, .. } => Some(*version),
             _ => None,
@@ -8162,7 +9026,7 @@ mod tests {
             voters: named(voters),
             latest: (0, 0),
         };
-        let _ = node.receive(99, form(1, &[1, 2, 3, 4, 5]), ms(1));
+        let _ = node.receive_built(99, form(1, &[1, 2, 3, 4, 5]), ms(1));
         let stood = (1..200).any(|at| {
             node.tick(ms(at * 5))
                 .iter()
@@ -8170,8 +9034,8 @@ mod tests {
         });
         assert!(stood);
         let term = node.term();
-        let _ = node.receive(99, form(2, &[1, 2]), ms(1_001));
-        let _ = node.receive(2, Message::Join { term }, ms(1_002));
+        let _ = node.receive_built(99, form(2, &[1, 2]), ms(1_001));
+        let _ = node.receive_built(2, Message::Join { term }, ms(1_002));
         assert!(
             !node.is_leader(),
             "led on two votes of the five it stood under"
@@ -8185,7 +9049,7 @@ mod tests {
     fn a_naming_reaching_a_pod_after_the_first_table_is_still_taken() {
         let mut node = Node::new(3, address(3), config(), [1, 2]);
         let term = first_term(1);
-        let _ = node.receive(
+        let _ = node.receive_built(
             1,
             Message::StartJoin {
                 term,
@@ -8196,9 +9060,9 @@ mod tests {
         let members = named(&[1, 2, 3]);
         let mut first = table::first(&members, 4, 2, term);
         first.voting = vec![1, 2, 3];
-        let _ = node.receive(1, Message::Publish { table: first }, ms(2));
+        let _ = node.receive_built(1, Message::Publish { table: first }, ms(2));
         assert_eq!(generation_of(node.accepted().0), 1);
-        let _ = node.receive(
+        let _ = node.receive_built(
             99,
             Message::Form {
                 generation: 1,
@@ -8210,7 +9074,7 @@ mod tests {
         // Named again every heartbeat, as the control plane does until the generation forms.
         let stood = (4..200).any(|at| {
             if at % 20 == 0 {
-                let _ = node.receive(
+                let _ = node.receive_built(
                     99,
                     Message::Form {
                         generation: 1,
@@ -8240,8 +9104,8 @@ mod tests {
             voters: named(&[1, 2, 3]),
             latest: (0, 0),
         };
-        let _ = node.receive(99, form.clone(), ms(1));
-        let voted = node.receive(
+        let _ = node.receive_built(99, form.clone(), ms(1));
+        let voted = node.receive_built(
             1,
             Message::StartJoin {
                 term: first_term(1),
@@ -8259,7 +9123,7 @@ mod tests {
         for at in 1..=400 {
             let now = ms(2 + at * 5);
             if at % 20 == 0 {
-                let _ = node.receive(99, form.clone(), now);
+                let _ = node.receive_built(99, form.clone(), now);
             }
             let out = node.tick(now);
             if out
@@ -8290,7 +9154,7 @@ mod tests {
             latest: (0, 0),
         };
         let stand = |node: &mut Node| {
-            let _ = node.receive(99, form.clone(), ms(1));
+            let _ = node.receive_built(99, form.clone(), ms(1));
             (1..100)
                 .map(|at| ms(at * 5))
                 .find(|now| {
@@ -8312,7 +9176,7 @@ mod tests {
         let mut won = Node::new(1, address(1), config, [2, 3]);
         let stood = stand(&mut won);
         let term = won.term();
-        let _ = won.receive(2, Message::Join { term }, stood + ms(1));
+        let _ = won.receive_built(2, Message::Join { term }, stood + ms(1));
         assert!(won.is_leader());
         let _ = won.tick(stood + config.heartbeat * 3);
         assert_eq!(won.elections_lapsed(), 0);
@@ -8326,7 +9190,7 @@ mod tests {
         let mut node = Node::new(1, address(1), config(), [2, 3]);
         let members = named(&[1, 2, 3]);
         let first = table::first(&members, 4, 2, 1);
-        let _ = node.receive(2, Message::TableReply { table: first }, ms(1));
+        let _ = node.receive_built(2, Message::TableReply { table: first }, ms(1));
         let ahead = 50;
         let mut led_below = false;
         let mut now = ms(1);
@@ -8349,7 +9213,7 @@ mod tests {
                     leased: true,
                     lacking: Vec::new(),
                 };
-                queue.extend(node.receive(peer, beat, now));
+                queue.extend(node.receive_built(peer, beat, now));
             }
             while let Some((to, message)) = queue.pop() {
                 let answer = match message {
@@ -8366,7 +9230,7 @@ mod tests {
                     },
                     _ => continue,
                 };
-                queue.extend(node.receive(to, answer, now));
+                queue.extend(node.receive_built(to, answer, now));
             }
         }
         assert!(led_below, "it led before pod 3 went ahead");
@@ -8384,7 +9248,7 @@ mod tests {
         let mut node = Node::new(1, address(1), config(), [2, 3]);
         let members = named(&[1, 2, 3]);
         let first = table::first(&members, 4, 2, 1);
-        let _ = node.receive(
+        let _ = node.receive_built(
             2,
             Message::TableReply {
                 table: first.clone(),
@@ -8400,7 +9264,7 @@ mod tests {
                 shard.owner = shard.replicas.pop();
             }
         }
-        let _ = node.receive(2, Message::Publish { table: without }, ms(2));
+        let _ = node.receive_built(2, Message::Publish { table: without }, ms(2));
         // Pods 2 and 3 grant and accept whatever it asks, and hear it.
         let mut now = ms(2);
         while now < ms(3_000) {
@@ -8418,7 +9282,7 @@ mod tests {
                     leased: true,
                     lacking: Vec::new(),
                 };
-                queue.extend(node.receive(peer, beat, now));
+                queue.extend(node.receive_built(peer, beat, now));
             }
             while let Some((to, message)) = queue.pop() {
                 let answer = match message {
@@ -8435,7 +9299,7 @@ mod tests {
                     },
                     _ => continue,
                 };
-                queue.extend(node.receive(to, answer, now));
+                queue.extend(node.receive_built(to, answer, now));
             }
         }
         assert!(node.is_leader());
@@ -8459,7 +9323,7 @@ mod tests {
             shard.owner = Some(2);
             shard.replicas.clear();
         }
-        let _ = node.receive(2, Message::TableReply { table }, ms(1));
+        let _ = node.receive_built(2, Message::TableReply { table }, ms(1));
         let mut asked = false;
         let mut now = ms(1);
         while now < ms(3_000) && !asked {
@@ -8488,12 +9352,12 @@ mod tests {
             leased: true,
             lacking: Vec::new(),
         };
-        let _ = node.receive(1, beat, ms(10));
+        let _ = node.receive_built(1, beat, ms(10));
         let ask = Message::PreVote {
             term: 2,
             accepted: (1, 1),
         };
-        let refused = node.receive(3, ask.clone(), ms(20));
+        let refused = node.receive_built(3, ask.clone(), ms(20));
         assert!(
             refused.contains(&(
                 3,
@@ -8504,7 +9368,7 @@ mod tests {
             )),
             "{refused:?}"
         );
-        let granted = node.receive(3, ask, ms(10) + config().silence + ms(1));
+        let granted = node.receive_built(3, ask, ms(10) + config().silence + ms(1));
         assert!(
             granted.contains(&(
                 3,

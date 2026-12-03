@@ -27,7 +27,9 @@
 //!   every pod forgets a key once its time comes, by its own wall clock, and past
 //!   `max_key_bytes` evicts those it may forget soonest. A shard it no longer holds leaves
 //!   its count in the turn that drops it, its keys handed out for its pod to free
-//!   ([`Node::take_dropped`]).
+//!   ([`Node::take_dropped`]). A whole copy that replaces what a pod holds of a shard is
+//!   built apart, its parts handed out for its pod to build ([`Node::take_builds`], a
+//!   [`Builder`]) and put in place whole once built ([`Node::built`]).
 //! - **Forming.** Pods never form a cluster on their own: the control plane names the pods to
 //!   form each generation of it, the first and any after a majority of the voting set is gone
 //!   ([`authority`]). A generation is the upper half of every term, so a cluster formed again
@@ -40,6 +42,7 @@
 #![forbid(unsafe_code)]
 
 pub mod authority;
+pub mod build;
 pub mod config;
 pub mod kept;
 pub mod key;
@@ -49,6 +52,7 @@ pub mod node;
 pub mod table;
 
 pub use authority::{Authority, Naming};
+pub use build::{Builder, Built, Work};
 pub use config::{Config, ConfigError};
 pub use kept::{Held, Kept};
 pub use key::{KIND_BIT, Kind};

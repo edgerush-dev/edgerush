@@ -136,7 +136,9 @@ pub fn cluster(seed: u64, shape: Shape) -> (World, Vec<NodeId>) {
     world.set_forwarding(shape.forwarding);
     world.set_forwarder_decides(shape.forwarder_decides);
     let pods = world.start_cluster(shape.pods);
-    let _formed = world.run_while_not(ms(10_000), World::settled);
+    // Preloaded into each holder's keys in place, not by copies: only once no whole copy is
+    // being built, which would replace them as it went in (#701).
+    let _formed = world.run_while_not(ms(10_000), |world| world.settled() && !world.building());
     world.preload(shape.preload);
     if let Some((limit, allow)) = shape.limit {
         world.set_limit(limit, allow);
