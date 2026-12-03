@@ -1786,8 +1786,7 @@ impl Metrics {
                 .sum(|shard| shard.idle.get().max(0).cast_unsigned()),
         );
         let name = "edgerush_worker_storage_bytes";
-        let help =
-            "Bytes of application storage the workers hold, as their last sweeps found them.";
+        let help = "Bytes of application storage the workers held just before their last sweeps.";
         scrape.family(name, Kind::Gauge, help);
         scrape.sample(
             name,

@@ -518,6 +518,41 @@ fn what_became_of_a_connection_is_counted() {
     }));
 }
 
+/// A worker's storage is said as it was just before its sweep let go of anything: memory
+/// waiting on its last piece to go is held, and charged, until then, so said after the
+/// sweep it would never show ([08](../../docs/08-observability.md)).
+#[test]
+fn storage_is_said_as_it_was_before_the_sweep() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    runtime.block_on(local.run_until(async {
+        let (upstream, _opened) = counting_upstream().await;
+        let proxy = sending_to(upstream);
+        let worker = Worker::with_limits(Arc::clone(&proxy), H1Limits::default());
+        let storage = Rc::clone(worker.blocks.borrow().storage());
+        // Let go of while a piece of it was held, and the piece gone since, with nothing let
+        // go of after it to find that out: it waits for the sweep.
+        let mut charge = storage.reserve(64 * 1024).unwrap();
+        let mut memory = bytes::BytesMut::zeroed(64 * 1024);
+        let piece = memory.split_to(1).freeze();
+        charge.outlive(memory);
+        drop(piece);
+        let before = storage.used();
+        assert!(before >= 64 * 1024, "{before}");
+
+        worker.look_over(false);
+        assert!(storage.used() < before, "the sweep let go of it");
+        let scrape = proxy.metrics.render(&[Some("web".to_owned())], &[], &[]);
+        assert!(
+            scrape.contains(&format!("\nedgerush_worker_storage_bytes {before}\n")),
+            "{scrape}"
+        );
+    }));
+}
+
 /// An exchange the worker could not pay for is counted as that, and not as the
 /// connection failing, which is what it would pass for among the I/O failures
 /// (14 §8).
