@@ -14535,6 +14535,15 @@ fn reset_stream_ack_cancels_retransmission(
     let mut buf = [0; 65535];
     let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
     assert_eq!(pipe.handshake(), Ok(()));
+    // EdgeRush: the clock held still. The client's ACK below is built by
+    // hand, and the client keeps no record of sending it. Were an earlier
+    // packet of the server's carrying an ACK sent long enough before the
+    // reset (9/8 of the round trip and at least 1 ms), as a busy machine may
+    // make it, the hand-built ACK would find that packet lost by time, and
+    // the server would send its ACK frame again in the PINGs below, covering
+    // the hand-built packet, which the client refuses as never sent
+    // (InvalidAckRange). Only the packet threshold is to find losses here.
+    let _held = clock::held::hold();
     assert_eq!(pipe.client.stream_send(0, b"req", receive_fin), Ok(3));
     assert_eq!(pipe.advance(), Ok(()));
     assert_eq!(pipe.server.stream_recv(0, &mut buf), Ok((3, receive_fin)));
