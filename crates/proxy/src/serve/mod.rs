@@ -227,7 +227,8 @@ fn why_stopped(error: &ExchangeError) -> Option<Stopped> {
         ExchangeError::Unconnected(Unconnected::Short(_)) => Stopped::Exhausted,
         ExchangeError::Unconnected(_) | ExchangeError::Io(_) => Stopped::Io,
         ExchangeError::RequestBody(_) => Stopped::RequestBody,
-        ExchangeError::Closed => Stopped::Closed,
+        ExchangeError::Closed | ExchangeError::Unanswered { cause: None, .. } => Stopped::Closed,
+        ExchangeError::Unanswered { cause: Some(_), .. } => Stopped::Io,
         ExchangeError::Unsolicited => Stopped::Unsolicited,
         ExchangeError::TooManyInterim { .. } | ExchangeError::InterimTooLong { .. } => {
             Stopped::Interim

@@ -353,6 +353,38 @@ impl Body for Replayed {
     }
 }
 
+/// `body` as it is to be sent, and what is kept of it to send again: nothing where there is
+/// nothing to keep, a request with no body being sent again from its head alone; the
+/// recording that already keeps it, where a rule's retry does, so that a body is copied and
+/// paid for once ([03 §6](../../../docs/03-data-plane.md)); and otherwise a recording
+/// made here.
+pub(crate) fn kept(
+    body: RequestBody,
+    end_stream: bool,
+    storage: &Rc<Storage>,
+) -> (RequestBody, Option<Recorded>) {
+    if end_stream {
+        return (body, None);
+    }
+    if let RequestBody::Recorded(tee) = &body {
+        let kept = tee.recorded();
+        return (body, Some(kept));
+    }
+    let (tee, kept) = Tee::new(body, storage);
+    (RequestBody::Recorded(Box::new(tee)), Some(kept))
+}
+
+/// The whole of a body to send again, from what `kept` kept of it, if there is one: all of
+/// it, where it went and was kept; or the body itself, where none of it went. `body` is
+/// what is still here of it: a body no stream took is let go of as one a stream took and
+/// left untouched is, and given back the same way.
+pub(crate) fn whole_again(kept: &Recorded, body: Option<RequestBody>) -> Option<RequestBody> {
+    drop(body);
+    kept.replay()
+        .map(RequestBody::Replayed)
+        .or_else(|| kept.given_back())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,5 +656,79 @@ mod tests {
         let (_tee, recorded) = Tee::new(RequestBody::Replayed(Replayed::of(vec![])), &ample());
         let again = recorded.replay().expect("nothing to wait for");
         assert!(again.is_end_stream());
+    }
+
+    /// A body a rule's retry already keeps as it goes is kept once: the same recording
+    /// serves a stream sent again, and nothing of it is copied, or paid for, a second time.
+    #[tokio::test]
+    async fn a_body_kept_for_a_retry_is_kept_once() {
+        let storage = Storage::with_provision(1 << 20, 0);
+        let frames = (0..1024)
+            .map(|_| Frame::data(Bytes::from_static(b"x")))
+            .collect();
+        let (tee, _for_the_retry) = Tee::new(RequestBody::Replayed(Replayed::of(frames)), &storage);
+        let (mut body, again) = kept(RequestBody::Recorded(Box::new(tee)), false, &storage);
+        while let Some(frame) = body.frame().await {
+            frame.unwrap();
+        }
+        assert_eq!(
+            storage.used(),
+            1024,
+            "a run of 1,024 bytes kept more than once"
+        );
+        assert!(again.and_then(|kept| kept.replay()).is_some());
+    }
+
+    /// A body nothing keeps yet is kept as it goes from here; one with nothing in it is
+    /// not kept at all, its head being all there is to send again.
+    #[tokio::test]
+    async fn a_body_nothing_keeps_is_kept_from_here() {
+        let storage = Storage::with_provision(1 << 20, 0);
+        let frames = vec![Frame::data(Bytes::from_static(b"hi"))];
+        let (mut body, again) = kept(RequestBody::Replayed(Replayed::of(frames)), false, &storage);
+        assert!(matches!(body, RequestBody::Recorded(_)));
+        while let Some(frame) = body.frame().await {
+            frame.unwrap();
+        }
+        assert!(again.and_then(|kept| kept.replay()).is_some());
+        let (_body, again) = kept(RequestBody::None, true, &storage);
+        assert!(again.is_none());
+    }
+
+    /// What is sent again of a body: all of it, from what was kept, once it went whole; the
+    /// body itself where none of it went, whether a stream took it or none did; nothing
+    /// where only part of it went.
+    #[tokio::test]
+    async fn a_body_is_sent_again_whole_or_not_at_all() {
+        let storage = Storage::with_provision(1 << 20, 0);
+        let two = || {
+            RequestBody::Replayed(Replayed::of(vec![
+                Frame::data(Bytes::from_static(b"a")),
+                Frame::data(Bytes::from_static(b"b")),
+            ]))
+        };
+        async fn all_of(body: Option<RequestBody>) -> Vec<u8> {
+            body.unwrap().collect().await.unwrap().to_bytes().to_vec()
+        }
+
+        let (body, again) = kept(two(), false, &storage);
+        let recorded = again.unwrap();
+        assert_eq!(all_of(whole_again(&recorded, Some(body))).await, b"ab");
+
+        let (body, again) = kept(two(), false, &storage);
+        let recorded = again.unwrap();
+        drop(body);
+        assert_eq!(all_of(whole_again(&recorded, None)).await, b"ab");
+
+        let (body, again) = kept(two(), false, &storage);
+        let recorded = again.unwrap();
+        let _went = body.collect().await.unwrap();
+        assert_eq!(all_of(whole_again(&recorded, None)).await, b"ab");
+
+        let (mut body, again) = kept(two(), false, &storage);
+        let recorded = again.unwrap();
+        let _one = body.frame().await.unwrap().unwrap();
+        drop(body);
+        assert!(whole_again(&recorded, None).is_none());
     }
 }

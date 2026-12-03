@@ -16,10 +16,13 @@
 //! Memory its owner lets go of is not always gone: a frame cut from a block shares the
 //! block's memory, and holds all of it for as long as the frame lives. So an owner that lets
 //! go of memory something else still holds a piece of hands it here with its charge
-//! ([`Charge::outlive`]), and the charge goes only when a [`Storage::sweep`] finds nothing
-//! else holding it — the one moment this end can learn that the last piece has gone
-//! (14 §3). The worker sweeps once a second, and a reservation that would not fit sweeps
-//! first: between two sweeps a worker streaming fast frees far more than its limit.
+//! ([`Charge::outlive`]), and the memory and its charge go only once storage finds nothing
+//! else holding it — trying to take it back is the one way this end can learn that the last
+//! piece has gone (14 §3). Each time memory is handed over, the [`LOOKED_AT`] that have
+//! waited longest are looked at, so that memory goes about as soon as its pieces do: a
+//! request whose body is kept leaves a block here, and left for the worker's once-a-second
+//! sweep, those are a second's worth of requests' blocks. The sweep looks at all of them,
+//! and so does a reservation that would not fit, first.
 //!
 //! One per worker, and it never leaves it. Nothing here does I/O or reads a clock.
 
@@ -27,7 +30,14 @@
 
 use bytes::BytesMut;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
+
+/// How many of the memories waiting on pieces of them are looked at each time another
+/// joins them, the longest waiting first. More than one, so that those nothing holds go
+/// faster than more come: what waits is then no more than about twice what is let go of
+/// while its pieces are held.
+pub const LOOKED_AT: usize = 2;
 
 /// What a worker may hold for requests unless it is told otherwise: the data plane's
 /// ceiling, which its memory limit is shared out under ([`edgerush_config::memory`]).
@@ -45,8 +55,8 @@ pub struct Storage {
     provision: usize,
     used: Cell<usize>,
     /// Memory its owner let go of while something else still held a piece of it, and what
-    /// it is charged.
-    outlived: RefCell<Vec<(BytesMut, usize)>>,
+    /// it is charged: the longest waiting first, but for any passed over while still held.
+    outlived: RefCell<VecDeque<(BytesMut, usize)>>,
 }
 
 /// A reservation refused: it would have taken the worker past its limit.
@@ -74,7 +84,7 @@ impl Storage {
             limit,
             provision,
             used: Cell::new(0),
-            outlived: RefCell::new(Vec::new()),
+            outlived: RefCell::new(VecDeque::new()),
         })
     }
 
@@ -90,6 +100,26 @@ impl Storage {
             }
             !alone
         });
+        self.used.set(self.used.get().saturating_sub(released));
+    }
+
+    /// Keeps `memory`, charged `bytes`, until nothing else holds it; and first frees those of
+    /// the [`LOOKED_AT`] longest waiting that nothing holds any more, passing over to the
+    /// back of the line those that are still held.
+    fn wait_on(&self, memory: BytesMut, bytes: usize) {
+        let mut outlived = self.outlived.borrow_mut();
+        let mut released = 0;
+        for _ in 0..LOOKED_AT.min(outlived.len()) {
+            let Some((mut oldest, charged)) = outlived.pop_front() else {
+                break;
+            };
+            if held_by_nothing_else(&mut oldest, charged) {
+                released += charged;
+            } else {
+                outlived.push_back((oldest, charged));
+            }
+        }
+        outlived.push_back((memory, bytes));
         self.used.set(self.used.get().saturating_sub(released));
     }
 
@@ -277,9 +307,9 @@ impl Charge {
     }
 
     /// Lets go of `memory`, which this pays for, keeping its charge if anything else still
-    /// holds a piece of it. The charge is then left with the account until a
-    /// [`Storage::sweep`] finds the memory held by nothing else, and this charges nothing
-    /// from now on.
+    /// holds a piece of it. The charge is then left with the account, with the memory,
+    /// until the account finds it held by nothing else — as more memory is let go of, or at
+    /// a [`Storage::sweep`] — and this charges nothing from now on.
     ///
     /// `memory` must be the whole of what this pays for, or what is left of it after pieces
     /// were split off: whether anything else holds it is learned by trying to take back as
@@ -287,7 +317,7 @@ impl Charge {
     pub fn outlive(&mut self, mut memory: BytesMut) {
         if !held_by_nothing_else(&mut memory, self.bytes) {
             let bytes = std::mem::take(&mut self.bytes);
-            self.storage.outlived.borrow_mut().push((memory, bytes));
+            self.storage.wait_on(memory, bytes);
         }
     }
 }
@@ -308,6 +338,7 @@ impl Drop for Charge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use proptest::prelude::*;
 
     #[test]
@@ -452,6 +483,46 @@ mod tests {
         assert_eq!((storage.used(), storage.outlived()), (0, 0));
     }
 
+    /// Memory `size` long let go of with a piece of it still held, and the piece.
+    fn outlived(storage: &Rc<Storage>, size: usize) -> Bytes {
+        let mut charge = storage.reserve(size).unwrap();
+        let mut memory = BytesMut::zeroed(size);
+        let piece = memory.split_to(1).freeze();
+        charge.outlive(memory);
+        piece
+    }
+
+    /// Memory outlived goes, with its charge, as more memory is outlived, with no sweep:
+    /// the two that have waited longest are looked at each time, freed if nothing holds
+    /// them any more and passed over, to be looked at again, if something still does.
+    #[test]
+    fn memory_outlived_goes_once_its_pieces_have_as_more_is_outlived() {
+        let storage = Storage::new(1024);
+        let first = outlived(&storage, 64);
+        let second = outlived(&storage, 32);
+        assert_eq!((storage.used(), storage.outlived()), (96, 2));
+
+        drop(second);
+        let third = outlived(&storage, 16);
+        assert_eq!(
+            (storage.used(), storage.outlived()),
+            (64 + 16, 2),
+            "the second, free, not freed, or the first, still held, freed"
+        );
+
+        drop(first);
+        let fourth = outlived(&storage, 8);
+        assert_eq!(
+            (storage.used(), storage.outlived()),
+            (16 + 8, 2),
+            "the first, passed over while held, not looked at again"
+        );
+
+        drop((third, fourth));
+        storage.sweep();
+        assert_eq!((storage.used(), storage.outlived()), (0, 0));
+    }
+
     /// Memory freed since the last sweep is not held against a reservation: one that would
     /// not fit looks again before it is refused. Between sweeps a worker streaming fast can
     /// free far more than its limit, and refusing then fails answers for memory nothing
@@ -515,6 +586,35 @@ mod tests {
     }
 
     proptest! {
+        /// However long each piece is held, up to `MOST` more memories outlived after its
+        /// own, no more than about twice that many wait, with no sweep: memory a worker
+        /// lets go of goes about as soon as its pieces do, not at the next sweep, which at a
+        /// block a request would be a second's worth of requests' blocks. What is charged is
+        /// always what is waiting.
+        #[test]
+        fn memory_outlived_waits_about_as_long_as_its_pieces_are_held(
+            held_for in proptest::collection::vec(0usize..=16, 1..400),
+        ) {
+            const MOST: usize = 16;
+            const SIZE: usize = 64;
+            let storage = Storage::new(usize::MAX / 2);
+            // Each piece, and the turn it goes at.
+            let mut pieces: Vec<(usize, Bytes)> = Vec::new();
+            for (now, held_for) in held_for.into_iter().enumerate() {
+                pieces.retain(|(goes, _)| *goes > now);
+                pieces.push((now + held_for, outlived(&storage, SIZE)));
+                prop_assert!(
+                    storage.outlived() <= 2 * MOST + 3,
+                    "{} waiting at turn {now}",
+                    storage.outlived()
+                );
+                prop_assert_eq!(storage.used(), SIZE * storage.outlived());
+            }
+            drop(pieces);
+            storage.sweep();
+            prop_assert_eq!((storage.used(), storage.outlived()), (0, 0));
+        }
+
         /// Against the plainest account there is — a list of what is held — whatever is
         /// reserved and dropped in whatever order: a reservation succeeds exactly when it
         /// fits, what is held is the sum of the charges alive, and it never passes the

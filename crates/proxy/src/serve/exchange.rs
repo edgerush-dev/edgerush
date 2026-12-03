@@ -13,6 +13,7 @@ use crate::interim::Interim;
 use crate::metrics::{Answer, Socket, Stopped};
 use crate::raw::RawAnswer;
 use crate::request_body::{RequestBody, RequestBodyError};
+use crate::retry::replay;
 use crate::timers::{Alarm, Timers};
 use crate::tunnel::{Backend, Bounds as TunnelBounds, Switched, Tunneled};
 use crate::upstream::balancing::InFlight;
@@ -42,8 +43,10 @@ impl Worker {
     /// Sends a request by EdgeRush's own path and returns the answer's head and body.
     ///
     /// A connection comes out of the pool where there is one to use, and is opened where
-    /// there is not; either way the answer's body carries the way back, and the
-    /// connection returns only if the body earns it ([13 §6](../../docs/13-http1-upstream.md)).
+    /// there is not, or where `fresh` says to open one whatever is kept; either way the
+    /// answer's body carries the way back, and the connection returns only if the body
+    /// earns it ([13 §6](../../docs/13-http1-upstream.md)). A connection that ends before
+    /// any answer says whether it was a kept one ([`ExchangeError::Unanswered`]).
     ///
     /// # Errors
     ///
@@ -65,6 +68,7 @@ impl Worker {
         interim: Option<Interim>,
         head_by_rule: bool,
         upgrading: bool,
+        fresh: bool,
         admitted: &mut Option<Admitted>,
     ) -> Result<(RawAnswer, Box<H1Body<UpstreamSocket, B>>), ExchangeError>
     where
@@ -84,7 +88,12 @@ impl Worker {
         // below is waited on.
         let mut kept = None;
         loop {
-            let found = self.pool.borrow_mut().take(identity, &self.limits);
+            // One asked for fresh passes over whatever is kept.
+            let found = if fresh {
+                None
+            } else {
+                self.pool.borrow_mut().take(identity, &self.limits)
+            };
             let Some((mut socket, opened)) = found else {
                 break;
             };
@@ -101,6 +110,7 @@ impl Worker {
             self.proxy.metrics.socket(Socket::Discarded);
             socket.close();
         }
+        let reused = kept.is_some();
         let (socket, opened) = match kept {
             Some(reused) => {
                 self.proxy.metrics.socket(Socket::Reused);
@@ -161,7 +171,15 @@ impl Worker {
         }
         let (answer, rest) = exchange
             .send(method, uri, headers, nominated, sending, body, &self.limits)
-            .await?;
+            .await
+            .map_err(|error| match error {
+                ExchangeError::Unanswered { wrote, cause, .. } => ExchangeError::Unanswered {
+                    wrote,
+                    kept: reused,
+                    cause,
+                },
+                error => error,
+            })?;
 
         // The request may still be going out; what is left of it goes with the body,
         // which drives it while the client reads the answer. Boxed where it is made, so
@@ -356,22 +374,62 @@ impl Worker {
     ) -> Result<(RawAnswer, Body), Answer> {
         // Lent to a connect the exchange opens, and given back with it.
         let mut lent = Some(admitted);
-        let answer = match self
-            .through_h1(
-                endpoint,
-                head.method(),
-                head.uri(),
-                head.outgoing(),
-                nominated,
-                sending,
-                body,
-                interim,
-                head_by_rule,
-                directed.websocket.is_some(),
-                &mut lent,
-            )
-            .await
-        {
+        // Kept as it goes, as the HTTP/2 client keeps it, for a kept connection the
+        // upstream closes as the request goes out on it (13 §6).
+        let storage = Rc::clone(self.blocks.borrow().storage());
+        let end_stream = matches!(sending, Sending::None) || body.is_end_stream();
+        let (mut body, kept) = replay::kept(body, end_stream, &storage);
+        let listened = interim.clone();
+        let mut interim = interim;
+        let mut fresh = false;
+        let answered = loop {
+            let tried = self
+                .through_h1(
+                    endpoint,
+                    head.method(),
+                    head.uri(),
+                    head.outgoing(),
+                    nominated,
+                    sending,
+                    body,
+                    interim.take(),
+                    head_by_rule,
+                    directed.websocket.is_some(),
+                    fresh,
+                    &mut lent,
+                )
+                .await;
+            let Err(ExchangeError::Unanswered {
+                wrote, kept: true, ..
+            }) = &tried
+            else {
+                break tried;
+            };
+            if fresh || (*wrote && !head.method().is_idempotent()) {
+                break tried;
+            }
+            // Nothing of an answer came, so nothing went on to the client: a body none of
+            // which went goes with what its client is to hear, as a retry's does; one sent
+            // again from what was kept went whole, and its client has heard all it will.
+            let again = match &kept {
+                None => Some((RequestBody::None, listened.clone())),
+                Some(kept) => kept
+                    .replay()
+                    .map(|replayed| (RequestBody::Replayed(replayed), None))
+                    .or_else(|| kept.given_back().map(|body| (body, listened.clone()))),
+            };
+            let Some((whole, hearing)) = again else {
+                break tried;
+            };
+            self.proxy.metrics.socket(Socket::Stale);
+            if let Some(upstream) = self.proxy.metrics.upstream(directed.upstream.slot()) {
+                upstream.retries.inc();
+            }
+            body = whole;
+            interim = hearing;
+            fresh = true;
+        };
+        let answer = match answered {
             Ok(answer) => answer,
             Err(error) => {
                 if let Some(why) = why_stopped(&error) {
