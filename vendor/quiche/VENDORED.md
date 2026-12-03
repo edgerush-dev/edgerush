@@ -36,7 +36,11 @@ Every change is marked `EdgeRush:` in the source.
   failed on a busy machine. Those reads now go through `clock::now()` (`src/clock.rs`):
   `Instant::now()` in every build but quiche's own tests, where a test may hold its
   thread's clock still and move it on by hand (`clock::held`). The delayed-ACK tests hold
-  it from the end of the handshake.
+  it from the end of the handshake, and so does quiche's own
+  `reset_stream_ack_cancels_retransmission`: its client sends an ACK built by hand, which
+  it keeps no record of, and after a stall that ACK found an earlier packet of the
+  server's lost by time; that packet's ACK frame, sent again, covered the hand-built
+  packet, and the client refused it as never sent.
 - **A server follows every NAT rebinding.** A server's paths are capped at its
   `active_connection_id_limit`, two by default, and a new path found room only by dropping
   one that held no Destination Connection ID. A path the peer has left keeps its ID, and
