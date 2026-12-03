@@ -2191,7 +2191,7 @@ mod tests {
             wall,
             hears: vec![(1, ms(950))],
             leased: false,
-            lacking: 0,
+            lacking: Vec::new(),
         };
         let _ = running
             .node

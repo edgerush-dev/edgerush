@@ -306,7 +306,9 @@ pub fn first(members: &BTreeMap<NodeId, String>, shards: u16, replicas: usize, t
 /// the address it gave): new members taken in, members gone taken out, each shard whose owner is gone given to a live
 /// replica with its term raised, replicas gone replaced so that each shard keeps `replicas`
 /// live copies where it can, and the voting set worked towards. `None` when nothing changes.
-/// The term and version are left to the publisher.
+/// The term and version are left to the publisher. `lacking` holds the shards each member
+/// last said, under `table`, that it holds no whole copy of; a member it does not name said
+/// nothing under `table`.
 #[must_use]
 pub fn repair(
     table: &Table,
@@ -314,6 +316,7 @@ pub fn repair(
     answering: &BTreeSet<NodeId>,
     joining: &BTreeMap<NodeId, String>,
     replicas: usize,
+    lacking: &BTreeMap<NodeId, BTreeSet<ShardId>>,
 ) -> Option<Table> {
     let mut next = table.clone();
     next.members.retain(|member, _| live.contains(member));
@@ -328,18 +331,27 @@ pub fn repair(
     let members = next.members.clone();
     next.draining.retain(|member| members.contains_key(member));
     let gone = |member: &NodeId| !members.contains_key(member);
-    for shard in &mut next.shards {
+    for (index, shard) in next.shards.iter_mut().enumerate() {
         shard.replicas.retain(|replica| !gone(replica));
         if shard.owner.is_some_and(|owner| gone(&owner)) {
-            // The first live replica not draining that has answered the leader — one the
-            // leader hears but that does not hear it may hold no lease, and never serve — else
-            // the first not draining, else any live replica.
+            // A live replica not draining that has answered the leader — one the leader hears
+            // but that does not hear it may hold no lease, and never serve — else the first not
+            // draining, else any live replica. Of the first kind, one known to hold the shard
+            // whole first, then one not known either way, then one said to lack it, the first
+            // of each: one still taking its whole copy serves only when no other can (#701).
             let not_draining = |replica: &NodeId| !next.draining.contains(replica);
+            let id = ShardId::try_from(index).ok();
+            let known = |replica: &NodeId| match (id, lacking.get(replica)) {
+                (Some(id), Some(shards)) if shards.contains(&id) => 2,
+                (Some(_), Some(_)) => 0,
+                _ => 1,
+            };
             let promoted = shard
                 .replicas
                 .iter()
                 .copied()
-                .find(|replica| not_draining(replica) && answering.contains(replica))
+                .filter(|replica| not_draining(replica) && answering.contains(replica))
+                .min_by_key(known)
                 .or_else(|| shard.replicas.iter().copied().find(not_draining))
                 .or_else(|| shard.replicas.first().copied());
             if let Some(promoted) = promoted {
@@ -817,10 +829,10 @@ mod tests {
         let mut joining = named(&[4]);
         joining.insert(2, "elsewhere:7000".to_owned());
         let all = set(&[1, 2, 3, 4]);
-        let joined = repair(&table, &all, &all, &joining, 2).unwrap();
+        let joined = repair(&table, &all, &all, &joining, 2, &BTreeMap::new()).unwrap();
         assert_eq!(joined.members, named(&[1, 2, 3, 4]));
         let live = set(&[2, 3, 4]);
-        let gone = repair(&joined, &live, &live, &BTreeMap::new(), 2).unwrap();
+        let gone = repair(&joined, &live, &live, &BTreeMap::new(), 2, &BTreeMap::new()).unwrap();
         assert_eq!(gone.members, named(&[2, 3, 4]));
         assert_eq!(joined.with_changes(gone.changes_from(&joined)), Some(gone));
     }
@@ -877,7 +889,15 @@ mod tests {
     #[test]
     fn a_member_gone_has_its_shards_taken_by_a_replica_with_their_term_raised() {
         let table = first(&named(&[1, 2, 3]), 3, 2, 1);
-        let next = repair(&table, &set(&[2, 3]), &set(&[2, 3]), &BTreeMap::new(), 2).unwrap();
+        let next = repair(
+            &table,
+            &set(&[2, 3]),
+            &set(&[2, 3]),
+            &BTreeMap::new(),
+            2,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         assert_eq!(ids(&next), [2, 3]);
         assert_eq!(next.shards[0].owner, Some(2));
         assert_eq!(next.shards[0].term, 2);
@@ -892,8 +912,54 @@ mod tests {
             "the floor keeps the gone one, absent"
         );
         assert_eq!(
-            repair(&next, &set(&[2, 3]), &set(&[2, 3]), &BTreeMap::new(), 2),
+            repair(
+                &next,
+                &set(&[2, 3]),
+                &set(&[2, 3]),
+                &BTreeMap::new(),
+                2,
+                &BTreeMap::new()
+            ),
             None
+        );
+    }
+
+    /// A gone owner's shard goes to a replica its leader knows holds the shard whole, under the
+    /// leader's table, before one not known to, and to one not known before one that said it
+    /// lacks it: a replica still taking its whole copy serves only when no other can (#701).
+    #[test]
+    fn a_gone_owners_shard_goes_first_to_a_replica_holding_it_whole() {
+        let table = first(&named(&[1, 2, 3, 4]), 4, 2, 1);
+        assert_eq!(table.shards[0].owner, Some(1));
+        assert_eq!(table.shards[0].replicas, [2, 3]);
+        let live = set(&[2, 3, 4]);
+        let said = |lacking: &[(NodeId, &[ShardId])]| -> BTreeMap<NodeId, BTreeSet<ShardId>> {
+            lacking
+                .iter()
+                .map(|(member, shards)| (*member, shards.iter().copied().collect()))
+                .collect()
+        };
+        let promoted = |answering: &BTreeSet<NodeId>,
+                        lacking: &BTreeMap<NodeId, BTreeSet<ShardId>>| {
+            let next = repair(&table, &live, answering, &BTreeMap::new(), 2, lacking).unwrap();
+            next.shards[0].owner
+        };
+        // Nothing said: the first, as ever.
+        assert_eq!(promoted(&live, &BTreeMap::new()), Some(2));
+        // The first lacks it, the second holds it whole.
+        assert_eq!(promoted(&live, &said(&[(2, &[0]), (3, &[])])), Some(3));
+        // The first lacks it, the second said nothing under this table: not known to lack it.
+        assert_eq!(promoted(&live, &said(&[(2, &[0])])), Some(3));
+        // The second holds it whole, the first said nothing: the one known to hold it.
+        assert_eq!(promoted(&live, &said(&[(3, &[])])), Some(3));
+        // Another shard lacking says nothing of this one.
+        assert_eq!(promoted(&live, &said(&[(2, &[1]), (3, &[])])), Some(2));
+        // Both lack it: the first, as ever, rather than nobody.
+        assert_eq!(promoted(&live, &said(&[(2, &[0]), (3, &[0])])), Some(2));
+        // One holding it whole that does not answer the leader comes after one that does.
+        assert_eq!(
+            promoted(&set(&[2, 4]), &said(&[(2, &[0]), (3, &[])])),
+            Some(2)
         );
     }
 
@@ -903,7 +969,15 @@ mod tests {
     #[test]
     fn a_shard_with_every_copy_gone_is_taken_by_a_live_member() {
         let table = first(&named(&[1, 2, 3]), 3, 0, 1);
-        let next = repair(&table, &set(&[1, 3]), &set(&[1, 3]), &BTreeMap::new(), 0).unwrap();
+        let next = repair(
+            &table,
+            &set(&[1, 3]),
+            &set(&[1, 3]),
+            &BTreeMap::new(),
+            0,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         assert_eq!(ids(&next), [1, 3]);
         for shard in &next.shards {
             assert!(shard.owner.is_some_and(|owner| owner != 2), "{next:?}");
@@ -914,7 +988,7 @@ mod tests {
         let both = |shard: &Shard| shard.owner == Some(1) && shard.replicas == [2];
         assert!(wide.shards.iter().any(both), "{wide:?}");
         let live = set(&[3, 4, 5]);
-        let next = repair(&wide, &live, &live, &BTreeMap::new(), 1).unwrap();
+        let next = repair(&wide, &live, &live, &BTreeMap::new(), 1, &BTreeMap::new()).unwrap();
         for shard in &next.shards {
             assert!(
                 shard.owner.is_some_and(|owner| live.contains(&owner)),
@@ -927,8 +1001,24 @@ mod tests {
     #[test]
     fn a_member_joining_takes_replicas_and_a_vote_in_place_of_one_gone() {
         let table = first(&named(&[1, 2, 3]), 3, 2, 1);
-        let gone = repair(&table, &set(&[2, 3]), &set(&[2, 3]), &BTreeMap::new(), 2).unwrap();
-        let joined = repair(&gone, &set(&[2, 3, 4]), &set(&[2, 3, 4]), &named(&[4]), 2).unwrap();
+        let gone = repair(
+            &table,
+            &set(&[2, 3]),
+            &set(&[2, 3]),
+            &BTreeMap::new(),
+            2,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let joined = repair(
+            &gone,
+            &set(&[2, 3, 4]),
+            &set(&[2, 3, 4]),
+            &named(&[4]),
+            2,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         assert_eq!(ids(&joined), [2, 3, 4]);
         assert_eq!(joined.voting, [2, 3, 4]);
         for shard in &joined.shards {
@@ -1151,7 +1241,7 @@ mod tests {
         round: usize,
     ) -> Option<Table> {
         let joining = named(&live.iter().copied().collect::<Vec<_>>());
-        let repaired = repair(table, live, live, &joining, replicas);
+        let repaired = repair(table, live, live, &joining, replicas, &BTreeMap::new());
         let mut next = repaired.clone().unwrap_or_else(|| table.clone());
         let planned = plan_moves(&next, live, live, 16);
         next = planned.clone().unwrap_or(next);
@@ -1228,7 +1318,15 @@ mod tests {
         // The first plan asks for exactly its share, 9 copies: its shards owned, each to it
         // holding no copy, and relocations, counted together, none to be given back later.
         let all = set(&[1, 2, 3, 4]);
-        let joined = repair(&table, &all, &all, &named(&[1, 2, 3, 4]), 2).unwrap();
+        let joined = repair(
+            &table,
+            &all,
+            &all,
+            &named(&[1, 2, 3, 4]),
+            2,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let planned = plan_moves(&joined, &all, &all, 16).unwrap();
         assert!(
             planned.moves.iter().all(|planned| planned.to == 4),

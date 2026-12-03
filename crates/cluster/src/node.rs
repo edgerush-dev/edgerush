@@ -66,7 +66,7 @@ pub enum Changed {
 }
 
 /// What a pod last heard from another.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Heard {
     at: Time,
     term: u64,
@@ -83,8 +83,8 @@ struct Heard {
     echo: Option<Time>,
     /// Whether it held a lease when it sent it.
     leased: bool,
-    /// How many shards its table makes it a replica of that it holds no whole copy of.
-    lacking: u32,
+    /// The shards its table makes it a replica of that it holds no whole copy of.
+    lacking: Vec<ShardId>,
 }
 
 /// A copy coming in parts, as far as its parts have come in turn.
@@ -769,10 +769,9 @@ impl<V: Held> Node<V> {
         self.lacks().next().is_none()
             && table.members.keys().all(|member| {
                 *member == self.id
-                    || self
-                        .heard
-                        .get(member)
-                        .is_some_and(|heard| heard.committed == table.stamp() && heard.lacking == 0)
+                    || self.heard.get(member).is_some_and(|heard| {
+                        heard.committed == table.stamp() && heard.lacking.is_empty()
+                    })
             })
     }
 
@@ -1037,7 +1036,7 @@ impl<V: Held> Node<V> {
                 .committed
                 .as_ref()
                 .is_some_and(|table| self.leased(table, now)),
-            lacking: u32::try_from(self.lacks().count()).unwrap_or(u32::MAX),
+            lacking: self.lacks().map(|(shard, _, _)| shard).collect(),
         }
     }
 
@@ -1288,8 +1287,27 @@ impl<V: Held> Node<V> {
             .filter(|peer| self.mutual(*peer, now, self.config.stop_serving))
             .chain(std::iter::once(self.id))
             .collect();
+        // What each member last said, under this table, it holds no whole copy of, it its own:
+        // a gone owner's shard goes to a replica holding it whole first (#701).
+        let lacking: BTreeMap<NodeId, BTreeSet<ShardId>> = self
+            .heard
+            .iter()
+            .filter(|(_, heard)| heard.committed == table.stamp())
+            .map(|(member, heard)| (*member, heard.lacking.iter().copied().collect()))
+            .chain(std::iter::once((
+                self.id,
+                self.lacks().map(|(shard, _, _)| shard).collect(),
+            )))
+            .collect();
         // The next table, made only once something changes it: most ticks nothing does.
-        let mut next = table::repair(&table, &heard, &answering, &joining, self.config.replicas);
+        let mut next = table::repair(
+            &table,
+            &heard,
+            &answering,
+            &joining,
+            self.config.replicas,
+            &lacking,
+        );
         for member in self.draining_asked.keys() {
             let current = next.as_ref().unwrap_or(&table);
             if current.has_member(*member) && !current.is_draining(*member) {
@@ -4334,7 +4352,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
-                    lacking: 0,
+                    lacking: Vec::new(),
                 };
                 let _ = owner.receive(peer, heard, now);
             }
@@ -5955,7 +5973,7 @@ mod tests {
             wall: 0,
             hears: Vec::new(),
             leased: true,
-            lacking: 0,
+            lacking: Vec::new(),
         };
         let _ = node.receive(9, beat, ms(2));
         let sent_to = |out: &Outbox, to: NodeId| {
@@ -5984,7 +6002,7 @@ mod tests {
             wall: 0,
             hears: Vec::new(),
             leased: true,
-            lacking: 0,
+            lacking: Vec::new(),
         };
         let _ = node.receive(1, beat(ms(50)), ms(10));
         let _ = node.receive(1, beat(ms(20)), ms(11));
@@ -6015,7 +6033,7 @@ mod tests {
             wall,
             hears: vec![(2, echo)],
             leased: true,
-            lacking: 0,
+            lacking: Vec::new(),
         };
         let skew = |time: Time| i64::try_from(time).unwrap();
         // Its own heartbeat sent at 950 ms echoed at 1 s: its wall clock 10.975 s in between.
@@ -6119,7 +6137,7 @@ mod tests {
             wall: 0,
             hears: Vec::new(),
             leased: true,
-            lacking: 0,
+            lacking: Vec::new(),
         };
         let _ = node.receive(3, beat, ms(1));
         let stood = (2..500).any(|at| {
@@ -6144,7 +6162,7 @@ mod tests {
             wall: 0,
             hears: Vec::new(),
             leased: true,
-            lacking: 0,
+            lacking: Vec::new(),
         };
         let _ = node.receive(3, beat, ms(2));
         let asked = (3..3_000).any(|at| {
@@ -6306,7 +6324,7 @@ mod tests {
                 wall: 0,
                 hears: vec![(1, ms(5)), (2, ms(5)), (3, ms(5))],
                 leased: true,
-                lacking: 0,
+                lacking: Vec::new(),
             };
             let _ = node.receive(peer, beat, ms(5));
         }
@@ -6379,7 +6397,7 @@ mod tests {
                 wall: 0,
                 hears: vec![(1, ms(5)), (2, ms(5)), (3, ms(5))],
                 leased: true,
-                lacking: 0,
+                lacking: Vec::new(),
             };
             let _ = node.receive(peer, beat, ms(5));
         }
@@ -6488,7 +6506,7 @@ mod tests {
                 wall: 0,
                 hears: vec![(1, now), (2, now), (3, now)],
                 leased: true,
-                lacking: 0,
+                lacking: Vec::new(),
             };
             let _ = node.receive(from, beat, now);
         };
@@ -6536,7 +6554,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
-                    lacking: 0,
+                    lacking: Vec::new(),
                 };
                 let _ = node.receive(peer, beat, now);
             }
@@ -6706,7 +6724,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
-                    lacking: 0,
+                    lacking: Vec::new(),
                 };
                 let _ = node.receive(peer, beat, now);
             }
@@ -6793,7 +6811,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
-                    lacking: 0,
+                    lacking: Vec::new(),
                 };
                 let _ = node.receive(peer, beat, now);
             }
@@ -6916,7 +6934,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
-                    lacking: 0,
+                    lacking: Vec::new(),
                 };
                 let _ = node.receive(peer, beat, now);
             }
@@ -7004,7 +7022,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
-                    lacking: 0,
+                    lacking: Vec::new(),
                 };
                 let _ = node.receive(peer, beat, now);
             }
@@ -7511,7 +7529,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
-                    lacking: 0,
+                    lacking: Vec::new(),
                 };
                 let _ = owner.receive(peer, heard, now);
             }
@@ -7558,7 +7576,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now)],
                     leased: true,
-                    lacking: 0,
+                    lacking: Vec::new(),
                 };
                 let _ = node.receive(peer, beat, now);
             }
@@ -7568,7 +7586,8 @@ mod tests {
         assert!(node.ready(0));
         let live = [2, 3, 4].into_iter().collect();
         let joining = named(&[4]);
-        let Some(mut without) = table::repair(&first, &live, &live, &joining, 0) else {
+        let Some(mut without) = table::repair(&first, &live, &live, &joining, 0, &BTreeMap::new())
+        else {
             panic!("pod 1 not left out");
         };
         without.version = 2;
@@ -7602,7 +7621,7 @@ mod tests {
     fn a_new_pod_is_not_ready_while_a_replica_lacks_its_copy() {
         let mut three = config();
         three.shards = 3;
-        let hear = |node: &mut Node, committed: Stamp, lacking: u32, now: Time| {
+        let hear = |node: &mut Node, committed: Stamp, lacking: &[ShardId], now: Time| {
             for peer in [2, 3] {
                 let beat = Message::Heartbeat {
                     term: 1,
@@ -7613,7 +7632,11 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now)],
                     leased: true,
-                    lacking: if peer == 3 { lacking } else { 0 },
+                    lacking: if peer == 3 {
+                        lacking.to_vec()
+                    } else {
+                        Vec::new()
+                    },
                 };
                 let _ = node.receive(peer, beat, now);
             }
@@ -7624,34 +7647,107 @@ mod tests {
             table: table.clone(),
         };
         let _ = node.receive(3, reply(&bare), 0);
-        hear(&mut node, bare.stamp(), 1, 0);
+        hear(&mut node, bare.stamp(), &[0], 0);
         let _ = node.tick(0);
         assert!(!node.ready(0), "3 lacks a copy");
-        hear(&mut node, (1, 9), 0, ms(1));
+        hear(&mut node, (1, 9), &[], ms(1));
         let _ = node.tick(ms(1));
         assert!(!node.ready(ms(1)), "3 speaks of another table");
-        hear(&mut node, bare.stamp(), 0, ms(2));
+        hear(&mut node, bare.stamp(), &[], ms(2));
         let _ = node.tick(ms(2));
         assert!(node.ready(ms(2)), "every replica whole");
         let replicated = table::first(&named(&[1, 2, 3]), 3, 2, 1);
         let mut lacking = Node::new(1, address(1), three, [2, 3]);
         let _ = lacking.receive(3, reply(&replicated), 0);
-        hear(&mut lacking, replicated.stamp(), 0, 0);
+        hear(&mut lacking, replicated.stamp(), &[], 0);
         let _ = lacking.tick(0);
         assert!(!lacking.ready(0), "it lacks the copies it replicates");
         let said = lacking.tick(ms(500));
-        let counts: Vec<u32> = said
+        let lists: Vec<Vec<ShardId>> = said
             .iter()
             .filter_map(|(_, message)| match message {
-                Message::Heartbeat { lacking, .. } => Some(*lacking),
+                Message::Heartbeat { lacking, .. } => Some(lacking.clone()),
                 _ => None,
             })
             .collect();
-        assert!(!counts.is_empty(), "no heartbeat");
+        assert!(!lists.is_empty(), "no heartbeat");
         assert!(
-            counts.iter().all(|count| *count == 2),
-            "it says it lacks two: {counts:?}"
+            lists.iter().all(|list| *list == [1, 2]),
+            "it says it lacks the two it replicates: {lists:?}"
         );
+    }
+
+    /// A leader gives a gone owner's shard to a replica that holds it whole before one that
+    /// lacks it, itself among them: pod 4 is never heard, its shard 3 replicated on pods 1
+    /// (the leader, which holds no copy) and 2, and goes to 2, though 1 comes first, whether 2
+    /// says it lacks nothing or said it lacked shard 3 under another table, which says
+    /// nothing of this one (#701).
+    #[test]
+    fn a_leader_gives_a_gone_owners_shard_to_a_replica_holding_it_whole() {
+        let whole = |committed: Stamp| (committed, Vec::new());
+        let under_another = |_: Stamp| ((0, 1), vec![3]);
+        for two_says in [
+            &whole as &dyn Fn(Stamp) -> (Stamp, Vec<ShardId>),
+            &under_another,
+        ] {
+            let table = led_without_pod_4(two_says);
+            assert!(!table.has_member(4), "{table:?}");
+            assert_eq!(table.shards[3].owner, Some(2), "{table:?}");
+            assert_eq!(table.shards[3].term, 2);
+        }
+    }
+
+    /// The table pod 1 leads to of four, pod 4 never heard; pods 2 and 3 grant and accept
+    /// whatever it asks, and hear it, pod 2 saying what `two_says` makes of pod 1's table.
+    fn led_without_pod_4(two_says: &dyn Fn(Stamp) -> (Stamp, Vec<ShardId>)) -> Table {
+        let mut node = Node::new(1, address(1), config(), [2, 3, 4]);
+        let first = table::first(&named(&[1, 2, 3, 4]), 4, 2, 1);
+        assert_eq!(first.shards[3].owner, Some(4));
+        assert_eq!(first.shards[3].replicas, [1, 2]);
+        let _ = node.receive(2, Message::TableReply { table: first }, ms(1));
+        let mut now = ms(1);
+        while now < ms(3_000) {
+            now += ms(10);
+            let mut queue = node.tick(now);
+            for peer in [2, 3] {
+                let (committed, lacking) = if peer == 2 {
+                    two_says(node.committed_stamp())
+                } else {
+                    (node.committed_stamp(), Vec::new())
+                };
+                let beat = Message::Heartbeat {
+                    term: node.term(),
+                    leader: node.is_leader().then_some(1),
+                    committed,
+                    fresh: false,
+                    sent: now,
+                    wall: 0,
+                    hears: vec![(1, now), (2, now), (3, now)],
+                    leased: true,
+                    lacking,
+                };
+                queue.extend(node.receive(peer, beat, now));
+            }
+            while let Some((to, message)) = queue.pop() {
+                let answer = match message {
+                    Message::PreVote { term, .. } => Message::PreVoteReply {
+                        term,
+                        granted: true,
+                    },
+                    Message::StartJoin { term, .. } => Message::Join { term },
+                    Message::Publish { table } => Message::PublishAck {
+                        stamp: table.stamp(),
+                    },
+                    Message::PublishChanges { changes, .. } => Message::PublishAck {
+                        stamp: (changes.term, changes.version),
+                    },
+                    _ => continue,
+                };
+                queue.extend(node.receive(to, answer, now));
+            }
+        }
+        assert!(node.is_leader());
+        node.committed().unwrap().clone()
     }
 
     /// A replica that hears its owner but whose answers never come, under churning keys the
@@ -7678,7 +7774,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
-                    lacking: 0,
+                    lacking: Vec::new(),
                 };
                 let _ = owner.receive(peer, heard, now);
             }
@@ -7747,7 +7843,7 @@ mod tests {
                         wall: 0,
                         hears: vec![(1, now), (2, now), (3, now)],
                         leased: true,
-                        lacking: 0,
+                        lacking: Vec::new(),
                     };
                     let _ = owner.receive(peer, heard, now);
                 }
@@ -8251,7 +8347,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
-                    lacking: 0,
+                    lacking: Vec::new(),
                 };
                 queue.extend(node.receive(peer, beat, now));
             }
@@ -8320,7 +8416,7 @@ mod tests {
                     wall: 0,
                     hears: vec![(1, now), (2, now), (3, now)],
                     leased: true,
-                    lacking: 0,
+                    lacking: Vec::new(),
                 };
                 queue.extend(node.receive(peer, beat, now));
             }
@@ -8390,7 +8486,7 @@ mod tests {
             wall: 0,
             hears: vec![(1, ms(10)), (2, ms(10)), (3, ms(10))],
             leased: true,
-            lacking: 0,
+            lacking: Vec::new(),
         };
         let _ = node.receive(1, beat, ms(10));
         let ask = Message::PreVote {
