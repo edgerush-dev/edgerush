@@ -259,7 +259,7 @@ fn proxy_serves_the_file_and_follows_it() -> io::Result<()> {
 
     // A listener whose port is taken is said not to be served, the rest of its config
     // running; and it is listened on at the next config, once the port is free.
-    let taken = TcpListener::bind("127.0.0.1:0")?;
+    let taken = held_below_ephemeral()?;
     let busy = taken.local_addr()?;
     let with_busy = |comment: &str| {
         config("127.0.0.1:0", "up", Some(two)).replace("[web]", "[web, busy]")
@@ -425,16 +425,30 @@ listeners:
 /// can (#566, #594). A port taken, or kept from one protocol (Windows keeps runs of ports
 /// from each, #300, #310), is drawn again.
 fn free_over_udp_and_tcp() -> io::Result<SocketAddr> {
+    below_ephemeral(|port| {
+        let udp = UdpSocket::bind(("127.0.0.1", port)).ok()?;
+        let address = udp.local_addr().ok()?;
+        TcpListener::bind(address).ok().map(|_| address)
+    })
+    .ok_or_else(|| io::Error::other("no port free over UDP and TCP"))
+}
+
+/// A TCP port held, drawn as [`free_over_udp_and_tcp`] draws one, for a test that lets it
+/// go for the proxy to listen there on a reload: held on a port the system places, it
+/// could be taken by another test's socket in between (#706).
+fn held_below_ephemeral() -> io::Result<TcpListener> {
+    below_ephemeral(|port| TcpListener::bind(("127.0.0.1", port)).ok())
+        .ok_or_else(|| io::Error::other("no TCP port free"))
+}
+
+/// What `bind` makes of the first of 16 ports drawn at random from 16,384 to 32,767 that
+/// it can bind, if any.
+fn below_ephemeral<T>(bind: impl Fn(u16) -> Option<T>) -> Option<T> {
     let keys = RandomState::new();
-    (0..16u64)
-        .find_map(|draw| {
-            // Below 16,384, so the sum stays below 32,768.
-            let port = 16384 + u16::try_from(keys.hash_one(draw) % 16384).unwrap_or_default();
-            let udp = UdpSocket::bind(("127.0.0.1", port)).ok()?;
-            let address = udp.local_addr().ok()?;
-            TcpListener::bind(address).ok().map(|_| address)
-        })
-        .ok_or_else(|| io::Error::other("no port free over UDP and TCP"))
+    (0..16u64).find_map(|draw| {
+        // Below 16,384, so the sum stays below 32,768.
+        bind(16384 + u16::try_from(keys.hash_one(draw) % 16384).unwrap_or_default())
+    })
 }
 
 /// A `udp` listener is served beside a TCP-based one on the same port, as a config may
@@ -905,7 +919,7 @@ fn proxy_serves_what_its_control_plane_sends_and_follows_it() -> io::Result<()> 
 
     // One whose port is taken is reported not served, and why; with the port free, it is
     // listened on at the next config and reported no more.
-    let taken = TcpListener::bind("127.0.0.1:0")?;
+    let taken = held_below_ephemeral()?;
     let busy = taken.local_addr()?;
     let with_busy = |backend: SocketAddr| {
         config("127.0.0.1:0", "up", Some(backend)).replace("[web]", "[web, busy]")
