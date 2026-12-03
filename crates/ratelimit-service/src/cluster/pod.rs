@@ -48,7 +48,9 @@ use super::wire::{
 };
 use crate::grpc::{Boxed, Client, MAX_MESSAGE, Prost, limited};
 use crate::secure::{Caller, refused};
-use edgerush_cluster::{Builder, Config, DroppedShard, Message, Node, NodeId, Stamp, Table, Time};
+use edgerush_cluster::{
+    Builder, Built, Config, DroppedShard, Message, Node, NodeId, Stamp, Table, Time, Work,
+};
 use edgerush_cluster_modes::{Message as PodMessage, Pod, Value as PodValue};
 use http::uri::PathAndQuery;
 use prost::Message as _;
@@ -85,6 +87,39 @@ fn freeing<T: Send + 'static>() -> std::io::Result<std::sync::mpsc::Sender<T>> {
         .spawn(move || {
             for sent in received {
                 drop(sent);
+            }
+        })?;
+    Ok(sender)
+}
+
+/// The thread whole copies are built on, apart from the store's (#701): taking a whole copy
+/// that replaces what a pod holds of a shard costs about 19 ms of a thread a MiB, which on
+/// the store's thread capped a catch-up into a pod under load at about 33 MiB a second and held
+/// its asks for seconds. Its store hands each part out to be built here, and each comes back
+/// built as a command, taken in the store's turn as a message is.
+pub const BUILDING: &str = "building";
+
+/// A thread of its own, named [`BUILDING`], that builds what it is sent, in turn, and gives each
+/// part built back to the pod through `commands`: what to send it on. It ends once the pod is
+/// gone, what it was building let go of there.
+fn building(
+    commands: mpsc::WeakSender<Command>,
+) -> std::io::Result<std::sync::mpsc::Sender<Work<PodValue>>> {
+    let (sender, received) = std::sync::mpsc::channel::<Work<PodValue>>();
+    std::thread::Builder::new()
+        .name(BUILDING.to_owned())
+        .spawn(move || {
+            let mut builder = Builder::default();
+            for work in received {
+                let Some(built) = builder.run(work) else {
+                    continue;
+                };
+                let given = commands
+                    .upgrade()
+                    .is_some_and(|commands| commands.blocking_send(Command::Built(built)).is_ok());
+                if !given {
+                    return;
+                }
             }
         })?;
     Ok(sender)
@@ -242,6 +277,8 @@ enum Command {
     Check(oneshot::Sender<()>),
     /// Drain, and say so by dropping the sender once stopped.
     Drain(oneshot::Sender<()>),
+    /// A part of a whole copy its store handed out, built on its [`BUILDING`] thread.
+    Built(Built<PodValue>),
     Stop,
 }
 
@@ -443,7 +480,7 @@ impl StorePod {
             busy: Duration::ZERO,
             wire,
             freeing: freeing()?,
-            builder: Builder::default(),
+            building: building(commands.downgrade())?,
         };
         Ok((pod, running, received))
     }
@@ -700,8 +737,9 @@ struct Running {
     wire: Handle,
     /// Where what its store lets go of is sent, to be freed on its [`FREEING`] thread.
     freeing: std::sync::mpsc::Sender<LetGo>,
-    /// What builds the whole copies its store hands out to be built apart (#701).
-    builder: Builder<PodValue>,
+    /// Where the whole copies its store hands out to be built apart are sent, to be built on
+    /// its [`BUILDING`] thread (#701).
+    building: std::sync::mpsc::Sender<Work<PodValue>>,
 }
 
 /// When each peer whose wall clock is off past `skew_warning` was last told of in the log.
@@ -814,7 +852,7 @@ impl Running {
                 }
             }
         }
-        self.build(began);
+        self.build();
         self.free_dropped();
         if ticked || waiting == 0 || self.taken >= HAND_OVER_AFTER {
             self.hand_over();
@@ -832,19 +870,12 @@ impl Running {
         if drained { Turned::Drained } else { Turned::On }
     }
 
-    /// Builds the parts of whole copies its store handed out in this turn, at `at`, and gives
-    /// them back to it, here on its store's thread.
-    fn build(&mut self, at: Instant) {
-        let work = self.node.store_mut().take_builds();
-        if work.is_empty() {
-            return;
-        }
-        let now = self.now(at);
-        for work in work {
-            if let Some(built) = self.builder.run(work) {
-                let out = self.node.built(built, now);
-                self.hold(out);
-            }
+    /// Sends the parts of whole copies its store handed out in this turn to its [`BUILDING`]
+    /// thread, in order, so that its store's thread spends nothing per key taking them in.
+    fn build(&mut self) {
+        for work in self.node.store_mut().take_builds() {
+            // Lost only should that thread be gone, as it is not while the pod runs.
+            let _gone = self.building.send(work);
         }
     }
 
@@ -906,6 +937,11 @@ impl Running {
             Command::Drain(stopped) => {
                 self.node.store_mut().drain();
                 self.drains.push(stopped);
+            }
+            Command::Built(built) => {
+                let now = self.now(at);
+                let out = self.node.built(built, now);
+                self.hold(out);
             }
         }
         Turned::On
@@ -1686,7 +1722,7 @@ mod tests {
             busy: Duration::ZERO,
             wire: Handle::current(),
             freeing,
-            builder: Builder::default(),
+            building: building(commands.downgrade()).unwrap(),
         }
     }
 
@@ -2028,6 +2064,60 @@ mod tests {
         assert_eq!(sent, Ok(vec![(shard, 1)]));
         running.turn(Taken::Tick, 0);
         assert!(freed.try_recv().is_err(), "sent once");
+    }
+
+    /// A whole copy from the owner of a shard it is a replica of is built on its building
+    /// thread, not in the store's turn: not held until the part built comes back as a command,
+    /// then put in place and said held, in that command's turn (#701).
+    #[tokio::test]
+    async fn a_whole_copy_is_built_on_its_building_thread_and_held_once_back() {
+        let mut running = running();
+        let (commands, mut received) = mpsc::channel(16);
+        running.commands = commands.downgrade();
+        running.building = building(commands.downgrade()).unwrap();
+        let shards = running.node.store().config().shards;
+        let key = 7;
+        let shard = edgerush_cluster::table::shard_of(key, shards);
+        let members = (1..=3).map(|id| (id, format!("pod-{id}:7000"))).collect();
+        let mut table = edgerush_cluster::table::first(&members, shards, 2, 1);
+        table.shards[usize::from(shard)] = edgerush_cluster::Shard {
+            owner: Some(2),
+            replicas: vec![1, 3],
+            term: 1,
+        };
+        let under = table.stamp();
+        let told = PodMessage::Store(Message::TableReply { table });
+        running.turn(Taken::Command(Command::Receive(2, told)), 5);
+        let copy = PodMessage::Store(Message::Replicate {
+            shard,
+            term: 1,
+            assignment: 1,
+            after: None,
+            version: 1,
+            under,
+            entries: vec![(key, edgerush_cluster::Kept::new(PodValue::default()))],
+            dropped: Vec::new(),
+            part: 0,
+            more: false,
+        });
+        let said_held = |running: &Running| {
+            running.held.get(&2).is_some_and(|held| {
+                held.iter()
+                    .any(|message| matches!(message, PodMessage::Store(Message::Replicated { .. })))
+            })
+        };
+        running.turn(Taken::Command(Command::Receive(2, copy)), 5);
+        assert!(!said_held(&running), "said held before built");
+        assert_eq!(running.node.store().key_count(), 0, "taken in place");
+        let built = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .expect("nothing built")
+            .expect("its commands gone");
+        assert!(matches!(built, Command::Built(_)), "not a part built");
+        running.turn(Taken::Command(built), 5);
+        assert!(said_held(&running), "not said held once built");
+        assert_eq!(running.node.store().key_count(), 1, "not put in place");
+        drop(commands);
     }
 
     /// What is sent to its freeing thread is dropped there.
