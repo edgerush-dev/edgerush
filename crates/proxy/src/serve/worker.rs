@@ -441,49 +441,59 @@ impl Worker {
                 })
                 .await
             };
-            self.date.set(HttpDate::from_unix(unix_now()));
-            if self.proxy.draining.load(Ordering::Acquire) && !self.drain.is_on() {
-                self.drain();
-            }
-            self.revalidate();
-            // Borrowed for the sweep and let go of before anything is waited on again.
-            let swept = self.pool.borrow_mut().sweep(&self.limits);
-            // And what a burst left parked of the blocks, down to what a quiet worker keeps.
-            self.blocks.borrow_mut().sweep();
-            self.slots.sweep();
-            self.h2.sweep();
-            let metrics = &self.proxy.metrics;
-            for _discarded in 0..swept {
-                metrics.socket(Socket::Discarded);
-            }
-            // What this worker holds at the moment it last looked. A sweep already walks
-            // everything these ask about, so nothing is counted on the request path for
-            // them ([13 §7](../../docs/13-http1-upstream.md)).
-            let storage = self.blocks.borrow().storage().used();
-            metrics.worker().holding(
-                &self.said,
-                self.places.held(),
-                self.idle_connections(),
-                storage,
-            );
-            self.let_go_of_old_limits();
-            // And its rate limiter's keys, none when it has none (06 §8).
-            let usage = match (&*self.limiter.borrow(), &*self.local_limiter.borrow()) {
-                (Some((_, limiter)), _) => limiter.usage(),
-                (None, Some((_, local))) => local.usage(),
-                // The synchronous mode's own buckets, said by the first worker alone.
-                (None, None) => match &*self.sync_limiter.borrow() {
-                    Some((_, limiter)) if self.position == 0 => limiter.usage(),
-                    _ => Usage::default(),
-                },
-            };
-            metrics.limiter().holding(&self.limiter_said, usage);
-            // What its listeners logged since the last sweep goes to be written, so that a
-            // quiet worker holds no record for longer than a sweep (21 §4).
-            self.batches.hand_over(&self.proxy.logs);
-            if finishing {
-                self.batches.finished();
-            }
+            self.look_over(finishing);
+        }
+    }
+
+    /// One pass of the sweep: the date, a drain or reload to take up, the pools, blocks and
+    /// slots to look over, the gauges to set and the access-log records to hand over.
+    /// `finishing` says the data plane is about to end.
+    pub(super) fn look_over(&self, finishing: bool) {
+        self.date.set(HttpDate::from_unix(unix_now()));
+        if self.proxy.draining.load(Ordering::Acquire) && !self.drain.is_on() {
+            self.drain();
+        }
+        self.revalidate();
+        // What it held before the sweep let go of anything: memory waiting on its last
+        // piece to go is held until a sweep finds it free, and said after one it would
+        // never show (14 §3).
+        let storage = self.blocks.borrow().storage().used();
+        // Borrowed for the sweep and let go of before anything is waited on again.
+        let swept = self.pool.borrow_mut().sweep(&self.limits);
+        // And what a burst left parked of the blocks, down to what a quiet worker keeps.
+        self.blocks.borrow_mut().sweep();
+        self.slots.sweep();
+        self.h2.sweep();
+        let metrics = &self.proxy.metrics;
+        for _discarded in 0..swept {
+            metrics.socket(Socket::Discarded);
+        }
+        // What this worker holds at the moment it last looked. A sweep already walks
+        // everything these ask about, so nothing is counted on the request path for
+        // them ([13 §7](../../docs/13-http1-upstream.md)).
+        metrics.worker().holding(
+            &self.said,
+            self.places.held(),
+            self.idle_connections(),
+            storage,
+        );
+        self.let_go_of_old_limits();
+        // And its rate limiter's keys, none when it has none (06 §8).
+        let usage = match (&*self.limiter.borrow(), &*self.local_limiter.borrow()) {
+            (Some((_, limiter)), _) => limiter.usage(),
+            (None, Some((_, local))) => local.usage(),
+            // The synchronous mode's own buckets, said by the first worker alone.
+            (None, None) => match &*self.sync_limiter.borrow() {
+                Some((_, limiter)) if self.position == 0 => limiter.usage(),
+                _ => Usage::default(),
+            },
+        };
+        metrics.limiter().holding(&self.limiter_said, usage);
+        // What its listeners logged since the last sweep goes to be written, so that a
+        // quiet worker holds no record for longer than a sweep (21 §4).
+        self.batches.hand_over(&self.proxy.logs);
+        if finishing {
+            self.batches.finished();
         }
     }
 
