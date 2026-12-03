@@ -34,10 +34,11 @@ pub enum Message<V> {
         /// other within `stop_serving`. So that a leader it does not hear can tell one that
         /// serves through the others from one that serves nothing.
         leased: bool,
-        /// How many shards its table (`committed`) makes it a replica of that it holds no
-        /// whole copy of from their owner: a new pod first becomes ready only once every
-        /// member says none, every replica whole (#700).
-        lacking: u32,
+        /// The shards its table (`committed`) makes it a replica of that it holds no whole
+        /// copy of from their owner: a new pod first becomes ready only once every member
+        /// says none, every replica whole (#700), and a leader gives a gone owner's shard to a
+        /// replica that holds it whole before one that lacks it (#701).
+        lacking: Vec<ShardId>,
     },
     /// Asks for the sender's committed table.
     TableRequest,

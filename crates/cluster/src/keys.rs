@@ -181,6 +181,25 @@ impl<V: Held> Keys<V> {
         Some(DroppedShard { shard, keys })
     }
 
+    /// Holds `keys`, built apart, as all it holds of `shard`, out of its schedule's place
+    /// until now: what it held of it before, out of its maps and its count, to be freed where
+    /// it is dropped (#701).
+    pub(crate) fn put_shard(
+        &mut self,
+        shard: ShardId,
+        mut keys: ShardKeys<V>,
+    ) -> Option<DroppedShard<V>> {
+        let old = self.drop_shard(shard);
+        keys.front = keys.first_due();
+        if let Some(second) = keys.front {
+            self.fronts.insert((second, shard));
+        }
+        self.bytes = self.bytes.saturating_add(keys.bytes);
+        self.count = self.count.saturating_add(keys.held.len());
+        self.shards.insert(shard, keys);
+        old
+    }
+
     /// Lets go of the key it may forget soonest of all, if that is due by second `by`: its
     /// shard, the key and what it held of it. Of the keys due in one second, a shard's go
     /// before the next shard's, and within a shard by their lower halves ([`place`]).
@@ -240,6 +259,11 @@ pub struct DroppedShard<V> {
 }
 
 impl<V> DroppedShard<V> {
+    /// `keys` of `shard`, let go of.
+    pub(crate) const fn new(shard: ShardId, keys: ShardKeys<V>) -> Self {
+        Self { shard, keys }
+    }
+
     /// The shard they are keys of.
     #[must_use]
     pub const fn shard(&self) -> ShardId {
@@ -262,7 +286,7 @@ impl<V> DroppedShard<V> {
 /// One shard's keys: each key's value, the keys by the second they may be forgotten in, and
 /// what they take.
 #[derive(Clone, Debug)]
-struct ShardKeys<V> {
+pub(crate) struct ShardKeys<V> {
     held: BTreeMap<Key, Kept<V>>,
     /// Each key held, by the second of its time to be forgotten, soonest first, as [`place`]
     /// places it.
@@ -287,8 +311,20 @@ impl<V> Default for ShardKeys<V> {
     }
 }
 
+impl<V> ShardKeys<V> {
+    /// How many keys there are.
+    pub(crate) fn len(&self) -> usize {
+        self.held.len()
+    }
+
+    /// What they take, as [`bytes_of`] counts them.
+    pub(crate) const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
 impl<V: Held> ShardKeys<V> {
-    fn insert(&mut self, key: Key, kept: Kept<V>) -> Option<Kept<V>> {
+    pub(crate) fn insert(&mut self, key: Key, kept: Kept<V>) -> Option<Kept<V>> {
         let (second, bytes) = (second_of(kept.forget_at), bytes_of(&kept));
         self.by_kind[kept.kind()].add(bytes);
         let old = self.held.insert(key, kept);

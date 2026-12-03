@@ -149,7 +149,8 @@ enum Fault {
 enum Moment {
     /// As the table asks for it.
     Asked,
-    /// The member taking the replica's place holding some of the shard, not all.
+    /// The member taking the replica's place building its copy of the shard apart, not yet in
+    /// place (#701).
     Filling,
     /// It holding all the shard's keys, the table asking for the relocation still: its word
     /// that it has caught up on its way, or about to be.
@@ -163,13 +164,14 @@ fn at(world: &World, shard: ShardId, to: NodeId, owner: NodeId, moment: Moment) 
         .and_then(|table| table.planned(shard))
         .is_some_and(|planned| planned.to == to);
     let held = world.node(to).map_or(0, |node| node.keys_of(shard).len());
+    let building = world.node(to).is_some_and(|node| node.is_building(shard));
     let all = world
         .node(owner)
         .map_or(0, |node| node.keys_of(shard).len());
     asked
         && match moment {
             Moment::Asked => true,
-            Moment::Filling => held > 0 && held < all,
+            Moment::Filling => building,
             Moment::CaughtUp => all > 0 && held >= all,
         }
 }

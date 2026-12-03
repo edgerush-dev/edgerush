@@ -120,6 +120,33 @@ fn a_pod_joining_is_ready_holding_its_share_of_copies() {
     }
 }
 
+/// A pod joining as its copies are built slowly apart, each part 20 ms after the last (#701):
+/// it takes its share the same, and is ready only once every replica holds its whole copy in
+/// place, nothing refused or lost meanwhile.
+#[test]
+fn a_pod_joining_whose_copies_are_built_slowly_is_ready_only_once_they_are_in() {
+    for seed in SEEDS {
+        let (mut world, _) = scenario::cluster(seed, shape());
+        world.build_time = ms(20);
+        let new = world.add_pod();
+        let built = world.run_while_not(ms(60_000), World::building);
+        assert!(built.is_some(), "seed {seed}: nothing built apart");
+        let table = ready_balanced(&mut world, seed, new);
+        assert!(
+            copies(&table).values().all(|held| *held == 18),
+            "seed {seed}: {:?}",
+            copies(&table)
+        );
+        assert!(
+            world.stats.violations.is_empty(),
+            "{:?}",
+            world.stats.violations
+        );
+        assert_eq!(world.stats.refused, 0, "seed {seed}: refused");
+        assert_eq!(world.lost(), 0, "seed {seed}");
+    }
+}
+
 /// A pod crashing, another joining in its place at once: the crashed pod's replica slots are
 /// refilled whole, which no move shows, and the new pod becomes ready only once they are, the
 /// copies even.

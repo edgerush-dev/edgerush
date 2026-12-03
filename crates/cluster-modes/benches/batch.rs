@@ -139,7 +139,7 @@ fn lease(pod: &mut Pod, pods: &[NodeId], now: Time) {
             wall: 0,
             hears: hears.clone(),
             leased: true,
-            lacking: 0,
+            lacking: Vec::new(),
         };
         let _ = pod.receive(peer, heard, now);
     }

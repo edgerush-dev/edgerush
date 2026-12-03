@@ -148,7 +148,7 @@ fn a_gathering_pod_gives_back_a_part_counted_late_until_given_back() {
                 wall: 0,
                 hears: vec![(1, now), (2, now), (3, now)],
                 leased: true,
-                lacking: 0,
+                lacking: Vec::new(),
             };
             let _ = node.receive(peer, heard, now);
         }
@@ -258,7 +258,7 @@ fn a_gathering_pod_gives_back_a_part_counted_twice() {
                 wall: 0,
                 hears: vec![(1, now), (2, now), (3, now)],
                 leased: true,
-                lacking: 0,
+                lacking: Vec::new(),
             };
             let _ = node.receive(peer, heard, now);
         }
@@ -345,7 +345,7 @@ fn a_part_unanswered_is_kept_for_a_while_its_pod_forgotten_or_not() {
                 wall: 0,
                 hears: vec![(1, now), (2, now), (3, now)],
                 leased: true,
-                lacking: 0,
+                lacking: Vec::new(),
             };
             let _ = node.receive(*peer, beat, now);
         }
@@ -391,8 +391,15 @@ fn a_part_unanswered_is_kept_for_a_while_its_pod_forgotten_or_not() {
     assert_eq!(node.parts_kept(), 1);
     let survivors = [1, 3, 4].into_iter().collect();
     let joining = [(4, "pod-4:7000".to_owned())].into();
-    let mut without =
-        table::repair(&first, &survivors, &survivors, &joining, 2).unwrap_or_else(|| first.clone());
+    let mut without = table::repair(
+        &first,
+        &survivors,
+        &survivors,
+        &joining,
+        2,
+        &Default::default(),
+    )
+    .unwrap_or_else(|| first.clone());
     assert!(!without.votes(2) && !without.has_member(2), "{without:?}");
     without.version = first.version + 1;
     let _ = node.receive(
@@ -436,7 +443,7 @@ fn a_refused_request_sends_its_replicas_nothing() {
             wall: 0,
             hears: vec![(1, ms(2)), (2, ms(2)), (3, ms(2))],
             leased: true,
-            lacking: 0,
+            lacking: Vec::new(),
         };
         let _ = node.receive(peer, beat, ms(2));
     }
@@ -534,7 +541,7 @@ fn a_rolling_windows_copy_carries_only_the_slots_changed() {
             wall: 0,
             hears: vec![(1, ms(2)), (2, ms(2)), (3, ms(2))],
             leased: true,
-            lacking: 0,
+            lacking: Vec::new(),
         };
         let _ = node.receive(peer, beat, ms(2));
     }
@@ -647,7 +654,7 @@ fn an_owner_decides_requests_under_a_rule_by_its_wall_clock() {
             wall: 0,
             hears: vec![(1, ms(2)), (2, ms(2)), (3, ms(2))],
             leased: true,
-            lacking: 0,
+            lacking: Vec::new(),
         };
         let _ = node.receive(peer, beat, ms(2));
     }
@@ -719,7 +726,7 @@ fn a_forwarder_decides_from_its_copy_once_the_owner_is_unheard() {
             wall: 0,
             hears: vec![(1, now), (2, now), (3, now)],
             leased: true,
-            lacking: 0,
+            lacking: Vec::new(),
         };
         let _ = node.receive(from, beat, now);
     };

@@ -6,7 +6,8 @@ use crate::oracle::Oracle;
 use edgerush_cluster::Message as StoreMessage;
 use edgerush_cluster::table::Table;
 use edgerush_cluster::{
-    Authority, Config, Held, KEY_BYTES, Key, Node, NodeId, ShardId, Time, generation_of, ms,
+    Authority, Builder, Built, Config, Held, KEY_BYTES, Key, Node, NodeId, ShardId, Time,
+    generation_of, ms,
 };
 use edgerush_cluster_modes::{Message, Value};
 use edgerush_cluster_synchronous::Rule;
@@ -163,6 +164,10 @@ struct Pod {
     /// Until when what reaches it waits, in order, though it ticks: frozen, then working
     /// through what queued meanwhile.
     catching_up_until: Option<Time>,
+    /// What builds the whole copies it hands out to be built apart, as a pod on sockets does
+    /// on a thread of its own (#701), and when that is next free.
+    builder: Builder<Value>,
+    built_until: Time,
 }
 
 impl Pod {
@@ -223,6 +228,11 @@ enum Event {
         client: NodeId,
         pod: NodeId,
         id: u64,
+    },
+    /// A part of a whole copy `pod` handed out to be built, built.
+    Built {
+        pod: NodeId,
+        built: Built<Value>,
     },
     Sample,
 }
@@ -350,6 +360,9 @@ pub struct World {
     pub tick: Time,
     /// The time between samples of who serves each shard.
     pub sample: Time,
+    /// The time a pod takes to build each part of a whole copy built apart, one after
+    /// another (#701).
+    pub build_time: Time,
     forwarding: bool,
     forwarder_decides: bool,
     /// What it measured.
@@ -430,6 +443,7 @@ impl World {
             next_client: CLIENT_BASE,
             tick: ms(5),
             sample: ms(1),
+            build_time: 0,
             forwarding: false,
             forwarder_decides: false,
             stats: Stats::default(),
@@ -565,6 +579,8 @@ impl World {
                 frozen_until: None,
                 catching_up_until: None,
                 skew: 0,
+                builder: Builder::default(),
+                built_until: 0,
             },
         );
         let first = self.now + self.rng.below(self.tick);
@@ -875,6 +891,15 @@ impl World {
                 .all(|shard| shard.owner.is_some_and(|owner| self.is_alive(owner)))
     }
 
+    /// Whether a live pod is building a whole copy apart (#701).
+    #[must_use]
+    pub fn building(&self) -> bool {
+        self.alive().any(|id| {
+            self.node(id)
+                .is_some_and(|node| (0..self.config.shards).any(|shard| node.is_building(shard)))
+        })
+    }
+
     /// Give-backs sent, by clients and by pods gathering, each counted once however often it
     /// was sent.
     #[must_use]
@@ -904,6 +929,7 @@ impl World {
                 answered,
             } => self.check_arrived(client, pod, id, answered),
             Event::CheckRefused { client, pod, id } => self.check_refused(client, pod, id),
+            Event::Built { pod, built } => self.on_built(pod, built),
             Event::Sample => self.on_sample(),
         }
     }
@@ -1058,6 +1084,25 @@ impl World {
         self.after(to, out);
     }
 
+    /// A part of a whole copy `id` handed out, built: given back to it, unless it is gone,
+    /// its builds with it; once thawed, if it is frozen, its builds stopped with it.
+    fn on_built(&mut self, id: NodeId, built: Built<Value>) {
+        let now = self.now;
+        let Some(pod) = self.pods.get_mut(&id).filter(|pod| pod.alive) else {
+            return;
+        };
+        if let Some(until) = pod.waits(now) {
+            self.schedule(until, Event::Built { pod: id, built });
+            return;
+        }
+        let local = pod.local(now);
+        pod.node
+            .store_mut()
+            .set_wall_offset(wall_offset(now, local, pod.skew));
+        let out = pod.node.built(built, local);
+        self.after(id, out);
+    }
+
     /// Hits applied to `key`, as its store keeps it, each once by whichever pod applied them,
     /// over every life of the key and every owner.
     #[must_use]
@@ -1106,8 +1151,26 @@ impl World {
     /// go of are freed here, in its turn, where a pod on sockets frees them on a thread of
     /// its own (#618).
     fn after(&mut self, id: NodeId, out: Vec<(NodeId, Message)>) {
+        let mut built = Vec::new();
         if let Some(pod) = self.pods.get_mut(&id) {
             drop(pod.node.store_mut().take_dropped());
+            // What it hands out to be built is built in turn, each part `build_time` after the
+            // last: given up, let go of at once.
+            for work in pod.node.store_mut().take_builds() {
+                if let Some(part) = pod.builder.run(work) {
+                    pod.built_until = pod.built_until.max(self.now) + self.build_time;
+                    built.push((pod.built_until, part));
+                }
+            }
+        }
+        for (at, part) in built {
+            self.schedule(
+                at,
+                Event::Built {
+                    pod: id,
+                    built: part,
+                },
+            );
         }
         let mut copied: BTreeMap<NodeId, u64> = BTreeMap::new();
         for (to, message) in &out {
