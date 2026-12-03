@@ -77,10 +77,23 @@ pub enum ExchangeError {
     /// the upstream's.
     #[error("the request body could not be read: {0}")]
     RequestBody(#[source] Box<dyn StdError + Send + Sync>),
-    /// The upstream went away without answering. The request may have reached it, so
-    /// there is nothing to do but say so: it is never sent a second time.
+    /// The upstream went away part way through an answer.
     #[error("the upstream closed the connection without answering")]
     Closed,
+    /// The connection ended before a byte of any answer came: the upstream closed it, or
+    /// it failed under the request, as `cause` says where there was a failure. The exchange
+    /// never sends anything twice; whoever began it decides, from whether any of the
+    /// request had gone and whether the connection was `kept` from before, whether the
+    /// request goes again on another ([13 §6](../../../docs/13-http1-upstream.md)).
+    #[error("the connection to the upstream ended before any answer")]
+    Unanswered {
+        /// Whether any byte of the request had been written to the connection.
+        wrote: bool,
+        /// Whether the connection was one kept from before; said by whoever took it.
+        kept: bool,
+        /// The failure, where the connection failed rather than closed.
+        cause: Option<io::Error>,
+    },
     /// The upstream had said something before it was asked anything.
     #[error("the upstream said something before it was asked")]
     Unsolicited,
@@ -260,6 +273,11 @@ pub struct Exchange<S> {
     upgrading: bool,
     /// The head's length, where whoever began the exchange measured it already.
     measured: Option<NonZeroUsize>,
+    /// Whether any byte has been read on the connection, and whether any byte of the
+    /// request has been written to it: what an exchange that ends before its answer says of
+    /// itself ([`ExchangeError::Unanswered`]).
+    heard: bool,
+    wrote: bool,
 }
 
 impl<S> Exchange<S> {
@@ -394,6 +412,7 @@ impl<S: AsyncRead + Unpin> Exchange<S> {
         let mut read = ReadBuf::new(block.room());
         let outcome = Pin::new(&mut self.socket).poll_read(cx, &mut read);
         let filled = read.filled().len();
+        self.heard |= filled > 0;
         block.arrived(filled);
         self.incoming = Some(block);
         self.give_back_if_empty();
@@ -421,6 +440,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Exchange<S> {
             head_bounded_elsewhere: false,
             upgrading: false,
             measured: None,
+            heard: false,
+            wrote: false,
         }
     }
 
@@ -630,9 +651,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Exchange<S> {
                 })
                 .await;
                 match outcome {
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(self.before_any_answer(error)),
                     Ok(Moved::Read | Moved::Wrote) => continue,
-                    Ok(Moved::Closed) => return Err(ExchangeError::Closed),
+                    Ok(Moved::Closed) => return Err(self.before_any_answer(ExchangeError::Closed)),
                 }
             };
             // Copied out of the block, which is then free to be read into again: a head
@@ -868,6 +889,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Exchange<S> {
                                 self.head_sent = Some(Instant::now());
                             }
                         }
+                        self.wrote = true;
                         let prefix = gone.min(self.outgoing.len() - self.written);
                         self.written += prefix;
                         let payload = (gone - prefix).min(self.payload.len());
@@ -903,6 +925,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Exchange<S> {
             "staging grew without being paid for"
         );
         Ok(pushed)
+    }
+
+    /// `error`, which ended the exchange before its final head, as
+    /// [`ExchangeError::Unanswered`] where it is the connection closing or failing and
+    /// nothing at all had been read on it: not a byte of a head, interim ones included.
+    fn before_any_answer(&self, error: ExchangeError) -> ExchangeError {
+        if self.heard {
+            return error;
+        }
+        match error {
+            ExchangeError::Closed => ExchangeError::Unanswered {
+                wrote: self.wrote,
+                kept: false,
+                cause: None,
+            },
+            ExchangeError::Io(cause) => ExchangeError::Unanswered {
+                wrote: self.wrote,
+                kept: false,
+                cause: Some(cause),
+            },
+            error => error,
+        }
     }
 
     /// Whether the request is behind the exchange: encoded to its last byte and gone, or
@@ -2486,7 +2530,123 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(failed, ExchangeError::Closed), "{failed}");
+        // Said as a connection that ended before any answer, the request having gone: the
+        // exchange itself never asks again, whoever began it decides (13 §6).
+        assert!(
+            matches!(
+                failed,
+                ExchangeError::Unanswered {
+                    wrote: true,
+                    kept: false,
+                    cause: None,
+                }
+            ),
+            "{failed}"
+        );
+    }
+
+    /// A connection gone before a byte of the request went says so: a request none of
+    /// which was written may go again on another, whatever it is (13 §6).
+    #[tokio::test]
+    async fn a_connection_gone_before_the_request_went_says_none_of_it_went() {
+        /// Quiet when looked at, as a kept connection is when it is lent, and gone at the
+        /// first write, as one is whose reset arrived in between; read after that, it
+        /// says the reset, as a socket does.
+        #[derive(Debug, Default)]
+        struct Gone {
+            written_to: bool,
+        }
+
+        impl AsyncRead for Gone {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.written_to {
+                    Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+
+        impl AsyncWrite for Gone {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.written_to = true;
+                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let exchange = Exchange::new(Gone::default(), test_blocks(), timers());
+        let failed = exchange
+            .send(
+                &Method::POST,
+                &"/x".parse().unwrap(),
+                &headers(&[("host", "up.test"), ("content-length", "2")]),
+                &[],
+                Sending::Length(2),
+                Full::new(Bytes::from_static(b"hi")),
+                &H1Limits::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                failed,
+                ExchangeError::Unanswered {
+                    wrote: false,
+                    kept: false,
+                    cause: Some(_),
+                }
+            ),
+            "{failed:?}"
+        );
+    }
+
+    /// Once any of an answer has come, part of a head or an interim one, a connection that
+    /// closes is not one that ended before any answer.
+    #[tokio::test]
+    async fn an_answer_begun_and_cut_off_is_not_unanswered() {
+        for begun in [
+            "HTTP/1.1 2",
+            "HTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\n",
+        ] {
+            let (exchange, mut peer) = connected(4096);
+            tokio::spawn(async move {
+                peer.until(b"\r\n\r\n").await;
+                peer.say(begun).await;
+            });
+
+            let failed = exchange
+                .send(
+                    &Method::GET,
+                    &"/x".parse().unwrap(),
+                    &headers(&[("host", "up.test")]),
+                    &[],
+                    Sending::None,
+                    Empty::<Bytes>::new(),
+                    &H1Limits::default(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(failed, ExchangeError::Closed),
+                "{begun:?}: {failed}"
+            );
+        }
     }
 
     #[tokio::test]

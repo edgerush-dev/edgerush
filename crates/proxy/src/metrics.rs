@@ -391,6 +391,10 @@ pub(crate) enum Socket {
     /// Dropped rather than used or kept: it had something to say at checkout, or its age
     /// or idleness had run out.
     Discarded,
+    /// Taken from what the worker was keeping, and closed by the upstream as its request
+    /// went out, before any of an answer came: the request went again on a connection
+    /// opened for it ([13 §6](../../docs/13-http1-upstream.md)).
+    Stale,
 }
 
 impl Socket {
@@ -399,10 +403,11 @@ impl Socket {
             Self::Opened => "opened",
             Self::Reused => "reused",
             Self::Discarded => "discarded",
+            Self::Stale => "stale",
         }
     }
 
-    const ALL: [Self; 3] = [Self::Opened, Self::Reused, Self::Discarded];
+    const ALL: [Self; 4] = [Self::Opened, Self::Reused, Self::Discarded, Self::Stale];
 }
 
 /// Why the data plane answered a request itself.
@@ -966,8 +971,8 @@ pub(crate) struct Metrics {
     pub(crate) last_reload: AtomicU64,
     /// Exchanges of EdgeRush's own that ended without an answer, by reason.
     stopped: Sharded<[Counter; Stopped::ALL.len()]>,
-    /// What became of the connections a worker used, by which of the three it was.
-    connections: Sharded<[Counter; 3]>,
+    /// What became of the connections a worker used, by which of the four it was.
+    connections: Sharded<[Counter; Socket::ALL.len()]>,
     /// What each worker has in hand, sampled by the worker itself as it sweeps.
     workers: Sharded<WorkerGauges>,
     /// What each worker's rate limiter holds, as the worker last looked.
@@ -1669,7 +1674,7 @@ impl Metrics {
         }
 
         let name = "edgerush_upstream_retries_total";
-        let help = "Requests sent again: never processed by the upstream, or a rule's retry.";
+        let help = "Requests sent again: never processed by the upstream, their kept connection closed as they went, or a rule's retry.";
         scrape.family(name, Kind::Counter, help);
         for (upstream, series) in upstreams() {
             let labels = [("upstream", upstream)];
@@ -1758,7 +1763,7 @@ impl Metrics {
         scrape.family(name, Kind::Counter, help);
         for what in Socket::ALL {
             let labels = [("state", what.name())];
-            let count = |shard: &[Counter; 3]| shard[what as usize].get();
+            let count = |shard: &[Counter; Socket::ALL.len()]| shard[what as usize].get();
             scrape.sample(name, &labels, self.connections.sum(count));
         }
 

@@ -507,7 +507,13 @@ async fn a_listener_taken_away_ends_its_http3_once_its_last_connection_has() {
             late.hear_for(Duration::from_millis(300)).await;
             assert!(!late.quic.is_established(), "a new connection was taken");
             assert!(!serving.is_finished(), "ended with a request under way");
-            // The upstream goes; the gateway answers for it, and the connection closes.
+            // The upstream goes; the gateway answers for it, and the connection closes. The
+            // request went out on the connection `/ok` left kept, and none of an answer had
+            // come, so it goes once more on a new one (13 §6): that one goes too.
+            held.borrow_mut().clear();
+            while held.borrow().is_empty() {
+                client.hear_for(Duration::from_millis(20)).await;
+            }
             held.borrow_mut().clear();
             let answer = client.answer(under_way).await;
             assert_eq!(answer.final_status(), Some("502"));
