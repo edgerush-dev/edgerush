@@ -37,6 +37,20 @@ impl Oracle {
         self.admitted.entry(key).or_default().push((at, uncounted));
     }
 
+    /// `key`'s admission told at `told` without a count, `when_unreachable` admitting it, then
+    /// charged by its owner at `at`: an admission counted from `at`, as the owner holds it.
+    pub fn charged_late(&mut self, key: Key, told: Time, at: Time) {
+        let Some(admitted) = self.admitted.get_mut(&key) else {
+            return;
+        };
+        if let Some(admission) = admitted
+            .iter_mut()
+            .find(|admission| **admission == (told, true))
+        {
+            *admission = (at, false);
+        }
+    }
+
     /// A request refused under the rule, each key with its decision's time.
     pub fn limited(&mut self, parts: Vec<(Key, Time)>) {
         self.limited.push(parts);
@@ -54,14 +68,15 @@ impl Oracle {
         history
     }
 
-    /// Whether the rule's reference, fed every admission told under `key` before `at`, would
-    /// admit one at `at`.
+    /// Whether the rule's reference, fed every admission told under `key` up to `at`, would
+    /// admit one at `at`: one at the same instant came first, as nothing is admitted once a
+    /// key refuses until its room comes back.
     fn room(&self, key: Key, at: Time) -> bool {
         let before: Vec<Time> = self
             .history(key)
             .into_iter()
             .map(|(time, _)| time)
-            .filter(|time| *time < at)
+            .filter(|time| *time <= at)
             .collect();
         self.admits(key, &before, at)
     }
@@ -272,6 +287,22 @@ mod tests {
         let full = [start, start + ms(10)];
         assert_eq!(shaved(rule, &full, &[start + ms(500)]), 0);
         assert_eq!(shaved(rule, &full, &[start + ms(1_000)]), 1);
+    }
+
+    /// A refusal at the instant of the admission that filled the window is no shave: a pod
+    /// deciding two requests that arrived together admitted the first before it refused the
+    /// second, as nothing in a window is admitted once it refuses.
+    #[test]
+    fn an_admission_at_the_instant_of_a_refusal_came_before_it() {
+        let rule = Rule::Window {
+            per: 2,
+            window: ms(1_000),
+        };
+        let start = (0..ms(1_000))
+            .find(|at| rule.window_of(1, *at) != rule.window_of(1, 0))
+            .unwrap();
+        let full = [start, start + ms(10)];
+        assert_eq!(shaved(rule, &full, &[start + ms(10)]), 0);
     }
 
     /// Under a rolling window, a refusal while the window holds its limit is no shave; one

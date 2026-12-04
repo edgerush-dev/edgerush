@@ -388,6 +388,10 @@ pub struct World {
     /// clock — judged in the windows it decided in, so that a skewed clock shows where two
     /// owners disagree, not in every window it shifts — and by the world's.
     decided: BTreeMap<(NodeId, u64), (Time, Time)>,
+    /// Each part `allow` admitted at its deadline before its owner decided it, by client and
+    /// number: its key and when it was told, as it was told then, without a count. Its owner
+    /// charging it after moves it to when the owner did.
+    left_undecided: BTreeMap<(NodeId, u64), (Key, Time)>,
     overlap_since: BTreeMap<ShardId, Time>,
     unserved_since: BTreeMap<ShardId, Time>,
     sampling: bool,
@@ -457,6 +461,7 @@ impl World {
             oracle: None,
             true_time: None,
             decided: BTreeMap::new(),
+            left_undecided: BTreeMap::new(),
             overlap_since: BTreeMap::new(),
             unserved_since: BTreeMap::new(),
             sampling: false,
@@ -1334,7 +1339,8 @@ impl World {
     /// for one left to `when_unreachable`, the time then. Under `allow`, which admits a request
     /// left to it, a part its owner charged is told at the time the owner charged it, as any
     /// admission is: its charge held the key's allowance from then, its other part not yet
-    /// answered.
+    /// answered. One its owner has not decided yet is told now without a count, and moved to
+    /// when its owner charges it, if it does (06 §4: the charge of an answer too late counts).
     fn record(&mut self, client: NodeId, outcome: Outcome, parts: &[(Key, u64)]) {
         let now = self.now;
         let allow = self.limit.is_some_and(|(_, allow)| allow);
@@ -1365,6 +1371,13 @@ impl World {
             Outcome::Refused => {
                 self.stats.refused += 1;
                 self.stats.refused_at.push(now);
+                if allow {
+                    for (key, id) in parts {
+                        if !self.decided.contains_key(&(client, *id)) {
+                            self.left_undecided.insert((client, *id), (*key, now));
+                        }
+                    }
+                }
             }
             Outcome::Limited => self.stats.limited += 1,
         }

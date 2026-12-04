@@ -15,7 +15,8 @@ type Message = edgerush_cluster_synchronous::Message<edgerush_cluster_modes::Val
 impl World {
     /// What the mode watches of every message sent: a give-back sent, as many times as it is;
     /// a request a client sent another way than to its key's owner; when an answer under a
-    /// rule first leaves its owner, by its wall clock; and a request answered "counted" twice.
+    /// rule first leaves its owner, by its wall clock, a charge of one `allow` admitted before
+    /// moved to then; and a request answered "counted" twice.
     pub(super) fn watch_sent(&mut self, from: NodeId, to: NodeId, message: &Message) {
         if let Message::Request { key, stamp, .. } = message
             && let Some(client) = self.clients.get(&from).and_then(Caller::synchronous)
@@ -37,12 +38,24 @@ impl World {
         if let Message::Reply {
             client,
             id,
-            answer: Answer::Admitted(_) | Answer::Limited { .. },
+            answer: answer @ (Answer::Admitted(_) | Answer::Limited { .. }),
         } = message
+            && !self.decided.contains_key(&(*client, *id))
         {
             let skew = self.pods.get(&from).map_or(0, |pod| pod.skew);
             let at = self.now.saturating_add_signed(skew);
-            self.decided.entry((*client, *id)).or_insert((at, self.now));
+            self.decided.insert((*client, *id), (at, self.now));
+            // Charged after `allow` admitted it at its deadline: the charge counts it (06 §4),
+            // so it is judged when its owner made it, as every decision is.
+            if let Some((key, told)) = self.left_undecided.remove(&(*client, *id))
+                && matches!(answer, Answer::Admitted(_))
+            {
+                for (oracle, charged) in [(&mut self.oracle, at), (&mut self.true_time, self.now)] {
+                    if let Some(oracle) = oracle {
+                        oracle.charged_late(key, told, charged);
+                    }
+                }
+            }
         }
         if let Message::Reply {
             client,
