@@ -342,9 +342,9 @@ async fn two_data_planes_share_a_key_through_the_service() {
             let client = [127, 0, 0, 5];
             let one = statuses(first, client, "GET", "/by-client", 6).await;
             // Longer than a data plane counts as admitting a key after its last admission,
-            // 300 ms (`ACTIVE_CYCLES`): the first's reports have reached the owner, and it
-            // no longer shares the bucket with the second.
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // 2 s (`ACTIVE_AT_LEAST`): the first's reports have reached the owner, and it no
+            // longer shares the bucket with the second.
+            tokio::time::sleep(Duration::from_millis(2_200)).await;
             let heard = statuses(second, client, "GET", "/by-client", 1).await;
             // Its report and the owner's answer, a cycle or two.
             tokio::time::sleep(Duration::from_millis(100)).await;

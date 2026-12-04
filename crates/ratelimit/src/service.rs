@@ -58,11 +58,24 @@ pub const RESEND_AFTER_CYCLES: u64 = 4;
 pub const POLL_AFTER_CYCLES: u64 = 3;
 
 /// For how many cycles before the latest admission the owner knows of a data plane counts
-/// as admitting the key: 300 ms at a 10 ms cycle, longer than TCP takes to send a lost
-/// segment again. A data plane whose batches are held up behind a lost one must not drop out
-/// of the count, or every other one's share grows while it is stalled: four cycles let bursts
-/// through at 1.44 times the contract with one packet in ten lost (simulator, TCP-like loss).
+/// as admitting the key, [`ACTIVE_AT_LEAST`] at least: 300 ms at a 10 ms cycle, longer than TCP
+/// takes to send a lost segment again. A data plane whose batches are held up behind a lost
+/// one must not drop out of the count, or every other one's share grows while it is stalled:
+/// four cycles let bursts through at 1.44 times the contract with one packet in ten lost
+/// (simulator, TCP-like loss).
 pub const ACTIVE_CYCLES: u64 = 30;
+
+/// The least time, in nanoseconds, before the latest admission the owner knows of that a data
+/// plane counts as admitting the key, whatever its cycle: 2 s. A key over its limit in bursts
+/// admits one and sits the next out while its debt is paid, so its data planes fall quiet
+/// together for one to two seconds. Counted for 300 ms only, the first to report after the
+/// quiet heard of no other admitting and shared out the whole room to itself while the
+/// others' hits were on the wire: bursts arriving over 30 ms on every data plane, the store
+/// 5 ms away, got 6,920 through in a minute at 100 a second with a bucket of 100, against 6,700
+/// allowed, and a second did not hold them (#708, cluster simulator). A fixed time, not one
+/// from the key's refill time: a client that moves to another data plane shares what is left
+/// with the one it left for as long, and keys refilling slowly held their allowance at 300 ms.
+pub const ACTIVE_AT_LEAST: u64 = 2_000_000_000;
 
 /// For how many cycles a key's owner may go unanswered, about the key, before a data plane
 /// takes itself as cut off from it and drops the share it last heard of: a second
@@ -216,7 +229,7 @@ pub struct Batch {
     /// said back in the answers ([`Reply::made`](pooled::Reply::made)).
     pub made: u64,
     /// The time between the data plane's batches, in nanoseconds: what the owner counts those
-    /// admitting a key lately by ([`ACTIVE_CYCLES`] of them).
+    /// admitting a key lately by ([`ACTIVE_CYCLES`] of them, [`ACTIVE_AT_LEAST`] at least).
     pub cycle: u64,
 }
 
