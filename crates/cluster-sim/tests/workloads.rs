@@ -348,6 +348,50 @@ fn a_limit_held_over_a_minute_lets_through_no_more_than_allowed() {
     }
 }
 
+/// Bursts of a bucket on each of 4 data planes arriving over 30 ms every second, over a minute,
+/// the store 5 ms away give or take 2, at 100 and 200 a second with a bucket of 100: no more
+/// gets through than is allowed (#708), and every hit is applied once. Such a key admits a burst
+/// and sits the next out while its debt is paid, so its data planes fall quiet together for
+/// one to two seconds; counted as admitting for 300 ms only, the first to report after the
+/// quiet heard of no other admitting, shared out the whole room to itself while the others'
+/// hits were still on the wire, and what went past a bucket and a refill time's debt was
+/// forgiven: 6,920 at 100 a second against 6,700 allowed, 13,414 at 200 against 13,000.
+#[test]
+fn bursts_over_30_ms_on_5_ms_links_hold_to_what_is_allowed() {
+    let slower = Link {
+        delay: ms(5),
+        jitter: ms(2),
+        ..Link::lan()
+    };
+    for per_second in [100, 200] {
+        let contract = limit(per_second, 100);
+        for seed in 0..3 {
+            let bursts = Shape::SpreadBursts {
+                each: 100,
+                over: ms(30),
+            };
+            let outcome = run(
+                &Fleet {
+                    contract,
+                    ..fleet(4, 1, workload(bursts, 60 * SECOND), seed)
+                },
+                slower,
+                Fault::None,
+            );
+            let said = format!(
+                "{seed} {per_second}/s: {} against {}",
+                outcome.admitted[0],
+                allowed(&contract, 60 * SECOND, 4)
+            );
+            assert!(
+                outcome.admitted[0] <= allowed(&contract, 60 * SECOND, 4),
+                "{said}"
+            );
+            applied_once(&outcome, &said);
+        }
+    }
+}
+
 /// Four data planes of one worker each taking a whole bucket at once every second: no more
 /// admitted than is allowed, held by the poll that follows each report (#137), and every
 /// admission counted once, with the key's owner lost half way and without.

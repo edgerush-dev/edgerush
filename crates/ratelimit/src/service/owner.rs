@@ -7,7 +7,7 @@ mod value;
 pub use value::{Parts, PlaneParts, Value};
 
 use crate::reference::Model;
-use crate::service::{ACTIVE_CYCLES, Contract, PlaneId, Report};
+use crate::service::{ACTIVE_AT_LEAST, ACTIVE_CYCLES, Contract, PlaneId, Report};
 use value::{Admitted, Tally};
 
 /// What the owner answers a data plane about one key.
@@ -54,7 +54,9 @@ pub fn apply(
 ) -> Applied {
     // The cycle is the data plane's, as its batch says it: one past what 64 bits hold of
     // thirty counts every data plane.
-    let lately = ACTIVE_CYCLES.saturating_mul(cycle.max(1));
+    let lately = ACTIVE_CYCLES
+        .saturating_mul(cycle.max(1))
+        .max(ACTIVE_AT_LEAST);
     value.keep_under(contract, now);
     let latest = value
         .planes
@@ -274,18 +276,18 @@ mod tests {
             send(&mut value, plane, hits(1, 1, 0), 0);
         }
         // Its answer lost, the first data plane's batch is sent again, and comes late.
-        let answer = send(&mut value, 1, hits(1, 1, 0), 400 * MS);
+        let answer = send(&mut value, 1, hits(1, 1, 0), 2_500 * MS);
         assert_eq!(answer.others, 2, "the three still together");
-        let answer = send(&mut value, 1, hits(2, 1, 1), 400 * MS);
+        let answer = send(&mut value, 1, hits(2, 1, 1), 2_500 * MS);
         assert_eq!(answer.others, 0, "a new batch, the others long before");
 
         // While another admits, one whose batch comes again is counted with it.
         let mut value = Value::default();
         send(&mut value, 1, hits(1, 1, 0), 0);
         send(&mut value, 2, hits(1, 1, 0), 0);
-        send(&mut value, 2, hits(2, 1, 1), 250 * MS);
-        send(&mut value, 1, hits(1, 1, 0), 250 * MS);
-        let answer = send(&mut value, 2, hits(3, 1, 2), 500 * MS);
+        send(&mut value, 2, hits(2, 1, 1), 1_500 * MS);
+        send(&mut value, 1, hits(1, 1, 0), 1_500 * MS);
+        let answer = send(&mut value, 2, hits(3, 1, 2), 3_000 * MS);
         assert_eq!(answer.others, 1, "the first, sent again lately");
     }
 

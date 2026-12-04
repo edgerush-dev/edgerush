@@ -257,11 +257,12 @@ fn an_owner_without_its_lease_answers_not_serving() {
 }
 
 /// Those admitting lately are counted by the cycle the batch carries, its data planes': a
-/// data plane that admitted 200 ms before another counts among the others within thirty of
-/// their 10 ms cycles, and not within thirty of 5 ms ones.
+/// data plane that admitted 2.5 s before another counts among the others within thirty of
+/// their 100 ms cycles, and not within thirty of 50 ms ones, which fall under the two seconds
+/// every cycle counts at least, nor at 10 ms.
 #[test]
 fn those_admitting_lately_are_counted_by_the_batchs_cycle() {
-    for (cycle, others) in [(CYCLE, 1), (CYCLE / 2, 0)] {
+    for (cycle, others) in [(10 * CYCLE, 1), (5 * CYCLE, 0), (CYCLE, 0)] {
         let mut pod = member();
         lease(&mut pod, ms(2));
         let own = key_of(1);
@@ -276,8 +277,8 @@ fn those_admitting_lately_are_counted_by_the_batchs_cycle() {
             cycle,
             ..batch(stamp, 0, vec![hits(own, 1, 1)])
         };
-        lease(&mut pod, ms(203));
-        let answers = pod.batch(other, ms(203));
+        lease(&mut pod, ms(2_503));
+        let answers = pod.batch(other, ms(2_503));
         assert_eq!(answers.entries[0].answered.others, others, "{cycle}");
     }
 }
