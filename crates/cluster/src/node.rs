@@ -1644,15 +1644,7 @@ impl<V: Held> Node<V> {
                 continue;
             };
             let mine = shard.owner == Some(self.id);
-            let copy = shard.replicas.contains(&self.id);
-            let taking = table.move_of(id) == Some(self.id);
-            // A copy sent under a later table than this one names this pod a copy there: kept,
-            // as it said it holds it, and the owner may hand the shard to it on that word.
-            let ahead = self
-                .copied_under
-                .get(&id)
-                .is_some_and(|under| *under > table.stamp());
-            if !mine && !copy && !taking && !ahead {
+            if !self.keeps(&table, id) {
                 // What it held of the shard dropped, so is how far it held it: an owner that
                 // never saw it taken off, sending the next copy, is told it holds nothing. Its
                 // keys are handed out, to be freed by its pod, not in this turn.
@@ -1805,6 +1797,32 @@ impl<V: Held> Node<V> {
         self.end_builds_gone();
         // A move it is asked for starts now, not at its next cycle.
         self.hand_on(now, out);
+    }
+
+    /// Whether it keeps what it holds of `shard` by `table`: the table names it the shard's
+    /// owner, a replica or its taker, or a copy sent under a later table than this one names
+    /// it a copy there, kept as it said it holds it, as the owner may hand the shard to it on
+    /// that word.
+    fn keeps(&self, table: &Table, shard: ShardId) -> bool {
+        let named =
+            table.shards.get(usize::from(shard)).is_some_and(|entry| {
+                entry.owner == Some(self.id) || entry.replicas.contains(&self.id)
+            }) || table.move_of(shard) == Some(self.id);
+        let ahead = self
+            .copied_under
+            .get(&shard)
+            .is_some_and(|under| *under > table.stamp());
+        named || ahead
+    }
+
+    /// Whether a copy of `shard` sent under table `under` is taken: one sent under a later
+    /// table than its own, which may name it a copy, or one its own table keeps the shard by.
+    /// Any other its owner sent before the table that took this pod off the shard, which it
+    /// has since applied: taken, its keys would stay until the next table it applies (#722).
+    fn takes_copy(&self, shard: ShardId, under: Stamp) -> bool {
+        self.committed
+            .as_deref()
+            .is_none_or(|table| under > table.stamp() || self.keeps(table, shard))
     }
 
     /// As an owner: what changed in each of its shards since its last copies, to their
@@ -2947,7 +2965,9 @@ impl<V: Held> Node<V> {
                     })
                 };
                 let dropped = if follows { dropped } else { Vec::new() };
-                if !self.on_copy(shard, term, entries, &dropped, replace) {
+                if !self.takes_copy(shard, under)
+                    || !self.on_copy(shard, term, entries, &dropped, replace)
+                {
                     self.end_taking(taking);
                     return out;
                 }
@@ -6331,6 +6351,43 @@ mod tests {
         let failed = failed_over(&node.committed().cloned().unwrap(), shard, 3, &[2]);
         let _ = node.receive_built(3, Message::TableReply { table: failed }, ms(4));
         assert_eq!(said(&node.tick(ms(200))), [None], "past what it held");
+    }
+
+    /// A copy of a shard its owner sent before the table that took the replica off it,
+    /// arriving after the replica applied that table, is refused, whether a copy of changes or
+    /// a whole one: taken, its keys stayed until the next table the replica applied (#722). One
+    /// sent under a later table, which may name the replica again, is still taken.
+    #[test]
+    fn a_copy_sent_before_the_replica_was_taken_off_is_refused() {
+        for (case, after, later, kept) in [
+            ("changes", Some(3), 0, false),
+            ("whole", None, 0, false),
+            ("changes under a later table", Some(3), 5, true),
+        ] {
+            let (mut node, shard, key) = holding_from_1(3);
+            let table = node.committed().cloned().unwrap();
+            let term = table.shards[usize::from(shard)].term;
+            let mut off = table.clone();
+            off.shards[usize::from(shard)].replicas = vec![3];
+            off.version += 1;
+            let _ = node.receive_built(1, Message::TableReply { table: off }, ms(3));
+            assert!(node.keys_of(shard).is_empty(), "{case}: not dropped");
+            let (generation, version) = table.stamp();
+            let late = Message::Replicate {
+                shard,
+                term,
+                assignment: 1,
+                after,
+                version: 4,
+                under: (generation, version + later),
+                entries: vec![(key, Kept::new(Counts::of(4)))],
+                dropped: Vec::new(),
+                part: 0,
+                more: false,
+            };
+            let _ = node.receive_built(1, late, ms(4));
+            assert_eq!(node.keys_of(shard).contains(&key), kept, "{case}");
+        }
     }
 
     /// An owner that took a shard at a failover, from the owner it held it from, copies it
