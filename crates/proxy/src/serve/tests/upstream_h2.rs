@@ -654,6 +654,96 @@ async fn a_slow_reader_does_not_hold_up_another_on_the_same_http2_upstream() {
         .await;
 }
 
+/// An upstream connection's window is every stream's window together, at the stream cap,
+/// and no more than HTTP/2 allows a window to be.
+#[test]
+fn an_http2_upstream_connections_window_covers_every_streams() {
+    let settings = h2_settings(&H1Limits::default());
+    assert_eq!(settings.stream_window, 1 << 20);
+    assert_eq!(settings.connection_window, 100 << 20);
+    let many = H1Limits {
+        h2_streams: 4096,
+        ..H1Limits::default()
+    };
+    assert_eq!(h2_settings(&many).connection_window, (1 << 31) - 1);
+}
+
+/// Clients that stop reading on every stream of an upstream connection but one, each
+/// stream holding its whole window, do not use up the connection's window: the last
+/// stream is answered in full (15 §3, §8).
+#[tokio::test]
+async fn slow_readers_on_every_other_stream_do_not_hold_up_an_http2_upstream_connection() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let limits = H1Limits {
+                h2_connections: 1,
+                ..H1Limits::default()
+            };
+            let window = h2_settings(&limits).stream_window as usize;
+            // More than a stream window, so that each stalled stream holds all of it.
+            let size = window + 64 * 1024;
+            let stalled_streams = limits.h2_streams as usize - 1;
+            let upstream = scripted_h2_upstream(answering_with(size)).await;
+            // The usual deadlines: stalled answers are not given up on while they are
+            // looked at.
+            let mut config = everything_config(upstream);
+            config.upstreams.get_mut("up").unwrap().protocol = UpstreamProtocol::Http2;
+            let proxy = Proxy::new(compile(&config).unwrap(), NonZeroUsize::MIN).unwrap();
+            let worker = Worker::with_limits(Arc::new(proxy), limits);
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = socket.local_addr().unwrap();
+            let _serving = serving(&worker, socket);
+
+            // A client that grants no room reads nothing, so all of each answer's window
+            // stays in h2.
+            let mut granting_nothing = ::h2::client::Builder::new();
+            granting_nothing.initial_window_size(0);
+            let mut slow = h2_library_client(front, &granting_nothing).await;
+            let mut stalled = Vec::new();
+            for n in 0..stalled_streams {
+                let request = Request::get(format!("http://a.test/slow/{n}"))
+                    .body(())
+                    .unwrap();
+                let (answer, _) = slow.send_request(request, true).unwrap();
+                stalled.push(answer);
+            }
+            let mut _bodies = Vec::new();
+            for answer in stalled {
+                _bodies.push(within(answer).await.unwrap().into_body());
+            }
+            // Each stalled stream's window filled, which h2 holds and the worker is charged
+            // for: a connection window smaller than all of them together runs out first.
+            let held = stalled_streams * window;
+            let used = || worker.blocks.borrow().storage().used();
+            for _ in 0..250 {
+                if used() >= held {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                used() >= held,
+                "{} charged where {stalled_streams} stalled streams would hold {held}",
+                used()
+            );
+
+            let mut fast = h2_library_client(front, &::h2::client::Builder::new()).await;
+            let request = Request::get("http://a.test/fast").body(()).unwrap();
+            let (answer, _) = fast.send_request(request, true).unwrap();
+            let answer = within(answer).await.unwrap();
+            let mut body = answer.into_body();
+            let mut read = 0;
+            while let Some(chunk) = within(body.data()).await {
+                let chunk = chunk.unwrap();
+                read += chunk.len();
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+            assert_eq!(read, size);
+        })
+        .await;
+}
+
 /// What h2 holds of an answer from an HTTP/2 upstream that its client is not reading —
 /// up to the stream window it gave the upstream — is the worker's storage, as an upload
 /// nobody reads is (15 §3).

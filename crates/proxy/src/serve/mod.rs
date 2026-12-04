@@ -1492,6 +1492,9 @@ fn at_endpoint(target: &Uri, endpoint: &Authority) -> Option<Uri> {
 
 /// What a worker's HTTP/2 client is held to, from the worker's bounds (15 §3, §4).
 fn h2_settings(limits: &H1Limits) -> H2Settings {
+    const STREAM_WINDOW: u32 = 1 << 20;
+    // RFC 9113 §6.9.1 allows no window above this, and h2 panics past it.
+    const MOST_WINDOW: u32 = (1 << 31) - 1;
     H2Settings {
         pool: H2Limits {
             streams: limits.h2_streams,
@@ -1507,8 +1510,14 @@ fn h2_settings(limits: &H1Limits) -> H2Settings {
             idle: limits.idle_timeout,
         },
         connect: limits.connect,
-        stream_window: 1 << 20,
-        connection_window: 16 << 20,
+        stream_window: STREAM_WINDOW,
+        // Room for every stream the connection may carry to hold its whole window, so
+        // that clients slow to read their answers stall only their own streams, never
+        // the others sharing the connection (15 §3, §8).
+        connection_window: limits
+            .h2_streams
+            .saturating_mul(STREAM_WINDOW)
+            .min(MOST_WINDOW),
         header_list: 64 * 1024,
         send_buffer: 400 * 1024,
         closing: Duration::from_secs(10),
