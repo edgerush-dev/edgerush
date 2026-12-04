@@ -355,6 +355,39 @@ fn a_late_admission_of_a_request_left_to_allow_stands() {
     }
 }
 
+/// Every request reaching its owner after its deadline for a second, then on time again,
+/// under `allow`: each left to `when_unreachable` is admitted, and its owner's charge, coming
+/// after, counts it, so it is judged when its owner made it — in the window the owner charged
+/// it in, not the one its deadline passed in — and nothing is refused within the rule.
+#[test]
+fn a_request_its_owner_charges_after_its_deadline_is_judged_when_charged() {
+    use edgerush_cluster_sim::world::Link;
+    for seed in SEEDS {
+        let (mut world, pods) = scenario::cluster(seed, limited(RULES[0], true));
+        let late = Link {
+            delay: ms(30),
+            ..Link::lan()
+        };
+        let clients: Vec<_> = world.client_ids().collect();
+        for pod in &pods {
+            for client in &clients {
+                world.set_link(*client, *pod, late);
+            }
+        }
+        world.run_for(ms(1_000));
+        let left = world.stats.refused;
+        world.heal();
+        world.run_for(ms(1_000));
+        let case = format!(
+            "seed {seed}: left {left}, limited {}, shaved {}",
+            world.stats.limited,
+            world.shaved()
+        );
+        assert!(left > 0 && world.stats.limited > 0, "{case}");
+        assert_eq!(world.shaved(), 0, "{case}");
+    }
+}
+
 /// One pod's wall clock off the rest by up to a fifth of a second, ahead or behind, the pod
 /// then crashing, its keys failing over to pods whose clocks agree, under every rule: each
 /// owner decides by its own wall clock, so its keys disagree only where they change owner —
