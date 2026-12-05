@@ -21,8 +21,9 @@
 //! a service declared later, its `Served` saying so (05 §2).
 
 use edgerush_config::{
-    AccessLog, Certificate, Forwarding, Http3, ListenerProxyProtocol, RateLimitHealthCheck,
-    RateLimitService, RateLimitServiceTls, RateLimitSynchronous, RequestId, WhenUnreachable,
+    AccessLog, Certificate, Forwarding, Http3, ListenerProxyProtocol, PathParameters,
+    RateLimitHealthCheck, RateLimitService, RateLimitServiceTls, RateLimitSynchronous, RequestId,
+    WhenUnreachable,
 };
 use edgerush_kubernetes::{ApiServer, Scope};
 use edgerush_planes::data_plane::{
@@ -950,6 +951,16 @@ fn port_settings(settings: &DataPlanePorts) -> Result<PortSettings, (String, Str
             .map(|value| number(value, 0).ok_or_else(|| range(field, value)))
             .transpose()
     };
+    let path_parameters = match settings.path_parameters.as_deref() {
+        None | Some("Match") => PathParameters::Match,
+        Some("Ignore") => PathParameters::Ignore,
+        Some(other) => {
+            return Err((
+                "pathParameters".to_owned(),
+                format!("`{other}` is not Match or Ignore"),
+            ));
+        }
+    };
     Ok(PortSettings {
         http3,
         proxy_protocol: settings
@@ -962,6 +973,7 @@ fn port_settings(settings: &DataPlanePorts) -> Result<PortSettings, (String, Str
         }),
         request_id,
         forward_client_certificate: settings.forward_client_certificate.unwrap_or(false),
+        path_parameters,
         access_log,
         tunnel_idle_seconds: seconds(settings.tunnel_idle_seconds, "tunnelIdleSeconds")?,
         session_idle_seconds: seconds(settings.session_idle_seconds, "sessionIdleSeconds")?,

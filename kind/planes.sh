@@ -163,7 +163,7 @@ admitted "a DataPlane of Gateway API" "$(data_plane api '  replicas: { min: 3, m
   ipFamily: Dual
   ports:
     - { port: 443, http3: { forceRetry: true }, proxyProtocol: { senders: [10.0.0.0/16] }, requestId: Pass, accessLog: { type: File, path: /var/log/edgerush.log } }
-    - { port: 80, forwarding: { trustedProxies: [10.0.0.0/8], trustedOnlyHeaders: [X-Forwarded-*] }, accessLog: { type: Stdout } }
+    - { port: 80, forwarding: { trustedProxies: [10.0.0.0/8], trustedOnlyHeaders: [X-Forwarded-*] }, pathParameters: Ignore, accessLog: { type: Stdout } }
   service: { type: LoadBalancer, loadBalancerClass: example.com/lb, loadBalancerSourceRanges: [203.0.113.0/24] }
   resources: { requests: { cpu: 1500m, memory: 1Gi } }')"
 admitted "a DataPlane of both" "$(data_plane both '  gateway: { listeners: [{ name: http, port: 8080, protocol: HTTP }] }

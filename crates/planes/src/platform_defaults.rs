@@ -125,6 +125,20 @@ pub struct PlatformDefaultsGatewayClassesDataPlanePorts {
     /// HTTPS listener's alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http3: Option<PlatformDefaultsGatewayClassesDataPlanePortsHttp3>,
+    /// PathParameters is what its HTTP listener makes of the parameters on a
+    /// request path's segments, the `;x=1` of `/cart;x=1`, Match unless said:
+    ///
+    /// * Match: they are part of their segment, so a rule for `/cart` does not
+    ///   take `/cart;x=1`.
+    /// * Ignore: a request is matched on its path without them, each taken off
+    ///   its own segment, and sent on with them. For a port whose backends all
+    ///   set them aside, as Tomcat, Jetty and Spring do: `/admin;x` then
+    ///   reaches the rule for `/admin`, as the backend will read it.
+    ///
+    /// The schema's values: `Match`, `Ignore`. Another is read as it is.
+    #[serde(rename = "pathParameters")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_parameters: Option<String>,
     /// Port is the port these settings are for.
     #[serde(default)]
     pub port: i32,
