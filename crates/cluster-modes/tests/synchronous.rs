@@ -398,6 +398,7 @@ fn a_part_unanswered_is_kept_for_a_while_its_pod_forgotten_or_not() {
         &joining,
         2,
         &Default::default(),
+        &Default::default(),
     )
     .unwrap_or_else(|| first.clone());
     assert!(!without.votes(2) && !without.has_member(2), "{without:?}");

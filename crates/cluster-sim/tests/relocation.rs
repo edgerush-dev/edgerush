@@ -28,6 +28,9 @@ fn joined(seed: u64) -> (World, NodeId, ShardId, NodeId) {
         preload: 400,
         pace_bytes: 64 << 10,
         part_bytes: 4 << 10,
+        // A crashed pod's slots refilled after 2 s, not 2 minutes: the faults here are to
+        // the relocation, the wait has tests of its own (refill.rs).
+        refill_wait: ms(2_000),
         ..Shape::defaults()
     };
     let (mut world, _) = scenario::cluster(seed, shape);

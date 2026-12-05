@@ -309,6 +309,13 @@ pub fn first(members: &BTreeMap<NodeId, String>, shards: u16, replicas: usize, t
 /// The term and version are left to the publisher. `lacking` holds the shards each member
 /// last said, under `table`, that it holds no whole copy of; a member it does not name said
 /// nothing under `table`.
+///
+/// `waiting` holds the shards short of `replicas` whose wait for a pod to take their slots
+/// has not run out; a shard that loses a copy here to a member gone that was not draining
+/// waits too, while one that loses it to a member draining does not, as that pod is not
+/// coming back (#760). A waiting shard's slots go only to a member holding fewer copies than
+/// the most any holds: a pod joining in its crashed one's place, which the pods left, level,
+/// would otherwise take in and then hand on to it.
 #[must_use]
 pub fn repair(
     table: &Table,
@@ -317,6 +324,7 @@ pub fn repair(
     joining: &BTreeMap<NodeId, String>,
     replicas: usize,
     lacking: &BTreeMap<NodeId, BTreeSet<ShardId>>,
+    waiting: &BTreeSet<ShardId>,
 ) -> Option<Table> {
     let mut next = table.clone();
     next.members.retain(|member, _| live.contains(member));
@@ -331,7 +339,14 @@ pub fn repair(
     let members = next.members.clone();
     next.draining.retain(|member| members.contains_key(member));
     let gone = |member: &NodeId| !members.contains_key(member);
+    // Gone without draining: perhaps a crash, its replacement on its way.
+    let lost = |member: &NodeId| gone(member) && !table.is_draining(*member);
+    let mut waits = waiting.clone();
     for (index, shard) in next.shards.iter_mut().enumerate() {
+        let losing = shard.owner.iter().chain(&shard.replicas).any(lost);
+        if let (true, Ok(id)) = (losing, ShardId::try_from(index)) {
+            let _ = waits.insert(id);
+        }
         shard.replicas.retain(|replica| !gone(replica));
         if shard.owner.is_some_and(|owner| gone(&owner)) {
             // A live replica not draining that has answered the leader — one the leader hears
@@ -381,14 +396,15 @@ pub fn repair(
             shard.term += 1;
         }
     }
-    fill_replicas(&mut next, replicas);
+    fill_replicas(&mut next, replicas, &waits);
     next.voting = voting_set(&next, live);
     (!next.same_content(table)).then_some(next)
 }
 
 /// Gives every shard `replicas` copies where there are members for them, each new one on the
-/// member holding fewest so far, never its owner, and none on a member draining.
-fn fill_replicas(table: &mut Table, replicas: usize) {
+/// member holding fewest so far, never its owner, and none on a member draining; a shard
+/// `waiting` only on a member holding fewer than the most any holds.
+fn fill_replicas(table: &mut Table, replicas: usize, waiting: &BTreeSet<ShardId>) {
     let mut load: BTreeMap<NodeId, usize> = table
         .members
         .keys()
@@ -402,12 +418,16 @@ fn fill_replicas(table: &mut Table, replicas: usize) {
             }
         }
     }
-    for shard in &mut table.shards {
+    for (index, shard) in table.shards.iter_mut().enumerate() {
+        let waits = ShardId::try_from(index).is_ok_and(|id| waiting.contains(&id));
         while shard.replicas.len() < replicas {
+            let most = load.values().copied().max().unwrap_or(0);
             let pick = load
                 .iter()
-                .filter(|(member, _)| {
-                    shard.owner != Some(**member) && !shard.replicas.contains(member)
+                .filter(|(member, count)| {
+                    shard.owner != Some(**member)
+                        && !shard.replicas.contains(member)
+                        && (!waits || **count < most)
                 })
                 .min_by_key(|(member, count)| (**count, **member))
                 .map(|(member, _)| *member);
@@ -829,10 +849,28 @@ mod tests {
         let mut joining = named(&[4]);
         joining.insert(2, "elsewhere:7000".to_owned());
         let all = set(&[1, 2, 3, 4]);
-        let joined = repair(&table, &all, &all, &joining, 2, &BTreeMap::new()).unwrap();
+        let joined = repair(
+            &table,
+            &all,
+            &all,
+            &joining,
+            2,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(joined.members, named(&[1, 2, 3, 4]));
         let live = set(&[2, 3, 4]);
-        let gone = repair(&joined, &live, &live, &BTreeMap::new(), 2, &BTreeMap::new()).unwrap();
+        let gone = repair(
+            &joined,
+            &live,
+            &live,
+            &BTreeMap::new(),
+            2,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(gone.members, named(&[2, 3, 4]));
         assert_eq!(joined.with_changes(gone.changes_from(&joined)), Some(gone));
     }
@@ -896,6 +934,7 @@ mod tests {
             &BTreeMap::new(),
             2,
             &BTreeMap::new(),
+            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(ids(&next), [2, 3]);
@@ -918,7 +957,8 @@ mod tests {
                 &set(&[2, 3]),
                 &BTreeMap::new(),
                 2,
-                &BTreeMap::new()
+                &BTreeMap::new(),
+                &BTreeSet::new(),
             ),
             None
         );
@@ -941,7 +981,16 @@ mod tests {
         };
         let promoted = |answering: &BTreeSet<NodeId>,
                         lacking: &BTreeMap<NodeId, BTreeSet<ShardId>>| {
-            let next = repair(&table, &live, answering, &BTreeMap::new(), 2, lacking).unwrap();
+            let next = repair(
+                &table,
+                &live,
+                answering,
+                &BTreeMap::new(),
+                2,
+                lacking,
+                &BTreeSet::new(),
+            )
+            .unwrap();
             next.shards[0].owner
         };
         // Nothing said: the first, as ever.
@@ -976,6 +1025,7 @@ mod tests {
             &BTreeMap::new(),
             0,
             &BTreeMap::new(),
+            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(ids(&next), [1, 3]);
@@ -988,13 +1038,184 @@ mod tests {
         let both = |shard: &Shard| shard.owner == Some(1) && shard.replicas == [2];
         assert!(wide.shards.iter().any(both), "{wide:?}");
         let live = set(&[3, 4, 5]);
-        let next = repair(&wide, &live, &live, &BTreeMap::new(), 1, &BTreeMap::new()).unwrap();
+        let next = repair(
+            &wide,
+            &live,
+            &live,
+            &BTreeMap::new(),
+            1,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         for shard in &next.shards {
             assert!(
                 shard.owner.is_some_and(|owner| live.contains(&owner)),
                 "{next:?}"
             );
+        }
+        // Their slots refilled once the wait is over.
+        let filled = repair(
+            &next,
+            &live,
+            &live,
+            &BTreeMap::new(),
+            1,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap_or(next);
+        for shard in &filled.shards {
             assert_eq!(shard.replicas.len(), 1, "{shard:?}");
+        }
+    }
+
+    /// A member gone that was not draining — crashed, its replacement perhaps on its way —
+    /// leaves its shards' slots empty while they wait: the pods left, level, take none, and a
+    /// pod joining takes them all until it is level, rather than the pods left taking them in
+    /// and handing them on to it. Once the wait is over the pods left take them, as they do at
+    /// once for a member gone that was draining, which is not coming back (#760).
+    #[test]
+    fn a_crashed_members_slots_wait_for_a_pod_to_take_them() {
+        let table = first(&named(&[1, 2, 3, 4, 5]), 10, 2, 1);
+        assert_eq!(
+            copies(&table).values().copied().collect::<Vec<_>>(),
+            [6, 6, 6, 6, 6]
+        );
+        let short = |table: &Table| -> BTreeSet<ShardId> {
+            (0..10)
+                .filter(|shard| table.shards[usize::from(*shard)].replicas.len() < 2)
+                .collect()
+        };
+        let live = set(&[1, 2, 3, 4]);
+        let crashed = repair(
+            &table,
+            &live,
+            &live,
+            &BTreeMap::new(),
+            2,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(crashed.owned_by(5).next().is_none(), "its shards promoted");
+        assert_eq!(short(&crashed).len(), 6, "{crashed:?}");
+        assert_eq!(
+            copies(&crashed).values().copied().collect::<Vec<_>>(),
+            [6, 6, 6, 6],
+            "the pods left take nothing"
+        );
+        // Still waiting, a pod joins: it takes every slot.
+        let mut with_new = live.clone();
+        with_new.insert(6);
+        let joined = repair(
+            &crashed,
+            &with_new,
+            &with_new,
+            &named(&[6]),
+            2,
+            &BTreeMap::new(),
+            &short(&crashed),
+        )
+        .unwrap();
+        assert!(short(&joined).is_empty(), "{joined:?}");
+        assert_eq!(
+            copies(&joined).values().copied().collect::<Vec<_>>(),
+            [6, 6, 6, 6, 6]
+        );
+        // Still waiting, nothing joins: nothing changes.
+        assert_eq!(
+            repair(
+                &crashed,
+                &live,
+                &live,
+                &BTreeMap::new(),
+                2,
+                &BTreeMap::new(),
+                &short(&crashed),
+            ),
+            None
+        );
+        // The wait over: the pods left take them.
+        let over = repair(
+            &crashed,
+            &live,
+            &live,
+            &BTreeMap::new(),
+            2,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(short(&over).is_empty(), "{over:?}");
+        // Gone while draining: taken at once.
+        let mut draining = table.clone();
+        draining.draining = vec![5];
+        let drained = repair(
+            &draining,
+            &live,
+            &live,
+            &BTreeMap::new(),
+            2,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(short(&drained).is_empty(), "{drained:?}");
+    }
+
+    /// While a shard waits, a pod a copy behind the most takes one of its slots, as it would
+    /// be moved one to even the copies out anyway; and three pods, one crashed, have no pod to
+    /// put a slot on until one joins in its place, which then takes them all, waiting or not.
+    #[test]
+    fn a_waiting_slot_goes_only_to_a_pod_behind_the_most() {
+        let table = first(&named(&[1, 2, 3, 4, 5]), 11, 2, 1);
+        let held = copies(&table);
+        assert_eq!(held.values().copied().collect::<Vec<_>>(), [7, 7, 7, 6, 6]);
+        let live = set(&[1, 2, 3, 4]);
+        let crashed = repair(
+            &table,
+            &live,
+            &live,
+            &BTreeMap::new(),
+            2,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            copies(&crashed).values().copied().collect::<Vec<_>>(),
+            [7, 7, 7, 7],
+            "4 took one, level with the rest"
+        );
+        let three = first(&named(&[1, 2, 3]), 6, 2, 1);
+        let two = set(&[1, 2]);
+        let crashed = repair(
+            &three,
+            &two,
+            &two,
+            &BTreeMap::new(),
+            2,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let waiting: BTreeSet<ShardId> = (0..6).collect();
+        let back = set(&[1, 2, 4]);
+        for waiting in [waiting, BTreeSet::new()] {
+            let joined = repair(
+                &crashed,
+                &back,
+                &back,
+                &named(&[4]),
+                2,
+                &BTreeMap::new(),
+                &waiting,
+            )
+            .unwrap();
+            for shard in &joined.shards {
+                assert_eq!(shard.replicas.len(), 2, "{joined:?}");
+            }
         }
     }
 
@@ -1008,6 +1229,7 @@ mod tests {
             &BTreeMap::new(),
             2,
             &BTreeMap::new(),
+            &BTreeSet::new(),
         )
         .unwrap();
         let joined = repair(
@@ -1017,6 +1239,7 @@ mod tests {
             &named(&[4]),
             2,
             &BTreeMap::new(),
+            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(ids(&joined), [2, 3, 4]);
@@ -1241,7 +1464,15 @@ mod tests {
         round: usize,
     ) -> Option<Table> {
         let joining = named(&live.iter().copied().collect::<Vec<_>>());
-        let repaired = repair(table, live, live, &joining, replicas, &BTreeMap::new());
+        let repaired = repair(
+            table,
+            live,
+            live,
+            &joining,
+            replicas,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        );
         let mut next = repaired.clone().unwrap_or_else(|| table.clone());
         let planned = plan_moves(&next, live, live, 16);
         next = planned.clone().unwrap_or(next);
@@ -1325,6 +1556,7 @@ mod tests {
             &named(&[1, 2, 3, 4]),
             2,
             &BTreeMap::new(),
+            &BTreeSet::new(),
         )
         .unwrap();
         let planned = plan_moves(&joined, &all, &all, 16).unwrap();
