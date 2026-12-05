@@ -2,7 +2,7 @@
 
 use crate::build::{Built, Work};
 use crate::keys::{DroppedShard, Keys, by_lower_half, seconds_passed};
-use crate::message::{Message, Stamp};
+use crate::message::{Lacked, Message, Stamp};
 use crate::table::{self, Table, is_quorum, shard_of};
 use crate::{
     Config, Held, KEY_BYTES, KINDS, Kept, Key, NodeId, ShardId, Time, first_term, generation_of,
@@ -2058,16 +2058,19 @@ impl<V: Held> Node<V> {
     /// holds nothing from that owner, that it lacks it — unasked, so that an owner that never
     /// saw it taken off and put back, no copy to send, learns it.
     fn say_lacking(&self, out: &mut Outbox<V>) {
+        let mut by_owner: BTreeMap<NodeId, Vec<Lacked>> = BTreeMap::new();
         for (shard, owner, term) in self.lacks() {
-            out.push((
-                owner,
-                Message::Lacking {
-                    shard,
-                    term,
-                    held: self.holding(shard, owner, term),
-                },
+            by_owner.entry(owner).or_default().push((
+                shard,
+                term,
+                self.holding(shard, owner, term),
             ));
         }
+        out.extend(
+            by_owner
+                .into_iter()
+                .map(|(owner, lacked)| (owner, Message::Lacking { lacked })),
+        );
     }
 
     /// Each shard its table makes it a replica of and of which it holds no whole copy from
@@ -2100,6 +2103,38 @@ impl<V: Held> Node<V> {
             Some(None) => None,
             Some(Some(past)) if *past > version => None,
             _ => Some((from, held, version)),
+        }
+    }
+
+    /// As owner: `replica`'s word that it lacks `shard` under shard term `term`, holding
+    /// `held` of it from another owner. From a replica its table names, under its term: told
+    /// to go on from `held` where it may (`word_of`), and repaired from nothing, whatever it
+    /// said before it held.
+    fn lacked(
+        &mut self,
+        replica: NodeId,
+        (shard, term): (ShardId, u64),
+        held: Option<(NodeId, u64, u64)>,
+        now: Time,
+        out: &mut Outbox<V>,
+    ) {
+        let named = self.committed.as_ref().is_some_and(|table| {
+            table.shards.get(usize::from(shard)).is_some_and(|entry| {
+                entry.owner == Some(self.id)
+                    && entry.term == term
+                    && entry.replicas.contains(&replica)
+            })
+        });
+        if !named {
+            return;
+        }
+        self.word_of(replica, (shard, term), held, now, out);
+        let copy = (shard, replica);
+        if self.acked.get(&copy).is_some_and(|acked| *acked > 0) {
+            // Whatever it said before, it holds nothing now: its repair is all the shard
+            // holds.
+            self.acked.insert(copy, 0);
+            self.unacked.remove(&copy);
         }
     }
 
@@ -3219,23 +3254,9 @@ impl<V: Held> Node<V> {
                     }
                 }
             }
-            Message::Lacking { shard, term, held } => {
-                let replica = self.committed.as_ref().is_some_and(|table| {
-                    table.shards.get(usize::from(shard)).is_some_and(|entry| {
-                        entry.owner == Some(self.id)
-                            && entry.term == term
-                            && entry.replicas.contains(&from)
-                    })
-                });
-                if replica {
-                    self.word_of(from, (shard, term), held, now, &mut out);
-                }
-                let copy = (shard, from);
-                if replica && self.acked.get(&copy).is_some_and(|acked| *acked > 0) {
-                    // Whatever it said before, it holds nothing now: its repair is all the
-                    // shard holds.
-                    self.acked.insert(copy, 0);
-                    self.unacked.remove(&copy);
+            Message::Lacking { lacked } => {
+                for (shard, term, held) in lacked {
+                    self.lacked(from, (shard, term), held, now, &mut out);
                 }
             }
             Message::Handoff {
@@ -4176,6 +4197,44 @@ mod tests {
 
     fn key_in(shard: ShardId) -> Key {
         (0..).find(|key| shard_of(*key, 4) == shard).unwrap_or(0)
+    }
+
+    /// A replica says what it lacks in one word a heartbeat to each owner, naming every shard
+    /// it lacks from that owner, not one word a shard (#727: a pod taking ~170 shards whole
+    /// sent ~1,700 a second).
+    #[test]
+    fn a_replica_says_what_it_lacks_in_one_word_to_each_owner() {
+        let mut config = config();
+        config.shards = 16;
+        let mut node = Node::new(2, address(2), config, [1, 3]);
+        let table = table::first(&named(&[1, 2, 3]), 16, 2, 1);
+        let mut expected: BTreeMap<NodeId, Vec<ShardId>> = BTreeMap::new();
+        for (index, entry) in table.shards.iter().enumerate() {
+            if let (Some(owner), Ok(shard)) = (entry.owner, ShardId::try_from(index))
+                && entry.replicas.contains(&2)
+            {
+                expected.entry(owner).or_default().push(shard);
+            }
+        }
+        assert!(
+            expected.values().all(|shards| shards.len() > 1),
+            "{expected:?}"
+        );
+        let _ = node.receive_built(1, Message::TableReply { table }, ms(1));
+        for at in [ms(2), ms(2) + config.heartbeat] {
+            let mut said: BTreeMap<NodeId, Vec<Vec<ShardId>>> = BTreeMap::new();
+            for (to, message) in node.tick(at) {
+                if let Message::Lacking { lacked } = message {
+                    let shards = lacked.iter().map(|(shard, _, _)| *shard).collect();
+                    said.entry(to).or_default().push(shards);
+                }
+            }
+            let once: BTreeMap<NodeId, Vec<Vec<ShardId>>> = expected
+                .iter()
+                .map(|(owner, shards)| (*owner, vec![shards.clone()]))
+                .collect();
+            assert_eq!(said, once, "at {at}");
+        }
     }
 
     /// The first table carries the addresses the control plane named the pods with, and a pod
@@ -6356,13 +6415,13 @@ mod tests {
         let _ = node.receive_built(3, Message::TableReply { table: failed }, ms(3));
         let said = |out: &Outbox| -> Vec<Option<(NodeId, u64, u64)>> {
             out.iter()
-                .filter_map(|(to, message)| match message {
-                    Message::Lacking {
-                        shard: lacked,
-                        held,
-                        ..
-                    } if *to == 3 && *lacked == shard => Some(*held),
-                    _ => None,
+                .flat_map(|(to, message)| match message {
+                    Message::Lacking { lacked } if *to == 3 => lacked
+                        .iter()
+                        .filter(|(lacked, _, _)| *lacked == shard)
+                        .map(|(_, _, held)| *held)
+                        .collect(),
+                    _ => Vec::new(),
                 })
                 .collect()
         };
@@ -6465,7 +6524,9 @@ mod tests {
             let term = failed.shards[usize::from(shard)].term;
             let out = node.receive_built(1, Message::TableReply { table: failed }, ms(3));
             assert_eq!(told(&out, 3, shard), (Vec::new(), Vec::new()), "at once");
-            let word = Message::Lacking { shard, term, held };
+            let word = Message::Lacking {
+                lacked: vec![(shard, term, held)],
+            };
             let out = node.receive_built(3, word, ms(4));
             let expected = if goes_on {
                 (Vec::new(), vec![3])
@@ -6529,7 +6590,9 @@ mod tests {
         );
         let out = node.receive_built(1, Message::TableReply { table: moved }, ms(4));
         assert_eq!(told(&out, 3, shard), (Vec::new(), Vec::new()), "at once");
-        let word = |held| Message::Lacking { shard, term, held };
+        let word = |held| Message::Lacking {
+            lacked: vec![(shard, term, held)],
+        };
         let out = node.receive_built(3, word(Some((1, 1, 3))), ms(5));
         assert_eq!(
             told(&out, 3, shard),
@@ -6638,9 +6701,7 @@ mod tests {
         };
         let _ = node.receive_built(1, last, ms(5));
         let word = Message::Lacking {
-            shard,
-            term,
-            held: Some((1, 1, 3)),
+            lacked: vec![(shard, term, Some((1, 1, 3)))],
         };
         let out = node.receive_built(3, word, ms(6));
         assert_eq!(
@@ -9191,7 +9252,7 @@ mod tests {
         let lacking = |out: &Outbox| {
             out.iter().any(|(to, message)| {
                 *to == 1
-                    && matches!(message, Message::Lacking { shard: lacked, .. } if *lacked == shard)
+                    && matches!(message, Message::Lacking { lacked } if lacked.iter().any(|(lacked, _, _)| *lacked == shard))
             })
         };
         assert!(
@@ -9230,9 +9291,7 @@ mod tests {
         let _ = owner.receive_built(
             2,
             Message::Lacking {
-                shard,
-                term: 1,
-                held: None,
+                lacked: vec![(shard, 1, None)],
             },
             ms(3),
         );

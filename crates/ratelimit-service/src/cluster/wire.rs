@@ -485,9 +485,17 @@ pub struct Took {
     pub senders: u32,
 }
 
-/// A replica's word that it holds nothing of a shard.
-#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+/// A replica's word to an owner that it holds nothing of the shards named from it.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct Lacking {
+    /// Each shard lacked.
+    #[prost(message, repeated, tag = "1")]
+    pub lacked: Vec<Lacked>,
+}
+
+/// A shard a replica lacks.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct Lacked {
     /// The shard.
     #[prost(uint32, tag = "1")]
     pub shard: u32,
@@ -1120,10 +1128,15 @@ pub fn wire<V: Value>(from: NodeId, message: Message<V>) -> Outgoing<V::Wire> {
             after,
             senders,
         })),
-        Message::Lacking { shard, term, held } => peer(Control::Lacking(Lacking {
-            shard: u32::from(shard),
-            term,
-            held: held.map(holding_to_wire),
+        Message::Lacking { lacked } => peer(Control::Lacking(Lacking {
+            lacked: lacked
+                .into_iter()
+                .map(|(shard, term, held)| Lacked {
+                    shard: u32::from(shard),
+                    term,
+                    held: held.map(holding_to_wire),
+                })
+                .collect(),
         })),
         Message::Continue {
             shard,
@@ -1289,9 +1302,17 @@ pub fn from_peer<V: Value>(sent: ToPeer<V::Wire>) -> Result<(NodeId, Message<V>)
             senders: took.senders,
         },
         Control::Lacking(lacking) => Message::Lacking {
-            shard: shard_id(lacking.shard)?,
-            term: lacking.term,
-            held: lacking.held.map(holding_from),
+            lacked: lacking
+                .lacked
+                .into_iter()
+                .map(|lacked| {
+                    Ok((
+                        shard_id(lacked.shard)?,
+                        lacked.term,
+                        lacked.held.map(holding_from),
+                    ))
+                })
+                .collect::<Result<_, Invalid>>()?,
         },
         Control::Continue(told) => Message::Continue {
             shard: shard_id(told.shard)?,
@@ -2277,12 +2298,15 @@ mod tests {
                         }
                     }
                 ),
-            (
-                any::<ShardId>(),
-                any::<u64>(),
-                any::<Option<(u64, u64, u64)>>()
+            proptest::collection::vec(
+                (
+                    any::<ShardId>(),
+                    any::<u64>(),
+                    any::<Option<(u64, u64, u64)>>()
+                ),
+                0..4
             )
-                .prop_map(|(shard, term, held)| Message::Lacking { shard, term, held }),
+            .prop_map(|lacked| Message::Lacking { lacked }),
             (
                 any::<ShardId>(),
                 any::<(u64, u64, u64)>(),
@@ -2632,9 +2656,11 @@ mod tests {
         let lacking = ToPeer::<Synchronous> {
             from: 1,
             message: Some(Control::Lacking(Lacking {
-                shard: past,
-                term: 1,
-                held: None,
+                lacked: vec![Lacked {
+                    shard: past,
+                    term: 1,
+                    held: None,
+                }],
             })),
         };
         assert_eq!(from_peer::<SyncValue>(lacking), Err(Invalid::Shard));
@@ -2664,9 +2690,11 @@ mod tests {
         let fits = ToPeer::<Synchronous> {
             from: 1,
             message: Some(Control::Lacking(Lacking {
-                shard: past - 1,
-                term: 1,
-                held: None,
+                lacked: vec![Lacked {
+                    shard: past - 1,
+                    term: 1,
+                    held: None,
+                }],
             })),
         };
         assert_eq!(
@@ -2674,9 +2702,7 @@ mod tests {
             Ok((
                 1,
                 Message::Lacking {
-                    shard: ShardId::MAX,
-                    term: 1,
-                    held: None,
+                    lacked: vec![(ShardId::MAX, 1, None)],
                 }
             ))
         );

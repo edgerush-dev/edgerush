@@ -57,7 +57,7 @@ pub use config::{Config, ConfigError};
 pub use kept::{Held, Kept};
 pub use key::{KIND_BIT, Kind};
 pub use keys::DroppedShard;
-pub use message::{Message, Stamp};
+pub use message::{Lacked, Message, Stamp};
 pub use node::{Changed, Node, Outbox, Role};
 pub use table::{Move, Shard, Table};
 

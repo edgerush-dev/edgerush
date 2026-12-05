@@ -5,6 +5,10 @@ use crate::table::{Changes, Table};
 use crate::{Kept, Key, NodeId, ShardId, Time};
 use std::collections::BTreeMap;
 
+/// A shard a replica lacks, as [`Message::Lacking`] names it: the shard, its term as the
+/// replica knows it, and what it holds of it from an owner before.
+pub type Lacked = (ShardId, u64, Option<(NodeId, u64, u64)>);
+
 /// A table's number, `(term, version)`: `(0, 0)` for no table. The term's upper half is the
 /// cluster's generation, so a cluster formed again outnumbers every table before it.
 pub type Stamp = (u64, u64);
@@ -204,17 +208,15 @@ pub enum Message<V> {
         /// [`Message::Replicated`].
         senders: u32,
     },
-    /// A replica's word to the owner its table names that it holds nothing of `shard` from
-    /// it: said every heartbeat until it is sent the shard.
+    /// A replica's word to an owner its table names that it holds nothing of the shards
+    /// named from it: one a heartbeat to each such owner, naming every one, until it is sent
+    /// each — one a shard, a pod taking ~170 whole was ~1,700 messages a second (#727).
     Lacking {
-        /// The shard.
-        shard: ShardId,
-        /// Its term, as the replica knows it.
-        term: u64,
-        /// What it holds of the shard from an owner before this one, that a new owner may go
-        /// on from rather than copy it whole: that owner, the shard term then, and the copy it
-        /// holds every one up to; none for nothing, or for keys taken past that copy (#616).
-        held: Option<(NodeId, u64, u64)>,
+        /// Each shard; its term, as the replica knows it; and what it holds of the shard from
+        /// an owner before this one, that a new owner may go on from rather than copy it
+        /// whole: that owner, the shard term then, and the copy it holds every one up to; none
+        /// for nothing, or for keys taken past that copy (#616).
+        lacked: Vec<Lacked>,
     },
     /// An owner handing `shard` on stops answering for it and sends everything it holds. One
     /// part of it, as a [`Message::Replicate`] is.
