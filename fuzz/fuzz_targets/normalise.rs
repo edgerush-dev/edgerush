@@ -2,12 +2,16 @@
 //! not panic and must agree with the reference implementation, on the result and on what
 //! is rejected. What it accepts must be in normal form, stay the same when normalised
 //! again, and be matched by the patterns made from the same text. The same holds where an
-//! encoded slash is kept, which changes nothing for a path without one.
+//! encoded slash is kept, which changes nothing for a path without one. An accepted path
+//! with its parameters taken off, as a listener that ignores them routes it, is what the
+//! reference makes of it, is in normal form, has none left and is the path itself where
+//! it had none.
 
 #![no_main]
 
 use edgerush_router::{
     EncodedSlash, NormaliseError, PathPattern, normalise_path, normalise_path_with, reference,
+    without_parameters,
 };
 use libfuzzer_sys::fuzz_target;
 use std::borrow::Cow;
@@ -57,11 +61,33 @@ fn check_kept(path: &str) {
         Ok(Cow::Borrowed(&*kept)),
         "{path:?}"
     );
+    check_without_parameters(&kept);
     if let Ok(exact) = PathPattern::exact_with(path, keep) {
         assert!(exact.matches(&kept), "exact {path:?} -> {kept:?}");
     }
     if let Ok(prefix) = PathPattern::prefix_with(path, keep) {
         assert!(prefix.matches(&kept), "prefix {path:?} -> {kept:?}");
+    }
+}
+
+/// What a path in normal form, an encoded slash kept, is held to with its parameters off.
+fn check_without_parameters(normal: &str) {
+    let keep = EncodedSlash::Keep;
+    let matched = without_parameters(normal);
+    assert_eq!(matched, reference::without_parameters(normal), "{normal:?}");
+    assert!(!matched.contains(';'), "{normal:?} -> {matched:?}");
+    assert_eq!(
+        normalise_path_with(&matched, keep),
+        Ok(Cow::Borrowed(&*matched)),
+        "{normal:?}"
+    );
+    assert_eq!(
+        matches!(matched, Cow::Borrowed(_)),
+        !normal.contains(';'),
+        "{normal:?}"
+    );
+    if !normal.contains(';') {
+        assert_eq!(matched, normal);
     }
 }
 

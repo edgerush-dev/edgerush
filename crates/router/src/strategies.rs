@@ -255,6 +255,39 @@ pub(crate) fn host_near(pattern: &str) -> impl Strategy<Value = String> + use<> 
     prop_oneof![arbitrary, nearby]
 }
 
+/// Paths most of which normalise, with path parameters on many of their segments: names,
+/// some with an encoded `;` or an encoded slash, some empty, each with parameters or
+/// without.
+pub(crate) fn parameter_path() -> impl Strategy<Value = String> {
+    let name = prop_oneof![
+        4 => Just("a"),
+        2 => Just("B"),
+        1 => Just("c.d"),
+        1 => Just("a%3Bx"),
+        1 => Just("a%2Fb"),
+        2 => Just(""),
+    ];
+    let parameters = prop_oneof![
+        4 => Just(""),
+        2 => Just(";"),
+        2 => Just(";x"),
+        1 => Just(";x=1;y=2"),
+        1 => Just(";x%2Fy"),
+    ];
+    prop::collection::vec((name, parameters), 0..6).prop_map(|segments| {
+        let mut path = String::new();
+        for (name, parameters) in segments {
+            path.push('/');
+            path.push_str(name);
+            path.push_str(parameters);
+        }
+        if path.is_empty() {
+            path.push('/');
+        }
+        path
+    })
+}
+
 /// Paths over an alphabet chosen to hit every rule often: separators, dots, the
 /// encodings of dots, slashes, backslashes, letters and controls, path parameters, and
 /// raw bytes that need encoding.

@@ -326,6 +326,12 @@ pub struct Listener {
     /// request came with, whoever sent it. Off unless said; no other listener may.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forward_client_certificate: bool,
+    /// What an `http` or `https` listener makes of the parameters on a request path's
+    /// segments, the `;…` of `/cart;x=1` (03 §11 in the docs). `match` unless said: they are
+    /// part of their segment. `ignore` is for a listener whose upstreams all set them aside
+    /// (Tomcat, Jetty, Spring). No other listener may say.
+    #[serde(default, skip_serializing_if = "PathParameters::is_match")]
+    pub path_parameters: PathParameters,
     /// Whether every connection starts with a PROXY protocol header, and whose to believe
     /// (20 in the docs). Every listener over TCP states it, `off` included: it decides who a
     /// connection is taken to come from. A `udp` listener reads none, and states none.
@@ -363,6 +369,31 @@ pub enum ProxyProtocolVersion {
     V1,
     /// The binary header.
     V2,
+}
+
+/// What an HTTP listener makes of the parameters on a path's segments (03 §11 in the docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PathParameters {
+    /// Part of their segment, matched as written and forwarded: `/cart;x` is not `/cart`,
+    /// and a rule for `/cart` does not take it.
+    #[default]
+    Match,
+    /// Set aside for everything that decides: a request is routed, and its rate limits
+    /// matched, on its path without them, each taken off its own segment
+    /// (`/admin;x=1/users;y` is `/admin/users`), so a rule for `/admin` takes `/admin;x`
+    /// as the upstream will read it. The path goes upstream with them. A rule that
+    /// replaces a prefix sends on the parameters of the segments after it.
+    Ignore,
+}
+
+impl PathParameters {
+    /// Whether this is [`PathParameters::Match`], which a listener need not say.
+    #[must_use]
+    pub fn is_match(&self) -> bool {
+        *self == Self::Match
+    }
 }
 
 /// What an HTTP listener does with `X-Request-ID` (08 §3 in the docs).

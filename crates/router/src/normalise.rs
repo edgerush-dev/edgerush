@@ -9,7 +9,8 @@
 //! as in RFC 3986 (`$` and `%24`, `:` and `%3A`), and so two paths to the router, while an
 //! upstream that decodes once reads them as one; a path parameter (`/cart;x`) is part of its
 //! segment here, while some upstreams set it aside. A route names each spelling it means to
-//! take. What lies outside the assumptions (decoding twice, Unicode look-alikes, file-system
+//! take, and a listener in front of upstreams that set parameters aside has requests matched
+//! on their paths without them ([`without_parameters`]). What lies outside the assumptions (decoding twice, Unicode look-alikes, file-system
 //! rules for case and trailing dots) is not something a normal form can settle.
 //!
 //! A path in normal form starts with `/`; has no empty, `.` or `..` segments (a trailing
@@ -34,6 +35,17 @@ pub enum EncodedSlash {
     Refuse,
     /// Part of its segment, kept as `%2F`.
     Keep,
+}
+
+/// What a path's parameters, the `;…` on a segment, are to matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PathParameters {
+    /// Part of their segment, matched as written: `/cart;x` is not `/cart`.
+    #[default]
+    Match,
+    /// Set aside, as servers that know them do: a path is matched without them
+    /// ([`without_parameters`]) and forwarded with them.
+    Ignore,
 }
 
 /// Brings a request path into normal form, or rejects it as ambiguous: an encoded slash
@@ -96,6 +108,39 @@ pub fn normalise_path_with(
         normal.push('/');
     }
     Ok(Cow::Owned(normal))
+}
+
+/// The path a request is matched on where path parameters are ignored: `path` with the
+/// parameters taken off each of its segments, everything from a segment's first `;` to
+/// its end, as servers that set them aside read it (Tomcat, Jetty, Spring).
+/// `/admin;x=1;y=2/users` is `/admin/users`. A segment that was parameters alone leaves no
+/// trace, as an empty one leaves none when a path is normalised, but that one at the very
+/// end stands for a trailing slash: `/;x/admin` is `/admin` and `/admin/;x` is `/admin/`.
+/// An encoded `;` (`%3B`) is no parameter, to those servers either.
+///
+/// `path` is in normal form, and so is what is returned: a `.` or `..` segment with
+/// parameters has no normal form, so none comes to light here. A kept encoded slash is
+/// part of its segment and goes with the parameters it stands among (`/a;x%2Fb` is `/a`).
+/// A path without a `;`, the usual case, is returned as it is, without allocating.
+#[must_use]
+pub fn without_parameters(path: &str) -> Cow<'_, str> {
+    if !path.contains(';') {
+        return Cow::Borrowed(path);
+    }
+    let mut matched = String::with_capacity(path.len());
+    let mut trailing_slash = false;
+    for segment in path.strip_prefix('/').unwrap_or(path).split('/') {
+        let name = segment.split_once(';').map_or(segment, |(name, _)| name);
+        trailing_slash = name.is_empty();
+        if !trailing_slash {
+            matched.push('/');
+            matched.push_str(name);
+        }
+    }
+    if trailing_slash {
+        matched.push('/');
+    }
+    Cow::Owned(matched)
 }
 
 /// Whether the path whose part after the first `/` is `segments` needs no work: the check
@@ -296,7 +341,7 @@ pub enum NormaliseError {
 mod tests {
     use super::*;
     use crate::reference;
-    use crate::strategies::nasty_path;
+    use crate::strategies::{nasty_path, parameter_path};
     use proptest::prelude::*;
 
     fn normalised(path: &str) -> String {
@@ -434,6 +479,54 @@ mod tests {
         ];
         for (path, reason) in cases {
             assert_eq!(normalise_path(path), Err(reason), "{path:?}");
+        }
+    }
+
+    /// Parameters come off each segment, from its first `;` to its end, and the other
+    /// segments stay as they are: how Tomcat, Jetty and Spring read a path (Envoy's
+    /// CVE-2026-73511 was cutting the whole path at its first `;`).
+    #[test]
+    fn parameters_are_taken_off_each_segment() {
+        let cases = [
+            ("/admin;x", "/admin"),
+            ("/admin;", "/admin"),
+            ("/admin;x=1;y=2/users", "/admin/users"),
+            ("/shop;v=2/cart;id=7/items", "/shop/cart/items"),
+            ("/admin;x/", "/admin/"),
+            ("/a/b;x;y;z", "/a/b"),
+            // A segment that was parameters alone leaves no trace, as Tomcat merges it,
+            ("/;x/admin", "/admin"),
+            ("/a/;x/b", "/a/b"),
+            ("/;x/;y/a", "/a"),
+            // but that one at the very end stands for a trailing slash.
+            ("/admin/;x", "/admin/"),
+            ("/;x", "/"),
+            ("/;", "/"),
+            // An encoded `;` is no parameter.
+            ("/cart%3Bx;y", "/cart%3Bx"),
+            // A kept encoded slash is part of its segment, and goes with its parameters.
+            ("/a%2Fb;x/c", "/a%2Fb/c"),
+            ("/a;x%2Fb/c", "/a/c"),
+        ];
+        for (path, matched) in cases {
+            assert_eq!(without_parameters(path), matched, "{path:?}");
+        }
+    }
+
+    /// The usual case costs a search for `;` and nothing more.
+    #[test]
+    fn a_path_without_parameters_is_returned_as_it_is_without_allocating() {
+        for path in [
+            "/",
+            "/shop",
+            "/shop/",
+            "/cart%3Bx/a%2Fb",
+            "/it's,a+b=c:d@e!&*",
+        ] {
+            assert!(
+                matches!(without_parameters(path), Cow::Borrowed(same) if same == path),
+                "{path:?}"
+            );
         }
     }
 
@@ -628,6 +721,33 @@ mod tests {
                 let again = normalise_path_with(&normal, keep);
                 prop_assert_eq!(again.as_deref(), Ok(&*normal));
             }
+        }
+
+        /// What is matched on with parameters ignored is a path in normal form with no
+        /// parameter left in it, is what the character-by-character reference makes, and
+        /// is the path itself where it had none.
+        #[test]
+        fn a_path_without_its_parameters_is_normal_and_agrees_with_the_reference(
+            path in prop_oneof![nasty_path(), parameter_path()]
+        ) {
+            let keep = EncodedSlash::Keep;
+            if let Ok(normal) = normalise_path_with(&path, keep) {
+                let matched = without_parameters(&normal);
+                prop_assert!(is_in_normal_form_with(&matched, keep), "{matched:?}");
+                prop_assert!(!matched.contains(';'), "{matched:?}");
+                prop_assert_eq!(&*matched, reference::without_parameters(&normal));
+                prop_assert_eq!(&*without_parameters(&matched), &*matched);
+                prop_assert_eq!(
+                    matches!(matched, Cow::Borrowed(_)),
+                    !normal.contains(';'),
+                    "{:?}", normal
+                );
+            }
+        }
+
+        #[test]
+        fn taking_parameters_off_arbitrary_text_never_panics(path in any::<String>()) {
+            let _ = without_parameters(&path);
         }
 
         /// Keeping encoded slashes changes nothing for a path without one: the two agree on

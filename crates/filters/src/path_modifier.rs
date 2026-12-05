@@ -88,6 +88,64 @@ impl PathModifier {
             }
         }
     }
+
+    /// Writes the changed `path` onto the end of `out`, as [`write`](Self::write) does,
+    /// for a request matched with its path's parameters ignored: `path` is the normalised
+    /// path with them, and without them it lies under a prefix change's prefix. The
+    /// segments the prefix covers go, their parameters with them, and whatever stands
+    /// before them that was parameters alone; the rest is kept as it came, parameters and
+    /// all. So what is written, its parameters taken off, is the change of the path that
+    /// was matched: the upstream that sets them aside reads what the rule made.
+    pub fn write_ignoring_parameters(&self, path: &str, out: &mut String) {
+        match self {
+            Self::Full(replacement) => out.push_str(replacement),
+            Self::Prefix {
+                matched,
+                replacement,
+            } => {
+                // A prefix has a `/` before each of its segments and none after.
+                let rest = after_segments(path, matched.bytes().filter(|&b| b == b'/').count());
+                // Under the root prefix, a path of nothing but parameters was matched as
+                // `/`, the prefix itself (as in `write`): its parameters go with it.
+                let rest = if matched.is_empty() && names_nothing(rest) {
+                    ""
+                } else {
+                    rest
+                };
+                let start = out.len();
+                out.push_str(replacement);
+                out.push_str(rest);
+                if out.len() == start {
+                    out.push('/');
+                }
+            }
+        }
+    }
+}
+
+/// What of `path`, normalised and with its parameters, comes after its first `segments`
+/// segments, one that is parameters alone not counted, as it is none to the path matched:
+/// nothing, or what starts with `/`.
+fn after_segments(path: &str, segments: usize) -> &str {
+    let mut rest = path;
+    let mut left = segments;
+    while left > 0 {
+        let Some(after) = rest.strip_prefix('/') else {
+            return "";
+        };
+        let (segment, further) = after.split_at(after.find('/').unwrap_or(after.len()));
+        if !segment.is_empty() && !segment.starts_with(';') {
+            left -= 1;
+        }
+        rest = further;
+    }
+    rest
+}
+
+/// Whether every segment of `rest` is empty or parameters alone.
+fn names_nothing(rest: &str) -> bool {
+    rest.split('/')
+        .all(|segment| segment.is_empty() || segment.starts_with(';'))
 }
 
 /// A replacement in normal form, or why it cannot be one.
@@ -122,7 +180,7 @@ pub enum PathModifierError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use edgerush_router::normalise_path;
+    use edgerush_router::{normalise_path, without_parameters};
     use proptest::prelude::*;
 
     fn written(modifier: &PathModifier, path: &str) -> String {
@@ -255,6 +313,61 @@ mod tests {
         );
     }
 
+    fn written_ignoring_parameters(modifier: &PathModifier, path: &str) -> String {
+        let mut out = String::new();
+        modifier.write_ignoring_parameters(path, &mut out);
+        out
+    }
+
+    /// Where parameters are ignored, the segments a prefix covers go with theirs, and the
+    /// rest of the path is kept as it came (18 §4).
+    #[test]
+    fn a_prefix_change_keeps_the_parameters_of_what_comes_after_the_prefix() {
+        let table = [
+            (
+                "/app;a=1/page;jsessionid=7",
+                "/app",
+                "/v2",
+                "/v2/page;jsessionid=7",
+            ),
+            ("/app/page;x", "/app", "/v2", "/v2/page;x"),
+            ("/app;a", "/app", "/v2", "/v2"),
+            ("/app;a/", "/app", "/v2", "/v2/"),
+            ("/app;a/b;b/c;c", "/app/b", "/v2", "/v2/c;c"),
+            ("/app;a/b;b/c;c", "/app/b", "", "/c;c"),
+            ("/app;a", "/app", "", "/"),
+            // A segment that was parameters alone is none to the path matched: before
+            // the prefix's segments or among them it goes with them,
+            ("/;x/app/page", "/app", "/v2", "/v2/page"),
+            ("/app/;x/b/c", "/app/b", "/v2", "/v2/c"),
+            // and after them it is part of the rest: a trailing slash to the upstream.
+            ("/app/;x", "/app", "/v2", "/v2/;x"),
+            ("/app/;x/page", "/app", "/v2", "/v2/;x/page"),
+            ("/app/;x", "/app", "", "/;x"),
+            // Under the root, the whole path is the rest,
+            ("/a;x/b", "/", "/v2", "/v2/a;x/b"),
+            ("/;x/a", "/", "/v2", "/v2/;x/a"),
+            ("/a;x", "/", "", "/a;x"),
+            // but for one of parameters alone, matched as `/`, the prefix itself.
+            ("/;x", "/", "/v2", "/v2"),
+            ("/;x/;y", "/", "/v2", "/v2"),
+            ("/;x", "/", "", "/"),
+        ];
+        for (path, matched, replacement, expected) in table {
+            let modifier = prefix(matched, replacement);
+            let got = written_ignoring_parameters(&modifier, path);
+            assert_eq!(got, expected, "{path} under {matched} to {replacement:?}");
+            // What the upstream reads is the change of the path that was matched.
+            assert_eq!(
+                without_parameters(&got),
+                written(&modifier, &without_parameters(path)),
+                "{path} under {matched} to {replacement:?}"
+            );
+        }
+        let full = PathModifier::full("/new").unwrap();
+        assert_eq!(written_ignoring_parameters(&full, "/old;x/a;y"), "/new");
+    }
+
     fn segment() -> impl Strategy<Value = String> {
         prop::collection::vec(
             prop_oneof![
@@ -278,6 +391,31 @@ mod tests {
             }
             path
         })
+    }
+
+    /// A path in normal form with parameters on some of its segments, some of them
+    /// parameters alone.
+    fn parameter_path() -> impl Strategy<Value = String> {
+        let parameters = prop_oneof![
+            3 => Just(""),
+            1 => Just(";"),
+            2 => Just(";x"),
+            1 => Just(";x=1;y=2"),
+        ];
+        let named =
+            (segment(), parameters.clone()).prop_map(|(name, parameters)| name + parameters);
+        let alone = prop_oneof![Just(";".to_owned()), Just(";x".to_owned())];
+        (
+            prop::collection::vec(prop_oneof![4 => named, 1 => alone], 0..5),
+            any::<bool>(),
+        )
+            .prop_map(|(segments, slash)| {
+                let mut path = format!("/{}", segments.join("/"));
+                if slash && !segments.is_empty() {
+                    path.push('/');
+                }
+                path
+            })
     }
 
     proptest! {
@@ -307,6 +445,36 @@ mod tests {
             let kept = path.strip_prefix(under).unwrap_or(&path);
             if kept.len() > 1 {
                 prop_assert!(changed.ends_with(kept), "{} lost {}", changed, kept);
+            }
+        }
+
+        /// Where parameters are ignored: what a change makes of a path with parameters,
+        /// those taken off, is the change of the path that was matched, and is itself in
+        /// normal form; and a path without any is changed as it always is.
+        #[test]
+        fn a_change_ignoring_parameters_is_the_change_of_the_path_matched(
+            path in parameter_path(),
+            segments in 0..4_usize,
+            replacement in prop_oneof![Just(String::new()), normal_path()],
+        ) {
+            let matched = without_parameters(&path);
+            // A prefix the matched path lies under: its first few segments.
+            let under: String = matched
+                .split('/')
+                .skip(1)
+                .filter(|segment| !segment.is_empty())
+                .take(segments)
+                .flat_map(|segment| ["/", segment])
+                .collect();
+            let pattern = PathPattern::prefix(if under.is_empty() { "/" } else { &under }).unwrap();
+            prop_assert!(pattern.matches(&matched), "{} under {}", matched, under);
+            let modifier = PathModifier::prefix(&pattern, &replacement).unwrap();
+            let changed = written_ignoring_parameters(&modifier, &path);
+            prop_assert_eq!(&*without_parameters(&changed), written(&modifier, &matched));
+            let normal = normalise_path(&changed);
+            prop_assert_eq!(normal.as_deref(), Ok(changed.as_str()));
+            if !path.contains(';') {
+                prop_assert_eq!(changed, written(&modifier, &path));
             }
         }
     }

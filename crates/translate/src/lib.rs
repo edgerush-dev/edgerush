@@ -304,6 +304,10 @@ pub struct PortSettings {
     /// upstreams of the certificate a client showed where it verified; off by default.
     #[serde(default)]
     pub forward_client_certificate: bool,
+    /// What its HTTP listener makes of the parameters on a request path's segments; part of
+    /// their segments by default, and matched so.
+    #[serde(default)]
+    pub path_parameters: edgerush_config::PathParameters,
     /// Where a record of each of its requests, or of its UDP listener's sessions, is
     /// written; nowhere by default.
     #[serde(default)]

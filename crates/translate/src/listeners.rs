@@ -110,6 +110,11 @@ pub(crate) fn listener(plane: &Plane, port: u16, protocol: Protocol) -> Listener
         }),
         forward_client_certificate: http
             && settings.is_some_and(|settings| settings.forward_client_certificate),
+        // An HTTP listener's alone, as the certificates are.
+        path_parameters: settings
+            .filter(|_| http)
+            .map(|settings| settings.path_parameters)
+            .unwrap_or_default(),
         proxy_protocol: (!udp).then(|| {
             settings
                 .and_then(|settings| settings.proxy_protocol.clone())
@@ -274,6 +279,54 @@ mod tests {
             (None, None)
         );
         assert_eq!(defaults.access_log, None);
+    }
+
+    /// Ignoring path parameters is an HTTP listener's, where its port says so: never a
+    /// `tcp`, `tls` or `udp` one's, and every listener matches them by default.
+    #[test]
+    fn path_parameters_are_ignored_where_an_http_port_says() {
+        use edgerush_config::PathParameters::{Ignore, Match};
+        let protocols = [
+            (80, Protocol::Http),
+            (443, Protocol::Https),
+            (5432, Protocol::Tcp),
+            (8443, Protocol::Tls),
+        ]
+        .into();
+        let settings: String = [80, 443, 5432, 8443, 53]
+            .map(|port| {
+                format!(
+                    "  {port}: {{ path_parameters: ignore }}
+"
+                )
+            })
+            .concat();
+        let parameters = |plane: &Plane| -> Vec<(String, edgerush_config::PathParameters)> {
+            bound(plane, &protocols, &[53].into())
+                .into_iter()
+                .map(|(name, listener)| (name, listener.path_parameters))
+                .collect()
+        };
+        let listeners =
+            |plane: &Plane| -> Vec<(String, edgerush_config::PathParameters)> { parameters(plane) };
+        let ports = String::from("ports:")
+            + "
+" + &settings;
+        assert_eq!(
+            listeners(&plane(&ports)),
+            [
+                ("port-443".to_owned(), Ignore),
+                ("port-53-udp".to_owned(), Match),
+                ("port-5432".to_owned(), Match),
+                ("port-80".to_owned(), Ignore),
+                ("port-8443".to_owned(), Match),
+            ]
+        );
+        let unsaid = parameters(&plane(""));
+        assert!(
+            unsaid.iter().all(|(_, parameters)| *parameters == Match),
+            "{unsaid:?}"
+        );
     }
 
     /// Forwarding client certificates is an HTTP listener's, where its port says so: never
