@@ -388,6 +388,8 @@ fn asked(
                 .as_ref()
                 .map(|_| WellKnownAuthorities::System),
             client_certificate: None,
+            // BackendTLSPolicy says nothing of resumption: the data plane's own default.
+            resume_for_seconds: None,
         })
     };
     (asked, standing)

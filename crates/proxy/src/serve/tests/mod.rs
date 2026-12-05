@@ -60,6 +60,7 @@ mod protection;
 mod proxy_headers;
 mod rate_limits;
 mod resources;
+mod resumption;
 mod retries;
 mod stale;
 mod sync_limits;

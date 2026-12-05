@@ -95,7 +95,9 @@ async fn over(mut socket: TcpStream, destination: &ReuseIdentity, probe: &Probe)
     let (socket, authority) = match destination.secure() {
         None => (Socket::Plain(socket), destination.address().to_string()),
         Some(secure) => (
-            Socket::Secured(Gathered::new(secure.connect(socket).await.ok()?)),
+            Socket::Secured(Gathered::new(
+                secure.probe(socket, destination.tickets()).await.ok()?,
+            )),
             secure.source().server_name.clone(),
         ),
     };

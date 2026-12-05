@@ -219,6 +219,8 @@ debug = true
 inherits = "release"
 debug = true
 
+# `crates/proxy` copies these, `unsafe_code` lowered to deny for its one exception: a
+# change here goes there too.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

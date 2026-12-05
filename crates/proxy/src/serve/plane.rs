@@ -366,12 +366,14 @@ impl Snapshot {
                     .find(|kept| kept.is_for(source, upstream.protocol));
                 match kept {
                     Some(kept) => Ok(Some(Arc::clone(kept))),
-                    None => Secure::new(source, upstream.protocol, &mut stores)
-                        .map(|secure| Some(Arc::new(secure)))
-                        .map_err(|error| ProxyError::UpstreamTls {
-                            upstream: upstream.name.clone(),
-                            error,
-                        }),
+                    None => {
+                        Secure::new(source, upstream.protocol, &mut stores, metrics.handshakes())
+                            .map(|secure| Some(Arc::new(secure)))
+                            .map_err(|error| ProxyError::UpstreamTls {
+                                upstream: upstream.name.clone(),
+                                error,
+                            })
+                    }
                 }
             })
             .collect::<Result<_, _>>()?;

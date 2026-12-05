@@ -141,7 +141,7 @@ impl Worker {
                     match secure {
                         None => Ok(UpstreamSocket::Plain(socket)),
                         Some(secure) => secure
-                            .connect(socket)
+                            .connect(socket, identity.tickets())
                             .await
                             .map(|secured| UpstreamSocket::Secured(Gathered::new(secured)))
                             .map_err(Unconnected::Endpoint),
