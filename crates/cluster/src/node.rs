@@ -180,6 +180,22 @@ struct Sent {
 }
 
 impl Sending {
+    /// Of `changed`, those the repair after it must send, as a whole copy going: those at or
+    /// behind its last key cut, none before its first part, every one once its last part has
+    /// gone, as no part is cut after it. The parts still to come carry the rest as the shard
+    /// then holds them, a key evicted by its absence, as a whole copy replaces what its replica
+    /// held (#727). `None` for a repair, whose parts carry only the keys it names.
+    fn not_carried(&self, changed: &BTreeSet<Key>) -> Option<BTreeSet<Key>> {
+        if self.after.is_some() || self.ended {
+            return None;
+        }
+        Some(
+            self.reached
+                .map(|reached| changed.range(..=reached).copied().collect())
+                .unwrap_or_default(),
+        )
+    }
+
     /// A copy under shard term and assignment `copy`, following copy `after`, numbered
     /// `version`, under table `under`, of `keys`, or of all the shard holds; none of it sent.
     const fn new(
@@ -1895,6 +1911,14 @@ impl<V: Held> Node<V> {
                     .get(&(*replica, shard))
                     .filter(|sending| sending.after.is_none())
                     .map(|sending| sending.version);
+                // Kept for the repair after a whole copy going: only what its parts to come
+                // will not carry (#727: kept from when the copy was queued, a pod replaced at a
+                // 3 GiB cap was sent ~170k keys a second its copies had carried).
+                let not_carried = self
+                    .sending
+                    .get(&(*replica, shard))
+                    .and_then(|sending| sending.not_carried(&keys));
+                let kept = not_carried.as_ref().unwrap_or(&keys);
                 let unacked = self.unacked.entry((shard, *replica)).or_default();
                 // Unanswered so long that the keys to send it again outnumber those the shard
                 // holds, gone ones among them: a new assignment in their place, the repair
@@ -1912,10 +1936,10 @@ impl<V: Held> Node<V> {
                 // The record keeps when its oldest change was made, as two records kept as one
                 // keep the older's time.
                 if behind_whole {
-                    unacked.extend_last(version, &keys);
+                    unacked.extend_last(version, kept);
                     over = unacked.last_keys() > held;
                 } else {
-                    unacked.add(version, now, &keys);
+                    unacked.add(version, now, kept);
                     if unacked.len() > UNACKED_MOST {
                         unacked.join_oldest();
                         over = unacked.keys() > held;
@@ -8267,6 +8291,187 @@ mod tests {
             }
         }
         assert_eq!(repaired, keys.iter().copied().collect::<BTreeSet<_>>());
+    }
+
+    /// The keys 1 keeps for 2's repair after its copy of `shard`.
+    fn kept_for_2(owner: &Node, shard: ShardId) -> BTreeSet<Key> {
+        owner
+            .unacked
+            .get(&(shard, 2))
+            .into_iter()
+            .flat_map(Unacked::all)
+            .copied()
+            .collect()
+    }
+
+    /// Changes `key` of `shard` at `owner` to `count`, as an ask would.
+    fn change(owner: &mut Node, shard: ShardId, key: Key, count: u64) {
+        owner.data.insert(shard, key, Kept::new(Counts::of(count)));
+        owner.dirty.entry(shard).or_default().insert(key);
+    }
+
+    /// Behind a whole copy going, the repair after it keeps only the keys changed at or
+    /// behind its last part cut: those ahead, and all of a shard whose copy has had no part
+    /// cut yet, go with the parts still to come (#727: kept from when the copy was queued, a
+    /// pod replaced at a 3 GiB cap was sent ~170k keys a second its copies already carried).
+    #[test]
+    fn behind_a_whole_copy_only_keys_it_has_passed_are_kept_for_its_repair() {
+        let (mut owner, _, _, _) = paced_owner_of(&[1, 2], 4, 12, 1);
+        let going = |owner: &Node, shard: ShardId| {
+            owner
+                .sending
+                .get(&(2, shard))
+                .filter(|sending| sending.after.is_none())
+                .map(|sending| (sending.next, sending.reached, sending.ended))
+        };
+        let owned = owned_by_1(&owner);
+        let Some((cut, reached)) = owned.iter().find_map(|shard| match going(&owner, *shard) {
+            Some((next, Some(reached), false)) if next > 0 => Some((*shard, reached)),
+            _ => None,
+        }) else {
+            panic!("no copy cut part way");
+        };
+        let Some(untouched) = owned
+            .iter()
+            .copied()
+            .find(|shard| matches!(going(&owner, *shard), Some((0, None, false))))
+        else {
+            panic!("no copy not yet cut");
+        };
+        let keys: Vec<Key> = (0..)
+            .filter(|key| shard_of(*key, 4) == cut)
+            .take(12)
+            .collect();
+        let (behind, ahead) = (keys[0], keys[11]);
+        assert!(behind <= reached && ahead > reached);
+        change(&mut owner, cut, behind, 7);
+        change(&mut owner, cut, ahead, 7);
+        let _ = owner.data.remove(cut, keys[10]);
+        owner.dirty.entry(cut).or_default().insert(keys[10]);
+        let other = (0..)
+            .find(|key| shard_of(*key, 4) == untouched)
+            .unwrap_or(0);
+        change(&mut owner, untouched, other, 7);
+        let _ = owner.tick(ms(2));
+        assert_eq!(going(&owner, cut).map(|(_, at, _)| at), Some(Some(reached)));
+        assert_eq!(kept_for_2(&owner, cut), BTreeSet::from([behind]));
+        assert_eq!(kept_for_2(&owner, untouched), BTreeSet::new());
+    }
+
+    /// Once a whole copy's last part has gone, no part is cut after it: every key changed
+    /// then is kept for the repair, one made past the copy's last key among them, which would
+    /// otherwise never reach the replica.
+    #[test]
+    fn behind_a_whole_copy_all_of_it_gone_every_key_changed_is_kept_for_its_repair() {
+        let (mut owner, _, _, _) = paced_owner_of(&[1, 2], 4, 6, 40);
+        // Its two parts gone at the pace, neither answered.
+        for at in 2..100 {
+            let _ = owner.tick(ms(at));
+        }
+        let Some(shard) = owned_by_1(&owner).into_iter().find(|shard| {
+            owner
+                .sending
+                .get(&(2, *shard))
+                .is_some_and(|sending| sending.after.is_none() && sending.ended)
+        }) else {
+            panic!("no whole copy all gone");
+        };
+        let keys: Vec<Key> = (0..)
+            .filter(|key| shard_of(*key, 4) == shard)
+            .take(7)
+            .collect();
+        change(&mut owner, shard, keys[2], 7);
+        change(&mut owner, shard, keys[6], 7);
+        let _ = owner.tick(ms(120));
+        assert_eq!(
+            kept_for_2(&owner, shard),
+            BTreeSet::from([keys[2], keys[6]])
+        );
+    }
+
+    /// Whatever changes in a shard while its whole copy goes in paced parts — before its first
+    /// part, behind the parts gone, ahead of them, a key evicted ahead — its replica ends
+    /// holding what its owner holds, the repair after the copy sending none of the keys ahead.
+    #[test]
+    fn a_replica_ends_holding_what_its_owner_does_whatever_changes_during_its_whole_copy() {
+        let (mut owner, mut replicas, sent, _) = paced_owner_of(&[1, 2], 4, 12, 40);
+        let owned = owned_by_1(&owner);
+        let in_shard = |shard: ShardId| -> Vec<Key> {
+            (0..)
+                .filter(|key| shard_of(*key, 4) == shard)
+                .take(12)
+                .collect()
+        };
+        let mut in_repairs: BTreeSet<Key> = BTreeSet::new();
+        let mut changed_ahead: BTreeSet<Key> = BTreeSet::new();
+        let mut done: BTreeSet<ShardId> = BTreeSet::new();
+        let mut going: std::collections::VecDeque<(NodeId, Message<Counts>)> = sent.into();
+        for at in 0..2_000 {
+            let now = ms(2 + at);
+            for shard in &owned {
+                let Some((next, reached, ended)) = owner
+                    .sending
+                    .get(&(2, *shard))
+                    .filter(|sending| sending.after.is_none())
+                    .map(|sending| (sending.next, sending.reached, sending.ended))
+                else {
+                    continue;
+                };
+                let keys = in_shard(*shard);
+                if next == 0 && !done.contains(shard) {
+                    // Before its first part.
+                    change(&mut owner, *shard, keys[3], 10 + at);
+                }
+                if let (Some(reached), false) = (reached, ended)
+                    && done.insert(*shard)
+                {
+                    let behind = keys.iter().copied().find(|key| *key <= reached);
+                    let ahead: Vec<Key> =
+                        keys.iter().copied().filter(|key| *key > reached).collect();
+                    if let (Some(behind), [.., evicted, last]) = (behind, ahead.as_slice()) {
+                        change(&mut owner, *shard, behind, 20 + at);
+                        change(&mut owner, *shard, *last, 20 + at);
+                        let _ = owner.data.remove(*shard, *evicted);
+                        owner.dirty.entry(*shard).or_default().insert(*evicted);
+                        changed_ahead.extend([*last, *evicted]);
+                    }
+                }
+            }
+            going.extend(owner.tick(now));
+            while let Some((to, message)) = going.pop_front() {
+                if let Message::Replicate {
+                    after: Some(_),
+                    entries,
+                    dropped,
+                    ..
+                } = &message
+                {
+                    in_repairs.extend(entries.iter().map(|(key, _)| *key));
+                    in_repairs.extend(dropped.iter().copied());
+                }
+                let Some(replica) = replicas.iter_mut().find(|replica| replica.id() == to) else {
+                    continue;
+                };
+                for (back, answer) in replica.receive_built(1, message, now) {
+                    if back == 1 {
+                        going.extend(owner.receive_built(to, answer, now));
+                    }
+                }
+            }
+        }
+        assert!(!changed_ahead.is_empty(), "no copy seen part way");
+        for shard in &owned {
+            assert_eq!(
+                replicas[0].data.shard(*shard),
+                owner.data.shard(*shard),
+                "shard {shard}"
+            );
+        }
+        let repaired_ahead: Vec<&Key> = changed_ahead.intersection(&in_repairs).collect();
+        assert!(
+            repaired_ahead.is_empty(),
+            "repaired ahead: {repaired_ahead:?}"
+        );
     }
 
     /// A repair going holds back nothing of what changes behind it: that goes at once, as to
