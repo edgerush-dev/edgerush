@@ -13,7 +13,9 @@
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use edgerush_bench_support::warmed;
-use edgerush_router::{EncodedSlash, NormaliseError, normalise_path, normalise_path_with};
+use edgerush_router::{
+    EncodedSlash, NormaliseError, normalise_path, normalise_path_with, without_parameters,
+};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use std::borrow::Cow;
 use std::hint::black_box;
@@ -47,5 +49,19 @@ fn encoded_slash(path: &str) -> Result<Cow<'_, str>, NormaliseError> {
     }
 }
 
-library_benchmark_group!(name = normalise_group; benchmarks = normalise, encoded_slash);
+// What a listener that ignores path parameters adds to each request, after normalising: a
+// search for `;` for a path with none, the usual one, and a copy for a path with some.
+#[library_benchmark]
+#[bench::none_short(warmed("/api/v1/users"))]
+#[bench::none_long(warmed("/api/v1/accounts/1234567890/orders/0987654321/items/42/details.json"))]
+#[bench::session("/shop/cart/checkout;jsessionid=0A1B2C3D4E5F60718293A4B5C6D7E8F9")]
+#[bench::every_segment("/api;v=1/accounts;id=1234567890/orders;sort=asc/items;page=2")]
+fn parameters(path: &str) -> Cow<'_, str> {
+    black_box(without_parameters(black_box(path)))
+}
+
+library_benchmark_group!(
+    name = normalise_group;
+    benchmarks = normalise, encoded_slash, parameters
+);
 main!(library_benchmark_groups = normalise_group);

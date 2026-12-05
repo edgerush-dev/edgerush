@@ -41,8 +41,8 @@ pub use compile::{
 pub use config::{
     AccessLog, Certificate, ClientValidation, ClientValidationMode, Config, DataPlane, Endpoints,
     Forwarding, HealthCheck, Http3, Keepalive, Listener, ListenerCertificate,
-    ListenerProxyProtocol, LoadBalancer, Probe, Protection, ProtectionQueue, Protocol,
-    ProxyProtocolVersion, RateLimitHealthCheck, RateLimitMode, RateLimitService,
+    ListenerProxyProtocol, LoadBalancer, PathParameters, Probe, Protection, ProtectionQueue,
+    Protocol, ProxyProtocolVersion, RateLimitHealthCheck, RateLimitMode, RateLimitService,
     RateLimitServiceTls, RateLimitSynchronous, RateLimiting, RequestId, SharingHostname,
     SharingListener, SlowStart, StatedNames, Tls, Upstream, UpstreamProtocol, UpstreamTls,
     VerifiedName, WellKnownAuthorities, WhenUnreachable,

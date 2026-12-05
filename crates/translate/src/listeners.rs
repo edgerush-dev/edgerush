@@ -110,6 +110,8 @@ pub(crate) fn listener(plane: &Plane, port: u16, protocol: Protocol) -> Listener
         }),
         forward_client_certificate: http
             && settings.is_some_and(|settings| settings.forward_client_certificate),
+        // No port says otherwise yet: parameters are part of their segments.
+        path_parameters: edgerush_config::PathParameters::Match,
         proxy_protocol: (!udp).then(|| {
             settings
                 .and_then(|settings| settings.proxy_protocol.clone())

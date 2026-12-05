@@ -262,6 +262,16 @@ fn text(
     match &outcome.walk {
         None => lines.push("  refused before it is routed".to_owned()),
         Some(walk) => {
+            // Said only of a path that had some: what the verdicts below call the path
+            // is then not the one asked for.
+            if listener.path_parameters == edgerush_router::PathParameters::Ignore
+                && asked.target.path().contains(';')
+            {
+                lines.push(format!(
+                    "  path parameters ignored: routed as {}",
+                    walk.path
+                ));
+            }
             let considered = &walk.explanation.considered;
             let width = considered
                 .iter()
@@ -676,6 +686,7 @@ mod tests {
     const CONFIG: &str = r#"listeners:
   web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }, request_id: generate }
   passing: { address: "[::]:8081", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: pass }
+  ignoring: { address: "[::]:8082", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: pass, path_parameters: ignore }
   db: { address: "[::]:5432", protocol: tcp, proxy_protocol: off }
 routes:
   - name: shop
@@ -721,7 +732,7 @@ routes:
       - matches: [{ path: { prefix: / } }]
         forward: { backends: [{ upstream: fallback, weight: 1 }] }
   - name: passed
-    listeners: [passing]
+    listeners: [passing, ignoring]
     hostnames: [{ name: "*", falls_through: true }]
     rules:
       - matches: [{ path: { prefix: /git } }]
@@ -1232,6 +1243,56 @@ upstreams:
         assert!(
             passed.contains("\n          + x-forwarded-for: 203.0.113.7\n"),
             "{passed}"
+        );
+    }
+
+    /// On a listener that ignores path parameters, a request with some is said to be
+    /// routed without them, the verdicts name the path it was routed as, and what goes
+    /// upstream keeps them (03 §11). One with none, and any on a listener that matches
+    /// them, is explained as ever.
+    #[test]
+    fn ignored_path_parameters_are_said_with_the_path_routed_on() {
+        let ignored = explained(
+            "ignoring",
+            "1.1",
+            "GET",
+            "http://x.example.net/git;v=2/a;b",
+            &[],
+        );
+        assert!(
+            ignored.contains(
+                "
+
+  path parameters ignored: routed as /git/a
+→ passed rule 0 match 0  chosen
+"
+            ),
+            "{ignored}"
+        );
+        assert!(
+            ignored.contains(
+                "
+upstream  GET /git;v=2/a;b
+"
+            ),
+            "{ignored}"
+        );
+        let none = explained("ignoring", "1.1", "GET", "http://x.example.net/git/a", &[]);
+        assert!(!none.contains("path parameters"), "{none}");
+        let matched = explained(
+            "passing",
+            "1.1",
+            "GET",
+            "http://x.example.net/git;v=2/a;b",
+            &[],
+        );
+        assert!(!matched.contains("path parameters"), "{matched}");
+        assert!(
+            matched.contains(
+                "  passed rule 0 match 0  path /git;v=2/a;b is not under /git
+"
+            ),
+            "{matched}"
         );
     }
 

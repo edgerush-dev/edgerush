@@ -33,6 +33,11 @@ listeners:
     forwarding: { trusted_proxies: [], trusted_only_headers: [] }
     # pass: the caller's X-Request-ID goes through untouched.
     request_id: pass
+    # ignore: for a listener whose upstreams all set path parameters aside (Tomcat, Jetty,
+    # Spring). A request is matched on its path without them, so `/admin;x` reaches the
+    # rule for `/admin`, and is sent on with them. Left out, as `match`: `;x` is part of
+    # its segment.
+    # path_parameters: ignore
     # No access_log: nothing is logged for this listener.
 
   # HTTPS and HTTP/3. To try it, create a certificate (examples/README.md), uncomment this

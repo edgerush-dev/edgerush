@@ -760,6 +760,10 @@
           ],
           "default": null
         },
+        "path_parameters": {
+          "description": "What an `http` or `https` listener makes of the parameters on a request path's\nsegments, the `;…` of `/cart;x=1`. `match` unless said: they are\npart of their segment. `ignore` is for a listener whose upstreams all set them aside\n(Tomcat, Jetty, Spring). No other listener may say.",
+          "$ref": "#/$defs/PathParameters"
+        },
         "protocol": {
           "description": "What is spoken there.",
           "$ref": "#/$defs/Protocol"
@@ -1027,6 +1031,21 @@
           "required": [
             "regex"
           ]
+        }
+      ]
+    },
+    "PathParameters": {
+      "description": "What an HTTP listener makes of the parameters on a path's segments.",
+      "oneOf": [
+        {
+          "description": "Part of their segment, matched as written and forwarded: `/cart;x` is not `/cart`,\nand a rule for `/cart` does not take it.",
+          "type": "string",
+          "const": "match"
+        },
+        {
+          "description": "Set aside for everything that decides: a request is routed, and its rate limits\nmatched, on its path without them, each taken off its own segment\n(`/admin;x=1/users;y` is `/admin/users`), so a rule for `/admin` takes `/admin;x`\nas the upstream will read it. The path goes upstream with them. A rule that\nreplaces a prefix sends on the parameters of the segments after it.",
+          "type": "string",
+          "const": "ignore"
         }
       ]
     },

@@ -19,7 +19,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use edgerush_bench_support::warmed;
 use edgerush_filters::{PathModifier, Query, Redirect, Requested, Scheme};
-use edgerush_router::PathPattern;
+use edgerush_router::{PathParameters, PathPattern};
 use http::HeaderValue;
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use std::hint::black_box;
@@ -32,6 +32,7 @@ fn requested() -> Requested<'static> {
         scheme: Scheme::Http,
         host: "Shop.Example.com",
         path: PATH,
+        parameters: PathParameters::Match,
         query: Some(QUERY),
     }
 }

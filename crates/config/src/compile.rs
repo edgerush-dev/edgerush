@@ -14,9 +14,9 @@ use crate::route::{
 use crate::{
     AccessLog, Backend, Certificate, ClientValidation, Config, DnsName, DnsNameError, Endpoints,
     Forwarding, HealthCheck, Http3, Keepalive, KubernetesService, Listener, ListenerProxyProtocol,
-    LoadBalancer, Probe, ProtectionQueue, Protocol, ProxyProtocolVersion, RateLimitMode, RequestId,
-    Rule, ServiceName, ServiceNameError, SharingListener, SlowStart, UpstreamProtocol,
-    VerifiedName, WellKnownAuthorities,
+    LoadBalancer, PathParameters, Probe, ProtectionQueue, Protocol, ProxyProtocolVersion,
+    RateLimitMode, RequestId, Rule, ServiceName, ServiceNameError, SharingListener, SlowStart,
+    UpstreamProtocol, VerifiedName, WellKnownAuthorities,
 };
 use edgerush_filters::forwarding::{ForwardingError, HeaderNames, TrustedProxies};
 use edgerush_filters::{
@@ -384,6 +384,10 @@ pub struct CompiledListener {
     /// taken off, and the certificate its client showed put on where it verified. False for
     /// a `tcp`, `tls` or `udp` listener, which carries no requests.
     pub forward_client_certificate: bool,
+    /// What it makes of the parameters on a request path's segments: ignored, a request
+    /// is routed on its path without them. [`edgerush_router::PathParameters::Match`] for
+    /// a `tcp`, `tls` or `udp` listener, which carries no requests.
+    pub path_parameters: edgerush_router::PathParameters,
     /// The senders whose PROXY protocol headers are believed, on a listener that reads one
     /// at the start of every connection; `None` for a listener that reads none.
     pub proxy_senders: Option<TrustedProxies>,
@@ -1740,6 +1744,14 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
         {
             errors.push(Place::listener(name).problem(Problem::ClientCertificateUnwanted));
         }
+        if listener.path_parameters != PathParameters::Match
+            && matches!(
+                listener.protocol,
+                Protocol::Tcp | Protocol::Tls | Protocol::Udp
+            )
+        {
+            errors.push(Place::listener(name).problem(Problem::PathParametersUnwanted));
+        }
         // A `udp` listener reads no PROXY protocol header (24 §1).
         match (listener.protocol, &listener.proxy_protocol) {
             (Protocol::Udp, None) => {}
@@ -1961,6 +1973,11 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                     request_id: listener.request_id.unwrap_or(RequestId::Pass),
                     // Refused above for a listener that carries no requests.
                     forward_client_certificate: listener.forward_client_certificate,
+                    // Refused above for a listener that carries no requests.
+                    path_parameters: match listener.path_parameters {
+                        PathParameters::Match => edgerush_router::PathParameters::Match,
+                        PathParameters::Ignore => edgerush_router::PathParameters::Ignore,
+                    },
                     // Found to compile above, or there would have been an error.
                     proxy_senders: match &listener.proxy_protocol {
                         Some(ListenerProxyProtocol::Senders(senders)) => senders_of(senders).ok(),
@@ -3234,6 +3251,9 @@ pub enum Problem {
     /// A client certificate forwarded by a listener that carries no requests.
     #[error("`forward_client_certificate` is for protocols `http` and `https`")]
     ClientCertificateUnwanted,
+    /// Path parameters ignored by a listener that carries no requests.
+    #[error("`path_parameters` is for protocols `http` and `https`")]
+    PathParametersUnwanted,
     /// A listener's access log names a file by an empty path.
     #[error("`access_log` names a file by an empty path")]
     EmptyAccessLogPath,
@@ -4466,6 +4486,7 @@ upstreams: {}
                 scheme: edgerush_filters::Scheme::Http,
                 host: "shop.example.com",
                 path: "/old/a",
+                parameters: edgerush_router::PathParameters::Match,
                 query: Some("b=1"),
             })
             .unwrap();
@@ -6453,6 +6474,71 @@ upstreams:
             .unwrap();
             assert_eq!(listener(&compiled, "l").request_id, meant, "{written}");
         }
+    }
+
+    /// A listener that carries requests may ignore the parameters on a path's segments;
+    /// one that says nothing matches them, as one that says `match` does, and no other
+    /// listener may say (03 §11 in the docs).
+    #[test]
+    fn only_an_http_listener_says_what_it_makes_of_path_parameters() {
+        use edgerush_router::PathParameters::{Ignore, Match};
+        const HTTP: &str = r#"address: "[::]:80", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: pass"#;
+        let compiled = |more: &str| {
+            compile(&config(&format!(
+                "listeners: {{ l: {{ {HTTP}{more} }} }}
+routes: []
+upstreams: {{}}
+"
+            )))
+            .unwrap()
+        };
+        assert_eq!(listener(&compiled(""), "l").path_parameters, Match);
+        assert_eq!(
+            listener(&compiled(", path_parameters: match"), "l").path_parameters,
+            Match
+        );
+        assert_eq!(
+            listener(&compiled(", path_parameters: ignore"), "l").path_parameters,
+            Ignore
+        );
+        // Said or not, `match` is written as nothing: a config reads back as it was.
+        let written = serde_saphyr::to_string(&config(&format!(
+            "listeners: {{ l: {{ {HTTP}, path_parameters: match }} }}
+routes: []
+upstreams: {{}}
+"
+        )))
+        .unwrap();
+        assert!(!written.contains("path_parameters"), "{written}");
+        let refused = compile(&config(
+            "listeners: { l: { address: \"[::]:80\", protocol: tcp, proxy_protocol: off, path_parameters: ignore } }
+routes: []
+upstreams: {}
+",
+        ))
+        .err()
+        .unwrap_or_default()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+        assert_eq!(
+            refused,
+            [
+                "listener `l`: `path_parameters` is for protocols `http` and `https`",
+                "listener `l`: a `tcp` listener needs exactly one TCP route; it has 0",
+            ]
+        );
+        // Saying `match` is saying nothing, on any listener.
+        assert!(
+            compile(&config(
+                "listeners: { l: { address: \"[::]:80\", protocol: tcp, proxy_protocol: off, path_parameters: match } }
+routes: []
+tcp_routes: [{ name: t, listeners: [l], backends: [{ upstream: u, weight: 1 }] }]
+upstreams: { u: { load_balancer: p2c, endpoints: { listed: [\"10.0.0.1:1\"] } } }
+",
+            ))
+            .is_ok()
+        );
     }
 
     /// Only a listener that carries requests may forward its clients' certificates, and

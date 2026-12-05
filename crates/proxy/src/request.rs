@@ -26,7 +26,8 @@ use edgerush_config::{
 };
 use edgerush_filters::{Requested, Scheme, UrlRewrite};
 use edgerush_router::{
-    EncodedSlash, Fields, NormaliseError, RequestParts, normalise_path, normalise_path_with,
+    EncodedSlash, Fields, NormaliseError, PathParameters, RequestParts, normalise_path,
+    normalise_path_with, without_parameters,
 };
 use edgerush_rules::{Address, Context, Named, Tables, Text};
 use http::header::{HeaderMap, HeaderName};
@@ -453,6 +454,13 @@ fn decide_with<'a, H: Head>(
         ),
         Err(error) => return Err(error.into()),
     };
+    // Where the listener ignores path parameters, everything that decides reads the path
+    // without them, the router and the rate limits alike, and what goes upstream keeps
+    // them (03 §11). A path with none, the usual one, is the same path.
+    let matched = match listener.path_parameters {
+        PathParameters::Match => Cow::Borrowed(&*path),
+        PathParameters::Ignore => without_parameters(&path),
+    };
     if found.hop_by_hop {
         head.check_connection(id.is_some())?;
     }
@@ -471,7 +479,7 @@ fn decide_with<'a, H: Head>(
         let fields = head.fields();
         let request = RequestParts {
             host,
-            path: &path,
+            path: &matched,
             query: head.uri().query().unwrap_or_default(),
             // An extended CONNECT for WebSocket is routed as the GET it replaces (19 §3).
             method: if connect {
@@ -503,6 +511,7 @@ fn decide_with<'a, H: Head>(
                     scheme,
                     host,
                     path: &path,
+                    parameters: listener.path_parameters,
                     query: head.uri().query(),
                 })
                 .map_err(|_| Rejection::Target)?;
@@ -532,7 +541,7 @@ fn decide_with<'a, H: Head>(
                 head.method().as_str()
             },
             host,
-            path: &path,
+            path: &matched,
             client: Requester {
                 address,
                 peer: client.peer().map(|peer| peer.ip()),
@@ -562,14 +571,21 @@ fn decide_with<'a, H: Head>(
         .uri()
         .path_and_query()
         .is_some_and(|target| target.as_str().starts_with('?'));
-    // A rewrite's path is made from the normalised one routed on, and is normal itself.
+    // A rewrite's path is made from the normalised one, and is normal itself: from the
+    // one routed on, or, where parameters are ignored, so as to be its change once the
+    // upstream has set aside those it keeps (18 §4).
     let mut rewritten = rule
         .rewrite
         .as_ref()
         .and_then(UrlRewrite::path)
         .map(|change| {
             let mut rewritten = String::with_capacity(path.len());
-            change.write(&path, &mut rewritten);
+            match listener.path_parameters {
+                PathParameters::Match => change.write(&path, &mut rewritten),
+                PathParameters::Ignore => {
+                    change.write_ignoring_parameters(&path, &mut rewritten);
+                }
+            }
             with_path(head.uri(), rewritten)
         })
         .transpose()?;
@@ -1600,6 +1616,206 @@ upstreams:
         // Whatever the rule does not redirect is forwarded as ever.
         let mut request = head("/elsewhere", &[("host", "shop.example.com")]);
         assert_eq!(redirected(&mut request), None);
+    }
+
+    /// Two listeners with the same routes, `java` ignoring path parameters and `plain`
+    /// not: a guarded exact path, a prefix rewritten, a prefix redirected, a prefix under
+    /// a limit narrower than it, and everything else.
+    const PARAMETERS: &str = r#"
+listeners:
+  plain: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+  java: { address: "[::]:8081", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate, path_parameters: ignore }
+routes:
+  - name: app
+    listeners: [plain, java]
+    hostnames: [{ name: "*", falls_through: true }]
+    rules:
+      - matches: [{ path: { exact: /admin } }]
+        forward: { backends: [{ upstream: admin, weight: 1 }] }
+      - matches: [{ path: { prefix: /app } }]
+        filters: [{ type: url_rewrite, path: { replace_prefix: /v2 } }]
+        forward: { backends: [{ upstream: app, weight: 1 }] }
+      - matches: [{ path: { prefix: /old } }]
+        redirect: { status: 301, path: { replace_prefix: /new }, query: keep }
+      - matches: [{ path: { prefix: /api } }]
+        forward: { backends: [{ upstream: api, weight: 1 }] }
+        rate_limits: [orders]
+      - matches: [{ path: { prefix: /projects } }]
+        paths: { encoded_slash: keep }
+        forward: { backends: [{ upstream: projects, weight: 1 }] }
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: public, weight: 1 }] }
+upstreams:
+  admin: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9001"] } }
+  api: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9002"] } }
+  app: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9003"] } }
+  projects: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9004"] } }
+  public: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9005"] } }
+"#;
+
+    /// What a request for `target` on `listener` of [`PARAMETERS`] comes to: the upstream,
+    /// the path it is sent and whether it is under the rule's limit; or the `Location` it
+    /// is redirected to.
+    fn with_parameters(listener: &str, target: &str) -> Result<(String, String, bool), Rejection> {
+        let mut config: Config = serde_saphyr::from_str(PARAMETERS).unwrap();
+        config.limits = Some(
+            serde_saphyr::from_str(
+                "limits:\n  - { name: orders, key: client, match: { path_prefix: /api/orders }, model: { bucket: { rate: 1/s, burst: 1 } } }\n",
+            )
+            .unwrap(),
+        );
+        let compiled = compile(&config).unwrap();
+        let listener = compiled
+            .listeners()
+            .iter()
+            .find(|l| l.name == listener)
+            .unwrap();
+        let mut head = head(target, &[("host", "shop.example.com")]);
+        // As `explain` decides, so that the limit shows whether or not it is enforced.
+        let decision = decide_routed(
+            &compiled,
+            listener,
+            &mut head,
+            &peer(),
+            &mut || 0,
+            None,
+            |request| listener.router.route(request).copied(),
+        )?;
+        Ok(match decision {
+            Decision::Forward(forward) => (
+                compiled.upstream(forward.upstream).unwrap().name.clone(),
+                head.uri.path().to_owned(),
+                forward.limited != 0,
+            ),
+            Decision::Redirect(redirected) => (
+                "redirect".to_owned(),
+                redirected.location.to_str().unwrap().to_owned(),
+                false,
+            ),
+        })
+    }
+
+    /// Where a listener ignores path parameters, a request is routed on its path without
+    /// them, each taken off its own segment, and so reaches the rule its upstream will
+    /// take it for: `/admin;x` is the guarded `/admin`, not whatever the catch-all lets
+    /// through (03 §11; Envoy's CVE-2026-73511). It goes upstream as it came. A listener
+    /// that does not say matches them as part of their segments, as ever.
+    #[test]
+    fn a_listener_that_ignores_path_parameters_routes_without_them_and_forwards_them() {
+        let to = |upstream: &str, path: &str| Ok((upstream.to_owned(), path.to_owned(), false));
+        for target in ["/admin;x", "/admin;x=1;y=2", "/;x/admin", "/admin;"] {
+            assert_eq!(
+                with_parameters("java", target),
+                to("admin", target),
+                "{target}"
+            );
+            assert_eq!(
+                with_parameters("plain", target),
+                to("public", target),
+                "{target}"
+            );
+        }
+        // Whatever no other rule is for stays the catch-all's, parameters and all.
+        assert_eq!(
+            with_parameters("java", "/search;sort=asc"),
+            to("public", "/search;sort=asc")
+        );
+        // An exact path is not the one with a trailing slash, which a segment of
+        // parameters alone at the end stands for.
+        assert_eq!(
+            with_parameters("java", "/admin/;x"),
+            to("public", "/admin/;x")
+        );
+        // An encoded `;` is no parameter.
+        assert_eq!(
+            with_parameters("java", "/admin%3Bx"),
+            to("public", "/admin%3Bx")
+        );
+        // The rest of normalising is as anywhere, and what it refuses stays refused.
+        assert_eq!(
+            with_parameters("java", "//admin;x/."),
+            to("public", "/admin;x/")
+        );
+        for target in [
+            "/public/..;x/admin",
+            "/public/.;x/admin",
+            "/public/..%3Bx/admin",
+        ] {
+            assert_eq!(
+                with_parameters("java", target),
+                Err(Rejection::Path(NormaliseError::AmbiguousDotSegment)),
+                "{target}"
+            );
+        }
+    }
+
+    /// Everything that decides reads the one path: a limit's match is of the path the
+    /// rule was found by, so a limit narrower than its rule cannot be stepped around with
+    /// a parameter either (Envoy's CVE-2026-73553 was two readers of two paths).
+    #[test]
+    fn a_limits_match_reads_the_path_without_its_parameters_where_they_are_ignored() {
+        let target = "/api;v=2/orders;x/7";
+        assert_eq!(
+            with_parameters("java", target),
+            Ok(("api".to_owned(), target.to_owned(), true))
+        );
+        assert_eq!(
+            with_parameters("java", "/api;v=2/users"),
+            Ok(("api".to_owned(), "/api;v=2/users".to_owned(), false))
+        );
+        // Matched as written, the first segment is not `api`: another rule's request.
+        assert_eq!(
+            with_parameters("plain", target),
+            Ok(("public".to_owned(), target.to_owned(), false))
+        );
+    }
+
+    /// A prefix replaced, by a rewrite or a redirect, is one of the path without its
+    /// parameters: the segments it covers go with theirs, and the rest keeps its own
+    /// (18 §4).
+    #[test]
+    fn a_replaced_prefix_keeps_the_parameters_of_the_rest_where_they_are_ignored() {
+        let rewritten = |target| with_parameters("java", target).map(|(_, path, _)| path);
+        assert_eq!(
+            rewritten("/app;a=1/page;jsessionid=7").as_deref(),
+            Ok("/v2/page;jsessionid=7")
+        );
+        assert_eq!(rewritten("/;x/app/page").as_deref(), Ok("/v2/page"));
+        assert_eq!(rewritten("/app;a").as_deref(), Ok("/v2"));
+        assert_eq!(rewritten("/app/;x").as_deref(), Ok("/v2/;x"));
+        assert_eq!(rewritten("/app/page").as_deref(), Ok("/v2/page"));
+        assert_eq!(
+            with_parameters("java", "/old;a/p;b?q=1"),
+            Ok(("redirect".to_owned(), "/new/p;b?q=1".to_owned(), false))
+        );
+        // Matched as written, `/app;a=1` is no segment `app`.
+        assert_eq!(
+            with_parameters("plain", "/app;a=1/page"),
+            Ok(("public".to_owned(), "/app;a=1/page".to_owned(), false))
+        );
+        assert_eq!(
+            with_parameters("plain", "/app/page;x"),
+            Ok(("app".to_owned(), "/v2/page;x".to_owned(), false))
+        );
+    }
+
+    /// An encoded slash is still the rule's to keep: a path with one and parameters
+    /// reaches the rule its path without them is for, and is refused by any that does not
+    /// keep it (03 §11).
+    #[test]
+    fn an_encoded_slash_is_kept_or_refused_by_the_rule_the_path_without_parameters_reaches() {
+        assert_eq!(
+            with_parameters("java", "/projects;v=4/group%2Fproject;x"),
+            Ok((
+                "projects".to_owned(),
+                "/projects;v=4/group%2Fproject;x".to_owned(),
+                false
+            ))
+        );
+        assert_eq!(
+            with_parameters("java", "/admin;x%2Fy"),
+            Err(Rejection::Path(NormaliseError::EncodedSlash))
+        );
     }
 
     const REWRITTEN: &str = r#"

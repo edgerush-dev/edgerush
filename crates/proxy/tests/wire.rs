@@ -68,7 +68,12 @@ upstreams:
   up: {{ load_balancer: p2c, endpoints: {{ listed: ["{upstream}"] }} }}
 "#
     );
-    let config: Config = serde_saphyr::from_str(&yaml).unwrap();
+    proxy_of(&yaml)
+}
+
+/// Starts a proxy of the config `yaml` states, serving its one listener, and says where.
+fn proxy_of(yaml: &str) -> SocketAddr {
+    let config: Config = serde_saphyr::from_str(yaml).unwrap();
     let proxy = Arc::new(under_test(compile(&config).unwrap()));
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     socket.set_nonblocking(true).unwrap();
@@ -2563,6 +2568,66 @@ async fn an_encoded_slash_reaches_the_upstream_only_through_a_rule_that_keeps_it
         reached.starts_with("GET /group%2Fproject/issues HTTP/1.1\r\n"),
         "{reached}"
     );
+    assert!(seen.try_recv().is_err());
+}
+
+/// On a listener that ignores path parameters, a request is routed on its path without
+/// them and reaches the rule its upstream would take it for, here one that turns it away,
+/// where a catch-all would have let it through; whatever is forwarded keeps them, and a
+/// replaced prefix those of the segments after it (03 §11, 18 §4).
+#[tokio::test]
+async fn a_path_is_routed_without_its_parameters_and_forwarded_with_them() {
+    let (upstream, mut seen) = reporting_upstream();
+    let proxy = proxy_of(&format!(
+        r#"
+listeners:
+  web: {{ address: "127.0.0.1:0", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate, path_parameters: ignore }}
+routes:
+  - name: app
+    listeners: [web]
+    hostnames: [{{ name: "*", falls_through: true }}]
+    rules:
+      - matches: [{{ path: {{ exact: /admin }} }}]
+        redirect: {{ status: 302, path: {{ replace_full: /login }}, query: drop }}
+      - matches: [{{ path: {{ prefix: /app }} }}]
+        filters: [{{ type: url_rewrite, path: {{ replace_prefix: /v2 }} }}]
+        forward: {{ backends: [{{ upstream: up, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: / }} }}]
+        forward: {{ backends: [{{ upstream: up, weight: 1 }}] }}
+upstreams:
+  up: {{ load_balancer: p2c, endpoints: {{ listed: ["{upstream}"] }} }}
+"#
+    ));
+    let mut client = Wire::to(proxy).await;
+    for guarded in ["/admin;x", "/;x/admin", "/admin;jsessionid=7?next=1"] {
+        let turned_away = asks(&mut client, guarded).await.to_ascii_lowercase();
+        assert!(
+            turned_away.starts_with("http/1.1 302 "),
+            "{guarded}: {turned_away}"
+        );
+        assert!(
+            turned_away.lines().any(|line| line == "location: /login"),
+            "{guarded}: {turned_away}"
+        );
+    }
+    assert!(seen.try_recv().is_err());
+    for (asked, sent) in [
+        (
+            "/app;a=1/page;jsessionid=7?q=1",
+            "/v2/page;jsessionid=7?q=1",
+        ),
+        ("/search;sort=asc", "/search;sort=asc"),
+    ] {
+        // A connection of its own: the answer's body is left unread.
+        let mut client = Wire::to(proxy).await;
+        let taken = asks(&mut client, asked).await;
+        assert!(taken.starts_with("HTTP/1.1 200 "), "{asked}: {taken}");
+        let reached = within(seen.recv()).await.unwrap();
+        assert!(
+            reached.starts_with(&format!("GET {sent} HTTP/1.1\r\n")),
+            "{asked}: {reached}"
+        );
+    }
     assert!(seen.try_recv().is_err());
 }
 

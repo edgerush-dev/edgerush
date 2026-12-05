@@ -161,6 +161,29 @@ pub fn path_candidates(entries: &[PathSpec], matches: impl Fn(usize) -> bool) ->
         .collect()
 }
 
+/// What [`without_parameters`](crate::without_parameters) must return for a path in normal
+/// form: every character from a `;` up to the next `/` dropped, one at a time, then the
+/// slashes that left side by side made one.
+#[must_use]
+pub fn without_parameters(path: &str) -> String {
+    let mut stripped = String::new();
+    let mut in_parameters = false;
+    for character in path.chars() {
+        match character {
+            '/' => in_parameters = false,
+            ';' => in_parameters = true,
+            _ => {}
+        }
+        if !in_parameters {
+            stripped.push(character);
+        }
+    }
+    while stripped.contains("//") {
+        stripped = stripped.replace("//", "/");
+    }
+    stripped
+}
+
 /// What [`normalise_path`](crate::normalise_path) must return, as `Some`, or that it must
 /// reject the path, as `None` — worked out in separate steps: make every segment's
 /// percent-encoding canonical, then resolve the list of segments with a stack.

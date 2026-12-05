@@ -16,6 +16,7 @@
 //! the redirect states was checked when it was built; the query is one the server accepted.
 
 use crate::path_modifier::PathModifier;
+use edgerush_router::PathParameters;
 use http::{HeaderValue, StatusCode};
 use std::net::Ipv4Addr;
 
@@ -60,8 +61,11 @@ pub struct Requested<'a> {
     pub scheme: Scheme,
     /// The host it was routed on: no port, no trailing dot, in whatever case it came.
     pub host: &'a str,
-    /// Its normalised path.
+    /// Its normalised path, with whatever parameters its segments have.
     pub path: &'a str,
+    /// What the listener it came in on makes of those: where they are ignored, a prefix
+    /// the redirect replaces is one of the path without them.
+    pub parameters: PathParameters,
     /// Its query, as it came, if it had one.
     pub query: Option<&'a str>,
 }
@@ -204,7 +208,12 @@ impl Redirect {
             }
         }
         match &self.path {
-            Some(path) => path.write(request.path, &mut location),
+            Some(path) => match request.parameters {
+                PathParameters::Match => path.write(request.path, &mut location),
+                PathParameters::Ignore => {
+                    path.write_ignoring_parameters(request.path, &mut location);
+                }
+            },
             None => location.push_str(request.path),
         }
         if let Some(query) = query {
@@ -271,6 +280,7 @@ mod tests {
             scheme,
             host: "shop.example.com",
             path,
+            parameters: PathParameters::Match,
             query,
         }
     }
@@ -395,6 +405,38 @@ mod tests {
         assert_eq!(location(&to_secure, &address), "https://[2001:db8::1]/");
     }
 
+    /// Where the listener ignores path parameters, a replaced prefix is one of the path
+    /// without them, and the rest of the path keeps its own; a redirect that leaves the
+    /// path alone sends the client back to it as it came (18 §3).
+    #[test]
+    fn a_redirect_keeps_the_parameters_of_what_it_does_not_replace() {
+        let ignoring = |path| Requested {
+            parameters: PathParameters::Ignore,
+            ..request(PLAIN, path, None)
+        };
+        let prefix = PathPattern::prefix("/old").unwrap();
+        let moved = Redirect::new(
+            301,
+            None,
+            None,
+            None,
+            Some(PathModifier::prefix(&prefix, "/new").unwrap()),
+            Query::Keep,
+        )
+        .unwrap();
+        assert_eq!(
+            location(&moved, &ignoring("/old;a=1/page;jsessionid=7")),
+            "/new/page;jsessionid=7"
+        );
+        assert_eq!(location(&moved, &ignoring("/;x/old/page")), "/new/page");
+        let to_secure =
+            Redirect::new(301, Some(Scheme::Https), None, None, None, Query::Keep).unwrap();
+        assert_eq!(
+            location(&to_secure, &ignoring("/old;a=1/page")),
+            "https://shop.example.com/old;a=1/page"
+        );
+    }
+
     #[test]
     fn the_path_is_changed_as_the_redirect_says() {
         let prefix = PathPattern::prefix("/old").unwrap();
@@ -517,7 +559,13 @@ mod tests {
                 None,
                 if keep { Query::Keep } else { Query::Drop },
             ).unwrap();
-            let requested = Requested { scheme: listener, host, path: &path, query: query.as_deref() };
+            let requested = Requested {
+                scheme: listener,
+                host,
+                path: &path,
+                parameters: PathParameters::Match,
+                query: query.as_deref(),
+            };
             let got = location(&redirect, &requested);
 
             // What it should be, put together the plain way.
