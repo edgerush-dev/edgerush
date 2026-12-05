@@ -297,6 +297,9 @@ pub struct Observed {
     pub owned_keys: u64,
     /// About the bytes they take.
     pub key_bytes: u64,
+    /// The room reserved for whole copies coming and not yet built, counted with the key
+    /// bytes against their cap (#727).
+    pub reserved_bytes: u64,
     /// What those bytes are capped at, if anything.
     pub max_key_bytes: Option<u64>,
     /// Keys forgotten, their time come.
@@ -517,6 +520,7 @@ impl StorePod {
                 keys: u64::try_from(node.key_count()).unwrap_or(u64::MAX),
                 owned_keys: u64::try_from(node.owned_key_count()).unwrap_or(u64::MAX),
                 key_bytes: node.key_bytes(),
+                reserved_bytes: node.reserved_bytes(),
                 max_key_bytes: node.config().max_key_bytes,
                 forgotten: node.forgotten(),
                 evicted: node.evicted(),

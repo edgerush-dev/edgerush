@@ -538,6 +538,54 @@ pub struct Behind {
     pub keys: Vec<u64>,
 }
 
+/// An owner's word to a pod it copies shards to of the whole copies coming to it.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct Coming {
+    /// Each copy.
+    #[prost(message, repeated, tag = "1")]
+    pub coming: Vec<CopyComing>,
+}
+
+/// A whole copy coming: its shard, the shard's term, the taker's assignment, and what the
+/// shard takes by the store's count.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct CopyComing {
+    /// The shard.
+    #[prost(uint32, tag = "1")]
+    pub shard: u32,
+    /// Its term.
+    #[prost(uint64, tag = "2")]
+    pub term: u64,
+    /// The taker's assignment to it.
+    #[prost(uint64, tag = "3")]
+    pub assignment: u64,
+    /// What the shard takes.
+    #[prost(uint64, tag = "4")]
+    pub bytes: u64,
+}
+
+/// A taker's answer to [`Coming`]: the copies it has room reserved for.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct Reserved {
+    /// Each copy.
+    #[prost(message, repeated, tag = "1")]
+    pub reserved: Vec<CopyReserved>,
+}
+
+/// A whole copy room is reserved for: its shard, the shard's term and the taker's assignment.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct CopyReserved {
+    /// The shard.
+    #[prost(uint32, tag = "1")]
+    pub shard: u32,
+    /// Its term.
+    #[prost(uint64, tag = "2")]
+    pub term: u64,
+    /// The taker's assignment to it.
+    #[prost(uint64, tag = "3")]
+    pub assignment: u64,
+}
+
 /// An owner's word to a replica to go on from what it holds.
 #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
 pub struct Continue {
@@ -694,6 +742,12 @@ pub enum Control<W: prost::Message + Default + Debug> {
     /// An owner's word to a replica to go on from what it holds.
     #[prost(message, tag = "28")]
     Continue(Continue),
+    /// An owner's word of whole copies coming.
+    #[prost(message, tag = "29")]
+    Coming(Coming),
+    /// A taker's room reserved for them.
+    #[prost(message, tag = "30")]
+    Reserved(Reserved),
 }
 
 /// The synchronous mode's request under one key.
@@ -920,7 +974,7 @@ pub struct ToPeer<W: prost::Message + Default + Debug> {
     /// What it is.
     #[prost(
         oneof = "Control",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30"
     )]
     pub message: Option<Control<W>>,
 }
@@ -1138,6 +1192,27 @@ pub fn wire<V: Value>(from: NodeId, message: Message<V>) -> Outgoing<V::Wire> {
                 })
                 .collect(),
         })),
+        Message::Coming { coming } => peer(Control::Coming(Coming {
+            coming: coming
+                .into_iter()
+                .map(|(shard, term, assignment, bytes)| CopyComing {
+                    shard: u32::from(shard),
+                    term,
+                    assignment,
+                    bytes,
+                })
+                .collect(),
+        })),
+        Message::Reserved { reserved } => peer(Control::Reserved(Reserved {
+            reserved: reserved
+                .into_iter()
+                .map(|(shard, term, assignment)| CopyReserved {
+                    shard: u32::from(shard),
+                    term,
+                    assignment,
+                })
+                .collect(),
+        })),
         Message::Continue {
             shard,
             term,
@@ -1312,6 +1387,27 @@ pub fn from_peer<V: Value>(sent: ToPeer<V::Wire>) -> Result<(NodeId, Message<V>)
                         lacked.held.map(holding_from),
                     ))
                 })
+                .collect::<Result<_, Invalid>>()?,
+        },
+        Control::Coming(coming) => Message::Coming {
+            coming: coming
+                .coming
+                .into_iter()
+                .map(|copy| {
+                    Ok((
+                        shard_id(copy.shard)?,
+                        copy.term,
+                        copy.assignment,
+                        copy.bytes,
+                    ))
+                })
+                .collect::<Result<_, Invalid>>()?,
+        },
+        Control::Reserved(reserved) => Message::Reserved {
+            reserved: reserved
+                .reserved
+                .into_iter()
+                .map(|copy| Ok((shard_id(copy.shard)?, copy.term, copy.assignment)))
                 .collect::<Result<_, Invalid>>()?,
         },
         Control::Continue(told) => Message::Continue {
@@ -2307,6 +2403,10 @@ mod tests {
                 0..4
             )
             .prop_map(|lacked| Message::Lacking { lacked }),
+            proptest::collection::vec(any::<(ShardId, u64, u64, u64)>(), 0..4)
+                .prop_map(|coming| Message::Coming { coming }),
+            proptest::collection::vec(any::<(ShardId, u64, u64)>(), 0..4)
+                .prop_map(|reserved| Message::Reserved { reserved }),
             (
                 any::<ShardId>(),
                 any::<(u64, u64, u64)>(),
@@ -2585,8 +2685,9 @@ mod tests {
         }
 
         /// What the store coordinates by goes on the coordination stream, and nothing else:
-        /// copies' answers, takings, lacks and the word to go on from what a replica holds
-        /// wait on the stream apart from it (#618, #616).
+        /// copies' answers, takings, lacks, the word to go on from what a replica holds, and
+        /// the words of copies coming and room reserved wait on the stream apart from it
+        /// (#618, #616, #727).
         #[test]
         fn coordination_alone_goes_on_the_coordination_stream(message in message()) {
             let rest = matches!(
@@ -2595,6 +2696,8 @@ mod tests {
                     | Message::Took { .. }
                     | Message::Lacking { .. }
                     | Message::Continue { .. }
+                    | Message::Coming { .. }
+                    | Message::Reserved { .. }
             );
             let copy = matches!(message, Message::Replicate { .. });
             prop_assert_eq!(

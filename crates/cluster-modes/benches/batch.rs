@@ -97,30 +97,37 @@ fn member(pods: &[NodeId], now: Time) -> Pod {
 }
 
 /// Each copy in `sent`, and each its answers let go on, said held at `now` by the replica it
-/// went to: an owner sends no copy of what changes to a replica still taking its whole copy of
-/// the shard.
+/// went to, each whole copy said coming given room first: an owner sends no copy of what
+/// changes to a replica still taking its whole copy of the shard, nor a part of a whole copy
+/// before the replica has room for it.
 fn held(pod: &mut Pod, mut sent: Outbox, now: Time) {
     while !sent.is_empty() {
         let mut next = Outbox::new();
         for (to, message) in sent {
-            if let Message::Store(StoreMessage::Replicate {
-                shard,
-                term,
-                assignment,
-                version,
-                more: false,
-                ..
-            }) = message
-            {
-                let held = StoreMessage::Replicated {
+            let answer = match message {
+                Message::Store(StoreMessage::Coming { coming }) => StoreMessage::Reserved {
+                    reserved: coming
+                        .into_iter()
+                        .map(|(shard, term, assignment, _)| (shard, term, assignment))
+                        .collect(),
+                },
+                Message::Store(StoreMessage::Replicate {
+                    shard,
+                    term,
+                    assignment,
+                    version,
+                    more: false,
+                    ..
+                }) => StoreMessage::Replicated {
                     shard,
                     term,
                     assignment,
                     version,
                     senders: 0,
-                };
-                next.extend(pod.receive(to, held, now));
-            }
+                },
+                _ => continue,
+            };
+            next.extend(pod.receive(to, answer, now));
         }
         sent = next;
     }
