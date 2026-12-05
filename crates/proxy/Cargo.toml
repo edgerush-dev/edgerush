@@ -34,6 +34,8 @@ edgerush-discovery.workspace = true
 # The list and watch of the namespaces discovered upstreams are in.
 edgerush-kubernetes.workspace = true
 edgerush-filters.workspace = true
+# JSON Web Tokens read and checked, their signatures by BoringSSL here (`jwt`).
+edgerush-jwt.workspace = true
 # Each backend pod's requests in flight, every worker's together (25).
 edgerush-protection.workspace = true
 # Rules' rate limits: each worker a data plane of the rate-limiting
@@ -98,6 +100,8 @@ tower-service = "0.3"
 serde-saphyr.workspace = true
 # Access-log records read back as what they are, JSON.
 serde_json.workspace = true
+# Keys and tokens made by the JWT tests, written as an issuer writes them.
+base64.workspace = true
 # "test-util" is what lets a test move the clock itself, so a test of a minute-long
 # deadline takes no time at all.
 tokio = { workspace = true, features = [
@@ -120,6 +124,11 @@ required-features = ["fuzzing"]
 
 [[bench]]
 name = "h1_codec"
+harness = false
+required-features = ["fuzzing"]
+
+[[bench]]
+name = "jwt"
 harness = false
 required-features = ["fuzzing"]
 

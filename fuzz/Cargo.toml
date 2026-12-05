@@ -32,6 +32,8 @@ edgerush-control-stream = { path = "../crates/control-stream" }
 edgerush-dns = { path = "../crates/dns" }
 # The admission webhook's reviews, read and answered.
 edgerush-controller = { path = "../crates/controller" }
+# A bearer token read and checked, and an issuer's key set read.
+edgerush-jwt = { path = "../crates/jwt" }
 # edgerush test's file of tests, read, checked and run.
 edgerush-explain = { path = "../crates/explain" }
 edgerush-filters = { path = "../crates/filters", features = ["reference"] }
@@ -270,3 +272,17 @@ name = "rules_compile"
 path = "fuzz_targets/rules_compile.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "jwt_token"
+path = "fuzz_targets/jwt_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jwt_key_set"
+path = "fuzz_targets/jwt_key_set.rs"
+test = false
+doc = false
+bench = false

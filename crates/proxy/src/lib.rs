@@ -52,6 +52,7 @@ pub mod hop_by_hop;
 mod hop_by_hop;
 pub mod host;
 mod interim;
+mod jwt;
 // What keeps a request's body for later, driven from frames given: for the benchmarks.
 #[cfg(feature = "fuzzing")]
 pub mod kept;
@@ -152,6 +153,7 @@ pub use fields::OverlayFull;
 pub use forwarding::{Asked, Client};
 pub use hop_by_hop::ConnectionError;
 pub use host::HostError;
+pub use jwt::{JwtKeys, JwtKeysError, KeyRefused};
 pub use metrics::AcceptPause;
 pub use request::{
     Copied, Decision, Forward, Mirroring, Opening, Redirected, Rejection, decide, decide_routed,

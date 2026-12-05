@@ -491,6 +491,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "edgerush-jwt"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "edgerush-bench-support",
+ "iai-callgrind",
+ "mimalloc",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "edgerush-kubernetes"
 version = "0.0.0"
 dependencies = [
@@ -555,6 +569,7 @@ name = "edgerush-proxy"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
+ "base64",
  "boring",
  "bytes",
  "edgerush-bench-support",
@@ -565,6 +580,7 @@ dependencies = [
  "edgerush-config",
  "edgerush-discovery",
  "edgerush-filters",
+ "edgerush-jwt",
  "edgerush-kubernetes",
  "edgerush-protection",
  "edgerush-ratelimit",

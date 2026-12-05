@@ -49,6 +49,7 @@ edgerush-kubernetes = { path = "crates/kubernetes" }
 edgerush-memory = { path = "crates/memory" }
 edgerush-explain = { path = "crates/explain" }
 edgerush-gateway-api = { path = "crates/gateway-api" }
+edgerush-jwt = { path = "crates/jwt" }
 edgerush-operator = { path = "crates/operator" }
 edgerush-filters = { path = "crates/filters" }
 edgerush-planes = { path = "crates/planes" }
@@ -126,6 +127,11 @@ regex = { version = "1.13", default-features = false, features = ["std", "perf"]
 # Finding the line feeds of a head a vector at a time; regex brings it in already.
 memchr = "2.8"
 thiserror = "2.0"
+# A JSON Web Token's parts and a key's numbers, base64url without padding (RFC 7515 §2),
+# for the JWT crate. Already in the tree through k8s-openapi, serde-saphyr and tonic, at
+# the same version and features; its `URL_SAFE_NO_PAD` refuses padding and stray trailing
+# bits, so that a token has one spelling.
+base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 # gRPC between data planes and the rate-limiting service (a prototype, not yet chosen), and
 # between control plane and data planes (02 §4): tonic was in the tree already for the
 # proxy's gRPC tests; prost encodes its messages, derived from Rust structs so the build

@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 89a3611190c63ad93d2f0c516741fbe3b065f49415b0d6eab79c046844e2f733 # shrinks to case = Case { alg: "ES384", kid: Some("a"), iss: Some("https://idp.example.com/"), signed_by: None, exp: None, nbf: None, aud: None }
+cc cdd848aec0d2902900ebce7e4fc190e4e1d0ca665a38089c443f9a178f9efe1f # shrinks to case = Case { alg: "ES256", kid: None, iss: Some("https://idp.example.com/"), signed_by: Some(1), exp: Some(0), nbf: None, aud: None }
+cc 3cf17b46ec571196040fc6800a2af5456021924c4eb159476c1990bac5f44f4b # shrinks to case = Case { alg: "none", kid: None, iss: None, signed_by: None, exp: None, nbf: None, aud: None }
+cc 315f1ea7233e3fea5152936d87a6961c631e43f93eafeed2ed539a10712529b7 # shrinks to case = Case { alg: "RS256", kid: Some("c"), iss: Some("https://idp.example.com/"), signed_by: None, exp: None, nbf: None, aud: None }
