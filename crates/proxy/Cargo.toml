@@ -179,6 +179,11 @@ harness = false
 required-features = ["fuzzing"]
 
 [[bench]]
+name = "tickets"
+harness = false
+required-features = ["fuzzing"]
+
+[[bench]]
 name = "timers"
 harness = false
 required-features = ["fuzzing"]
@@ -198,5 +203,21 @@ name = "websocket"
 harness = false
 required-features = ["fuzzing"]
 
-[lints]
-workspace = true
+# The workspace's lints, copied, but for one: `unsafe_code` is denied here rather than
+# forbidden, so that the one exception allowed, offering a TLS session to resume
+# (`upstream/secure.rs`, 09 §3 in the docs), can be allowed where it stands. A forbid cannot
+# be allowed anywhere, and a crate taking the workspace's cannot change one. Kept in step
+# with the workspace's `[workspace.lints]` by hand.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

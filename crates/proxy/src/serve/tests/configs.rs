@@ -161,6 +161,7 @@ pub(super) fn trusting(
         authorities: vec![authority.chain.clone()],
         well_known_authorities: None,
         client_certificate: None,
+        resume_for_seconds: None,
     }
 }
 

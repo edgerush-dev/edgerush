@@ -14,6 +14,7 @@
 use crate::balance::Share;
 use crate::proxy_protocol::Version;
 use crate::upstream::secure::Secure;
+use crate::upstream::tickets::Tickets;
 use edgerush_config::{
     Compiled, CompiledUpstreamTls, HealthCheck, Keepalive, ProxyProtocolVersion, UpstreamProtocol,
 };
@@ -82,6 +83,9 @@ pub struct ReuseIdentity {
     protocol: UpstreamProtocol,
     /// What its connections are secured with; none is plain TCP.
     secure: Option<Arc<Secure>>,
+    /// The sessions its endpoint handed out, which its connections resume (03 §6): made by
+    /// `secure`, whose they alone are, and gone with this. None over plain TCP.
+    tickets: Option<Arc<Tickets>>,
     /// PINGs on its HTTP/2 connections, if any.
     keepalive: Option<Keepalive>,
     /// How its endpoint is probed, if it is.
@@ -133,6 +137,11 @@ impl ReuseIdentity {
     /// What its connections are secured with, if anything.
     pub(crate) fn secure(&self) -> Option<&Arc<Secure>> {
         self.secure.as_ref()
+    }
+
+    /// The sessions its connections resume, if they resume any.
+    pub(crate) fn tickets(&self) -> Option<&Arc<Tickets>> {
+        self.tickets.as_ref()
     }
 
     /// The scheme a request to it names in HTTP/2's `:scheme`: `https` over TLS, `http`
@@ -273,16 +282,25 @@ impl ReuseIdentity {
     }
 }
 
-/// The destinations of a config on its way out that the config coming in does not have,
-/// once it has been taken in: [`Retiring::retire`].
+/// What taking a config in does to the destinations it does not make anew, once it has
+/// been taken in: [`Retiring::retire`]. Those of the config on its way out that it does not
+/// have are retired; those it keeps whose upstream's `resume_for_seconds` changed are
+/// bounded anew, a change that changes no destination (03 §6).
 #[must_use = "they are retired only by `retire`"]
 #[derive(Debug)]
-pub(crate) struct Retiring(Vec<Arc<ReuseIdentity>>);
+pub(crate) struct Retiring {
+    gone: Vec<Arc<ReuseIdentity>>,
+    bounds: Vec<(Arc<Tickets>, Option<Duration>)>,
+}
 
 impl Retiring {
-    /// Retires them: their connections are let go as they are put back or taken out.
+    /// Retires them: their connections are let go as they are put back or taken out. And
+    /// bounds anew the sessions of those kept.
     pub(crate) fn retire(self) {
-        for gone in self.0 {
+        for (tickets, resume_for) in self.bounds {
+            tickets.bound(resume_for);
+        }
+        for gone in self.gone {
             gone.retire();
         }
     }
@@ -372,6 +390,7 @@ impl Destinations {
             })
             .collect();
 
+        let mut bounds = Vec::new();
         let destinations = config
             .upstreams()
             .iter()
@@ -398,12 +417,16 @@ impl Destinations {
                             ))
                             .map_or_else(
                                 || {
+                                    let secure = secure.get(position).cloned().flatten();
                                     let made = Arc::new(ReuseIdentity {
                                         key: keys.next(),
                                         upstream: upstream.name.as_str().into(),
                                         address: *address,
                                         protocol: upstream.protocol,
-                                        secure: secure.get(position).cloned().flatten(),
+                                        tickets: secure
+                                            .as_deref()
+                                            .map(|secure| secure.tickets(upstream.resume_for)),
+                                        secure,
                                         keepalive: upstream.keepalive,
                                         health_check: upstream.health_check.clone(),
                                         proxy_protocol: upstream.proxy_protocol.map(version_of),
@@ -416,6 +439,11 @@ impl Destinations {
                                 },
                                 |kept| {
                                     kept_any = true;
+                                    if let Some(tickets) = &kept.tickets
+                                        && tickets.resume_for() != upstream.resume_for
+                                    {
+                                        bounds.push((Arc::clone(tickets), upstream.resume_for));
+                                    }
                                     Arc::clone(kept)
                                 },
                             )
@@ -434,7 +462,7 @@ impl Destinations {
             .collect();
 
         let gone = known.into_values().map(Arc::clone).collect();
-        (Self(destinations), Retiring(gone))
+        (Self(destinations), Retiring { gone, bounds })
     }
 
     /// The destination of the endpoint at `endpoint` of the upstream at `upstream`.
@@ -695,6 +723,119 @@ mod tests {
         );
         assert_eq!(one.address(), two.address());
         assert_ne!(one.key(), two.key());
+    }
+
+    /// An endpoint over TLS holds sessions of its own, made by its upstream's TLS, and
+    /// one over plain TCP none; a reload that keeps the endpoint keeps them, and one that
+    /// changes its TLS gives it new ones; an endpoint's go with it (03 §6).
+    #[test]
+    fn an_endpoints_sessions_are_its_own_and_go_with_it() {
+        use crate::metrics::Handshakes;
+        use crate::upstream::secure::Stores;
+        let shown = crate::tls::testing::certificate(&["backend.test"]);
+        let other = crate::tls::testing::certificate(&["backend.test"]);
+        let secured = |web: &[&str], resume_for_seconds: Option<u64>, trusted: &str| {
+            let mut model = model(&[("plain", &["127.0.0.1:3"]), ("web", web)]);
+            model.upstreams.get_mut("web").unwrap().tls = Some(edgerush_config::UpstreamTls {
+                server_name: "backend.test".to_owned(),
+                verified_names: Vec::new(),
+                authorities: vec![trusted.to_owned()],
+                well_known_authorities: None,
+                client_certificate: None,
+                resume_for_seconds,
+            });
+            let compiled = compile(&model).unwrap();
+            let secure: Vec<Option<Arc<Secure>>> = compiled
+                .upstreams()
+                .iter()
+                .map(|upstream| {
+                    upstream.tls.as_ref().map(|tls| {
+                        let handshakes = Arc::new(Handshakes::new(std::num::NonZeroUsize::MIN));
+                        let made =
+                            Secure::new(tls, upstream.protocol, &mut Stores::default(), handshakes);
+                        Arc::new(made.unwrap())
+                    })
+                })
+                .collect();
+            (compiled, secure)
+        };
+        // By name: `plain` first, then `web`.
+        let (plain, web) = (0, 1);
+        let keys = Keys::default();
+        let (first, secure) = secured(&["127.0.0.1:1", "127.0.0.1:2"], None, &shown.chain);
+        let before = Destinations::reconcile(&first, &Destinations::default(), &keys, &secure);
+        let one = Arc::clone(before.at(web, 0).unwrap().tickets().unwrap());
+        let two = before.at(web, 1).unwrap().tickets().unwrap();
+        assert!(!Arc::ptr_eq(&one, two), "each endpoint its own");
+        assert!(before.at(plain, 0).unwrap().tickets().is_none());
+        let gone = Arc::downgrade(two);
+
+        let (second, secure) = secured(&["127.0.0.1:1"], None, &shown.chain);
+        let after = Destinations::reconcile(&second, &before, &keys, &secure);
+        drop(before);
+        assert!(gone.upgrade().is_none(), "gone with its endpoint");
+        let kept = after.at(web, 0).unwrap().tickets().unwrap();
+        assert!(Arc::ptr_eq(&one, kept), "kept with its endpoint");
+
+        let (third, secure) = secured(&["127.0.0.1:1"], None, &other.chain);
+        let changed = Destinations::reconcile(&third, &after, &keys, &secure);
+        let new = changed.at(web, 0).unwrap().tickets().unwrap();
+        assert!(!Arc::ptr_eq(&one, new), "new TLS, new sessions");
+    }
+
+    /// A reload that changes only an upstream's `resume_for_seconds` changes none of its
+    /// destinations, so none of their connections go: their sessions are kept and bounded
+    /// anew, once the config is taken in and not before, since it may still be refused.
+    #[test]
+    fn a_new_resumption_bound_keeps_the_destinations() {
+        use crate::metrics::Handshakes;
+        use crate::upstream::secure::Stores;
+        let shown = crate::tls::testing::certificate(&["backend.test"]);
+        let secured = |resume_for_seconds: Option<u64>| {
+            let mut model = model(&[("web", &["127.0.0.1:1"])]);
+            model.upstreams.get_mut("web").unwrap().tls = Some(edgerush_config::UpstreamTls {
+                server_name: "backend.test".to_owned(),
+                verified_names: Vec::new(),
+                authorities: vec![shown.chain.clone()],
+                well_known_authorities: None,
+                client_certificate: None,
+                resume_for_seconds,
+            });
+            let compiled = compile(&model).unwrap();
+            let tls = compiled.upstreams()[0].tls.as_ref().unwrap();
+            let handshakes = Arc::new(Handshakes::new(std::num::NonZeroUsize::MIN));
+            let made = Secure::new(
+                tls,
+                compiled.upstreams()[0].protocol,
+                &mut Stores::default(),
+                handshakes,
+            );
+            let secure = vec![Some(Arc::new(made.unwrap()))];
+            (compiled, secure)
+        };
+        let keys = Keys::default();
+        let (first, secure) = secured(None);
+        let before = Destinations::reconcile(&first, &Destinations::default(), &keys, &secure);
+        let identity = Arc::clone(before.at(0, 0).unwrap());
+        let tickets = identity.tickets().unwrap();
+        assert_eq!(tickets.resume_for(), None);
+
+        let (second, secure) = secured(Some(60));
+        let listed = vec![second.upstreams()[0].endpoints.clone()];
+        let (after, retiring) = Destinations::prepare(&second, &listed, &before, &keys, &secure);
+        assert_eq!(
+            after.at(0, 0).unwrap().key(),
+            identity.key(),
+            "the same destination"
+        );
+        assert_eq!(tickets.resume_for(), None, "not before it is taken in");
+        retiring.retire();
+        assert!(!identity.is_retired(), "its connections kept");
+        assert!(Arc::ptr_eq(
+            after.at(0, 0).unwrap().tickets().unwrap(),
+            tickets
+        ));
+        assert_eq!(tickets.resume_for(), Some(Duration::from_secs(60)));
     }
 
     #[test]

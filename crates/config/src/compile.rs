@@ -1097,6 +1097,11 @@ pub struct CompiledUpstream {
     pub protocol: UpstreamProtocol,
     /// TLS to its endpoints, if any.
     pub tls: Option<CompiledUpstreamTls>,
+    /// How long after a full handshake to an endpoint its TLS sessions may be resumed
+    /// (`tls.resume_for_seconds`): none, no bound of the data plane's own; zero, never.
+    /// Kept out of `tls`, which says which destinations are the same, so that changing it
+    /// changes none of them and lets none of their connections go.
+    pub resume_for: Option<Duration>,
     /// PINGs on its HTTP/2 connections, if any.
     pub keepalive: Option<Keepalive>,
     /// Probes of its endpoints, if any.
@@ -1370,6 +1375,11 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                     .as_deref()
                     .and_then(|name| named(config, name)),
             }),
+            resume_for: upstream
+                .tls
+                .as_ref()
+                .and_then(|tls| tls.resume_for_seconds)
+                .map(Duration::from_secs),
             keepalive: upstream.keepalive,
             health_check: upstream.health_check.clone(),
             load_balancer: upstream.load_balancer,
@@ -1538,6 +1548,12 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 && !config.certificates.contains_key(shown)
             {
                 let problem = Problem::UnknownCertificate(shown.clone());
+                errors.push(Place::upstream(name).problem(problem));
+            }
+            if let Some(problem) = tls
+                .resume_for_seconds
+                .and_then(|seconds| too_long("tls.resume_for_seconds", seconds))
+            {
                 errors.push(Place::upstream(name).problem(problem));
             }
         }
@@ -6609,6 +6625,29 @@ upstreams:
         assert!(serde_saphyr::from_str::<Config>(yaml).is_err());
     }
 
+    /// How long an upstream's sessions may be resumed is carried as said: unsaid is no
+    /// bound of the data plane's own, 0 never resumes. It is the upstream's, not part of
+    /// its TLS: a config that changes it alone has the same TLS, so that its endpoints, and
+    /// their connections, stay the same destinations.
+    #[test]
+    fn an_upstreams_resumption_bound_is_carried_as_said() {
+        let compiled = |said: &str| {
+            let yaml = format!(
+                "listeners: {{}}\nroutes: []\nupstreams: {{ u: {{ load_balancer: p2c, endpoints: {{ listed: [] }}, tls: {{ server_name: backend.internal, authorities: [CA]{said} }} }} }}\n"
+            );
+            compile(&config(&yaml)).unwrap().upstreams[0].clone()
+        };
+        let unsaid = compiled("");
+        assert_eq!(unsaid.resume_for, None);
+        assert_eq!(
+            compiled(", resume_for_seconds: 0").resume_for,
+            Some(Duration::ZERO)
+        );
+        let hour = compiled(", resume_for_seconds: 3600");
+        assert_eq!(hour.resume_for, Some(Duration::from_secs(3600)));
+        assert_eq!(unsaid.tls, hour.tls, "the same TLS");
+    }
+
     /// An upstream's TLS may trust the system's authorities in place of its own, those the
     /// config carries once for all such upstreams; never both, and never where the config
     /// carries none.
@@ -6867,6 +6906,11 @@ routes:
                 "listeners: {{}}\nroutes: []\nupstreams: {{ u: {{ load_balancer: p2c, endpoints: {{ listed: [] }}, protocol: http2, keepalive: {{ interval_seconds: {interval}, timeout_seconds: {timeout}, without_calls: false }} }} }}\n"
             )
         };
+        let resume = |seconds: u64| {
+            format!(
+                "listeners: {{}}\nroutes: []\nupstreams: {{ u: {{ load_balancer: p2c, endpoints: {{ listed: [] }}, tls: {{ server_name: backend.internal, authorities: [CA], resume_for_seconds: {seconds} }} }} }}\n"
+            )
+        };
         let refused = |yaml: &str| {
             compile(&config(yaml))
                 .err()
@@ -6877,6 +6921,7 @@ routes:
             session(most),
             health(most, most),
             keepalive(most, most),
+            resume(most),
         ] {
             assert_eq!(refused(&yaml), None, "{yaml}");
         }
@@ -6891,6 +6936,8 @@ routes:
             (keepalive(most + 1, 1), "keepalive.interval_seconds"),
             (keepalive(u64::MAX, 1), "keepalive.interval_seconds"),
             (keepalive(300, most + 1), "keepalive.timeout_seconds"),
+            (resume(most + 1), "tls.resume_for_seconds"),
+            (resume(u64::MAX), "tls.resume_for_seconds"),
         ] {
             let errors = refused(&yaml).unwrap_or_default();
             assert!(

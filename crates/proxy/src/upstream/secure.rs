@@ -9,19 +9,32 @@
 //! names, the server name then asked for alone.
 //! An HTTP/2 upstream must agree on `h2` in the handshake: one that does not is a failed
 //! connection, never one spoken to in HTTP/1.1 instead (15 §5).
+//!
+//! A connection resumes a session its endpoint handed out before, where one is held
+//! ([`Tickets`], 03 §6), and keeps those it hands out; its certificate is not checked again
+//! on resuming. A probe neither resumes nor keeps: it checks the whole way each time. A
+//! handshake that ends in an error lets the endpoint's sessions go, so that the next is a
+//! full handshake and an endpoint that fails one fails each. One cut off by the connect
+//! deadline does not, as HAProxy has it: a backend too slow to answer in time keeps the
+//! cheaper resumed handshakes, and a certificate not trusted is an error, not a delay.
 
 use crate::gathered::Gathered;
+use crate::metrics::Handshakes;
 use crate::tls::TlsError;
 use crate::upstream::dial::Counted;
 use crate::upstream::h1::pool::Close;
-use boring::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
+use crate::upstream::tickets::Tickets;
+use boring::error::ErrorStack;
+use boring::ex_data::Index;
+use boring::ssl::{Ssl, SslConnector, SslMethod, SslSessionCacheMode, SslVerifyMode, SslVersion};
 use boring::x509::X509Ref;
 use boring::x509::store::{X509Store, X509StoreBuilder};
 use edgerush_config::{CompiledUpstreamTls, UpstreamProtocol, VerifiedName};
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_boring::SslStream;
 
@@ -36,6 +49,40 @@ pub(crate) struct Secure {
     protocol: UpstreamProtocol,
     /// `source`'s verified names, shared with each handshake's check of them.
     verified_names: Arc<[VerifiedName]>,
+    /// Where a connection carries what its new sessions are kept in.
+    storing: Index<Ssl, Storing>,
+    /// Where a connection's handshake, a probe's aside, is counted.
+    handshakes: Arc<Handshakes>,
+}
+
+/// What a connection that keeps the sessions its endpoint hands out carries, for the
+/// callback that is handed them.
+struct Storing {
+    /// The endpoint's.
+    tickets: Arc<Tickets>,
+    /// When the full handshake behind the session it offered finished, if it offered one:
+    /// what a session renewed by resuming it descends from.
+    offered: Option<Instant>,
+}
+
+/// The one index every connection carries [`Storing`] under. Made once for the process:
+/// each index made is the library's for good.
+static STORING: OnceLock<Index<Ssl, Storing>> = OnceLock::new();
+
+fn storing() -> Result<Index<Ssl, Storing>, ErrorStack> {
+    if let Some(index) = STORING.get() {
+        return Ok(*index);
+    }
+    let made = Ssl::new_ex_index::<Storing>()?;
+    // Two made at once: the one kept is the one every `Secure` uses.
+    Ok(*STORING.get_or_init(|| made))
+}
+
+/// Seconds since the Unix epoch, the clock a session's lifetime is kept in.
+fn unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// Whether `certificate` carries one of `names` among its subject alternative names.
@@ -119,6 +166,7 @@ impl Secure {
         source: &CompiledUpstreamTls,
         protocol: UpstreamProtocol,
         stores: &mut Stores,
+        handshakes: Arc<Handshakes>,
     ) -> Result<Self, TlsError> {
         let setup = |error: boring::error::ErrorStack| TlsError::Setup(error.to_string());
         let mut builder = SslConnector::builder(SslMethod::tls()).map_err(setup)?;
@@ -145,12 +193,40 @@ impl Secure {
             UpstreamProtocol::Http2 => b"\x02h2",
         };
         builder.set_alpn_protos(offered).map_err(setup)?;
+        // Whether an upstream resumes at all is its endpoints' `Tickets`' to say, which a
+        // reload may change without changing this.
+        let storing = storing().map_err(setup)?;
+        // The library keeps no sessions of a client's itself: it hands each to this.
+        builder.set_session_cache_mode(SslSessionCacheMode::CLIENT);
+        builder.set_new_session_callback(move |ssl, session| {
+            // A probe's carries nothing, and its sessions are not kept.
+            let Some(storing) = ssl.ex_data(storing) else {
+                return;
+            };
+            let checked = match storing.offered {
+                Some(checked) if ssl.session_reused() => checked,
+                _ => Instant::now(),
+            };
+            storing.tickets.put(session, checked);
+        });
         Ok(Self {
             connector: builder.build(),
             source: source.clone(),
             protocol,
             verified_names: source.verified_names.clone().into(),
+            storing,
+            handshakes,
         })
+    }
+
+    /// Where an endpoint's connections keep the sessions it hands out, for one endpoint,
+    /// each offered for no longer than `resume_for` after its full handshake, if that is
+    /// said; zero, never.
+    pub(crate) fn tickets(&self, resume_for: Option<Duration>) -> Arc<Tickets> {
+        Arc::new(Tickets::new(
+            self.connector.context().to_owned(),
+            resume_for,
+        ))
     }
 
     /// What it was made from.
@@ -164,14 +240,51 @@ impl Secure {
         self.source == *source && self.protocol == protocol
     }
 
-    /// Secures `socket`: the handshake, the endpoint's certificate checked against the
-    /// trusted authorities and the server name, and for HTTP/2 the protocol agreed on.
+    /// Secures `socket` to an endpoint whose sessions are `tickets`, if it has any: the
+    /// handshake, resuming a session they hold, or else the endpoint's certificate checked
+    /// against the trusted authorities and the server name; and for HTTP/2 the protocol
+    /// agreed on. The sessions the endpoint hands out are kept in `tickets`.
     ///
     /// # Errors
     ///
     /// An I/O error for a handshake that fails, a certificate that is not trusted or not
-    /// the server's, or an HTTP/2 upstream that did not agree on `h2`.
-    pub(crate) async fn connect<S>(&self, socket: S) -> io::Result<SslStream<S>>
+    /// the server's, or an HTTP/2 upstream that did not agree on `h2`; `tickets` are let
+    /// go then. A handshake cut off, by dropping this, leaves them.
+    pub(crate) async fn connect<S>(
+        &self,
+        socket: S,
+        tickets: Option<&Arc<Tickets>>,
+    ) -> io::Result<SslStream<S>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug,
+    {
+        self.handshake(socket, tickets, true).await
+    }
+
+    /// Secures `socket` as [`Secure::connect`] does, for a probe: never resuming, so that
+    /// the certificate is checked each time, and keeping nothing. A handshake that ends in
+    /// an error lets `tickets` go, as any does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Secure::connect`].
+    pub(crate) async fn probe<S>(
+        &self,
+        socket: S,
+        tickets: Option<&Arc<Tickets>>,
+    ) -> io::Result<SslStream<S>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug,
+    {
+        self.handshake(socket, tickets, false).await
+    }
+
+    async fn handshake<S>(
+        &self,
+        socket: S,
+        tickets: Option<&Arc<Tickets>>,
+        resuming: bool,
+    ) -> io::Result<SslStream<S>>
     where
         S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug,
     {
@@ -193,13 +306,53 @@ impl Secure {
                             .is_some_and(|leaf| carries(leaf, &names)))
             });
         }
+        if resuming
+            && let Some(tickets) = tickets
+            && tickets.are_of(self.connector.context())
+        {
+            let mut offered = tickets.take(Instant::now(), unix());
+            if let Some(ticket) = &offered {
+                // SAFETY: `set_session` asks that the session be of this connection's
+                // context. It is: `are_of` above found the tickets made for this very
+                // context (`Secure::tickets`), and only this context's callback puts
+                // sessions into them, each from a connection of its own.
+                #[allow(unsafe_code)]
+                let set = unsafe { configured.set_session(ticket.session()) };
+                // Only out of memory; the handshake is then a full one.
+                if set.is_err() {
+                    offered = None;
+                }
+            }
+            configured.set_ex_data(
+                self.storing,
+                Storing {
+                    tickets: Arc::clone(tickets),
+                    offered: offered.map(|ticket| ticket.checked()),
+                },
+            );
+        }
         let secured = tokio_boring::connect(configured, &self.source.server_name, socket)
             .await
-            .map_err(|error| refused(format!("{error:?}")))?;
-        if self.protocol == UpstreamProtocol::Http2
-            && secured.ssl().selected_alpn_protocol() != Some(&b"h2"[..])
-        {
-            return Err(refused("the upstream did not agree on h2".to_owned()));
+            .map_err(|error| refused(format!("{error:?}")))
+            .and_then(|secured| {
+                if self.protocol == UpstreamProtocol::Http2
+                    && secured.ssl().selected_alpn_protocol() != Some(&b"h2"[..])
+                {
+                    return Err(refused("the upstream did not agree on h2".to_owned()));
+                }
+                Ok(secured)
+            });
+        let secured = match secured {
+            Ok(secured) => secured,
+            Err(error) => {
+                if let Some(tickets) = tickets {
+                    tickets.clear();
+                }
+                return Err(error);
+            }
+        };
+        if resuming {
+            self.handshakes.count(secured.ssl().session_reused());
         }
         Ok(secured)
     }
@@ -282,6 +435,412 @@ impl AsyncWrite for Socket {
             Self::Plain(socket) => Pin::new(socket).poll_shutdown(cx),
             Self::Secured(socket) => Pin::new(socket).poll_shutdown(cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod resuming {
+    //! Sessions resumed, kept and let go, against a backend over real sockets (03 §6).
+
+    use super::{Secure, Stores};
+    use crate::metrics::Handshakes;
+    use crate::upstream::tickets::Tickets;
+    use boring::pkey::PKey;
+    use boring::ssl::{SslAcceptor, SslMethod, SslVersion};
+    use boring::x509::X509;
+    use edgerush_config::{Certificate, CompiledUpstreamTls, UpstreamProtocol};
+    use std::io;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// A server over TLS `version` at most, showing `certificate`, with ticket keys of its
+    /// own: another's tickets it declines.
+    fn server(certificate: &Certificate, version: SslVersion) -> SslAcceptor {
+        let mut server = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        server
+            .set_certificate(&X509::from_pem(certificate.chain.as_bytes()).unwrap())
+            .unwrap();
+        server
+            .set_private_key(&PKey::private_key_from_pem(certificate.key.as_bytes()).unwrap())
+            .unwrap();
+        server.set_max_proto_version(Some(version)).unwrap();
+        server.build()
+    }
+
+    /// A backend that answers each connection with a byte and closes it, as one that
+    /// closes after every answer does.
+    struct Backend {
+        address: SocketAddr,
+        /// Whether each handshake that finished resumed, in turn.
+        resumed: Arc<Mutex<Vec<bool>>>,
+        /// Which of its servers takes the next connection.
+        serving: Arc<AtomicUsize>,
+    }
+
+    impl Backend {
+        async fn new(servers: Vec<SslAcceptor>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let resumed = Arc::new(Mutex::new(Vec::new()));
+            let serving = Arc::new(AtomicUsize::new(0));
+            let (into, which) = (Arc::clone(&resumed), Arc::clone(&serving));
+            let servers = Arc::new(servers);
+            let _accepting = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let server = Arc::clone(&servers);
+                    let at = which.load(Ordering::Relaxed);
+                    let into = Arc::clone(&into);
+                    let _serving = tokio::spawn(async move {
+                        let Ok(mut secured) = tokio_boring::accept(&server[at], stream).await
+                        else {
+                            return;
+                        };
+                        into.lock().unwrap().push(secured.ssl().session_reused());
+                        let _ = secured.write_all(b"x").await;
+                        let _ = secured.shutdown().await;
+                    });
+                }
+            });
+            Self {
+                address,
+                resumed,
+                serving,
+            }
+        }
+
+        fn resumed(&self) -> Vec<bool> {
+            std::mem::take(&mut *self.resumed.lock().unwrap())
+        }
+    }
+
+    /// TLS to `certificate`'s server, trusting it.
+    fn secure(certificate: &Certificate) -> Secure {
+        speaking(certificate, UpstreamProtocol::Http1)
+    }
+
+    /// The same, for an upstream spoken to in `protocol`.
+    fn speaking(certificate: &Certificate, protocol: UpstreamProtocol) -> Secure {
+        let source = CompiledUpstreamTls {
+            server_name: "backend.test".to_owned(),
+            verified_names: Vec::new(),
+            authorities: vec![certificate.chain.clone()].into(),
+            client_certificate: None,
+        };
+        Secure::new(
+            &source,
+            protocol,
+            &mut Stores::default(),
+            Arc::new(Handshakes::new(std::num::NonZeroUsize::MIN)),
+        )
+        .unwrap()
+    }
+
+    /// One connection, secured and read from, which is what takes in a TLS 1.3 server's
+    /// tickets, sent after its handshake.
+    async fn dial(
+        secure: &Secure,
+        tickets: Option<&Arc<Tickets>>,
+        at: SocketAddr,
+    ) -> io::Result<()> {
+        let socket = TcpStream::connect(at).await?;
+        let mut secured = secure.connect(socket, tickets).await?;
+        let mut byte = [0];
+        secured.read_exact(&mut byte).await?;
+        Ok(())
+    }
+
+    fn certificate() -> Certificate {
+        crate::tls::testing::certificate(&["backend.test"])
+    }
+
+    /// Dials one after another to an endpoint that closes each connection: the first is a
+    /// full handshake, every one after it resumed, in either version; no more than four
+    /// sessions are held at once.
+    #[tokio::test]
+    async fn a_dial_after_the_first_resumes() {
+        for version in [SslVersion::TLS1_3, SslVersion::TLS1_2] {
+            let shown = certificate();
+            let backend = Backend::new(vec![server(&shown, version)]).await;
+            let secure = secure(&shown);
+            let tickets = secure.tickets(None);
+            for _ in 0..6 {
+                dial(&secure, Some(&tickets), backend.address)
+                    .await
+                    .unwrap();
+                assert!(tickets.held() <= 4);
+            }
+            assert_eq!(
+                backend.resumed(),
+                [false, true, true, true, true, true],
+                "{version:?}"
+            );
+            // Counted as the endpoint saw them.
+            assert_eq!(secure.handshakes.of(false), 1, "{version:?}");
+            assert_eq!(secure.handshakes.of(true), 5, "{version:?}");
+        }
+    }
+
+    /// A TLS 1.3 ticket is offered once: with one connection's tickets held and the
+    /// endpoint closing each, two dials at once taken from them never offer one twice, so
+    /// the endpoint resumes each it is offered.
+    #[tokio::test]
+    async fn a_tls_1_3_ticket_is_offered_once() {
+        let shown = certificate();
+        let backend = Backend::new(vec![server(&shown, SslVersion::TLS1_3)]).await;
+        let secure = secure(&shown);
+        let tickets = secure.tickets(None);
+        dial(&secure, Some(&tickets), backend.address)
+            .await
+            .unwrap();
+        let held = tickets.held();
+        assert!(held >= 2, "{held} held from one handshake");
+        let _ = backend.resumed();
+        // As many dials as are held, each its own: never one ticket for two.
+        let mut taken = Vec::new();
+        for _ in 0..held {
+            taken.push(
+                tickets
+                    .take(std::time::Instant::now(), super::unix())
+                    .unwrap(),
+            );
+        }
+        let mut ids: Vec<Vec<u8>> = taken
+            .iter()
+            .map(|ticket| ticket.session().to_der().unwrap())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), held);
+        assert_eq!(tickets.held(), 0, "each taken out");
+    }
+
+    /// A handshake that fails after TCP connected, here to a backend now showing a
+    /// certificate not trusted (and declining the tickets, its keys its own), lets the
+    /// endpoint's sessions go: the next dial is a full handshake.
+    #[tokio::test]
+    async fn a_failed_handshake_lets_the_sessions_go() {
+        let shown = certificate();
+        let untrusted = certificate();
+        let backend = Backend::new(vec![
+            server(&shown, SslVersion::TLS1_3),
+            server(&untrusted, SslVersion::TLS1_3),
+        ])
+        .await;
+        let secure = secure(&shown);
+        let tickets = secure.tickets(None);
+        dial(&secure, Some(&tickets), backend.address)
+            .await
+            .unwrap();
+        assert!(tickets.held() > 0);
+        backend.serving.store(1, Ordering::Relaxed);
+        assert!(
+            dial(&secure, Some(&tickets), backend.address)
+                .await
+                .is_err()
+        );
+        assert_eq!(tickets.held(), 0, "let go");
+        backend.serving.store(0, Ordering::Relaxed);
+        let _ = backend.resumed();
+        dial(&secure, Some(&tickets), backend.address)
+            .await
+            .unwrap();
+        assert_eq!(backend.resumed(), [false], "a full handshake");
+    }
+
+    /// A handshake cut off, as a dial's deadline cuts one off, leaves the sessions: a
+    /// backend too slow to answer in time keeps its cheaper resumed handshakes.
+    #[tokio::test]
+    async fn a_handshake_cut_off_leaves_the_sessions() {
+        let shown = certificate();
+        let backend = Backend::new(vec![server(&shown, SslVersion::TLS1_3)]).await;
+        let secure = secure(&shown);
+        let tickets = secure.tickets(None);
+        dial(&secure, Some(&tickets), backend.address)
+            .await
+            .unwrap();
+        let held = tickets.held();
+        assert!(held >= 2, "{held} held");
+        // Takes the connection and never answers.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = TcpStream::connect(silent.local_addr().unwrap())
+            .await
+            .unwrap();
+        let cut = tokio::time::timeout(
+            Duration::from_millis(100),
+            secure.connect(socket, Some(&tickets)),
+        )
+        .await;
+        assert!(cut.is_err(), "cut off");
+        // The one it offered is spent, being TLS 1.3's; the rest are kept.
+        assert_eq!(tickets.held(), held - 1, "kept");
+        let _ = backend.resumed();
+        dial(&secure, Some(&tickets), backend.address)
+            .await
+            .unwrap();
+        assert_eq!(backend.resumed(), [true], "resumed after");
+    }
+
+    /// An HTTP/2 upstream that stops agreeing on `h2` fails its handshake, which lets the
+    /// sessions go as any failure does.
+    #[tokio::test]
+    async fn an_upstream_not_agreeing_on_h2_lets_the_sessions_go() {
+        use boring::ssl::{AlpnError, select_next_proto};
+        let shown = certificate();
+        let mut agreeing = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        agreeing
+            .set_certificate(&X509::from_pem(shown.chain.as_bytes()).unwrap())
+            .unwrap();
+        agreeing
+            .set_private_key(&PKey::private_key_from_pem(shown.key.as_bytes()).unwrap())
+            .unwrap();
+        agreeing.set_alpn_select_callback(|_, offered| {
+            select_next_proto(b"\x02h2", offered).ok_or(AlpnError::NOACK)
+        });
+        let backend =
+            Backend::new(vec![agreeing.build(), server(&shown, SslVersion::TLS1_3)]).await;
+        let secure = speaking(&shown, UpstreamProtocol::Http2);
+        let tickets = secure.tickets(None);
+        dial(&secure, Some(&tickets), backend.address)
+            .await
+            .unwrap();
+        assert!(tickets.held() > 0);
+        backend.serving.store(1, Ordering::Relaxed);
+        assert!(
+            dial(&secure, Some(&tickets), backend.address)
+                .await
+                .is_err()
+        );
+        assert_eq!(tickets.held(), 0, "let go");
+    }
+
+    /// A ticket the endpoint declines, as one restarted with new ticket keys does, is no
+    /// failure: a full handshake, and the sessions it hands out are held.
+    #[tokio::test]
+    async fn a_declined_ticket_is_a_full_handshake() {
+        let shown = certificate();
+        let backend = Backend::new(vec![
+            server(&shown, SslVersion::TLS1_3),
+            server(&shown, SslVersion::TLS1_3),
+        ])
+        .await;
+        let secure = secure(&shown);
+        let tickets = secure.tickets(None);
+        dial(&secure, Some(&tickets), backend.address)
+            .await
+            .unwrap();
+        backend.serving.store(1, Ordering::Relaxed);
+        dial(&secure, Some(&tickets), backend.address)
+            .await
+            .unwrap();
+        dial(&secure, Some(&tickets), backend.address)
+            .await
+            .unwrap();
+        assert_eq!(backend.resumed(), [false, false, true]);
+    }
+
+    /// A probe neither resumes nor keeps: with sessions held it makes a full handshake and
+    /// leaves them as they are; a probe that fails its handshake lets them go.
+    #[tokio::test]
+    async fn a_probe_checks_the_whole_way() {
+        let shown = certificate();
+        let untrusted = certificate();
+        let backend = Backend::new(vec![
+            server(&shown, SslVersion::TLS1_3),
+            server(&untrusted, SslVersion::TLS1_3),
+        ])
+        .await;
+        let secure = secure(&shown);
+        let tickets = secure.tickets(None);
+        dial(&secure, Some(&tickets), backend.address)
+            .await
+            .unwrap();
+        let held = tickets.held();
+        let _ = backend.resumed();
+        let probe = |at| {
+            let secure = &secure;
+            let tickets = &tickets;
+            async move {
+                let socket = TcpStream::connect(at).await?;
+                let mut secured = secure.probe(socket, Some(tickets)).await?;
+                let mut byte = [0];
+                secured.read_exact(&mut byte).await
+            }
+        };
+        let counted = (secure.handshakes.of(false), secure.handshakes.of(true));
+        probe(backend.address).await.unwrap();
+        assert_eq!(backend.resumed(), [false], "a full handshake");
+        assert_eq!(
+            (secure.handshakes.of(false), secure.handshakes.of(true)),
+            counted,
+            "a probe's not counted"
+        );
+        assert_eq!(tickets.held(), held, "nothing taken, nothing kept");
+        backend.serving.store(1, Ordering::Relaxed);
+        assert!(probe(backend.address).await.is_err());
+        assert_eq!(tickets.held(), 0, "let go");
+    }
+
+    /// An upstream that never resumes (`resume_for_seconds: 0`) keeps nothing and offers
+    /// nothing: every dial a full handshake.
+    #[tokio::test]
+    async fn an_upstream_that_never_resumes_holds_nothing() {
+        let shown = certificate();
+        let backend = Backend::new(vec![server(&shown, SslVersion::TLS1_3)]).await;
+        let secure = secure(&shown);
+        let tickets = secure.tickets(Some(Duration::ZERO));
+        for _ in 0..3 {
+            dial(&secure, Some(&tickets), backend.address)
+                .await
+                .unwrap();
+            assert_eq!(tickets.held(), 0);
+        }
+        assert_eq!(backend.resumed(), [false, false, false]);
+    }
+
+    /// Sessions renewed by resuming carry the time of the full handshake they descend
+    /// from: an upstream's bound is counted from it, not from the renewal.
+    #[tokio::test]
+    async fn renewed_sessions_count_from_the_full_handshake() {
+        let shown = certificate();
+        let backend = Backend::new(vec![server(&shown, SslVersion::TLS1_3)]).await;
+        let secure = secure(&shown);
+        let tickets = secure.tickets(Some(Duration::from_secs(2)));
+        dial(&secure, Some(&tickets), backend.address)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        dial(&secure, Some(&tickets), backend.address)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        dial(&secure, Some(&tickets), backend.address)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.resumed(),
+            [false, true, false],
+            "the renewed counted from the first"
+        );
+    }
+
+    /// Sessions are offered only on connections of the context that made them.
+    #[tokio::test]
+    async fn another_contexts_sessions_are_not_offered() {
+        let shown = certificate();
+        let backend = Backend::new(vec![server(&shown, SslVersion::TLS1_3)]).await;
+        let first = secure(&shown);
+        let other = secure(&shown);
+        let tickets = first.tickets(None);
+        dial(&first, Some(&tickets), backend.address).await.unwrap();
+        let held = tickets.held();
+        let _ = backend.resumed();
+        dial(&other, Some(&tickets), backend.address).await.unwrap();
+        assert_eq!(backend.resumed(), [false], "not offered");
+        assert!(tickets.held() >= held, "none taken");
     }
 }
 

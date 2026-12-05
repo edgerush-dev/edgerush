@@ -862,6 +862,18 @@ pub struct UpstreamTls {
     /// (mTLS); none, and it shows nothing.
     #[serde(default)]
     pub client_certificate: Option<String>,
+    /// How long, in seconds, after a full handshake to an endpoint the data plane may
+    /// resume it (03 in the docs): the tickets that handshake brought, and those renewed
+    /// from them, are used until then, and the endpoint's certificate is not checked again
+    /// while they are. 0 never resumes: every connection is a full handshake. Unless said,
+    /// no bound of the data plane's own, only the endpoint's and the TLS library's (7 days
+    /// over TLS 1.3, 2 hours over TLS 1.2).
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(range(min = 0, max = crate::compile::MOST_SECONDS))
+    )]
+    pub resume_for_seconds: Option<u64>,
 }
 
 /// A name an upstream's endpoint must carry among its certificate's subject alternative

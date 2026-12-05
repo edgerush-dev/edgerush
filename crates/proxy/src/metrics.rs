@@ -979,6 +979,30 @@ pub(crate) struct Metrics {
     limiters: Sharded<LimiterGauges>,
     /// Access-log records dropped, by why: counted by the workers and by the logger.
     pub(crate) logs_dropped: crate::access_log::Dropped,
+    /// Handshakes of connections to upstreams over TLS, counted by the TLS each upstream
+    /// has, which holds it.
+    handshakes: Arc<Handshakes>,
+}
+
+/// Handshakes of connections opened to upstreams over TLS, full or resumed (03 §6):
+/// what share of new connections resumed. A probe's are not counted.
+#[derive(Debug)]
+pub(crate) struct Handshakes(Sharded<[Counter; 2]>);
+
+impl Handshakes {
+    pub(crate) fn new(shards: NonZeroUsize) -> Self {
+        Self(Sharded::new(shards))
+    }
+
+    /// Counts a handshake that finished, `resumed` or full.
+    pub(crate) fn count(&self, resumed: bool) {
+        self.0.local()[usize::from(resumed)].inc();
+    }
+
+    /// How many finished, `resumed` or full.
+    pub(crate) fn of(&self, resumed: bool) -> u64 {
+        self.0.sum(|shard| shard[usize::from(resumed)].get())
+    }
 }
 
 /// What one worker holds at the moment it last looked. Sampled rather than kept up to
@@ -1084,7 +1108,13 @@ impl Metrics {
             workers: Sharded::new(shards),
             limiters: Sharded::new(shards),
             logs_dropped: Arc::new(Sharded::new(shards)),
+            handshakes: Arc::new(Handshakes::new(shards)),
         }
+    }
+
+    /// What the TLS of an upstream counts its handshakes in.
+    pub(crate) fn handshakes(&self) -> Arc<Handshakes> {
+        Arc::clone(&self.handshakes)
     }
 
     /// Counts an exchange of our own that ended without an answer.
@@ -1765,6 +1795,14 @@ impl Metrics {
             let labels = [("state", what.name())];
             let count = |shard: &[Counter; Socket::ALL.len()]| shard[what as usize].get();
             scrape.sample(name, &labels, self.connections.sum(count));
+        }
+
+        let name = "edgerush_upstream_tls_handshakes_total";
+        let help = "Handshakes of connections opened to upstreams over TLS, by whether each resumed a session.";
+        scrape.family(name, Kind::Counter, help);
+        for resumed in [false, true] {
+            let labels = [("resumed", if resumed { "true" } else { "false" })];
+            scrape.sample(name, &labels, self.handshakes.of(resumed));
         }
 
         let name = "edgerush_upstream_exchanges_active";

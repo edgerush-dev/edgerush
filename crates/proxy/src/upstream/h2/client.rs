@@ -472,7 +472,9 @@ impl Client {
             let _unset = socket.set_nodelay(true);
             Some(match secure {
                 None => Transport::Plain(socket),
-                Some(secure) => Transport::Secured(secure.connect(socket).await.ok()?),
+                Some(secure) => {
+                    Transport::Secured(secure.connect(socket, destination.tickets()).await.ok()?)
+                }
             })
         };
         let Ok(Some(transport)) = tokio::time::timeout(settings.connect, opening).await else {

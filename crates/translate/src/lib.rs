@@ -3529,6 +3529,8 @@ fn backend_upstream(
                     authorities: plane.backend_authorities.clone(),
                     well_known_authorities: None,
                     client_certificate: None,
+                    // BackendTLSPolicy says nothing of resumption: the data plane's own default.
+                    resume_for_seconds: None,
                 }),
             ),
             // HTTP/1.1 over TLS, IANA's service name, of any case as conformance writes it:

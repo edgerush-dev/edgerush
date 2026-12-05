@@ -236,6 +236,7 @@ async fn an_upstream_is_checked_for_its_verified_names_in_place_of_its_server_na
                     authorities: vec![authority.pem()],
                     well_known_authorities: None,
                     client_certificate: None,
+                    resume_for_seconds: None,
                 },
             )
             .await;
@@ -273,6 +274,7 @@ async fn an_upstream_may_trust_the_systems_authorities() {
                 authorities: Vec::new(),
                 well_known_authorities: Some(edgerush_config::WellKnownAuthorities::System),
                 client_certificate: None,
+                resume_for_seconds: None,
             };
             for protocol in [UpstreamProtocol::Http1, UpstreamProtocol::Http2] {
                 let upstream = tls_upstream(&certificate, Agrees::Either).await;
@@ -332,6 +334,7 @@ fn a_reload_secures_anew_an_upstream_whose_system_authorities_changed() {
             authorities: Vec::new(),
             well_known_authorities: Some(edgerush_config::WellKnownAuthorities::System),
             client_certificate: None,
+            resume_for_seconds: None,
         });
         compile(&config).unwrap()
     };
@@ -392,6 +395,7 @@ fn a_reload_keeps_the_tls_to_an_upstream_that_has_not_changed() {
         ],
         well_known_authorities: None,
         client_certificate: None,
+        resume_for_seconds: None,
     };
     let refused = proxy.reload(secured(unusable));
     assert!(

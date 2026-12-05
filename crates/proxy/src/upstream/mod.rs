@@ -23,5 +23,10 @@ pub mod protected;
 #[cfg(not(feature = "fuzzing"))]
 pub(crate) mod protected;
 pub(crate) mod secure;
+// Public when the benchmarks are built, for the cost of taking and putting a session.
+#[cfg(feature = "fuzzing")]
+pub mod tickets;
+#[cfg(not(feature = "fuzzing"))]
+pub(crate) mod tickets;
 // Crate-private even when the fuzz targets are built: nothing of it is theirs.
 pub(crate) mod h2;
