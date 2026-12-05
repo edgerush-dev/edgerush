@@ -376,6 +376,10 @@ pub struct Node<V> {
     /// and members asking to drain, each when last asked.
     joining: BTreeMap<NodeId, (Time, String)>,
     draining_asked: BTreeMap<NodeId, Time>,
+    /// As leader, in the term it leads: each shard its committed table has short of
+    /// replicas, since when it first saw it so, its slots waiting `refill_wait` for a pod to
+    /// take them (#760). A new leader knows none: it waits afresh.
+    short_since: (u64, BTreeMap<ShardId, Time>),
     /// Takers reported caught up, each on the move planned from which table: waiting to be
     /// published, kept by every voter, as the leader may change before it acts.
     handed: BTreeMap<ShardId, (NodeId, Stamp)>,
@@ -472,6 +476,7 @@ impl<V: Held> Node<V> {
             accepted_by: BTreeMap::new(),
             joining: BTreeMap::new(),
             draining_asked: BTreeMap::new(),
+            short_since: (0, BTreeMap::new()),
             handed: BTreeMap::new(),
             relocations: Vec::new(),
             draining: false,
@@ -1428,6 +1433,7 @@ impl<V: Held> Node<V> {
                 self.lacks().map(|(shard, _, _)| shard).collect(),
             )))
             .collect();
+        let waiting = self.waiting(&table, now);
         // The next table, made only once something changes it: most ticks nothing does.
         let mut next = table::repair(
             &table,
@@ -1436,6 +1442,7 @@ impl<V: Held> Node<V> {
             &joining,
             self.config.replicas,
             &lacking,
+            &waiting,
         );
         for member in self.draining_asked.keys() {
             let current = next.as_ref().unwrap_or(&table);
@@ -1621,6 +1628,32 @@ impl<V: Held> Node<V> {
             lacking,
         };
         out.extend(self.peers.iter().map(|peer| (*peer, beat.clone())));
+    }
+
+    /// The shards `table` has short of replicas whose wait for a pod to take their slots has
+    /// not run out, as this leader has seen them in its term (#760).
+    fn waiting(&mut self, table: &Table, now: Time) -> BTreeSet<ShardId> {
+        let (term, since) = &mut self.short_since;
+        if *term != self.term {
+            *term = self.term;
+            since.clear();
+        }
+        let short: BTreeSet<ShardId> = table
+            .shards
+            .iter()
+            .enumerate()
+            .filter(|(_, shard)| shard.replicas.len() < self.config.replicas)
+            .filter_map(|(index, _)| ShardId::try_from(index).ok())
+            .collect();
+        since.retain(|shard, _| short.contains(shard));
+        for shard in &short {
+            let _ = since.entry(*shard).or_insert(now);
+        }
+        since
+            .iter()
+            .filter(|(_, at)| now.saturating_sub(**at) < self.config.refill_wait)
+            .map(|(shard, _)| *shard)
+            .collect()
     }
 
     fn step_down(&mut self) {
@@ -8507,8 +8540,15 @@ mod tests {
         assert!(node.ready(0));
         let live = [2, 3, 4].into_iter().collect();
         let joining = named(&[4]);
-        let Some(mut without) = table::repair(&first, &live, &live, &joining, 0, &BTreeMap::new())
-        else {
+        let Some(mut without) = table::repair(
+            &first,
+            &live,
+            &live,
+            &joining,
+            0,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        ) else {
             panic!("pod 1 not left out");
         };
         without.version = 2;

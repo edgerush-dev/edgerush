@@ -25,6 +25,12 @@ pub struct Config {
     pub shards: u16,
     /// Replicas each shard keeps beside its owner, as far as there are members for them.
     pub replicas: usize,
+    /// How long the leader waits, after a member goes without draining, before it puts that
+    /// member's replica slots on the pods left: one joining meanwhile, in its place, takes
+    /// them, rather than the pods left taking its copies in and then handing them on to it,
+    /// evicting counts to make room at their caps (#760). Long enough for Kubernetes to
+    /// replace a pod on a node lost: some 90 s. A new leader starts the wait afresh.
+    pub refill_wait: Time,
     /// How long the control plane waits for pods it named to form, while one holding the
     /// latest table any of them had runs, before it names them again without requiring that
     /// table: one cut off from the rest would hold the service down until the cut healed.
@@ -80,7 +86,8 @@ pub enum ConfigError {
 impl Config {
     /// The defaults: heartbeats every 100 ms, a pod stopping after 400 ms without a majority
     /// and taken out after 600 ms, elections spread over 200 ms, copies every 10 ms, 256 shards
-    /// with two replicas each, forming waiting 5 s on a pod holding the latest table, no cap
+    /// with two replicas each, a gone member's slots refilled after 2 minutes, forming
+    /// waiting 5 s on a pod holding the latest table, no cap
     /// on keys, copies in parts of 1 MiB, 2 MiB of them unanswered at most, at 12 MiB a second
     /// (a third of a store's thread on the laptop it was measured on, #616), and a warning of
     /// a peer's wall clock 250 ms off.
@@ -94,6 +101,7 @@ impl Config {
             cycle: ms(10),
             shards: 256,
             replicas: 2,
+            refill_wait: ms(120_000),
             form_wait: ms(5_000),
             max_key_bytes: None,
             part_bytes: 1 << 20,

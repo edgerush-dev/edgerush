@@ -147,8 +147,9 @@ fn a_pod_joining_whose_copies_are_built_slowly_is_ready_only_once_they_are_in() 
     }
 }
 
-/// A pod crashing, another joining in its place at once: the crashed pod's replica slots are
-/// refilled whole, which no move shows, and the new pod becomes ready only once they are, the
+/// A pod crashing, another joining in its place once the crashed one is out of the table, as
+/// a replacement comes after it: the crashed pod's replica slots, waiting for it (#760), are
+/// refilled whole on it, which no move shows, and it becomes ready only once they are, the
 /// copies even.
 #[test]
 fn a_pod_replacing_one_crashed_is_ready_only_once_every_replica_is_whole() {
@@ -158,6 +159,10 @@ fn a_pod_replacing_one_crashed_is_ready_only_once_every_replica_is_whole() {
         let leader = world.leader().unwrap();
         let gone = pods.into_iter().find(|pod| *pod != leader).unwrap();
         world.crash(gone);
+        let out = world.run_while_not(ms(5_000), |world| {
+            world.table().is_some_and(|table| !table.has_member(gone))
+        });
+        assert!(out.is_some(), "seed {seed}: {gone} never taken out");
         let new = world.add_pod();
         let _ = ready_balanced(&mut world, seed, new);
         assert!(
