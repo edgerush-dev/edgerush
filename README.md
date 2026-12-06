@@ -351,6 +351,8 @@ and the filters' `reference` modules, the same ones the property tests use. The 
 | `snapshot` | Any bytes read as a controller replica's snapshot never fail, and a snapshot read is written and read back the same. |
 | `dns_answer` | Any bytes read as a nameserver's answer never fail, and each address found is listed once, in order. |
 | `cluster_wire` | Any bytes read as a message between the rate-limiting service's pods, on either stream, never fail, and what is taken comes back the same; any run of pieces is put together without failing or holding past its bound. |
+| `jwt_token` | Whatever a client sends as its `Authorization` field, checking it never fails and says the same twice; nothing passes whose signature was not looked at and found good, and nothing after the signature is said of one that was not. |
+| `jwt_key_set` | Reading any key set never fails; a set taken has a key that can check a token and no private material, each key published is taken or set aside once, and BoringSSL is given what it takes. |
 
 An input that fails is saved under `fuzz/artifacts/`: fix the bug and add the input to the
 unit tests. Run a target after changing the code it covers. Being
@@ -424,6 +426,9 @@ crates/filters     built-in filters (`edgerush-filters`): pure, on plain `http` 
 crates/gateway-api the Gateway API kinds EdgeRush follows (`edgerush-gateway-api`), their types
                    written by `edgerush-crdgen` from the CRDs in its `crds/`, fetched from a
                    release by its `fetch.sh`; a test fails when the two differ; no I/O
+crates/jwt         JSON Web Tokens (`edgerush-jwt`): a request's bearer token read and checked
+                   against the issuers its rule trusts, and an issuer's key set read; pure, no
+                   I/O and no cryptography of its own: the proxy checks signatures over BoringSSL
 crates/kubernetes  EdgeRush's client of the Kubernetes API (`edgerush-kubernetes`): it lists and
                    watches the kinds EdgeRush reads and does nothing else, over h2 and BoringSSL
 crates/planes     EdgeRush's own kinds, ControlPlane and DataPlane (`edgerush-planes`): the CRDs,

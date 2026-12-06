@@ -1,0 +1,2 @@
+AuthPolicy shop/route: tokens of its issuer https://private.example/ are answered 503: key 0 holds private material (d); a key set is public keys alone
+AuthPolicy shop/late: applies nothing to HTTPRoute shop/web: AuthPolicy shop/route targets it, and is older

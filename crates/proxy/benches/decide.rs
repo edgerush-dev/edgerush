@@ -28,7 +28,7 @@ use edgerush_config::{Compiled, Config, compile};
 use edgerush_proxy::map_head::MapHead;
 use edgerush_proxy::storage::{LIMIT, Storage};
 use edgerush_proxy::upstream::h1::blocks::{Blocks, Sizes};
-use edgerush_proxy::{Asked, Client, decide};
+use edgerush_proxy::{Asked, Client, JwtKeys, decide};
 use http::request::Parts;
 use http::{HeaderValue, Request};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
@@ -264,10 +264,12 @@ fn request_core(
     let forwarded = match snapshot.listeners().first() {
         Some(listener) => decide(
             black_box(&snapshot),
+            &JwtKeys::default(),
             listener,
             black_box(&mut head),
             black_box(&client),
             &mut draw,
+            &mut || 0,
             Some(&ID),
         )
         .is_ok(),

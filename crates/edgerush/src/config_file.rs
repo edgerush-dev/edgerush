@@ -3,16 +3,17 @@
 //! The file names the files of each certificate rather than holding it
 //! ([07 §1](../../../docs/07-config-and-dsl.md)): the harness reads them, as the control
 //! plane will read Secrets, each relative to the config file's directory unless its path
-//! is absolute. So it names the file of the rate-limiting engine's limits (07 §2), read
-//! the same way.
+//! is absolute. So it names the file of the rate-limiting engine's limits (07 §2), and the
+//! file of each issuer's key set (03 §5), read the same way.
 //!
 //! A change is a change of the bytes of the file, or of a file it names: that is how a
-//! certificate is rotated, or a limit changed, with the config file untouched. Time stamps are not
+//! certificate is rotated, a limit changed or an issuer's keys taken in, with the config
+//! file untouched. Time stamps are not
 //! trusted: they are coarse on some file systems and a restored file brings its old one
 //! along.
 
 use edgerush_config::{
-    Certificate, CertificateFiles, Compiled, ConfigError, HarnessFile, Limits, compile,
+    Certificate, CertificateFiles, Compiled, ConfigError, HarnessFile, IssuerFile, Limits, compile,
 };
 use edgerush_explain::Snapshot;
 use std::collections::BTreeMap;
@@ -26,7 +27,8 @@ pub(crate) struct ConfigFile {
     path: PathBuf,
     /// The config file's bytes, or why there were none.
     seen: Result<Vec<u8>, io::ErrorKind>,
-    /// Each file the config named — certificates', the limits' — as it was read for it.
+    /// Each file the config named — certificates', the limits', key sets' — as it was read
+    /// for it.
     named: Vec<Seen>,
 }
 
@@ -111,8 +113,9 @@ fn compiled(yaml: &[u8], directory: &Path) -> (Vec<Seen>, Result<Compiled, Rejec
     };
     let (mut seen, certificates) = certificates(&file.certificates, directory);
     let limits = limits(file.limits_file.as_deref(), directory, &mut seen);
+    let key_sets = key_sets(&file.issuers, directory, &mut seen);
     let outcome = certificates.and_then(|certificates| {
-        let config = file.into_config(certificates, limits?);
+        let config = file.into_config(certificates, limits?, key_sets?);
         compile(&config).map_err(|problems| Rejected::Invalid(Problems(problems)))
     });
     (seen, outcome)
@@ -161,7 +164,8 @@ fn parsed(yaml: &[u8]) -> Result<HarnessFile, Rejected> {
 /// The config at `path` as `edgerush explain` and `edgerush test` read it: compiled as the
 /// harness compiles it, with every listener's matches kept, and its certificates known by
 /// name alone. No certificate file is opened, so a config can be explained where its keys
-/// are not ([22 §3](../../../docs/22-explain-and-test.md)).
+/// are not ([22 §3](../../../docs/22-explain-and-test.md)); its issuers' key sets, which
+/// are public, are read, so that a token is checked as the data plane checks it.
 pub(crate) fn offline(path: &Path) -> Result<Snapshot, Rejected> {
     let yaml = fs::read(path).map_err(Rejected::Read)?;
     let file = parsed(&yaml)?;
@@ -181,8 +185,56 @@ pub(crate) fn offline(path: &Path) -> Result<Snapshot, Rejected> {
         directory(path),
         &mut Vec::new(),
     )?;
-    let config = file.into_config(named, limits);
+    let key_sets = key_sets(&file.issuers, directory(path), &mut Vec::new())?;
+    let config = file.into_config(named, limits, key_sets);
     Snapshot::new(config).map_err(|problems| Rejected::Invalid(Problems(problems)))
+}
+
+/// Reads each issuer's key set from the file `named` for it, relative to `directory`, for an
+/// issuer that names one rather than stating its keys; what was read of each file pushed to
+/// `seen`. Whether it is a key set is the compiler's to say.
+fn key_sets(
+    named: &BTreeMap<String, IssuerFile>,
+    directory: &Path,
+    seen: &mut Vec<Seen>,
+) -> Result<BTreeMap<String, String>, Rejected> {
+    let mut read = BTreeMap::new();
+    let mut unread = Vec::new();
+    for (name, issuer) in named {
+        let file = match (&issuer.jwks_file, &issuer.keys) {
+            (Some(file), None) => file,
+            (None, Some(_)) => continue,
+            (Some(_), Some(_)) | (None, None) => {
+                return Err(Rejected::IssuerKeys(name.clone()));
+            }
+        };
+        let path = directory.join(file);
+        let bytes = fs::read(&path);
+        seen.push(Seen {
+            path: path.clone(),
+            bytes: bytes.as_ref().map(Clone::clone).map_err(io::Error::kind),
+        });
+        let text = bytes.and_then(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "it is not UTF-8"))
+        });
+        match text {
+            Ok(text) => {
+                read.insert(name.clone(), text);
+            }
+            Err(error) => unread.push(Unread {
+                of: "issuer",
+                name: name.clone(),
+                path,
+                error,
+            }),
+        }
+    }
+    if unread.is_empty() {
+        Ok(read)
+    } else {
+        Err(Rejected::KeySets(Unreadable(unread)))
+    }
 }
 
 /// Reads each certificate from the files `named` for it, relative to `directory`; and says
@@ -208,6 +260,7 @@ fn certificates(
             });
             text.map_err(|error| {
                 unread.push(Unread {
+                    of: "certificate",
                     name: name.clone(),
                     path,
                     error,
@@ -243,6 +296,12 @@ pub(crate) enum Rejected {
     /// Files of its certificates cannot be read.
     #[error("{0}")]
     Certificates(Unreadable),
+    /// Files of its issuers' key sets cannot be read.
+    #[error("{0}")]
+    KeySets(Unreadable),
+    /// An issuer that states both its keys and the file of its key set, or neither.
+    #[error("issuer `{0}`: state its `keys` or its `jwks_file`, one of the two")]
+    IssuerKeys(String),
     /// The file of its limits cannot be read.
     #[error("limits file {}: it cannot be read: {error}", path.display())]
     LimitsRead {
@@ -264,14 +323,16 @@ pub(crate) enum Rejected {
     Invalid(Problems),
 }
 
-/// Every certificate file that cannot be read, a line each, told by its path.
+/// Every certificate's or key set's file that cannot be read, a line each, told by its path.
 #[derive(Debug)]
 pub(crate) struct Unreadable(Vec<Unread>);
 
-/// A certificate file that cannot be read.
+/// A certificate's or key set's file that cannot be read.
 #[derive(Debug)]
 struct Unread {
-    /// The certificate's name.
+    /// What it is a file of: `certificate` or `issuer`.
+    of: &'static str,
+    /// The certificate's or issuer's name.
     name: String,
     /// Where the file was looked for.
     path: PathBuf,
@@ -286,7 +347,8 @@ impl Display for Unreadable {
             }
             write!(
                 to,
-                "certificate `{}`: {} cannot be read: {}",
+                "{} `{}`: {} cannot be read: {}",
+                unread.of,
                 unread.name,
                 unread.path.display(),
                 unread.error
@@ -653,6 +715,97 @@ limits_file: '{limits_file}'
             shop_after_change(&mut file),
             ("chain 1".into(), "key 2".into())
         );
+    }
+
+    /// A key set of one RSA key of 2048 bits, its numbers made up, under `kid`.
+    fn jwks(kid: &str) -> String {
+        format!(
+            r#"{{"keys":[{{"kty":"RSA","kid":"{kid}","n":"{}wQ","e":"AQAB"}}]}}"#,
+            "wcHB".repeat(85)
+        )
+    }
+
+    /// A config of the issuer `idp`, its key set in `jwks_file`.
+    fn trusting(jwks_file: &str) -> String {
+        format!(
+            "{NOTHING}issuers: {{ idp: {{ issuer: 'https://idp.example.com/', jwks_file: '{jwks_file}' }} }}\n"
+        )
+    }
+
+    /// The `kid` of `compiled`'s one issuer's one key.
+    fn kid(compiled: &Compiled) -> String {
+        let keys = compiled.issuers()[0].keys().unwrap();
+        keys.keys()[0].kid().unwrap().to_owned()
+    }
+
+    /// An issuer's key set is read from the file the config names, relative to its
+    /// directory, and a change to that file alone is a change: that is how keys an issuer
+    /// rotates are taken in.
+    #[test]
+    fn a_key_set_is_read_from_its_file_and_looked_at_again() {
+        let scratch = ScratchDir::new("key-set-file");
+        scratch.write("idp.json", &jwks("one"));
+        let config = scratch.write("config.yaml", &trusting("idp.json"));
+        let (mut file, compiled) = ConfigFile::open(config.clone()).unwrap();
+        assert_eq!(kid(&compiled), "one");
+        assert!(file.changed().is_none());
+        scratch.write("idp.json", &jwks("two"));
+        let compiled = file.changed().expect("a change").unwrap();
+        assert_eq!(kid(&compiled), "two");
+        assert!(file.changed().is_none());
+        // `explain` and `test` read it too: a token is checked as the data plane checks it.
+        assert_eq!(kid(offline(&config).unwrap().compiled()), "two");
+    }
+
+    /// A key-set file that cannot be read refuses the config, told by its path; one that
+    /// is no key set is the compiler's to refuse, told by the issuer.
+    #[test]
+    fn a_key_set_file_that_cannot_be_read_or_is_none_is_refused() {
+        let scratch = ScratchDir::new("key-set-unread");
+        let config = scratch.write("config.yaml", &trusting("idp.json"));
+        let rejected = ConfigFile::open(config.clone()).unwrap_err();
+        assert!(matches!(rejected, Rejected::KeySets(_)), "{rejected}");
+        let path = scratch.0.join("idp.json");
+        let told = rejected.to_string();
+        assert!(
+            told.starts_with(&format!(
+                "issuer `idp`: {} cannot be read: ",
+                path.display()
+            )),
+            "{told}"
+        );
+        assert!(matches!(offline(&config), Err(Rejected::KeySets(_))));
+        scratch.write("idp.json", r#"{"keys":[]}"#);
+        let rejected = ConfigFile::open(config).unwrap_err();
+        assert!(matches!(rejected, Rejected::Invalid(_)), "{rejected}");
+        assert_eq!(
+            rejected.to_string(),
+            "issuer `idp`: keys: none of its keys can check a token"
+        );
+    }
+
+    /// An issuer states its keys or the file of its key set: one of the two.
+    #[test]
+    fn an_issuer_states_its_keys_or_their_file() {
+        let scratch = ScratchDir::new("key-set-inline");
+        scratch.write("idp.json", &jwks("file"));
+        let inline = format!(
+            "{NOTHING}issuers: {{ idp: {{ issuer: i, keys: {{ jwks: '{}' }} }} }}\n",
+            jwks("inline")
+        );
+        let (_, compiled) = ConfigFile::open(scratch.write("config.yaml", &inline)).unwrap();
+        assert_eq!(kid(&compiled), "inline");
+        let both = format!(
+            "{NOTHING}issuers: {{ idp: {{ issuer: i, jwks_file: idp.json, keys: unknown }} }}\n"
+        );
+        let neither = format!("{NOTHING}issuers: {{ idp: {{ issuer: i }} }}\n");
+        for yaml in [both, neither] {
+            let rejected = ConfigFile::open(scratch.write("config.yaml", &yaml)).unwrap_err();
+            assert_eq!(
+                rejected.to_string(),
+                "issuer `idp`: state its `keys` or its `jwks_file`, one of the two"
+            );
+        }
     }
 
     #[test]

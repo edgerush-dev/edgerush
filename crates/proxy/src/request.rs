@@ -14,23 +14,27 @@
 //! before the rule's own changes to the headers. A cookie string that came in pieces, as
 //! HTTP/2 allows, is put together before anything looks at it ([`crate::cookies`]). What
 //! the upstream is told of the client — `X-Forwarded-*` and `Via` — is made before routing,
-//! so that a rule reads what the upstream will ([`crate::forwarding`]).
+//! so that a rule reads what the upstream will ([`crate::forwarding`]). A rule that asks who
+//! the request must be has its token checked once it is routed, before anything else the
+//! rule does ([03 §5](../../docs/03-data-plane.md)), and taken off unless the rule forwards it.
 
 use crate::forwarding::{Client, Requester, forward};
 use crate::head::Head;
 use crate::hop_by_hop::ConnectionError;
 use crate::host::{HostError, bare_host};
+use crate::jwt::JwtKeys;
 use edgerush_config::{
-    Compiled, CompiledListener, CompiledRule, Destination, Outcome, Protocol, RuleId, Step,
-    UpstreamId,
+    Compiled, CompiledAuth, CompiledListener, CompiledRule, Destination, Outcome, Protocol, RuleId,
+    Step, UpstreamId,
 };
 use edgerush_filters::{Requested, Scheme, UrlRewrite};
+use edgerush_jwt::{Refusal, bearer, check};
 use edgerush_router::{
     EncodedSlash, Fields, NormaliseError, PathParameters, RequestParts, normalise_path,
     normalise_path_with, without_parameters,
 };
 use edgerush_rules::{Address, Context, Named, Tables, Text};
-use http::header::{HeaderMap, HeaderName};
+use http::header::{AUTHORIZATION, HeaderMap, HeaderName};
 use http::uri::PathAndQuery;
 use http::{HeaderValue, Method, StatusCode, Uri, Version};
 use std::borrow::Cow;
@@ -220,6 +224,14 @@ pub enum Rejection {
     /// again on a connection of its own (RFC 9110 §15.5.20).
     #[error("misdirected: the host is another listener's than the connection's")]
     Misdirected,
+    /// Its token does not let it through its rule ([03 §5](../../docs/03-data-plane.md)).
+    #[error("auth: {0}")]
+    Auth(Refusal),
+    /// Its rule's auth cannot be served: the control plane could not make the policy that
+    /// would say it (07 §1), or BoringSSL takes none of any of its issuers' keys, and nothing
+    /// passes.
+    #[error("auth cannot be served")]
+    InvalidAuth,
 }
 
 impl Rejection {
@@ -232,7 +244,8 @@ impl Rejection {
 
     /// The status to answer with: 400 for a request that cannot be read in one way only,
     /// 404 for one that no rule is for, and 500 for a rule with nowhere to send it, as
-    /// Gateway API asks.
+    /// Gateway API asks. A token refused is 401, or 403 for a wrong audience alone, and 503
+    /// where its issuer's keys are not known; auth that cannot be served is 500.
     #[must_use]
     pub fn status(&self) -> StatusCode {
         match self {
@@ -240,9 +253,12 @@ impl Rejection {
                 StatusCode::BAD_REQUEST
             }
             Self::NoRoute => StatusCode::NOT_FOUND,
-            Self::NoBackend | Self::InvalidBackend | Self::Edits => {
+            Self::NoBackend | Self::InvalidBackend | Self::Edits | Self::InvalidAuth => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
+            Self::Auth(Refusal::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Auth(refusal) if refusal.is_forbidden() => StatusCode::FORBIDDEN,
+            Self::Auth(_) => StatusCode::UNAUTHORIZED,
             Self::Protocol => StatusCode::NOT_IMPLEMENTED,
             Self::Misdirected => StatusCode::MISDIRECTED_REQUEST,
             Self::MaxForwards { options: true } => StatusCode::OK,
@@ -295,26 +311,38 @@ fn max_forwards<F: Fields>(fields: &F) -> Option<u64> {
 /// `id` is the request's ID, if its listener gives one (08 §3): the upstream is told it in
 /// place of any the request came with, and a `Connection` that names it is refused.
 ///
+/// A rule that asks who the request must be has its token checked against `keys`, the
+/// snapshot's issuers' keys as BoringSSL's, at the time `clock` gives in seconds since the
+/// epoch, which is asked only then.
+///
 /// # Errors
 ///
 /// Returns a [`Rejection`] for a request to answer locally. Its target is then as it came;
 /// of its headers, a cookie string that came in pieces may be whole, the `Host` field may
 /// have been made to agree with the target, and what the upstream is told of the client
 /// may have been made, as all three are before anything is matched.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a different thing deciding needs, as for `decide_with`"
+)]
 pub fn decide<'a, H: Head>(
     snapshot: &'a Compiled,
+    keys: &JwtKeys,
     listener: &CompiledListener,
     head: &mut H,
     client: &Client,
     random: &mut impl FnMut() -> u64,
+    clock: &mut impl FnMut() -> u64,
     id: Option<&HeaderValue>,
 ) -> Result<Decision<'a>, Rejection> {
     decide_with(
         snapshot,
+        keys,
         listener,
         head,
         client,
         random,
+        clock,
         id,
         |request| listener.router.route(request).copied(),
         Marking::Enforced,
@@ -339,25 +367,44 @@ enum Marking {
 /// # Errors
 ///
 /// As [`decide`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decide's arguments, and the routing in place of the listener's"
+)]
 pub fn decide_routed<'a, H: Head>(
     snapshot: &'a Compiled,
+    keys: &JwtKeys,
     listener: &CompiledListener,
     head: &mut H,
     client: &Client,
     random: &mut impl FnMut() -> u64,
+    clock: &mut impl FnMut() -> u64,
     id: Option<&HeaderValue>,
     route: impl FnOnce(&RequestParts<'_, H::Fields<'_>>) -> Option<RuleId>,
 ) -> Result<Decision<'a>, Rejection> {
     decide_with(
         snapshot,
+        keys,
         listener,
         head,
         client,
         random,
+        clock,
         id,
         route,
         Marking::All,
     )
+}
+
+/// Whether `rule`'s answer to a request on `listener` is to send it to `https` from plain
+/// HTTP, which asks for no token: a token is never asked for in the clear, and the answer
+/// tells the client nothing the rule does not state (03 §5).
+fn to_https(rule: &CompiledRule, listener: &CompiledListener) -> bool {
+    listener.protocol == Protocol::Http
+        && matches!(
+            &rule.outcome,
+            Outcome::Redirect(redirect) if redirect.scheme() == Some(Scheme::Https)
+        )
 }
 
 #[expect(
@@ -366,10 +413,12 @@ pub fn decide_routed<'a, H: Head>(
 )]
 fn decide_with<'a, H: Head>(
     snapshot: &'a Compiled,
+    keys: &JwtKeys,
     listener: &CompiledListener,
     head: &mut H,
     client: &Client,
     random: &mut impl FnMut() -> u64,
+    clock: &mut impl FnMut() -> u64,
     id: Option<&HeaderValue>,
     route: impl FnOnce(&RequestParts<'_, H::Fields<'_>>) -> Option<RuleId>,
     marking: Marking,
@@ -499,6 +548,27 @@ fn decide_with<'a, H: Head>(
     if encoded_slash && !rule.keeps_encoded_slash {
         return Err(NormaliseError::EncodedSlash.into());
     }
+    // Who the request must be, before anything the rule does to it or answers it with
+    // (03 §5). A rule that asks nothing costs this one branch.
+    if let Some(auth) = &rule.auth
+        && !to_https(rule, listener)
+    {
+        match auth {
+            CompiledAuth::Invalid(_) => return Err(Rejection::InvalidAuth),
+            CompiledAuth::Jwt { issuers, .. } => {
+                // A rule none of whose issuers can be served, BoringSSL taking none of their
+                // keys, serves nothing, whatever token comes; one issuer that cannot has its
+                // own tokens refused, 503, by the check.
+                if issuers.iter().all(|issuer| keys.none_taken(issuer.id())) {
+                    return Err(Rejection::InvalidAuth);
+                }
+                let fields = head.fields();
+                let token = bearer(fields.values(&AUTHORIZATION)).map_err(Rejection::Auth)?;
+                check(token, issuers.iter().map(|issuer| &**issuer), keys, clock())
+                    .map_err(Rejection::Auth)?;
+            }
+        }
+    }
     let backends = match &rule.outcome {
         Outcome::Forward { backends, .. } => backends,
         Outcome::Redirect(redirect) => {
@@ -624,6 +694,16 @@ fn decide_with<'a, H: Head>(
     if found.trailer {
         head.remove_where(|name| name.eq_ignore_ascii_case(b"trailer"))?;
     }
+    // A token that passed goes no further than the gateway unless the rule forwards it:
+    // neither to the backend nor to a mirror. A rule's own header changes, after, may set
+    // the field for the backend afresh.
+    if let Some(CompiledAuth::Jwt {
+        forward_token: false,
+        ..
+    }) = &rule.auth
+    {
+        head.remove_where(|name| name.eq_ignore_ascii_case(b"authorization"))?;
+    }
     // Then the rule's changes, in its order, and the copies made between them.
     for step in &rule.steps {
         match *step {
@@ -687,6 +767,52 @@ mod tests {
     use http::request::Parts;
     use http::{Method, Request};
     use proptest::prelude::*;
+
+    /// [`super::decide`], with no issuer's keys and a clock that must not be asked: no rule
+    /// of the tests that call it asks who a request is, and a rule that asks nothing reads
+    /// no time.
+    fn decide<'a, H: Head>(
+        snapshot: &'a Compiled,
+        listener: &CompiledListener,
+        head: &mut H,
+        client: &Client,
+        random: &mut impl FnMut() -> u64,
+        id: Option<&HeaderValue>,
+    ) -> Result<Decision<'a>, Rejection> {
+        super::decide(
+            snapshot,
+            &JwtKeys::default(),
+            listener,
+            head,
+            client,
+            random,
+            &mut || panic!("the time asked of a rule without auth"),
+            id,
+        )
+    }
+
+    /// [`super::decide_routed`], as [`decide`] is.
+    fn decide_routed<'a, H: Head>(
+        snapshot: &'a Compiled,
+        listener: &CompiledListener,
+        head: &mut H,
+        client: &Client,
+        random: &mut impl FnMut() -> u64,
+        id: Option<&HeaderValue>,
+        route: impl FnOnce(&RequestParts<'_, H::Fields<'_>>) -> Option<RuleId>,
+    ) -> Result<Decision<'a>, Rejection> {
+        super::decide_routed(
+            snapshot,
+            &JwtKeys::default(),
+            listener,
+            head,
+            client,
+            random,
+            &mut || panic!("the time asked of a rule without auth"),
+            id,
+            route,
+        )
+    }
 
     /// A client that is no trusted proxy.
     fn peer() -> Client {
@@ -3340,5 +3466,324 @@ upstreams:
                 ("via", b"1.1 edgerush"),
             ]
         );
+    }
+
+    /// A moment in 2027, in seconds since the epoch.
+    const NOW: u64 = 1_800_000_000;
+
+    /// A config of rules under auth: `/orders` under the issuer `idp`'s tokens, its key set
+    /// `jwks`, its token taken off and its mirror placed before a header change; `/keep`
+    /// forwarding the token; `/cold` under an issuer whose keys are not known; `/broken`
+    /// under auth that cannot be served; `/old` redirecting to https; `/moved` redirecting
+    /// elsewhere on the same scheme; `/open` asking nothing.
+    fn under_auth(jwks: &str) -> (Compiled, JwtKeys) {
+        let yaml = format!(
+            r#"
+listeners:
+  web: {{ address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+  secure: {{ address: "[::]:8443", protocol: https, proxy_protocol: off, tls: {{ certificates: [secure], without_sni: secure }}, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: api
+    listeners: [web, secure]
+    hostnames: [{{ name: api.example.com, falls_through: false }}]
+    rules:
+      - matches: [{{ path: {{ prefix: /orders }} }}]
+        auth: {{ jwt: {{ issuers: [idp] }} }}
+        filters:
+          - {{ type: request_mirror, upstream: copies, fraction: {{ numerator: 1, denominator: 1 }} }}
+          - {{ type: request_header_modifier, set: [{{ name: x-changed, value: "1" }}] }}
+        forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /keep }} }}]
+        auth: {{ jwt: {{ issuers: [idp], forward_token: true }} }}
+        forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /backend }} }}]
+        auth: {{ jwt: {{ issuers: [idp] }} }}
+        filters:
+          - {{ type: request_header_modifier, set: [{{ name: Authorization, value: "Basic b3JkZXJz" }}] }}
+        forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /cold }} }}]
+        auth: {{ jwt: {{ issuers: [cold] }} }}
+        forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /broken }} }}]
+        auth: {{ invalid: "AuthPolicy api/orders: no host allowed" }}
+        forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /old }} }}]
+        auth: {{ jwt: {{ issuers: [idp] }} }}
+        redirect: {{ status: 301, scheme: https, query: keep }}
+      - matches: [{{ path: {{ prefix: /moved }} }}]
+        auth: {{ jwt: {{ issuers: [idp] }} }}
+        redirect: {{ status: 301, path: {{ replace_full: /orders }}, query: keep }}
+      - matches: [{{ path: {{ prefix: /open }} }}]
+        forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /curveless }} }}]
+        auth: {{ jwt: {{ issuers: [idp, curveless] }} }}
+        forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /only-curveless }} }}]
+        auth: {{ jwt: {{ issuers: [curveless] }} }}
+        forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
+upstreams:
+  orders: {{ load_balancer: p2c, endpoints: {{ listed: ["127.0.0.1:9000"] }} }}
+  copies: {{ load_balancer: p2c, endpoints: {{ listed: ["127.0.0.1:9001"] }} }}
+issuers:
+  idp: {{ issuer: "https://idp.example.com/", audiences: [orders], keys: {{ jwks: '{jwks}' }} }}
+  cold: {{ issuer: "https://cold.example.com/", keys: unknown }}
+  curveless: {{ issuer: "https://curveless.example.com/", keys: {{ jwks: '{{"keys":[{{"kty":"EC","crv":"P-256","x":"{OFF}","y":"{OFF}"}}]}}' }} }}
+"#
+        );
+        let compiled = compile(&shop_config(&yaml)).unwrap();
+        let (keys, refused) = JwtKeys::of(compiled.issuers().iter().map(|issuer| &**issuer));
+        // A point the key set takes and BoringSSL does not: not on its curve.
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].issuer, "https://curveless.example.com/");
+        (compiled, keys)
+    }
+
+    /// Claims of `idp`'s for the audience `orders`, expiring an hour after `NOW`.
+    fn claims() -> String {
+        format!(
+            r#"{{"iss":"https://idp.example.com/","aud":"orders","exp":{}}}"#,
+            NOW + 3_600
+        )
+    }
+
+    /// 32 octets of 1, in base64url: a point of them is on no curve.
+    const OFF: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+
+    /// `head` decided on `listener` of `under`, at `NOW`.
+    fn decided_under<'a>(
+        under: &'a (Compiled, JwtKeys),
+        listener: &str,
+        head: &mut Parts,
+    ) -> Result<Decision<'a>, Rejection> {
+        let (compiled, keys) = under;
+        let listener = compiled
+            .listeners()
+            .iter()
+            .find(|l| l.name == listener)
+            .unwrap();
+        super::decide(
+            compiled,
+            keys,
+            listener,
+            head,
+            &peer(),
+            &mut || 0,
+            &mut || NOW,
+            None,
+        )
+    }
+
+    /// A token of a trusted issuer's lets its request through, and is taken off it, from
+    /// the copy for its mirror too; a rule that forwards it keeps it; a rule's own change
+    /// may set the field afresh for its backend.
+    #[test]
+    fn a_good_token_passes_and_is_taken_off_unless_forwarded() {
+        let issuing = crate::jwt::testing::Issuing::new("k1");
+        let under = under_auth(&issuing.jwks());
+        let bearer = format!("Bearer {}", issuing.token(&claims()));
+        let mut head = head(
+            "/orders/7",
+            &[
+                ("host", "api.example.com"),
+                ("authorization", &bearer),
+                ("x-other", "kept"),
+            ],
+        );
+        let forward = forwarding(decided_under(&under, "web", &mut head).unwrap());
+        assert!(head.headers.get(AUTHORIZATION).is_none());
+        assert_eq!(head.headers["x-other"], "kept");
+        let copied = forward.mirrors[0]
+            .own
+            .as_ref()
+            .expect("a copy before the change");
+        assert!(copied.fields.get(AUTHORIZATION).is_none());
+        assert!(copied.fields.get("x-changed").is_none());
+
+        let mut kept = head_with("/keep", &bearer);
+        assert!(decided_under(&under, "web", &mut kept).is_ok());
+        assert_eq!(kept.headers[AUTHORIZATION], bearer.as_str());
+
+        let mut own = head_with("/backend", &bearer);
+        assert!(decided_under(&under, "web", &mut own).is_ok());
+        assert_eq!(own.headers[AUTHORIZATION], "Basic b3JkZXJz");
+    }
+
+    fn head_with(path: &str, authorization: &str) -> Parts {
+        head(
+            path,
+            &[
+                ("host", "api.example.com"),
+                ("authorization", authorization),
+            ],
+        )
+    }
+
+    /// Each fault of a token is a rejection of its own, answered as the refusal says; the
+    /// request is left as it came.
+    #[test]
+    fn a_token_refused_is_answered_by_its_reason() {
+        let issuing = crate::jwt::testing::Issuing::new("k1");
+        let under = under_auth(&issuing.jwks());
+        let other = crate::jwt::testing::Issuing::new("k1");
+        let refused = |authorization: &[&str]| {
+            let fields: Vec<(&str, &str)> = [("host", "api.example.com")]
+                .into_iter()
+                .chain(authorization.iter().map(|value| ("authorization", *value)))
+                .collect();
+            let mut head = head("/orders/7", &fields);
+            decided_under(&under, "web", &mut head).map(|_| ())
+        };
+        let expired = format!(
+            r#"{{"iss":"https://idp.example.com/","aud":"orders","exp":{}}}"#,
+            NOW - 60
+        );
+        let elsewhere = format!(
+            r#"{{"iss":"https://idp.example.com/","aud":"mail","exp":{}}}"#,
+            NOW + 60
+        );
+        let cases = [
+            (vec![], Refusal::Missing, StatusCode::UNAUTHORIZED),
+            (
+                vec!["Basic dXNlcjpwYXNz"],
+                Refusal::Missing,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                vec!["Bearer a.b.c", "Bearer a.b.c"],
+                Refusal::Repeated,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                vec!["Bearer a.b"],
+                Refusal::Malformed,
+                StatusCode::UNAUTHORIZED,
+            ),
+        ];
+        for (fields, refusal, status) in cases {
+            let rejected = refused(&fields).unwrap_err();
+            assert_eq!(rejected, Rejection::Auth(refusal), "{fields:?}");
+            assert_eq!(rejected.status(), status);
+        }
+        let signed = |issuing: &crate::jwt::testing::Issuing, claims: &str| {
+            format!("Bearer {}", issuing.token(claims))
+        };
+        assert_eq!(
+            refused(&[&signed(&other, &claims())]),
+            Err(Rejection::Auth(Refusal::Signature))
+        );
+        assert_eq!(
+            refused(&[&signed(&issuing, &expired)]),
+            Err(Rejection::Auth(Refusal::Expired))
+        );
+        let wrong_audience = refused(&[&signed(&issuing, &elsewhere)]).unwrap_err();
+        assert_eq!(wrong_audience, Rejection::Auth(Refusal::Audience));
+        assert_eq!(wrong_audience.status(), StatusCode::FORBIDDEN);
+        assert_eq!(wrong_audience.reason(), "auth_audience");
+    }
+
+    /// An issuer whose keys are not known has a request with a token answered 503, and one
+    /// with none 401; auth that cannot be served is 500 whatever the token.
+    #[test]
+    fn unknown_keys_are_503_and_auth_that_cannot_be_served_500() {
+        let issuing = crate::jwt::testing::Issuing::new("k1");
+        let under = under_auth(&issuing.jwks());
+        let cold_claims = format!(
+            r#"{{"iss":"https://cold.example.com/","exp":{}}}"#,
+            NOW + 60
+        );
+        let bearer = format!("Bearer {}", issuing.token(&cold_claims));
+        let unavailable =
+            decided_under(&under, "web", &mut head_with("/cold", &bearer)).unwrap_err();
+        assert_eq!(unavailable, Rejection::Auth(Refusal::Unavailable));
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let mut tokenless = head("/cold", &[("host", "api.example.com")]);
+        assert_eq!(
+            decided_under(&under, "web", &mut tokenless).unwrap_err(),
+            Rejection::Auth(Refusal::Missing)
+        );
+        let good = format!("Bearer {}", issuing.token(&claims()));
+        let broken = decided_under(&under, "web", &mut head_with("/broken", &good)).unwrap_err();
+        assert_eq!(broken, Rejection::InvalidAuth);
+        assert_eq!(broken.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(broken.reason(), "auth_invalid");
+    }
+
+    /// An issuer of whose keys BoringSSL takes none has its own tokens refused, 503, and
+    /// another issuer's tokens on the same rule pass; a rule none of whose issuers can be
+    /// served answers 500, whatever the token.
+    #[test]
+    fn an_issuer_boringssl_takes_no_key_of_refuses_its_own_tokens() {
+        let issuing = crate::jwt::testing::Issuing::new("k1");
+        let under = under_auth(&issuing.jwks());
+        let good = format!("Bearer {}", issuing.token(&claims()));
+        assert!(decided_under(&under, "web", &mut head_with("/curveless", &good)).is_ok());
+        let curveless = format!(
+            r#"{{"iss":"https://curveless.example.com/","exp":{}}}"#,
+            NOW + 60
+        );
+        let theirs = format!("Bearer {}", issuing.token(&curveless));
+        let unavailable =
+            decided_under(&under, "web", &mut head_with("/curveless", &theirs)).unwrap_err();
+        assert_eq!(unavailable, Rejection::Auth(Refusal::Unavailable));
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let refused =
+            decided_under(&under, "web", &mut head_with("/only-curveless", &good)).unwrap_err();
+        assert_eq!(refused, Rejection::InvalidAuth);
+        assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        // The rest of the config runs.
+        assert!(decided_under(&under, "web", &mut head_with("/orders/1", &good)).is_ok());
+    }
+
+    /// A plain-HTTP request a rule sends to https asks no token; the same rule on its
+    /// https listener does, and so does any other redirect.
+    #[test]
+    fn a_redirect_to_https_from_plain_http_asks_no_token() {
+        let issuing = crate::jwt::testing::Issuing::new("k1");
+        let under = under_auth(&issuing.jwks());
+        let mut plain = head("/old?x=1", &[("host", "api.example.com")]);
+        let Ok(Decision::Redirect(redirected)) = decided_under(&under, "web", &mut plain) else {
+            panic!("not redirected");
+        };
+        assert_eq!(redirected.location, "https://api.example.com/old?x=1");
+        let mut secure = head("/old", &[("host", "api.example.com")]);
+        assert_eq!(
+            decided_under(&under, "secure", &mut secure).unwrap_err(),
+            Rejection::Auth(Refusal::Missing)
+        );
+        let mut moved = head("/moved", &[("host", "api.example.com")]);
+        assert_eq!(
+            decided_under(&under, "web", &mut moved).unwrap_err(),
+            Rejection::Auth(Refusal::Missing)
+        );
+        let good = format!("Bearer {}", issuing.token(&claims()));
+        assert!(matches!(
+            decided_under(&under, "web", &mut head_with("/moved", &good)),
+            Ok(Decision::Redirect(_))
+        ));
+    }
+
+    /// A rule that asks nothing reads no time and leaves the `Authorization` field alone.
+    #[test]
+    fn a_rule_without_auth_reads_no_time_and_keeps_the_field() {
+        let issuing = crate::jwt::testing::Issuing::new("k1");
+        let (compiled, keys) = under_auth(&issuing.jwks());
+        let web = compiled
+            .listeners()
+            .iter()
+            .find(|l| l.name == "web")
+            .unwrap();
+        let mut open = head_with("/open", "Bearer anything");
+        let decided = super::decide(
+            &compiled,
+            &keys,
+            web,
+            &mut open,
+            &peer(),
+            &mut || 0,
+            &mut || panic!("the time asked of a rule without auth"),
+            None,
+        );
+        assert!(decided.is_ok());
+        assert_eq!(open.headers[AUTHORIZATION], "Bearer anything");
     }
 }

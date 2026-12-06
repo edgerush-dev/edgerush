@@ -1504,6 +1504,64 @@ fn a_rate_limit_policys_status_is_merged_as_it_is_written() {
     );
 }
 
+/// An AuthPolicy's status, merged as a BackendTLSPolicy's, is written as the same JSON.
+#[test]
+fn an_auth_policys_status_is_merged_as_it_is_written() {
+    let status: AuthPolicyStatus = serde_json::from_value(serde_json::json!({
+        "ancestors": [{
+            "ancestorRef": { "group": "gateway.networking.k8s.io", "kind": "Gateway",
+                             "name": "web", "namespace": "edge", "port": 80,
+                             "sectionName": "http" },
+            "conditions": [{ "type": "Overridden", "status": "True", "reason": "Overridden",
+                             "message": "replaced", "observedGeneration": 2,
+                             "lastTransitionTime": "2026-01-01T00:00:00Z" }],
+            "controllerName": GATEWAY_CONTROLLER
+        }]
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(auth_as_tls(&status)).unwrap(),
+        serde_json::to_value(&status).unwrap()
+    );
+}
+
+/// An AuthPolicy's ancestor of ours keeps only the conditions its translation wants: an
+/// `Overridden` once nothing replaces it, and a `ResolvedRefs` once it asks no token, are
+/// taken away; another controller's condition type is kept.
+#[test]
+fn an_auth_policys_conditions_no_longer_wanted_are_taken_away() {
+    let mut ours = ancestor(GATEWAY_CONTROLLER, Some("edge"), "web");
+    ours.conditions = vec![
+        condition("Accepted", "True", "Accepted", 1, 10),
+        condition("ResolvedRefs", "True", "ResolvedRefs", 1, 10),
+        condition("Overridden", "True", "Overridden", 1, 10),
+        condition("example.com/Other", "True", "Other", 1, 10),
+    ];
+    let live = BackendTLSPolicyStatus {
+        ancestors: vec![ours],
+    };
+    let accepted = [said("Accepted", true, "Accepted")];
+    let reached = OfAncestor {
+        generation: 2,
+        conditions: &accepted,
+    };
+    let status = policy_status(
+        Some(&live),
+        "edge",
+        &[(&web(), Some(reached))],
+        &AUTH_ANCESTOR_TYPES,
+        (nothing_gone(), None),
+        at(50),
+    );
+    assert_eq!(
+        seen(&status.ancestors[0].conditions),
+        [
+            ("Accepted".to_owned(), "True".to_owned(), 10),
+            ("example.com/Other".to_owned(), "True".to_owned(), 10),
+        ]
+    );
+}
+
 /// The Gateways of `edge`, the namespace Gateways are followed in, that are there: `web`
 /// and `api`.
 fn web_and_api_there() -> Vec<Object> {

@@ -79,7 +79,19 @@ fn request(
     upstream_answer: Option<&UpstreamAnswer>,
     expect: &Expect,
 ) -> Result<Ran, Unexplained> {
-    let explained = snapshot.explain(listener, asked)?;
+    let explained = match snapshot.explain(listener, asked) {
+        // The test fails, saying so: what it expects of a token cannot be checked without.
+        Err(Unexplained::Untimed) => {
+            return Ok(Ran {
+                differences: vec![
+                    "at: none, and the request reaches a rule with auth, which checks a token's times against it"
+                        .to_owned(),
+                ],
+                explanation: String::new(),
+            });
+        }
+        explained => explained?,
+    };
     let mut differences = Differences::default();
     let mut differ = |what: &str, expected: String, got: String| {
         differences.differ(what, expected, got);
@@ -241,7 +253,7 @@ fn answer(
             // A map takes every field it is given: nothing fails.
             let _made = way_back::final_recipient_answer(&mut answer, options);
         }
-        Err(rejection) => *answer.status_mut() = rejection.status(),
+        Err(rejection) => way_back::rejected(&mut answer, rejection),
     }
     let alt_svc = way_back::alt_svc(listener, listener.address.port());
     let id = (listener.request_id == RequestId::Generate).then_some(STAND_IN_ID);
@@ -905,6 +917,54 @@ rate_limiting: { mode: asynchronous, service: { addresses: ["rl-0:7000"], key_se
         assert_eq!(
             ran(&snapshot, request, None, unstated),
             Vec::<String>::new()
+        );
+    }
+
+    /// A test of a request under auth states when it is asked, and its token is checked as a
+    /// data plane checks it, the answer saying what the data plane's says; one that states
+    /// no time fails, saying so.
+    #[test]
+    fn a_test_under_auth_states_when_it_is_asked() {
+        use crate::fixtures::{FOR_ORDERS, JWKS};
+        let config = format!(
+            r#"
+listeners:
+  web: {{ address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: pass }}
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{{ name: api.example.com, falls_through: false }}]
+    rules:
+      - matches: [{{ path: {{ prefix: /orders }} }}]
+        auth: {{ jwt: {{ issuers: [idp] }} }}
+        forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
+upstreams:
+  orders: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }}
+issuers:
+  idp: {{ issuer: "https://idp.example.com/", audiences: [orders], keys: {{ jwks: '{JWKS}' }} }}
+"#
+        );
+        let snapshot = Snapshot::new(serde_saphyr::from_str(&config).unwrap()).unwrap();
+        let request = |at: &str| {
+            format!(
+                "{{ listener: web, client: 203.0.113.7, protocol: \"1.1\", method: GET, url: \"http://api.example.com/orders\", headers: [{{ name: Authorization, value: \"Bearer {FOR_ORDERS}\" }}]{at} }}"
+            )
+        };
+        let forwarded = "{ route: api, rule: 0, forward: { backends: [{ upstream: orders, weight: 1 }] }, upstream_request: { headers: [{ name: Authorization, absent: true }] } }";
+        assert_eq!(
+            ran(&snapshot, &request(", at: 1800000000"), None, forwarded),
+            Vec::<String>::new()
+        );
+        let expired = r#"{ route: api, rule: 0, answer: auth_expired, response: { status: 401, headers: [{ name: WWW-Authenticate, value: 'Bearer error="invalid_token"' }] } }"#;
+        assert_eq!(
+            ran(&snapshot, &request(", at: 1800003660"), None, expired),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            ran(&snapshot, &request(""), None, forwarded),
+            [
+                "at: none, and the request reaches a rule with auth, which checks a token's times against it"
+            ]
         );
     }
 }

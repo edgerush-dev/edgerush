@@ -15,8 +15,9 @@ use crate::forwarding::Cut;
 use crate::grpc::status::{Code, NAMES};
 use crate::ratelimit::Usage;
 use crate::request::Rejection;
+use edgerush_jwt::Refusal;
 use edgerush_telemetry::{Counter, Exposition, Gauge, Histogram, Kind, Sharded};
-use http::StatusCode;
+use http::{HeaderValue, StatusCode};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -496,10 +497,40 @@ pub(crate) enum Answer {
     RateLimitTimeout,
     /// No rate-limiting thread to decide it: never started, or gone.
     RateLimitUnavailable,
+    /// Under a rule with auth, it carried no bearer token
+    /// ([03 §5](../../docs/03-data-plane.md)). This and those after it, but for the last
+    /// three, are a token refused, 401.
+    AuthMissing,
+    /// More than one `Authorization` field.
+    AuthRepeated,
+    /// A token that cannot be read.
+    AuthMalformed,
+    /// A token signed with an algorithm not taken.
+    AuthAlgorithm,
+    /// A token of no issuer the rule trusts.
+    AuthIssuer,
+    /// No key of the token's issuer's is the one it names, or one for its algorithm.
+    AuthKeyUnknown,
+    /// The key the token names is not one for its algorithm.
+    AuthKeyAlgorithm,
+    /// The token's signature is not its issuer's.
+    AuthSignature,
+    /// The token states no expiry.
+    AuthNoExpiry,
+    /// The token has expired.
+    AuthExpired,
+    /// The token is not valid yet.
+    AuthNotYetValid,
+    /// A token good in every other way, for no audience its issuer is trusted for: 403.
+    AuthAudience,
+    /// A token whose issuer's keys are not known yet: 503, the token not called bad.
+    AuthUnavailable,
+    /// The rule's auth cannot be served: 500.
+    AuthInvalid,
 }
 
 impl Answer {
-    const ALL: [Self; 34] = [
+    const ALL: [Self; 48] = [
         Self::BadHost,
         Self::BadPath,
         Self::BadConnection,
@@ -534,6 +565,20 @@ impl Answer {
         Self::RateLimitFull,
         Self::RateLimitTimeout,
         Self::RateLimitUnavailable,
+        Self::AuthMissing,
+        Self::AuthRepeated,
+        Self::AuthMalformed,
+        Self::AuthAlgorithm,
+        Self::AuthIssuer,
+        Self::AuthKeyUnknown,
+        Self::AuthKeyAlgorithm,
+        Self::AuthSignature,
+        Self::AuthNoExpiry,
+        Self::AuthExpired,
+        Self::AuthNotYetValid,
+        Self::AuthAudience,
+        Self::AuthUnavailable,
+        Self::AuthInvalid,
     ];
 
     /// The status that is answered with.
@@ -571,7 +616,38 @@ impl Answer {
             Self::MaxForwards => StatusCode::METHOD_NOT_ALLOWED,
             Self::Misdirected => StatusCode::MISDIRECTED_REQUEST,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-            Self::RateLimitedBusy => StatusCode::SERVICE_UNAVAILABLE,
+            Self::RateLimitedBusy | Self::AuthUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::AuthMissing
+            | Self::AuthRepeated
+            | Self::AuthMalformed
+            | Self::AuthAlgorithm
+            | Self::AuthIssuer
+            | Self::AuthKeyUnknown
+            | Self::AuthKeyAlgorithm
+            | Self::AuthSignature
+            | Self::AuthNoExpiry
+            | Self::AuthExpired
+            | Self::AuthNotYetValid => StatusCode::UNAUTHORIZED,
+            Self::AuthAudience => StatusCode::FORBIDDEN,
+            Self::AuthInvalid => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// The `WWW-Authenticate` it carries, if it is a token refused (RFC 6750 §3): a 401
+    /// says `error="invalid_token"` where a token came and was found bad, and a 403, the
+    /// one for a token for no audience taken, `insufficient_scope`, RFC 6750's code for
+    /// it. No realm: the client knows where it sent the request.
+    pub(crate) fn challenge(self) -> Option<HeaderValue> {
+        match self {
+            Self::AuthMissing => Some(HeaderValue::from_static("Bearer")),
+            Self::AuthAudience => Some(HeaderValue::from_static(
+                "Bearer error=\"insufficient_scope\"",
+            )),
+            Self::AuthUnavailable | Self::AuthInvalid => None,
+            _ if self.status() == StatusCode::UNAUTHORIZED => {
+                Some(HeaderValue::from_static("Bearer error=\"invalid_token\""))
+            }
+            _ => None,
         }
     }
 
@@ -611,6 +687,20 @@ impl Answer {
             Self::RateLimitFull => "rate_limit_full",
             Self::RateLimitTimeout => "rate_limit_timeout",
             Self::RateLimitUnavailable => "rate_limit_unavailable",
+            Self::AuthMissing => "auth_missing",
+            Self::AuthRepeated => "auth_repeated",
+            Self::AuthMalformed => "auth_malformed",
+            Self::AuthAlgorithm => "auth_algorithm",
+            Self::AuthIssuer => "auth_issuer",
+            Self::AuthKeyUnknown => "auth_key_unknown",
+            Self::AuthKeyAlgorithm => "auth_key_algorithm",
+            Self::AuthSignature => "auth_signature",
+            Self::AuthNoExpiry => "auth_no_expiry",
+            Self::AuthExpired => "auth_expired",
+            Self::AuthNotYetValid => "auth_not_yet_valid",
+            Self::AuthAudience => "auth_audience",
+            Self::AuthUnavailable => "auth_unavailable",
+            Self::AuthInvalid => "auth_invalid",
         }
     }
 
@@ -689,6 +779,26 @@ impl Answer {
                 Code::Unavailable,
                 "the rate limits are not running to decide the call",
             ),
+            Self::AuthMissing => (Code::Unauthenticated, "the call carries no bearer token"),
+            Self::AuthRepeated
+            | Self::AuthMalformed
+            | Self::AuthAlgorithm
+            | Self::AuthIssuer
+            | Self::AuthKeyUnknown
+            | Self::AuthKeyAlgorithm
+            | Self::AuthSignature
+            | Self::AuthNoExpiry
+            | Self::AuthExpired
+            | Self::AuthNotYetValid => (Code::Unauthenticated, "the call's token is not taken"),
+            Self::AuthAudience => (
+                Code::PermissionDenied,
+                "the call's token is for another audience",
+            ),
+            Self::AuthUnavailable => (
+                Code::Unavailable,
+                "the keys of the call's token's issuer are not known yet",
+            ),
+            Self::AuthInvalid => (Code::Unavailable, "the route's auth cannot be served"),
         }
     }
 }
@@ -707,6 +817,22 @@ impl From<Rejection> for Answer {
             Rejection::Protocol => Self::UnknownProtocol,
             Rejection::MaxForwards { .. } => Self::MaxForwards,
             Rejection::Misdirected => Self::Misdirected,
+            Rejection::InvalidAuth => Self::AuthInvalid,
+            Rejection::Auth(refusal) => match refusal {
+                Refusal::Missing => Self::AuthMissing,
+                Refusal::Repeated => Self::AuthRepeated,
+                Refusal::Malformed => Self::AuthMalformed,
+                Refusal::Algorithm => Self::AuthAlgorithm,
+                Refusal::Issuer => Self::AuthIssuer,
+                Refusal::Unavailable => Self::AuthUnavailable,
+                Refusal::KeyUnknown => Self::AuthKeyUnknown,
+                Refusal::KeyAlgorithm => Self::AuthKeyAlgorithm,
+                Refusal::Signature => Self::AuthSignature,
+                Refusal::NoExpiry => Self::AuthNoExpiry,
+                Refusal::Expired => Self::AuthExpired,
+                Refusal::NotYetValid => Self::AuthNotYetValid,
+                Refusal::Audience => Self::AuthAudience,
+            },
         }
     }
 }

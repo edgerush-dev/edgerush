@@ -38,11 +38,13 @@ fuzz_target!(|data: &[u8]| {
             (name.clone(), certificate)
         })
         .collect();
-    let config = file.into_config(certificates, None);
+    // An issuer's key set is a file the harness reads; with none read, its keys are not known.
+    let config = file.into_config(certificates, None, std::collections::BTreeMap::new());
     match compile(&config) {
         Ok(compiled) => {
             assert_eq!(compiled.listeners().len(), config.listeners.len());
             assert_eq!(compiled.upstreams().len(), config.upstreams.len());
+            assert_eq!(compiled.issuers().len(), config.issuers.len());
             for listener in compiled.listeners() {
                 if listener.protocol == Protocol::Https {
                     let tls = listener.tls.as_ref().expect("an https listener has TLS");

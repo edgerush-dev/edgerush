@@ -1,19 +1,23 @@
 //! The admission webhook ([04 §3](../../../docs/04-control-plane.md)): an `AdmissionReview`
-//! the API server sends, read; the Ingress or RateLimitPolicy it asks about, judged; and the
-//! review answered. Pure: the listener that takes reviews is elsewhere.
+//! the API server sends, read; the Ingress, RateLimitPolicy or AuthPolicy it asks about,
+//! judged; and the review answered. Pure: the listener that takes reviews is elsewhere.
 //!
 //! An Ingress is judged alone, translated with no other Ingress, Service or Secret, and
 //! refused only where it does not translate into something the proxy accepts. A
 //! RateLimitPolicy is judged alone likewise, with no other policy, no target and no
-//! DataPlane, and refused only where its limits do not compile. So nothing
+//! DataPlane, and refused only where its limits do not compile; an AuthPolicy alike, and
+//! refused only where an issuer of it cannot be served. So nothing
 //! is said of what hangs on other objects, and nothing answered names one: anyone who can
 //! reach the webhook can send it a review, not only the API server. For the same reason
 //! what is read is untrusted. A review that is not one is an error, which the listener
 //! answers as a bad request; the API server, for its part, then admits the object as it
 //! would through an outage. An error never repeats what it was sent.
 
+use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
-use edgerush_translate::{Cluster, Plane, policy_refused_alone, translate};
+use edgerush_translate::{
+    Cluster, Plane, auth_policy_refused_alone, policy_refused_alone, translate,
+};
 use k8s_openapi::Resource;
 use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
 use serde::Deserialize;
@@ -40,6 +44,8 @@ pub enum Asked {
     Ingress(Box<Ingress>),
     /// A RateLimitPolicy, as it is to be made or changed to.
     RateLimitPolicy(Box<RateLimitPolicy>),
+    /// An AuthPolicy, as it is to be made or changed to.
+    AuthPolicy(Box<AuthPolicy>),
     /// Anything else, or nothing (a deletion carries no object): not the webhook's to judge.
     Other,
 }
@@ -105,8 +111,8 @@ impl GroupVersionKind {
 ///
 /// # Errors
 ///
-/// If it is not an `admission.k8s.io/v1` review with a request, or the Ingress or
-/// RateLimitPolicy it asks about is not one.
+/// If it is not an `admission.k8s.io/v1` review with a request, or the Ingress,
+/// RateLimitPolicy or AuthPolicy it asks about is not one.
 pub fn read(body: &[u8]) -> Result<Review, ReviewError> {
     let received: Received = serde_json::from_slice(body)?;
     if received.api_version != API_VERSION || received.kind != KIND {
@@ -119,6 +125,9 @@ pub fn read(body: &[u8]) -> Result<Review, ReviewError> {
         }
         Some(object) if request.kind.is::<RateLimitPolicy>() => {
             Asked::RateLimitPolicy(Box::new(serde_json::from_value(object)?))
+        }
+        Some(object) if request.kind.is::<AuthPolicy>() => {
+            Asked::AuthPolicy(Box::new(serde_json::from_value(object)?))
         }
         _ => Asked::Other,
     };
@@ -160,6 +169,15 @@ pub fn judge(plane: &Plane, classes: &[IngressClass], ingress: &Ingress) -> Opti
 #[must_use]
 pub fn judge_policy(policy: &RateLimitPolicy) -> Option<String> {
     policy_refused_alone(&policy.spec).map(|problem| problem.to_string())
+}
+
+/// Why `policy` is refused, if it is: alone, it says both `jwt` and `anonymous`, or
+/// neither, or an issuer of it cannot be served, as its key set is not one the data plane
+/// takes or BoringSSL takes none of its keys. Its targets, and whose they are, are for its
+/// status to say.
+#[must_use]
+pub fn judge_auth_policy(policy: &AuthPolicy) -> Option<String> {
+    auth_policy_refused_alone(&policy.spec)
 }
 
 /// The answer to the review `uid`: admitted, or refused for the reason given.
@@ -322,6 +340,57 @@ mod tests {
         ] {
             assert_eq!(judge_policy(&policy).as_deref(), Some(why));
         }
+    }
+
+    fn auth_kind() -> Value {
+        json!({ "group": "gateway.edgerush.dev", "version": "v1alpha1", "kind": "AuthPolicy" })
+    }
+
+    /// AuthPolicy `shop` in `shop`, on HTTPRoute `shop`: a token of an issuer whose key set
+    /// is `keys`.
+    fn shop_auth(keys: &str) -> Value {
+        json!({
+            "apiVersion": "gateway.edgerush.dev/v1alpha1",
+            "kind": "AuthPolicy",
+            "metadata": { "name": "shop", "namespace": "shop" },
+            "spec": {
+                "targetRefs": [{
+                    "group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": "shop"
+                }],
+                "jwt": { "issuers": [{
+                    "issuer": "https://idp.example/", "jwks": { "inline": keys }
+                }] }
+            }
+        })
+    }
+
+    /// A key set the data plane takes: one RSA key of 2048 bits.
+    fn good_keys() -> String {
+        format!(
+            r#"{{"keys":[{{"kty":"RSA","n":"{}wQ","e":"AQAB"}}]}}"#,
+            "wcHB".repeat(85)
+        )
+    }
+
+    /// An AuthPolicy is read, and admitted where each of its issuers can be served, its
+    /// target not looked for; refused, saying why, where one cannot.
+    #[test]
+    fn an_auth_policy_is_admitted_where_its_issuers_can_be_served() {
+        let review = read(&bytes(&review_of(auth_kind(), shop_auth(&good_keys())))).unwrap();
+        let Asked::AuthPolicy(policy) = review.asked else {
+            panic!("not read as an AuthPolicy: {:?}", review.asked);
+        };
+        assert_eq!(policy.metadata.name.as_deref(), Some("shop"));
+        assert_eq!(judge_auth_policy(&policy), None);
+        let private = good_keys().replace(r#""e":"AQAB""#, r#""e":"AQAB","d":"AQAB""#);
+        let refused: AuthPolicy = serde_json::from_value(shop_auth(&private)).unwrap();
+        assert_eq!(
+            judge_auth_policy(&refused).as_deref(),
+            Some(
+                "none of its issuers can be served (https://idp.example/: key 0 holds private \
+                 material (d); a key set is public keys alone)"
+            )
+        );
     }
 
     #[test]

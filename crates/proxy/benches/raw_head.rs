@@ -33,7 +33,7 @@ use edgerush_proxy::upstream::auth::challenges;
 use edgerush_proxy::upstream::h1::H1Limits;
 use edgerush_proxy::upstream::h1::codec::{Sending, head_len, write_head};
 use edgerush_proxy::way_back::{Way, every_answer, upstream_answer};
-use edgerush_proxy::{Client, decide};
+use edgerush_proxy::{Client, JwtKeys, decide};
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::request::Parts;
 use http::{Method, Request, Response, StatusCode, Uri};
@@ -176,10 +176,12 @@ fn by_raw(
     let forwarded = match (snapshot.listeners().first(), raw.as_mut()) {
         (Some(listener), Some(head)) => decide(
             black_box(&snapshot),
+            &JwtKeys::default(),
             listener,
             head,
             black_box(&client),
             &mut draw,
+            &mut || 0,
             Some(&ID),
         )
         .is_ok(),
@@ -247,10 +249,12 @@ fn by_map(
     let forwarded = match (snapshot.listeners().first(), parts.as_mut()) {
         (Some(listener), Some(head)) => decide(
             black_box(&snapshot),
+            &JwtKeys::default(),
             listener,
             head,
             black_box(&client),
             &mut draw,
+            &mut || 0,
             Some(&ID),
         )
         .is_ok(),
@@ -277,9 +281,11 @@ fn decided_raw(sent: &Bytes) -> RawHead {
     let listener = snapshot.listeners().first().expect("a listener");
     decide(
         &snapshot,
+        &JwtKeys::default(),
         listener,
         &mut head,
         &peer(),
+        &mut || 0,
         &mut || 0,
         Some(&ID),
     )
@@ -306,9 +312,11 @@ fn decided_map(sent: &Bytes) -> Parts {
     let listener = snapshot.listeners().first().expect("a listener");
     decide(
         &snapshot,
+        &JwtKeys::default(),
         listener,
         &mut parts,
         &peer(),
+        &mut || 0,
         &mut || 0,
         Some(&ID),
     )

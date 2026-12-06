@@ -1,6 +1,7 @@
 //! What the development harness reads from its config file: a config as the model states it,
 //! the files its certificates are read from ([07 §1](../../../docs/07-config-and-dsl.md)),
-//! and the file of the rate-limiting engine's limits (07 §2).
+//! the file of the rate-limiting engine's limits (07 §2), and the files of its issuers' key
+//! sets.
 //!
 //! Certificates are a resource of their own, which a [`Config`] never reads with the rest.
 //! The harness stands in for the control plane, which will read them from Secrets, by
@@ -8,8 +9,8 @@
 //! limits are a resource of their own too, read from the file named here.
 
 use crate::{
-    Certificate, Config, DataPlane, Limits, Listener, RateLimiting, Route, TcpRoute, TlsRoute,
-    UdpRoute, Upstream,
+    Certificate, Config, DataPlane, IssuerKeys, JwtIssuer, Limits, Listener, RateLimiting, Route,
+    TcpRoute, TlsRoute, UdpRoute, Upstream,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -63,6 +64,34 @@ pub struct HarnessFile {
     /// again with the config file. Left out, rate limiting is off and no limit can be named.
     #[serde(default)]
     pub limits_file: Option<PathBuf>,
+    /// The issuers of JSON Web Tokens that rules trust, by name, each naming the file of its
+    /// key set.
+    #[serde(default)]
+    pub issuers: BTreeMap<String, IssuerFile>,
+}
+
+/// An issuer of JSON Web Tokens as the harness file states one: as the config states it,
+/// its keys inline, or read from the file of its key set, one of the two, as Envoy's
+/// `local_jwks` takes either. The harness reads that file again, as it reads a
+/// certificate's, so that keys rotated into it are taken; a standalone data plane can have
+/// it kept current by whatever fetches the issuer's keys. A config written as YAML, its keys
+/// inline, is a harness file again.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct IssuerFile {
+    /// The `iss` of its tokens, matched exactly.
+    pub issuer: String,
+    /// The audiences its tokens may be for, any one of them; left out or empty, any.
+    #[serde(default)]
+    pub audiences: Vec<String>,
+    /// The file of its key set, a JWK Set in JSON (RFC 7517 §5), relative to the config
+    /// file's directory unless it is absolute; in place of `keys`.
+    #[serde(default)]
+    pub jwks_file: Option<PathBuf>,
+    /// Its keys, as the config states them; in place of `jwks_file`.
+    #[serde(default)]
+    pub keys: Option<IssuerKeys>,
 }
 
 /// The two files a certificate is read from, each relative to the config file's directory
@@ -78,13 +107,16 @@ pub struct CertificateFiles {
 }
 
 impl HarnessFile {
-    /// The config the file states, with the certificates `read` from their files and the
-    /// engine's `limits` read from theirs.
+    /// The config the file states, with the certificates `read` from their files, the
+    /// engine's `limits` read from theirs, and the key set of each issuer that names a file,
+    /// in `key_sets` by the issuer's name. An issuer that states neither its keys nor a key
+    /// set there has no keys known.
     #[must_use]
     pub fn into_config(
         self,
         read: BTreeMap<String, Certificate>,
         limits: Option<Limits>,
+        mut key_sets: BTreeMap<String, String>,
     ) -> Config {
         // Every section by name, so that one the model gains cannot be left out here.
         Config {
@@ -100,6 +132,20 @@ impl HarnessFile {
             system_authorities: Vec::new(),
             certificates: read,
             limits,
+            issuers: self
+                .issuers
+                .into_iter()
+                .map(|(name, file)| {
+                    let read = key_sets.remove(&name).map(IssuerKeys::Jwks);
+                    let keys = file.keys.or(read).unwrap_or(IssuerKeys::Unknown);
+                    let issuer = JwtIssuer {
+                        issuer: file.issuer,
+                        audiences: file.audiences,
+                        keys,
+                    };
+                    (name, issuer)
+                })
+                .collect(),
         }
     }
 }
@@ -138,10 +184,51 @@ data_plane: { set_aside_ms: 7 }
             chain: "C".to_owned(),
             key: "K".to_owned(),
         };
-        let config = file.into_config(BTreeMap::from([("shop".to_owned(), shop.clone())]), None);
+        let config = file.into_config(
+            BTreeMap::from([("shop".to_owned(), shop.clone())]),
+            None,
+            BTreeMap::new(),
+        );
         let mut stated: Config = serde_saphyr::from_str(SECTIONS).unwrap();
         stated.certificates.insert("shop".to_owned(), shop);
         assert_eq!(config, stated);
+    }
+
+    /// An issuer names the file of its key set, and the config it makes holds the set as
+    /// read; or it states its keys as the config does.
+    #[test]
+    fn a_harness_file_names_each_issuers_key_set_file() {
+        let yaml = format!(
+            "{SECTIONS}issuers: {{ idp: {{ issuer: https://idp.example.com/, audiences: [shop], jwks_file: keys/idp.json }}, other: {{ issuer: o, jwks_file: o.json }} }}\n"
+        );
+        let file: HarnessFile = serde_saphyr::from_str(&yaml).unwrap();
+        assert_eq!(
+            file.issuers["idp"].jwks_file,
+            Some(PathBuf::from("keys/idp.json"))
+        );
+        let config = file.into_config(
+            BTreeMap::new(),
+            None,
+            BTreeMap::from([("idp".to_owned(), r#"{"keys":[]}"#.to_owned())]),
+        );
+        assert_eq!(
+            config.issuers["idp"],
+            JwtIssuer {
+                issuer: "https://idp.example.com/".to_owned(),
+                audiences: vec!["shop".to_owned()],
+                keys: IssuerKeys::Jwks(r#"{"keys":[]}"#.to_owned()),
+            }
+        );
+        assert_eq!(config.issuers["other"].keys, IssuerKeys::Unknown);
+        let inline = format!(
+            "{SECTIONS}issuers: {{ idp: {{ issuer: i, keys: {{ jwks: '{{\"keys\":[]}}' }} }} }}\n"
+        );
+        let file: HarnessFile = serde_saphyr::from_str(&inline).unwrap();
+        let config = file.into_config(BTreeMap::new(), None, BTreeMap::new());
+        assert_eq!(
+            config.issuers["idp"].keys,
+            IssuerKeys::Jwks(r#"{"keys":[]}"#.to_owned())
+        );
     }
 
     /// A certificate is its two files, both named; a key written into the file is refused.

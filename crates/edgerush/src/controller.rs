@@ -1940,8 +1940,8 @@ fn hook(
 
 /// The webhook's answer to the review `body`: an Ingress of the data plane `plane`
 /// describes judged alone, as `classes` say which is its, 503 until there are settings and
-/// the classes are listed, as there is nothing to say which is; a RateLimitPolicy judged
-/// alone, which needs neither; 400 for what is not a review.
+/// the classes are listed, as there is nothing to say which is; a RateLimitPolicy or an
+/// AuthPolicy judged alone, which needs neither; 400 for what is not a review.
 fn review(planes: &Planes, classes: &Listed<IngressClass>, body: &[u8]) -> webhook::Answer {
     let answer = |status, body: Vec<u8>| webhook::Answer { status, body };
     let review = match admission::read(body) {
@@ -1962,6 +1962,7 @@ fn review(planes: &Planes, classes: &Listed<IngressClass>, body: &[u8]) -> webho
             .values()
             .find_map(|settings| admission::judge(&settings.plane, &classes.objects, ingress)),
         Asked::RateLimitPolicy(policy) => admission::judge_policy(policy),
+        Asked::AuthPolicy(policy) => admission::judge_auth_policy(policy),
         Asked::Other => None,
     };
     answer(

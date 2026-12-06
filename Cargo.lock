@@ -292,6 +292,7 @@ version = "0.0.0"
 dependencies = [
  "boring",
  "edgerush-config",
+ "edgerush-jwt",
  "thiserror",
 ]
 
@@ -352,6 +353,7 @@ name = "edgerush-config"
 version = "0.0.0"
 dependencies = [
  "edgerush-filters",
+ "edgerush-jwt",
  "edgerush-router",
  "edgerush-rules",
  "http",
@@ -459,6 +461,7 @@ name = "edgerush-explain"
 version = "0.0.0"
 dependencies = [
  "edgerush-config",
+ "edgerush-jwt",
  "edgerush-proxy",
  "edgerush-router",
  "http",
@@ -488,6 +491,20 @@ dependencies = [
  "k8s-openapi",
  "serde",
  "serde-saphyr",
+]
+
+[[package]]
+name = "edgerush-jwt"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "edgerush-bench-support",
+ "iai-callgrind",
+ "mimalloc",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -555,6 +572,7 @@ name = "edgerush-proxy"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
+ "base64",
  "boring",
  "bytes",
  "edgerush-bench-support",
@@ -565,6 +583,7 @@ dependencies = [
  "edgerush-config",
  "edgerush-discovery",
  "edgerush-filters",
+ "edgerush-jwt",
  "edgerush-kubernetes",
  "edgerush-protection",
  "edgerush-ratelimit",
@@ -685,6 +704,7 @@ dependencies = [
  "edgerush-certificates",
  "edgerush-config",
  "edgerush-gateway-api",
+ "edgerush-jwt",
  "edgerush-planes",
  "k8s-openapi",
  "serde",

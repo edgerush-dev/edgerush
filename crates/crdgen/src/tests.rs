@@ -472,6 +472,9 @@ spec:
             type: object
             required: [parts]
             properties:
+              blank:
+                description: An object of no fields, a choice said by being there.
+                type: object
               partCount:
                 description: How many parts it may have.
                 type: integer

@@ -203,6 +203,13 @@ routes:
       - matches: [{ path: { exact: /status }, method: GET }]
         forward:
           backends: [{ upstream: web_backend, weight: 1 }]
+      # Only with a JSON Web Token of `example_idp`'s for the audience `admin`, signed by a
+      # key of its key set; anything else is answered 401 (403 for another audience). The
+      # token is taken off before the request goes on.
+      - matches: [{ path: { prefix: /admin } }]
+        auth: { jwt: { issuers: [example_idp] } }
+        forward:
+          backends: [{ upstream: web_backend, weight: 1 }]
 
 tcp_routes:
   - name: raw_forward
@@ -296,3 +303,12 @@ data_plane:
 #   server: { chain_file: certs/server-chain.pem, key_file: certs/server-key.pem }
 #   client: { chain_file: certs/client-chain.pem, key_file: certs/client-key.pem }
 certificates: {}
+
+# The issuers of JSON Web Tokens that rules trust, each with the file of the key set it
+# publishes (JWKS), relative to this file and read again as it changes. This one's key was
+# made for these examples; the tests carry a token it signed.
+issuers:
+  example_idp:
+    issuer: https://idp.example.com/
+    audiences: [admin]
+    jwks_file: all-features-jwks.json

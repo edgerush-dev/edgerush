@@ -7,7 +7,7 @@
 #   kind/served.sh 1.37          make the cluster, run every check, delete the cluster
 #   KEEP=1 kind/served.sh 1.37   the same, the cluster left for a look
 #
-# The binary is built and installed as kind/operator.sh does it. ControlPlane `edge` runs
+# The binaries are built and installed as kind/operator.sh does it. ControlPlane `edge` runs
 # two replicas; DataPlane `web` limits locally, and serves Ingress `shop`. Then:
 #   - RateLimitPolicy `holder`, generous, holds the limit name `taken`; `shop`, made after
 #     it, limits each client of the Ingress to 2 a minute: the data plane answers 429 once
@@ -21,7 +21,11 @@
 #     first version runs. Without the snapshot, the new replicas would apply no version of
 #     `shop`, and every request would be answered;
 #   - the leader's pod deleted, as a crash: the other replica leads from what it followed,
-#     the pod made in its place follows it; the data plane's pods rolled again: still 429.
+#     the pod made in its place follows it; the data plane's pods rolled again: still 429;
+#   - AuthPolicy `account` asks a token of Ingress `account` of an issuer whose key set it
+#     holds: a request with none is answered 401 `WWW-Authenticate: Bearer`, one with a
+#     token of another key 401 `invalid_token`, and one with a token the issuer signed is
+#     served, the policy's status accepting it.
 #
 # Linux only (kind, docker); on Ubuntu 26.04 as the laptop is.
 set -euo pipefail
@@ -77,11 +81,11 @@ condition_is() {
     return 1
 }
 
-echo "== building the binary and its image"
-cargo build -q --release --locked -p edgerush
+echo "== building the binaries and their image"
+cargo build -q --release --locked -p edgerush -p edgerush-ratelimit-service
 image=target/kind/image
 rm -rf "$image" && mkdir -p "$image"
-cp target/release/edgerush "$image/"
+cp target/release/edgerush target/release/edgerush-ratelimit-service "$image/"
 sed "s|BASE|$BASE|" kind/discovery/Dockerfile > "$image/Dockerfile"
 docker build -q -t edgerush:dev "$image" >/dev/null
 kind load docker-image edgerush:dev --name "$name" >/dev/null
@@ -92,10 +96,11 @@ k apply --server-side -f "$install/gateway.edgerush.dev_controlplanes.yaml" \
     -f "$install/gateway.edgerush.dev_dataplanes.yaml" \
     -f "$install/gateway.edgerush.dev_platformdefaults.yaml" \
     -f "$install/gateway.edgerush.dev_ratelimitpolicies.yaml" \
+    -f "$install/gateway.edgerush.dev_authpolicies.yaml" \
     -f "$install/roles.yaml" -f "$install/admission.yaml" >/dev/null
 k wait --for condition=Established --timeout=60s \
     crd/controlplanes.gateway.edgerush.dev crd/dataplanes.gateway.edgerush.dev \
-    crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev >/dev/null
+    crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev >/dev/null
 k apply --server-side -f "$install/operator.yaml" >/dev/null
 k -n edgerush-system rollout status deploy/edgerush-operator --timeout=120s >/dev/null ||
     fail "the operator never ran"
@@ -259,3 +264,68 @@ roll_data_plane
 until_true 'limited' 30 ||
     fail "the leader gone, the control plane no longer applies shop's last accepted version: $(status)"
 pass "the leader's pod deleted, the others lead and follow on, shop's last accepted version still applies"
+
+echo "== a token asked of an Ingress"
+keys=$(mktemp -d)
+b64url() { base64 -w0 | tr '+/' '-_' | tr -d '='; }
+# `key <name>`: a new RSA key pair, `$keys/<name>.pem`.
+key() { openssl genrsa -out "$keys/$1.pem" 2048 2>/dev/null; }
+# `modulus <name>`: its public modulus, base64url.
+modulus() {
+    openssl rsa -in "$keys/$1.pem" -noout -modulus | cut -d= -f2 |
+        python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read().strip()))' | b64url
+}
+# `token <name>`: a token of https://idp.example/ for `account`, for an hour, signed by
+# key `<name>`.
+token() {
+    local signed
+    signed="$(printf '{"alg":"RS256","kid":"k1","typ":"JWT"}' | b64url).$(printf '{"iss":"https://idp.example/","aud":"account","exp":%d}' $(($(date +%s) + 3600)) | b64url)"
+    printf '%s.%s' "$signed" "$(printf '%s' "$signed" | openssl dgst -sha256 -sign "$keys/$1.pem" -binary | b64url)"
+}
+key issuer
+key other
+jwks="{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k1\",\"alg\":\"RS256\",\"use\":\"sig\",\"n\":\"$(modulus issuer)\",\"e\":\"AQAB\"}]}"
+k apply -f - >/dev/null <<EOF
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: account, namespace: edge }
+spec:
+  ingressClassName: edge.web
+  rules:
+    - host: account.example
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: shop, port: { name: http } } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AuthPolicy
+metadata: { name: account, namespace: edge }
+spec:
+  targetRefs: [{ group: networking.k8s.io, kind: Ingress, name: account }]
+  jwt:
+    issuers:
+      - issuer: https://idp.example/
+        audiences: [account]
+        jwks: { inline: '$jwks' }
+EOF
+# `asked [token]`: the status and WWW-Authenticate of a request to Ingress account, with
+# `token` if given.
+asked() {
+    curl -s -o /dev/null -D - -H "host: account.example" ${1:+-H "authorization: Bearer $1"} \
+        "http://127.0.0.1:$port/hostname" |
+        awk 'NR == 1 { status = $2 } tolower($1) == "www-authenticate:" { sub(/\r$/, ""); $1 = ""; challenge = substr($0, 2) } END { print status " " challenge }'
+}
+until_true '[ "$(asked)" = "401 Bearer" ]' 60 ||
+    fail "a request without a token is not answered 401 Bearer: $(asked)"
+pass "a request to Ingress account without a token is answered 401, WWW-Authenticate: Bearer"
+[ "$(asked "$(token other)")" = '401 Bearer error="invalid_token"' ] ||
+    fail "a token of another key is not answered 401 invalid_token: $(asked "$(token other)")"
+pass "a token of another key is answered 401 invalid_token"
+[ "$(asked "$(token issuer)")" = "200 " ] ||
+    fail "a token the issuer signed is not served: $(asked "$(token issuer)")"
+until_true '[ "$(k -n edge get authpolicy account -o jsonpath="{.status.ancestors[0].conditions[?(@.type==\"Accepted\")].status}")" = True ]' 60 ||
+    fail "AuthPolicy account's status does not accept it: $(k -n edge get authpolicy account -o jsonpath='{.status}')"
+pass "a token the issuer signed is served, and AuthPolicy account's status accepts it"
+rm -rf "$keys"

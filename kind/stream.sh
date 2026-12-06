@@ -119,11 +119,11 @@ fail() {
     exit 1
 }
 
-echo "== building the binary and its image"
-cargo build -q --release --locked -p edgerush
+echo "== building the binaries and their image"
+cargo build -q --release --locked -p edgerush -p edgerush-ratelimit-service
 image=target/kind/image
 rm -rf "$image" && mkdir -p "$image"
-cp target/release/edgerush "$image/"
+cp target/release/edgerush target/release/edgerush-ratelimit-service "$image/"
 sed "s|BASE|$BASE|" kind/discovery/Dockerfile > "$image/Dockerfile"
 docker build -q -t edgerush:dev "$image" >/dev/null
 kind load docker-image edgerush:dev --name "$name" >/dev/null
@@ -147,10 +147,11 @@ k apply --server-side -f "$install/gateway.edgerush.dev_controlplanes.yaml" \
     -f "$install/gateway.edgerush.dev_dataplanes.yaml" \
     -f "$install/gateway.edgerush.dev_platformdefaults.yaml" \
     -f "$install/gateway.edgerush.dev_ratelimitpolicies.yaml" \
+    -f "$install/gateway.edgerush.dev_authpolicies.yaml" \
     -f "$install/roles.yaml" -f "$install/admission.yaml" >/dev/null
 k wait --for condition=Established --timeout=60s \
     crd/controlplanes.gateway.edgerush.dev crd/dataplanes.gateway.edgerush.dev \
-    crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev >/dev/null
+    crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev >/dev/null
 k apply --server-side -f "$install/operator.yaml" >/dev/null
 k -n edgerush-system rollout status deploy/edgerush-operator --timeout=120s >/dev/null ||
     fail "the operator never ran"

@@ -239,6 +239,12 @@ fn write_root(src: &mut String, root: &Container, kind: &str) {
 fn write_struct(src: &mut String, c: &Container) {
     write_docs(src, "", c.docs.as_deref(), &[], &c.name);
     src.push_str("#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]\n");
+    // An object of no fields, such as a policy's word for a choice (`anonymous: {}`), as
+    // rustfmt writes it.
+    if c.members.is_empty() {
+        let _ = writeln!(src, "pub struct {} {{}}\n", c.name);
+        return;
+    }
     let _ = writeln!(src, "pub struct {} {{", c.name);
     for m in &c.members {
         write_member(src, m);

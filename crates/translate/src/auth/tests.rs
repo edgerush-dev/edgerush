@@ -1,0 +1,500 @@
+use super::*;
+use crate::{Plane, Translation, translate};
+use edgerush_config::Route;
+
+/// A key set the data plane takes: one RSA key of 2048 bits.
+fn good() -> String {
+    format!(
+        r#"{{"keys":[{{"kty":"RSA","n":"{}wQ","e":"AQAB"}}]}}"#,
+        "wcHB".repeat(85)
+    )
+}
+
+/// A key set whose one key is a point off its curve: the key set takes it, BoringSSL
+/// does not.
+const OFF_CURVE: &str = r#"{"keys":[{"kty":"EC","crv":"P-256","x":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","y":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"}]}"#;
+
+/// A key set holding private material, which the data plane refuses whole.
+fn private() -> String {
+    format!(
+        r#"{{"keys":[{{"kty":"RSA","n":"{}wQ","e":"AQAB","d":"AQAB"}}]}}"#,
+        "wcHB".repeat(85)
+    )
+}
+
+/// The data plane: the Gateway shop/web, and Ingresses of class `edge`.
+const PLANE: &str = "ingress_class: edge
+gateway: shop/web
+cluster_domain: cluster.local
+ingress_hosts_fall_through: false
+ingress_https_redirect: false
+ingress_https_redirect_max_age: 30
+";
+
+/// The cluster: the Gateway shop/web with one listener; the HTTPRoute shop/web, its rule
+/// `health` and a rule of no name, and the HTTPRoute shop/other, attached to it; the
+/// Ingress shop/web of class `edge`; and `policies`, AuthPolicies written as YAML.
+fn cluster(policies: &str) -> Cluster {
+    fn one<T: serde::de::DeserializeOwned>(yaml: &str) -> T {
+        serde_saphyr::from_str(yaml).unwrap()
+    }
+    Cluster {
+        ingress_classes: vec![one(
+            "{ metadata: { name: edge }, spec: { controller: edgerush.dev/ingress-controller } }",
+        )],
+        gateway_classes: vec![one(
+            "{ metadata: { name: edgerush }, spec: { controllerName: edgerush.dev/gateway-controller } }",
+        )],
+        gateways: vec![one("metadata: { name: web, namespace: shop }
+spec:
+  gatewayClassName: edgerush
+  listeners: [{ name: http, port: 8080, protocol: HTTP }]
+")],
+        http_routes: vec![
+            one("metadata: { name: web, namespace: shop }
+spec:
+  parentRefs: [{ name: web }]
+  hostnames: [web.example.com]
+  rules:
+    - name: health
+      matches: [{ path: { type: PathPrefix, value: /health } }]
+      backendRefs: [{ name: web, port: 80 }]
+    - backendRefs: [{ name: web, port: 80 }]
+"),
+            one("metadata: { name: other, namespace: shop }
+spec:
+  parentRefs: [{ name: web }]
+  hostnames: [other.example.com]
+  rules: [{ backendRefs: [{ name: web, port: 80 }] }]
+"),
+        ],
+        ingresses: vec![one("metadata: { name: web, namespace: shop }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: shop.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }
+")],
+        services: vec![one(
+            "{ metadata: { name: web, namespace: shop }, spec: { ports: [{ name: http, port: 80 }] } }",
+        )],
+        auth_policies: serde_saphyr::from_multiple(policies).unwrap(),
+        ..Cluster::default()
+    }
+}
+
+/// The AuthPolicy `name` of namespace `shop`, made on day `day` of 2026, on `targets`
+/// (YAML), asking `asks` (YAML, `jwt:` or `anonymous:`).
+fn policy(name: &str, day: u8, targets: &str, asks: &str) -> String {
+    format!(
+        "metadata:
+  name: {name}
+  namespace: shop
+  generation: 1
+  creationTimestamp: \"2026-01-{day:02}T00:00:00Z\"
+spec:
+  targetRefs: {targets}
+  {asks}
+---
+"
+    )
+}
+
+/// `jwt:` trusting `issuer` with the key set `keys`.
+fn jwt(issuer: &str, keys: &str) -> String {
+    format!("jwt: {{ issuers: [{{ issuer: '{issuer}', jwks: {{ inline: '{keys}' }} }}] }}")
+}
+
+/// A target of kind `kind` named `name`, with `section` if some.
+fn on(kind: &str, name: &str, section: Option<&str>) -> String {
+    let group = if kind == "Ingress" {
+        "networking.k8s.io"
+    } else {
+        "gateway.networking.k8s.io"
+    };
+    match section {
+        Some(section) => {
+            format!("[{{ group: {group}, kind: {kind}, name: {name}, sectionName: {section} }}]")
+        }
+        None => format!("[{{ group: {group}, kind: {kind}, name: {name} }}]"),
+    }
+}
+
+fn translated(policies: &str) -> Translation {
+    let plane: Plane = serde_saphyr::from_str(PLANE).unwrap();
+    let translation = translate(&plane, &cluster(policies));
+    assert!(
+        edgerush_config::compile(&translation.config).is_ok(),
+        "the data plane takes the config: {:?}",
+        edgerush_config::compile(&translation.config).err()
+    );
+    translation
+}
+
+/// The auth of each rule of the route whose name starts `route`, in order.
+fn auth_of(translation: &Translation, route: &str) -> Vec<Option<RuleAuth>> {
+    let routes: Vec<&Route> = translation
+        .config
+        .routes
+        .iter()
+        .filter(|config| config.name.starts_with(route))
+        .collect();
+    assert!(!routes.is_empty(), "no route {route}");
+    routes[0]
+        .rules
+        .iter()
+        .map(|rule| rule.auth.clone())
+        .collect()
+}
+
+/// A rule's auth trusting the issuers named `names`.
+fn trusting(names: &[&str]) -> Option<RuleAuth> {
+    Some(RuleAuth::Jwt(JwtAuth {
+        issuers: names.iter().map(|&name| name.to_owned()).collect(),
+        forward_token: false,
+    }))
+}
+
+fn report(translation: &Translation) -> Vec<String> {
+    translation.report.iter().map(ToString::to_string).collect()
+}
+
+fn statuses(translation: &Translation) -> Vec<String> {
+    translation
+        .auth_policy_statuses
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// A rule's policy, else its route's, else the Gateway's, applies, whole: `anonymous` on a
+/// rule opens it under the route's; the Gateway's covers the Ingress the data plane serves
+/// and the route of no policy. Each replaced policy says which replace it.
+#[test]
+fn the_most_specific_applies_whole_and_the_gateways_covers_ingresses() {
+    let keys = good();
+    let policies = [
+        policy(
+            "gateway",
+            1,
+            &on("Gateway", "web", None),
+            &jwt("https://gw.example/", &keys),
+        ),
+        policy(
+            "route",
+            2,
+            &on("HTTPRoute", "web", None),
+            &jwt("https://route.example/", &keys),
+        ),
+        policy(
+            "health",
+            3,
+            &on("HTTPRoute", "web", Some("health")),
+            "anonymous: {}",
+        ),
+    ]
+    .concat();
+    let translation = translated(&policies);
+    assert_eq!(
+        auth_of(&translation, "httproute/shop/web/"),
+        [None, trusting(&["shop/route/0"])]
+    );
+    assert_eq!(
+        auth_of(&translation, "httproute/shop/other/"),
+        [trusting(&["shop/gateway/0"])]
+    );
+    assert_eq!(
+        auth_of(&translation, "ingress/shop/web/"),
+        [trusting(&["shop/gateway/0"])]
+    );
+    assert_eq!(
+        translation.config.issuers.keys().collect::<Vec<_>>(),
+        ["shop/gateway/0", "shop/route/0"]
+    );
+    assert_eq!(report(&translation), Vec::<String>::new());
+    assert_eq!(
+        statuses(&translation),
+        [
+            "AuthPolicy shop/gateway, generation 1, of Gateway shop/web: Accepted=True/Accepted; \
+             ResolvedRefs=True/ResolvedRefs; Overridden=True/Overridden (replaced, whole, by \
+             AuthPolicy shop/route, AuthPolicy shop/health)",
+            "AuthPolicy shop/route, generation 1, of Gateway shop/web: Accepted=True/Accepted; \
+             ResolvedRefs=True/ResolvedRefs; Overridden=True/Overridden (replaced, whole, by \
+             AuthPolicy shop/health)",
+            "AuthPolicy shop/health, generation 1, of Gateway shop/web: Accepted=True/Accepted",
+        ]
+    );
+    // Each holder is said on what it targets: the rule's on its route.
+    let gateway = translation.gateway_status.as_ref().unwrap();
+    assert!(gateway.conditions.iter().any(|condition| {
+        condition.kind == AUTH_AFFECTED
+            && condition.message == "affected by AuthPolicy shop/gateway"
+    }));
+    let web = translation
+        .route_statuses
+        .iter()
+        .find(|route| route.route.name == "web")
+        .unwrap();
+    assert!(web.parents[0].conditions.iter().any(|condition| {
+        condition.kind == AUTH_AFFECTED
+            && condition.message == "affected by AuthPolicy shop/route, AuthPolicy shop/health"
+    }));
+}
+
+/// Of two on one target, the older holds it; the younger applies to its other targets
+/// still, and says which it lost.
+#[test]
+fn of_two_on_one_target_the_older_holds_it_and_the_younger_its_others() {
+    let keys = good();
+    let both = "[{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: web }, \
+                { group: gateway.networking.k8s.io, kind: HTTPRoute, name: other }]";
+    let policies = [
+        policy("younger", 2, both, &jwt("https://young.example/", &keys)),
+        policy(
+            "older",
+            1,
+            &on("HTTPRoute", "web", None),
+            &jwt("https://old.example/", &keys),
+        ),
+    ]
+    .concat();
+    let translation = translated(&policies);
+    assert_eq!(
+        auth_of(&translation, "httproute/shop/web/"),
+        [trusting(&["shop/older/0"]), trusting(&["shop/older/0"])]
+    );
+    assert_eq!(
+        auth_of(&translation, "httproute/shop/other/"),
+        [trusting(&["shop/younger/0"])]
+    );
+    assert_eq!(
+        report(&translation),
+        [
+            "AuthPolicy shop/younger: applies nothing to HTTPRoute shop/web: AuthPolicy \
+          shop/older targets it, and is older"
+        ]
+    );
+    assert_eq!(
+        statuses(&translation)[1],
+        "AuthPolicy shop/younger, generation 1, of Gateway shop/web: Accepted=False/Conflicted \
+         (applies nothing to HTTPRoute shop/web: AuthPolicy shop/older targets it, and is \
+         older); ResolvedRefs=True/ResolvedRefs"
+    );
+}
+
+/// Age alone decides: an older policy none of whose issuers can be served holds its target,
+/// whose rules answer 500, though a younger one there could be served.
+#[test]
+fn an_older_policy_that_cannot_be_served_holds_its_target() {
+    let policies = [
+        policy(
+            "older",
+            1,
+            &on("HTTPRoute", "other", None),
+            &jwt("https://old.example/", &private()),
+        ),
+        policy(
+            "younger",
+            2,
+            &on("HTTPRoute", "other", None),
+            &jwt("https://young.example/", &good()),
+        ),
+    ]
+    .concat();
+    let translation = translated(&policies);
+    let why = "none of its issuers can be served (https://old.example/: key 0 holds private \
+               material (d); a key set is public keys alone)";
+    assert_eq!(
+        auth_of(&translation, "httproute/shop/other/"),
+        [Some(RuleAuth::Invalid(why.to_owned()))]
+    );
+    assert!(translation.config.issuers.is_empty());
+    assert_eq!(
+        report(&translation),
+        [
+            format!("AuthPolicy shop/older: what it applies to is answered 500: {why}"),
+            "AuthPolicy shop/younger: applies nothing to HTTPRoute shop/other: AuthPolicy \
+             shop/older targets it, and is older"
+                .to_owned(),
+        ]
+    );
+    assert_eq!(
+        statuses(&translation)[0],
+        format!(
+            "AuthPolicy shop/older, generation 1, of Gateway shop/web: Accepted=False/Invalid \
+             ({why}); ResolvedRefs=False/InvalidKeys (issuer https://old.example/: key 0 holds \
+             private material (d); a key set is public keys alone)"
+        )
+    );
+}
+
+/// An issuer that cannot be served beside one that can is written without keys, so that its
+/// tokens are answered 503 and the other's checked; the policy is accepted, its keys said
+/// unresolved.
+#[test]
+fn an_issuer_that_cannot_be_served_is_written_without_keys() {
+    let asks = format!(
+        "jwt: {{ forwardToken: true, issuers: [{{ issuer: 'https://good.example/', audiences: [shop], \
+         jwks: {{ inline: '{}' }} }}, {{ issuer: 'https://curveless.example/', jwks: {{ inline: '{OFF_CURVE}' }} }}] }}",
+        good()
+    );
+    let policies = policy("two", 1, &on("HTTPRoute", "other", None), &asks);
+    let translation = translated(&policies);
+    assert_eq!(
+        auth_of(&translation, "httproute/shop/other/"),
+        [Some(RuleAuth::Jwt(JwtAuth {
+            issuers: vec!["shop/two/0".to_owned(), "shop/two/1".to_owned()],
+            forward_token: true,
+        }))]
+    );
+    let issuers = &translation.config.issuers;
+    assert_eq!(issuers["shop/two/0"].keys, IssuerKeys::Jwks(good()));
+    assert_eq!(issuers["shop/two/0"].audiences, ["shop"]);
+    assert_eq!(issuers["shop/two/1"].keys, IssuerKeys::Unknown);
+    assert_eq!(issuers["shop/two/1"].issuer, "https://curveless.example/");
+    let report = report(&translation);
+    assert_eq!(report.len(), 1);
+    assert!(
+        report[0].starts_with(
+            "AuthPolicy shop/two: tokens of its issuer https://curveless.example/ are answered \
+             503: BoringSSL takes none of its keys (usable key 0: "
+        ),
+        "{report:?}"
+    );
+    let status = &translation.auth_policy_statuses[0];
+    assert_eq!(status.conditions[0].to_string(), "Accepted=True/Accepted");
+    assert!(
+        status.conditions[1].to_string().starts_with(
+            "ResolvedRefs=False/InvalidKeys (issuer https://curveless.example/: BoringSSL takes \
+             none of its keys"
+        ),
+        "{status}"
+    );
+}
+
+/// A policy whose status holds sixteen ancestors, none of them ours of this data plane's,
+/// cannot be implemented here, and fails closed: what it targets answers 500, said in the
+/// report, as its status has no room.
+#[test]
+fn a_policy_with_a_full_ancestor_list_fails_closed() {
+    let ancestors: Vec<String> = (0..16)
+        .map(|n| {
+            format!(
+                "{{ ancestorRef: {{ name: gw{n} }}, controllerName: example.com/other, \
+                 conditions: [] }}"
+            )
+        })
+        .collect();
+    let policies = format!(
+        "{}status: {{ ancestors: [{}] }}\n",
+        policy(
+            "full",
+            1,
+            &on("HTTPRoute", "other", None),
+            &jwt("https://idp.example/", &good())
+        )
+        .trim_end_matches("---\n"),
+        ancestors.join(", ")
+    );
+    let translation = translated(&policies);
+    let why = "its status holds 16 ancestors already, none of them Gateway shop/web, so it \
+               cannot be implemented there";
+    assert_eq!(
+        auth_of(&translation, "httproute/shop/other/"),
+        [Some(RuleAuth::Invalid(why.to_owned()))]
+    );
+    assert_eq!(
+        report(&translation),
+        [format!(
+            "AuthPolicy shop/full: what it targets is answered 500: {why}"
+        )]
+    );
+    assert!(translation.auth_policy_statuses.is_empty());
+}
+
+/// A target not there is a note, the policy applying to it once it is; a policy none of
+/// whose targets is there is told, as it has no status to say so.
+#[test]
+fn a_target_not_there_is_a_note_and_none_there_is_told() {
+    let keys = good();
+    let some = "[{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: other }, \
+                { group: gateway.networking.k8s.io, kind: HTTPRoute, name: gone }]";
+    let policies = [
+        policy("some", 1, some, &jwt("https://idp.example/", &keys)),
+        policy(
+            "none",
+            2,
+            &on("HTTPRoute", "web", Some("missing")),
+            &jwt("https://idp.example/", &keys),
+        ),
+    ]
+    .concat();
+    let translation = translated(&policies);
+    assert_eq!(
+        report(&translation),
+        [
+            "AuthPolicy shop/some: applies nothing to HTTPRoute shop/gone: it is not there",
+            "AuthPolicy shop/none: applies nothing to HTTPRoute shop/web section missing: it \
+             has no rule `missing`",
+        ]
+    );
+    assert!(translation.report[0].problem.is_note());
+    let told: Vec<String> = translation.told().iter().map(ToString::to_string).collect();
+    assert_eq!(told, Vec::<String>::new());
+    let gone = policy(
+        "lost",
+        3,
+        &on("HTTPRoute", "gone", None),
+        &jwt("https://idp.example/", &keys),
+    );
+    let translation = translated(&gone);
+    let told: Vec<String> = translation.told().iter().map(ToString::to_string).collect();
+    assert_eq!(
+        told,
+        [
+            "Warning AuthPolicy shop/lost AuthTargetsNoneThere: none of its targets is there, so \
+          it applies nothing and has no status"
+        ]
+    );
+}
+
+/// Judged alone, as the admission webhook judges it: a policy with an issuer that cannot be
+/// served is refused, and so is one saying both `jwt` and `anonymous`; one that can be
+/// served is not.
+#[test]
+fn a_policy_alone_is_refused_where_an_issuer_cannot_be_served() {
+    let spec = |asks: &str| -> AuthPolicySpec {
+        serde_saphyr::from_str(&format!(
+            "targetRefs: {}\n{asks}\n",
+            on("HTTPRoute", "web", None)
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        auth_policy_refused_alone(&spec(&jwt("https://idp.example/", &good()))),
+        None
+    );
+    assert_eq!(auth_policy_refused_alone(&spec("anonymous: {}")), None);
+    let two = format!(
+        "jwt: {{ issuers: [{{ issuer: 'https://good.example/', jwks: {{ inline: '{}' }} }}, \
+         {{ issuer: 'https://bad.example/', jwks: {{ inline: '{{}}' }} }}] }}",
+        good()
+    );
+    assert_eq!(
+        auth_policy_refused_alone(&spec(&two)),
+        Some(
+            "its issuer https://bad.example/ cannot be served: it is not a key set: no keys \
+             array"
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        auth_policy_refused_alone(&spec(&format!(
+            "{}\nanonymous: {{}}",
+            jwt("https://idp.example/", &good())
+        ))),
+        Some("it says both jwt and anonymous".to_owned())
+    );
+}

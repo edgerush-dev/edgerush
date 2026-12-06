@@ -7,7 +7,8 @@
 //! data plane can present, and one bad Secret never costs a listener every other
 //! certificate.
 //!
-//! Reading does no I/O and asks no clock: an expired certificate is read as any other.
+//! Reading does no I/O and asks no clock: an expired certificate is read as any other. An
+//! issuer's public keys are made BoringSSL's here too ([`jwt`]), for the same reason.
 
 use boring::asn1::{Asn1Time, Asn1TimeRef};
 use boring::nid::Nid;
@@ -16,6 +17,7 @@ use boring::x509::{X509, X509Ref};
 use edgerush_config::Certificate;
 
 pub mod authority;
+pub mod jwt;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 

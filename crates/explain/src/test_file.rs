@@ -76,6 +76,10 @@ pub struct Request {
     /// ClientHello asks for, or `none`.
     #[serde(default)]
     pub sni: Option<Sni>,
+    /// When it is asked, in seconds since the epoch: what a rule with auth checks a token's
+    /// times against. A request that reaches one without it fails, saying so.
+    #[serde(default)]
+    pub at: Option<u64>,
 }
 
 /// What a ClientHello asks for: `none`, or `{ name }`.
@@ -242,7 +246,7 @@ pub struct HeaderExpected {
 }
 
 /// The reasons the request core answers a request itself for, as the metrics name them.
-const ANSWERS: [&str; 11] = [
+const ANSWERS: [&str; 25] = [
     "bad_host",
     "bad_path",
     "bad_connection",
@@ -254,6 +258,20 @@ const ANSWERS: [&str; 11] = [
     "max_forwards",
     "unknown_protocol",
     "misdirected",
+    "auth_missing",
+    "auth_repeated",
+    "auth_malformed",
+    "auth_algorithm",
+    "auth_issuer",
+    "auth_key_unknown",
+    "auth_key_algorithm",
+    "auth_signature",
+    "auth_no_expiry",
+    "auth_expired",
+    "auth_not_yet_valid",
+    "auth_audience",
+    "auth_unavailable",
+    "auth_invalid",
 ];
 
 /// The reasons a `tcp` or `tls` connection is refused for, as the metrics name them.
@@ -679,6 +697,7 @@ fn asked(request: &Request, snapshot: &Snapshot) -> Result<Asking, Problem> {
         ("url", request.url.is_some()),
         ("headers", request.headers.is_some()),
         ("connect_protocol", request.connect_protocol.is_some()),
+        ("at", request.at.is_some()),
     ];
     let unwanted = |given: &[(&'static str, bool)]| {
         given
@@ -740,6 +759,7 @@ fn asked(request: &Request, snapshot: &Snapshot) -> Result<Asking, Problem> {
             Sni::Word(NoName::None) => None,
             Sni::Name(SniName { name }) => Some(name.clone()),
         }),
+        at: request.at,
     };
     // What only the listener can say of the request: its scheme, HTTP/3, a connect
     // protocol, an SNI.
@@ -750,6 +770,7 @@ fn asked(request: &Request, snapshot: &Snapshot) -> Result<Asking, Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use edgerush_jwt::Refusal;
     use edgerush_proxy::{ConnectionError, HostError, Rejection};
     use edgerush_router::NormaliseError;
     use http::{Method, Version};
@@ -871,7 +892,7 @@ tls_routes:
 
     /// One of each reason the request core answers a request for.
     fn every_rejection() -> Vec<Rejection> {
-        let every = vec![
+        let mut every = vec![
             Rejection::Host(HostError::Missing),
             Rejection::Path(NormaliseError::NotAbsolute),
             Rejection::Connection(ConnectionError::Malformed),
@@ -884,7 +905,26 @@ tls_routes:
             Rejection::MaxForwards { options: false },
             Rejection::Protocol,
             Rejection::Misdirected,
+            Rejection::InvalidAuth,
         ];
+        every.extend(
+            [
+                Refusal::Missing,
+                Refusal::Repeated,
+                Refusal::Malformed,
+                Refusal::Algorithm,
+                Refusal::Issuer,
+                Refusal::Unavailable,
+                Refusal::KeyUnknown,
+                Refusal::KeyAlgorithm,
+                Refusal::Signature,
+                Refusal::NoExpiry,
+                Refusal::Expired,
+                Refusal::NotYetValid,
+                Refusal::Audience,
+            ]
+            .map(Rejection::Auth),
+        );
         // A rejection added fails to build here: list it above as well.
         for rejection in &every {
             match rejection {
@@ -898,7 +938,9 @@ tls_routes:
                 | Rejection::Edits
                 | Rejection::MaxForwards { .. }
                 | Rejection::Protocol
-                | Rejection::Misdirected => {}
+                | Rejection::Misdirected
+                | Rejection::Auth(_)
+                | Rejection::InvalidAuth => {}
             }
         }
         every

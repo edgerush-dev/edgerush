@@ -47,6 +47,11 @@ pub struct Config {
     /// only while one does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub system_authorities: Vec<String>,
+    /// The issuers of JSON Web Tokens that rules trust, by name
+    /// ([03 §5](../../../docs/03-data-plane.md)), each with its keys: public material,
+    /// carried in the config itself.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub issuers: BTreeMap<String, crate::JwtIssuer>,
     /// The certificates listeners and upstreams name, by name: a resource of their own
     /// ([07 §1](../../../docs/07-config-and-dsl.md)), which reaches a data plane apart from
     /// the rest of its config and is never read with it, so that no file a config is read

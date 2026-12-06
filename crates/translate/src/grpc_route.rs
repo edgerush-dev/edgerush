@@ -5,6 +5,7 @@
 //! take answering `UNAVAILABLE` for every call it matches, one whose matches cannot be built
 //! left out.
 
+use crate::auth::Auth;
 use crate::backend_tls::Policies;
 use crate::gateway::GatewayOutcome;
 use crate::http_route::{
@@ -37,6 +38,7 @@ pub(crate) fn translated(
     policies: &Policies<'_>,
     unprotected: &Unprotected,
     rate_limits: &RateLimits,
+    auth: &Auth,
     refused: impl Fn(&Rule, &BTreeMap<String, Upstream>) -> Option<String>,
 ) -> Translated {
     let mut translated = Translated::default();
@@ -102,6 +104,7 @@ pub(crate) fn translated(
                 redirect: None,
                 paths: None,
                 rate_limits: Vec::new(),
+                auth: None,
             },
         };
         if let Some(why) = refused(&compiled, &upstreams) {
@@ -131,7 +134,7 @@ pub(crate) fn translated(
         rules.push((compiled, rule.name.as_deref()));
     }
     if !rules.is_empty() {
-        translated.routes = config_routes("grpcroute", outcome, gateway, &rules, rate_limits);
+        translated.routes = config_routes("grpcroute", outcome, gateway, &rules, rate_limits, auth);
     }
     translated
 }

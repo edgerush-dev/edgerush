@@ -35,6 +35,10 @@ pub struct Asked {
     /// `https` listener whose port listeners share, where it decides whether the request
     /// is misdirected (03 §3), and for no other.
     pub sni: Option<Option<String>>,
+    /// When it is asked, in seconds since the epoch: what a rule with auth checks a token's
+    /// times against (03 §5). Said only where a rule with auth is reached, which cannot be
+    /// explained without it.
+    pub at: Option<u64>,
 }
 
 /// Why a request cannot be made of what was said.
@@ -282,6 +286,7 @@ upstreams: {}
             headers: vec![header_line("X-Debug: 1").unwrap()],
             connect_protocol: None,
             sni: None,
+            at: None,
         }
     }
 

@@ -10,6 +10,8 @@ pub mod asked;
 mod connected;
 mod datagrams;
 mod explained;
+#[cfg(test)]
+mod fixtures;
 pub mod runner;
 pub mod test_file;
 

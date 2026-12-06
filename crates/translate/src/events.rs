@@ -1,8 +1,8 @@
 //! What a translation says of the objects with no status to say it in, which the control
 //! plane writes as Events on them ([04 §6](../../../docs/04-control-plane.md)): everything
 //! it says of an Ingress, whose status holds addresses alone; a Service served unprotected,
-//! whose status is not the control plane's; and a RateLimitPolicy none of whose targets is
-//! there, which has no ancestor to be written under. An object with conditions of the
+//! whose status is not the control plane's; and a RateLimitPolicy or an AuthPolicy none of
+//! whose targets is there, which has no ancestor to be written under. An object with conditions of the
 //! control plane's has them say it, and is told nothing here.
 
 use crate::{Finding, Object, Problem, TlsProblem, Translation};
@@ -70,11 +70,14 @@ impl Translation {
     }
 }
 
-/// Whether `finding` is told: of an Ingress or a Service, or a RateLimitPolicy's of none of
-/// its targets there.
+/// Whether `finding` is told: of an Ingress or a Service, or a RateLimitPolicy's or an
+/// AuthPolicy's of none of its targets there.
 fn told_of(finding: &Finding) -> bool {
     matches!(finding.object.kind, "Ingress" | "Service")
-        || matches!(finding.problem, Problem::LimitTargetsNoneThere)
+        || matches!(
+            finding.problem,
+            Problem::LimitTargetsNoneThere | Problem::AuthTargetsNoneThere
+        )
 }
 
 fn is_ingress(object: &Object) -> bool {
@@ -149,6 +152,12 @@ impl Problem {
             Self::LastAcceptedApplies { .. } => "LastAcceptedApplies",
             Self::LimitsTooMany { .. } => "LimitsTooMany",
             Self::LimitsMany { .. } => "LimitsMany",
+            Self::AuthTargetNotFound { .. } => "AuthTargetNotFound",
+            Self::AuthTargetsNoneThere => "AuthTargetsNoneThere",
+            Self::AuthConflicted { .. } => "AuthConflicted",
+            Self::AuthIssuerUnusable { .. } => "AuthIssuerUnusable",
+            Self::AuthPolicyFailing(_) => "AuthPolicyFailing",
+            Self::AuthPolicyUnimplementable(_) => "AuthPolicyUnimplementable",
             Self::HostnameTaken { .. } => "HostnameTaken",
             Self::ListenerTaken { .. } => "ListenerTaken",
             Self::MirrorLeftOff { .. } => "MirrorLeftOff",

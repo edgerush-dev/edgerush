@@ -39,6 +39,9 @@ use edgerush_gateway_api::udp_route::{
     UDPRouteStatus, UDPRouteStatusParents, UDPRouteStatusParentsParentRef,
 };
 use edgerush_kubernetes::gateway_api::{GatewayKind, Served, supported};
+use edgerush_planes::auth_policy::{
+    AuthPolicyStatus, AuthPolicyStatusAncestors, AuthPolicyStatusAncestorsAncestorRef,
+};
 use edgerush_planes::rate_limit_policy::{
     RateLimitPolicyStatus, RateLimitPolicyStatusAncestors,
     RateLimitPolicyStatusAncestorsAncestorRef,
@@ -126,11 +129,12 @@ const _: () = assert!(SUPPORTED_FEATURES.len() <= MOST_FEATURES);
 const CLASS_TYPES: [&str; 2] = ["Accepted", "SupportedVersion"];
 /// On a Gateway: one not wanted is taken away, as `InsecureFrontendValidationMode` is once
 /// no port is served in the insecure fallback.
-const GATEWAY_TYPES: [&str; 5] = [
+const GATEWAY_TYPES: [&str; 6] = [
     "Accepted",
     "ResolvedRefs",
     "Programmed",
     translate::AFFECTED,
+    translate::AUTH_AFFECTED,
     "InsecureFrontendValidationMode",
 ];
 /// On a Gateway's listener.
@@ -142,11 +146,12 @@ const LISTENER_TYPES: [&str; 5] = [
     translate::AFFECTED,
 ];
 /// On a route's parent.
-const PARENT_TYPES: [&str; 4] = [
+const PARENT_TYPES: [&str; 5] = [
     "Accepted",
     "ResolvedRefs",
     "PartiallyInvalid",
     translate::AFFECTED,
+    translate::AUTH_AFFECTED,
 ];
 /// On a ListenerSet.
 const SET_TYPES: [&str; 3] = ["Accepted", "Programmed", translate::AFFECTED];
@@ -154,6 +159,9 @@ const SET_TYPES: [&str; 3] = ["Accepted", "Programmed", translate::AFFECTED];
 const ANCESTOR_TYPES: [&str; 2] = ["Accepted", "ResolvedRefs"];
 /// On a RateLimitPolicy's ancestor.
 pub(crate) const LIMIT_ANCESTOR_TYPES: [&str; 1] = ["Accepted"];
+/// On an AuthPolicy's ancestor: `Overridden` taken away once no more specific policy
+/// replaces it.
+pub(crate) const AUTH_ANCESTOR_TYPES: [&str; 3] = ["Accepted", "ResolvedRefs", "Overridden"];
 
 /// A condition to write.
 struct Wanted {
@@ -932,6 +940,44 @@ pub(crate) fn limits_as_tls(status: &RateLimitPolicyStatus) -> BackendTLSPolicyS
                     controller_name,
                 } = ancestor;
                 let RateLimitPolicyStatusAncestorsAncestorRef {
+                    group,
+                    kind,
+                    name,
+                    namespace,
+                    port,
+                    section_name,
+                } = ancestor_ref;
+                BackendTLSPolicyStatusAncestors {
+                    ancestor_ref: BackendTLSPolicyStatusAncestorsAncestorRef {
+                        group: group.clone(),
+                        kind: kind.clone(),
+                        name: name.clone(),
+                        namespace: namespace.clone(),
+                        port: *port,
+                        section_name: section_name.clone(),
+                    },
+                    conditions: conditions.clone(),
+                    controller_name: controller_name.clone(),
+                }
+            })
+            .collect(),
+    }
+}
+
+/// An AuthPolicy's status as a BackendTLSPolicy's, as [`limits_as_tls`] has a
+/// RateLimitPolicy's.
+pub(crate) fn auth_as_tls(status: &AuthPolicyStatus) -> BackendTLSPolicyStatus {
+    let AuthPolicyStatus { ancestors } = status;
+    BackendTLSPolicyStatus {
+        ancestors: ancestors
+            .iter()
+            .map(|ancestor| {
+                let AuthPolicyStatusAncestors {
+                    ancestor_ref,
+                    conditions,
+                    controller_name,
+                } = ancestor;
+                let AuthPolicyStatusAncestorsAncestorRef {
                     group,
                     kind,
                     name,

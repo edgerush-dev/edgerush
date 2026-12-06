@@ -1,0 +1,30 @@
+[package]
+name = "edgerush-jwt"
+description = "EdgeRush JSON Web Token validation: a bearer token read and checked against its issuers' keys; pure, no I/O"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+# A token's header and claims, and a key set, are JSON (RFC 7515, 7517, 7519).
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+iai-callgrind.workspace = true
+# The allocator warmed before what is measured allocates.
+edgerush-bench-support.workspace = true
+# The benchmarks run on the binary's allocator, as a data plane does.
+mimalloc.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "check"
+harness = false
+
+[lints]
+workspace = true

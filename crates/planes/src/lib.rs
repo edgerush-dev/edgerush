@@ -1,9 +1,9 @@
 //! EdgeRush's own kinds, `ControlPlane` and `DataPlane`, `gateway.edgerush.dev/v1alpha1`
 //! ([05 §1](../../../docs/05-operator.md)), the platform's `PlatformDefaults`
-//! ([05 §4](../../../docs/05-operator.md)), the policy `RateLimitPolicy`
+//! ([05 §4](../../../docs/05-operator.md)), the policies `RateLimitPolicy` and `AuthPolicy`
 //! ([04 §4](../../../docs/04-control-plane.md)), and what the install ships beside them.
 //!
-//! `install/` holds what is applied as the operator is installed: the four CRDs; the five
+//! `install/` holds what is applied as the operator is installed: the five CRDs; the five
 //! ClusterRoles, the only rights the operator ever grants, by `bind` (05 §2); the
 //! admission policies, that refuse `externalIPs` on a Service a control plane writes, any
 //! Service or Secret it writes beyond its own namespace that is not its own, a
@@ -13,8 +13,8 @@
 //! CRDs are written by hand, and the types here are written from them by `edgerush-crdgen`,
 //! as Gateway API's are ([02 §7](../../../docs/02-architecture.md)); the DataPlane's
 //! `spec.gateway` holds the Gateway's own fields, copied from Gateway API's CRD, and a
-//! RateLimitPolicy's limits are the DataPlane's own, and its status Gateway API's
-//! PolicyStatus, copied likewise. The modules are written, never edited, with
+//! RateLimitPolicy's limits are the DataPlane's own, and its status and an AuthPolicy's
+//! Gateway API's PolicyStatus, copied likewise. The modules are written, never edited, with
 //! `EDGERUSH_WRITE_TYPES=1 cargo test -p edgerush-planes --test generated`, which otherwise
 //! fails when they, or the copies, are not what the CRDs make.
 //!
@@ -25,6 +25,8 @@
 //! DataPlane it generates for a Gateway written alone: pure functions, no I/O.
 
 // The CRDs' own prose continues list items without indenting them.
+#[allow(clippy::doc_lazy_continuation)]
+pub mod auth_policy;
 #[allow(clippy::doc_lazy_continuation)]
 pub mod control_plane;
 #[allow(clippy::doc_lazy_continuation)]

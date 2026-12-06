@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # What the install ships, judged by a real API server in a kind cluster (docs/05 §1, §2;
-# docs/10): the ControlPlane, DataPlane, PlatformDefaults and RateLimitPolicy CRDs, the five
+# docs/10): the ControlPlane, DataPlane, PlatformDefaults, RateLimitPolicy and AuthPolicy CRDs, the five
 # ClusterRoles and the admission policies, on a control plane's Services, on what it writes beyond its own
 # namespace, on generated DataPlanes and on a DataPlane's key cap, applied as a user would; beside Gateway API's
 # CRDs, which the golden cases' Gateways need.
@@ -47,6 +47,13 @@
 #     two levels, of a section on some alone, or naming one twice, naming an Ingress's
 #     section, of neither a limit nor a name to ignore (either list may be empty), of "*"
 #     beside a name, ignoring a name twice, or of a limit a DataPlane's rules would refuse;
+#     an AuthPolicy of no target or of more than 16, of a kind it does not take or one of
+#     another group, of targets of two levels, of a section on some alone, naming one
+#     twice, naming a Gateway's or an Ingress's section, of neither jwt nor anonymous or of
+#     both, anonymous holding a field, of no issuer or more than 16, naming an issuer
+#     twice, of an empty issuer, of no key set or an empty one, naming an audience twice,
+#     or of more than 64 audiences; and AuthPolicies on each level it takes, whole and by
+#     section, asking a token of 16 issuers, and asking none, are admitted;
 #   - a naming of the rate-limiting service's pods in a ControlPlane's status is read back
 #     as it was written, a member id of 64 bits among it, and is refused of no generation,
 #     of a member id that is no number or begins with a zero, or of no table;
@@ -100,10 +107,11 @@ k apply --server-side -f "$install/gateway.edgerush.dev_controlplanes.yaml" \
     -f "$install/gateway.edgerush.dev_dataplanes.yaml" \
     -f "$install/gateway.edgerush.dev_platformdefaults.yaml" \
     -f "$install/gateway.edgerush.dev_ratelimitpolicies.yaml" \
+    -f "$install/gateway.edgerush.dev_authpolicies.yaml" \
     -f "$install/roles.yaml" -f "$install/admission.yaml" >/dev/null
 k wait --for condition=Established --timeout=60s \
     crd/controlplanes.gateway.edgerush.dev crd/dataplanes.gateway.edgerush.dev \
-    crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev \
+    crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev \
     crd/gateways.gateway.networking.k8s.io >/dev/null
 k create namespace edge >/dev/null
 
@@ -443,6 +451,80 @@ refused "a RateLimitPolicy's limit's status beside a key" "status is said only b
   limits: [{ name: per-client, key: Client, status: 503, model: { bucket: { rate: 1/s, burst: 1 } } }]")"
 refused "a RateLimitPolicy's two limits of one name" "Duplicate value" "$(policy "  targetRefs: [$(target Gateway web)]
   limits: [{ name: a, key: Client, model: { bucket: { rate: 1/s, burst: 1 } } }, { name: a, key: Client, model: { bucket: { rate: 2/s, burst: 1 } } }]")"
+
+# What an AuthPolicy's rules admit and refuse: `auth <spec>`, a policy of `spec`'s fields,
+# each line indented as spec's.
+auth() {
+    printf 'apiVersion: gateway.edgerush.dev/v1alpha1\nkind: AuthPolicy\nmetadata: { name: shop, namespace: edge }\nspec:\n%s\n' "$1"
+}
+# `issuers <n>`: `n` issuers, each its own, each of the key set `{}`, which the CRD takes:
+# what a key set holds is the webhook's to judge.
+issuers() {
+    local i list
+    list="{ issuer: 'https://idp1.example/', jwks: { inline: '{}' } }"
+    for i in $(seq 2 "$1"); do list="$list, { issuer: 'https://idp$i.example/', jwks: { inline: '{}' } }"; done
+    printf '%s' "$list"
+}
+jwt="  jwt: { issuers: [$(issuers 1)] }"
+admitted "an AuthPolicy on a Gateway" "$(auth "  targetRefs: [$(target Gateway web)]
+$jwt")"
+admitted "an AuthPolicy on an HTTPRoute and a GRPCRoute, keeping the token" "$(auth "  targetRefs: [$(target HTTPRoute shop), $(target GRPCRoute orders)]
+  jwt: { forwardToken: true, issuers: [{ issuer: 'https://idp.example/', audiences: [shop, orders], jwks: { inline: '{}' } }] }")"
+admitted "an AuthPolicy on rules of an HTTPRoute and a GRPCRoute" "$(auth "  targetRefs: [$(target HTTPRoute shop checkout), $(target GRPCRoute orders place)]
+$jwt")"
+admitted "an AuthPolicy on an Ingress" "$(auth "  targetRefs: [$(target Ingress shop)]
+$jwt")"
+admitted "an AuthPolicy asking nothing of a rule" "$(auth "  targetRefs: [$(target HTTPRoute shop health)]
+  anonymous: {}")"
+admitted "an AuthPolicy of 16 targets" "$(auth "  targetRefs: [$(routes 16)]
+$jwt")"
+admitted "an AuthPolicy of 16 issuers" "$(auth "  targetRefs: [$(target Gateway web)]
+  jwt: { issuers: [$(issuers 16)] }")"
+refused "an AuthPolicy of no target" "spec.targetRefs" "$(auth "  targetRefs: []
+$jwt")"
+refused "an AuthPolicy naming no targets" "spec.targetRefs" "$(auth "$jwt")"
+refused "an AuthPolicy of 17 targets" "spec.targetRefs" "$(auth "  targetRefs: [$(routes 17)]
+$jwt")"
+refused "an AuthPolicy on a ListenerSet" "a target is a Gateway, HTTPRoute or GRPCRoute" "$(auth "  targetRefs: [$(target ListenerSet team)]
+$jwt")"
+refused "an AuthPolicy on a Service" "a target is a Gateway, HTTPRoute or GRPCRoute" "$(auth "  targetRefs: [{ group: '', kind: Service, name: shop }]
+$jwt")"
+refused "an AuthPolicy on an Ingress of Gateway API's group" "a target is a Gateway, HTTPRoute or GRPCRoute" "$(auth "  targetRefs: [{ group: gateway.networking.k8s.io, kind: Ingress, name: shop }]
+$jwt")"
+refused "an AuthPolicy on a Gateway and a route" "of one level" "$(auth "  targetRefs: [$(target Gateway web), $(target HTTPRoute shop)]
+$jwt")"
+refused "an AuthPolicy on a route and an Ingress" "of one level" "$(auth "  targetRefs: [$(target HTTPRoute shop), $(target Ingress shop)]
+$jwt")"
+refused "an AuthPolicy on a rule and a route" "name a section, or none" "$(auth "  targetRefs: [$(target HTTPRoute shop checkout), $(target GRPCRoute orders)]
+$jwt")"
+refused "an AuthPolicy naming a target twice" "named once" "$(auth "  targetRefs: [$(target HTTPRoute shop), $(target HTTPRoute shop)]
+$jwt")"
+refused "an AuthPolicy on a Gateway's listener" "only a route's rule is a section to name" "$(auth "  targetRefs: [$(target Gateway web http)]
+$jwt")"
+refused "an AuthPolicy naming an Ingress's section" "only a route's rule is a section to name" "$(auth "  targetRefs: [$(target Ingress shop rule)]
+$jwt")"
+refused "an AuthPolicy of neither jwt nor anonymous" "exactly one of the two" "$(auth "  targetRefs: [$(target Gateway web)]")"
+refused "an AuthPolicy of jwt and anonymous" "exactly one of the two" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+$jwt
+  anonymous: {}")"
+refused "an AuthPolicy's anonymous holding a field" "unknown field" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+  anonymous: { issuers: [] }")"
+refused "an AuthPolicy of no issuer" "spec.jwt.issuers" "$(auth "  targetRefs: [$(target Gateway web)]
+  jwt: { issuers: [] }")"
+refused "an AuthPolicy of 17 issuers" "spec.jwt.issuers" "$(auth "  targetRefs: [$(target Gateway web)]
+  jwt: { issuers: [$(issuers 17)] }")"
+refused "an AuthPolicy naming an issuer twice" "Duplicate value" "$(auth "  targetRefs: [$(target Gateway web)]
+  jwt: { issuers: [$(issuers 1), $(issuers 1)] }")"
+refused "an AuthPolicy's empty issuer" "spec.jwt.issuers[0].issuer" "$(auth "  targetRefs: [$(target Gateway web)]
+  jwt: { issuers: [{ issuer: '', jwks: { inline: '{}' } }] }")"
+refused "an AuthPolicy's issuer of no key set" "spec.jwt.issuers[0].jwks" "$(auth "  targetRefs: [$(target Gateway web)]
+  jwt: { issuers: [{ issuer: 'https://idp.example/' }] }")"
+refused "an AuthPolicy's empty key set" "spec.jwt.issuers[0].jwks.inline" "$(auth "  targetRefs: [$(target Gateway web)]
+  jwt: { issuers: [{ issuer: 'https://idp.example/', jwks: { inline: '' } }] }")"
+refused "an AuthPolicy naming an audience twice" "Duplicate value" "$(auth "  targetRefs: [$(target Gateway web)]
+  jwt: { issuers: [{ issuer: 'https://idp.example/', audiences: [shop, shop], jwks: { inline: '{}' } }] }")"
+refused "an AuthPolicy of 65 audiences" "spec.jwt.issuers[0].audiences" "$(auth "  targetRefs: [$(target Gateway web)]
+  jwt: { issuers: [{ issuer: 'https://idp.example/', audiences: [$(seq -s, -f 'a%g' 1 65)], jwks: { inline: '{}' } }] }")"
 
 # A rule on a change: made, then changed.
 k apply -f - <<<"$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }

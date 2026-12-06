@@ -20,7 +20,9 @@ use std::sync::OnceLock;
 /// redirect, a rewrite, a mirror, a rule with nowhere to send; listeners that generate
 /// request IDs and that pass them, over HTTP/1.1 and 2; a tcp listener, and a tls one with
 /// routes by exact name, by wildcard, one that does not fall through and one with nowhere to
-/// send; udp listeners served by a weighted route, by one with nowhere to send, and by none.
+/// send; udp listeners served by a weighted route, by one with nowhere to send, and by none;
+/// rules under auth, of an issuer whose keys are known and one whose are not, and one that
+/// cannot be served.
 const CONFIG: &str = r#"
 listeners:
   web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: ["10.0.0.0/8"], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }, request_id: generate }
@@ -68,6 +70,16 @@ routes:
     rules:
       - matches: [{ path: { prefix: / } }]
         forward: { backends: [{ upstream: fallback, weight: 1 }] }
+  - name: guarded
+    listeners: [passing]
+    hostnames: [{ name: api.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /orders } }]
+        auth: { jwt: { issuers: [idp, cold] } }
+        forward: { backends: [{ upstream: api, weight: 1 }] }
+      - matches: [{ path: { prefix: /broken } }]
+        auth: { invalid: "the policy cannot be served" }
+        forward: { backends: [{ upstream: api, weight: 1 }] }
   - name: passed
     listeners: [passing]
     hostnames: [{ name: "*", falls_through: true }]
@@ -93,6 +105,9 @@ udp_routes:
   - { name: udp-kept, listeners: [idle], backends: [{ upstream: resolver, weight: 0 }] }
 tcp_routes:
   - { name: postgres, listeners: [db], backends: [{ upstream: fallback, weight: 1 }] }
+issuers:
+  idp: { issuer: "https://idp.example.com/", audiences: [orders], keys: { jwks: '{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"test","x":"6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw"}]}' } }
+  cold: { issuer: "https://cold.example.com/", keys: unknown }
 tls_routes:
   - { name: tls-rest, listeners: [sni], hostnames: [{ name: "*.example.com", wildcard: any_labels, falls_through: true }], backends: [{ upstream: api, weight: 1 }] }
   - { name: tls-api, listeners: [sni], hostnames: [{ name: api.example.com, falls_through: true }], backends: [{ upstream: api, weight: 3 }, { upstream: cart, weight: 1 }] }

@@ -22,6 +22,8 @@ Request, every part of it required for an http or https listener:
       --url <URL>                Its scheme (the listener's), host and port, path and query
       --header <'NAME: VALUE'>   A field line, in order: once for each, or not at all
       --connect-protocol <NAME>  An extended CONNECT's protocol, over HTTP/2 or HTTP/3
+      --at <SECONDS>             When it is asked, in seconds since the epoch: needed where
+                                 a rule with auth checks a token's times against it
 
 Connection to a tls listener, or to an https one whose port listeners share, one of the
 two (a tcp listener's takes nothing, nor do a udp listener's datagrams; one whose name an
@@ -71,6 +73,7 @@ struct Options {
     url: Option<String>,
     headers: Vec<String>,
     connect_protocol: Option<String>,
+    at: Option<String>,
     sni: Option<String>,
     no_sni: bool,
 }
@@ -108,6 +111,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, UsageError> {
             "--url" => "--url",
             "--header" => "--header",
             "--connect-protocol" => "--connect-protocol",
+            "--at" => "--at",
             "--sni" => "--sni",
             _ => return Err(UsageError::Unexpected(arg)),
         };
@@ -120,6 +124,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, UsageError> {
             "--method" => &mut options.method,
             "--url" => &mut options.url,
             "--connect-protocol" => &mut options.connect_protocol,
+            "--at" => &mut options.at,
             "--sni" => &mut options.sni,
             _ => {
                 options.headers.push(value);
@@ -150,6 +155,8 @@ enum Failed {
     Unwanted(&'static str, &'static str),
     #[error("'--sni' and '--no-sni' are given together: a ClientHello asks for a name or none")]
     SniTwice,
+    #[error("'--at' is seconds since the epoch, not '{0}'")]
+    At(String),
     #[error(transparent)]
     Invalid(#[from] Invalid),
     #[error(transparent)]
@@ -180,6 +187,7 @@ fn run(options: &Options) -> Result<String, Failed> {
         ("--url", options.url.is_some()),
         ("--header", !options.headers.is_empty()),
         ("--connect-protocol", options.connect_protocol.is_some()),
+        ("--at", options.at.is_some()),
     ];
     let sni = [
         ("--sni", options.sni.is_some()),
@@ -254,6 +262,11 @@ fn run(options: &Options) -> Result<String, Failed> {
             .collect::<Result<_, _>>()?,
         connect_protocol: options.connect_protocol.clone(),
         sni: said,
+        at: options
+            .at
+            .as_deref()
+            .map(|at| at.parse().map_err(|_| Failed::At(at.to_owned())))
+            .transpose()?,
     };
     Ok(snapshot.explain(listener, &asked)?.text())
 }

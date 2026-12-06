@@ -48,12 +48,12 @@ rules:
   - apiGroups: [discovery.k8s.io]
     resources: [endpointslices]
     verbs: [list, watch]
-  # Rate limits on its objects, and their status (04 §4, §6).
+  # Rate limits and auth on its objects, and their status (04 §4, §6).
   - apiGroups: [gateway.edgerush.dev]
-    resources: [ratelimitpolicies]
+    resources: [ratelimitpolicies, authpolicies]
     verbs: [list, watch]
   - apiGroups: [gateway.edgerush.dev]
-    resources: [ratelimitpolicies/status]
+    resources: [ratelimitpolicies/status, authpolicies/status]
     verbs: [update]
   # Events on its objects with no status to say what translation finds in them: created,
   # and their series refreshed by a merge patch (04 §6).
@@ -141,13 +141,13 @@ rules:
   - apiGroups: [gateway.networking.k8s.io]
     resources: [gateways/status, listenersets/status]
     verbs: [update]
-  # The rate limits on those, which a policy holds in its targets' namespace, and their
-  # status (04 §4, §6).
+  # The rate limits and auth on those, which a policy holds in its targets' namespace, and
+  # their status (04 §4, §6).
   - apiGroups: [gateway.edgerush.dev]
-    resources: [ratelimitpolicies]
+    resources: [ratelimitpolicies, authpolicies]
     verbs: [list, watch]
   - apiGroups: [gateway.edgerush.dev]
-    resources: [ratelimitpolicies/status]
+    resources: [ratelimitpolicies/status, authpolicies/status]
     verbs: [update]
   # Events on those of the policies none of whose targets is there (04 §6).
   - apiGroups: [events.k8s.io]

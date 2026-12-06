@@ -16,5 +16,9 @@ serde.workspace = true
 serde-saphyr.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+# A token's refusals, each a rejection a test may expect.
+edgerush-jwt.workspace = true
+
 [lints]
 workspace = true

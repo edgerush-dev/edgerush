@@ -773,7 +773,11 @@ fn refused_soon(address: SocketAddr) -> bool {
 /// The config `config` gives, as the control plane offers it.
 fn offered(yaml: &str, last: Option<&Offer>, versions: &mut Versions) -> Offer {
     let file: HarnessFile = serde_saphyr::from_str(yaml).expect("a config");
-    let config = file.into_config(std::collections::BTreeMap::new(), None);
+    let config = file.into_config(
+        std::collections::BTreeMap::new(),
+        None,
+        std::collections::BTreeMap::new(),
+    );
     Offer::new(&config, last, versions).expect("an offer")
 }
 
@@ -987,7 +991,11 @@ fn proxy_serves_what_its_control_plane_sends_and_follows_it() -> io::Result<()> 
             "limits:\n  - {{ name: per-client, key: client, model: {{ bucket: {{ rate: 10/h, burst: {burst} }} }} }}\n"
         ))
         .expect("limits");
-        let config = file.into_config(std::collections::BTreeMap::new(), Some(limits));
+        let config = file.into_config(
+            std::collections::BTreeMap::new(),
+            Some(limits),
+            std::collections::BTreeMap::new(),
+        );
         Offer::new(&config, Some(last), versions).expect("an offer")
     };
     let counted = with_limits(&limited(two), 2, &third, &mut versions);

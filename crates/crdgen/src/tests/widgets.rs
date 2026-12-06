@@ -19,6 +19,9 @@ pub struct Widget {
 /// What the widget should be.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct WidgetSpec {
+    /// An object of no fields, a choice said by being there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blank: Option<WidgetBlank>,
     /// How many parts it may have.
     #[serde(rename = "partCount")]
     #[serde(default = "default_widget_spec_part_count")]
@@ -31,6 +34,10 @@ pub struct WidgetSpec {
     #[serde(default = "default_widget_spec_parts")]
     pub parts: Vec<WidgetParts>,
 }
+
+/// An object of no fields, a choice said by being there.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct WidgetBlank {}
 
 /// `WidgetParts`, which the schema does not describe.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]

@@ -43,6 +43,7 @@ mod upstreams;
 mod workers;
 
 mod access_logs;
+mod auth;
 mod datagrams;
 mod deadlines;
 mod drain;
