@@ -734,7 +734,8 @@ pass "an HTTPRoute reaches another namespace's Service only while a ReferenceGra
 
 # The HTTPRoute's backend is not there, so it answers 500 where it takes the requests, and
 # the Ingress's is, 200. Each has a host of its own too, to know once it is served.
-# Creation times are to the second, so the second is made a second on.
+# Creation times are to the second, and of an HTTPRoute and an Ingress made in one second
+# the HTTPRoute comes first (04 §1), so each is made more than a second after the other.
 ranked_route() {
     k apply -f - >/dev/null <<EOF
 apiVersion: gateway.networking.k8s.io/v1
@@ -772,6 +773,7 @@ control_said "Ingress shop/ranked: path / (Prefix) on ranked.example is already 
 k -n shop delete httproute ranked >/dev/null
 answers ranked-route.example 404 30 || fail "the HTTPRoute deleted still answers $(status ranked-route.example)"
 answers ranked.example 200 5 || fail "the HTTPRoute gone, the Ingress's path answers $(status ranked.example)"
+sleep 1.5
 ranked_route
 answers ranked.example 200 5 || fail "beside a newer HTTPRoute, the Ingress's path answers $(status ranked.example)"
 k -n shop delete httproute ranked >/dev/null
