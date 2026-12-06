@@ -1,6 +1,7 @@
 use super::*;
 use edgerush_certificates::testing::Authority;
 use edgerush_config::{Config, HarnessFile};
+use edgerush_control_service::Unserved;
 use edgerush_control_stream::Staging;
 use edgerush_controller::status::address;
 use edgerush_kubernetes::Timing;
@@ -308,6 +309,20 @@ async fn run_until(
     listeners: Listeners,
     done: impl Fn(&[String]) -> bool,
 ) -> Vec<String> {
+    run_holding_until(fake, name, plane, write_config, listeners, || {}, done).await
+}
+
+/// As [`run_until`], with `hold` run on the control plane's own thread when it first waits
+/// to be stopped: its listeners started, and none of its local tasks run yet.
+async fn run_holding_until(
+    fake: &Fake,
+    name: &str,
+    plane: &str,
+    write_config: Option<PathBuf>,
+    listeners: Listeners,
+    hold: impl FnOnce(),
+    done: impl Fn(&[String]) -> bool,
+) -> Vec<String> {
     let api = fake.client(&token(name, "secret"), Timing::default());
     let plane: Plane = serde_saphyr::from_str(plane).unwrap();
     let lines: Rc<RefCell<Vec<String>>> = Rc::default();
@@ -326,6 +341,7 @@ async fn run_until(
     let stop = {
         let lines = Rc::clone(&lines);
         async move {
+            hold();
             tokio::time::timeout(Duration::from_secs(10), async {
                 while !done(&lines.borrow()) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1468,6 +1484,89 @@ fn a_translation_is_offered_to_the_data_plane_it_was_made_for_alone() {
     );
 }
 
+/// A data plane the settings serve is served from the stream's start: one judged before the
+/// control plane has done anything else is let in, not refused for want of whom it serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_data_plane_dialling_as_the_stream_starts_is_served() {
+    const WEB: &str = "spiffe://edge.cluster.local/ns/edge/sa/edgerush-proxy-web";
+    let fake = cluster().await;
+    let authority = Authority::new("stream");
+    let files = stream_files("served-from-the-start", &authority, "control.test");
+    let credentials = files.read().await.unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let serving = Serving {
+        listener,
+        credentials: Credentialing::Files {
+            files,
+            credentials,
+            reread: Duration::from_secs(1),
+        },
+        versions: Versions::new(7),
+        own: None,
+    };
+    let tls = edgerush_control_service::connector(&Credentials {
+        certificate: authority.issue(&["data-plane", WEB]),
+        authorities: authority.pem(),
+    })
+    .unwrap();
+    let (ran, mut running) = tokio::sync::mpsc::unbounded_channel();
+    let (ending, ended) = std::sync::mpsc::channel();
+    // It dials now, and waits in the listener's backlog until the stream accepts it.
+    let following = tokio::spawn(async move {
+        let mut staging = Staging::new();
+        let end = edgerush_control_service::follow(
+            &address,
+            "control.test",
+            &tls,
+            &mut staging,
+            |config| {
+                let _ = ran.send(*config);
+                std::future::ready(Ok(()))
+            },
+            |_| {},
+            None,
+        )
+        .await;
+        let _ = ending.send(());
+        end
+    });
+    let lines = run_holding_until(
+        &fake,
+        "controller-serves-from-the-start",
+        &plane_with(&format!("id: {WEB}")),
+        None,
+        Listeners {
+            stream: Some(serving),
+            webhook: None,
+            metrics: None,
+            health: None,
+            peers: None,
+        },
+        // The stream judges it on another thread meanwhile: a refusal ends its stream at once,
+        // and a second is ample for one to come.
+        || {
+            let _ = ended.recv_timeout(Duration::from_secs(1));
+        },
+        |lines| {
+            lines.iter().any(|line| {
+                line.contains(": runs config 7.") || line.contains(": the stream ended: ")
+            })
+        },
+    )
+    .await;
+    let config = running
+        .try_recv()
+        .unwrap_or_else(|_| panic!("never served: {lines:?}"));
+    let routes: Vec<&str> = config
+        .routes
+        .iter()
+        .map(|route| route.name.as_str())
+        .collect();
+    assert_eq!(routes, ["ingress/shop/web/shop.example"], "{lines:?}");
+    let _stopped = tokio::time::timeout(Duration::from_secs(5), following).await;
+}
+
 /// Where the settings state the ID their data plane's certificate carries, the data plane
 /// that carries it is sent each config, and one that does not is refused, which both say.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2266,7 +2365,7 @@ async fn a_replica_sharing_snapshots_is_ready_once_it_holds_one() {
     let (streams, streaming) = watch::channel(false);
     let (snapshot, holding) = watch::channel(None::<Arc<Snapshot>>);
     let (readies, ready) = watch::channel(false);
-    let _readying = tokio::spawn(readiness(streaming, Some(holding), readies));
+    let _readying = tokio::spawn(readiness(streaming, None, Some(holding), readies));
     streams.send_replace(true);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!*ready.borrow(), "ready before it holds a snapshot");
@@ -2283,11 +2382,75 @@ async fn a_replica_sharing_snapshots_is_ready_once_it_holds_one() {
     // Not sharing them: ready once the stream serves.
     let (streams, streaming) = watch::channel(false);
     let (readies, ready) = watch::channel(false);
-    let _readying = tokio::spawn(readiness(streaming, None, readies));
+    let _readying = tokio::spawn(readiness(streaming, None, None, readies));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!*ready.borrow());
     streams.send_replace(true);
     assert!(wait(&ready, true).await);
+}
+
+/// A replica whose stream serves is ready only once whom it serves is known: until then a
+/// data plane its Service sent it would be refused.
+#[tokio::test]
+async fn a_replica_is_ready_once_whom_its_stream_serves_is_known() {
+    let (_streams, streaming) = watch::channel(true);
+    let (offers, served) = watch::channel(Served::Unknown);
+    let (readies, mut ready) = watch::channel(false);
+    let _readying = tokio::spawn(readiness(streaming, Some(served), None, readies));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!*ready.borrow(), "ready before whom it serves is known");
+    // Known to be nobody yet is known: each data plane is judged.
+    offers.send_replace(Served::default());
+    let readied = tokio::time::timeout(Duration::from_secs(5), ready.wait_for(|now| *now)).await;
+    assert!(readied.is_ok(), "not ready once whom it serves is known");
+}
+
+/// Where the settings are of DataPlanes, whom the stream serves is not known until they
+/// are listed, each data plane refused meanwhile as the control plane is not ready, and
+/// then follows them; fixed settings are known from the start.
+#[tokio::test]
+async fn whom_the_stream_serves_is_known_once_the_data_planes_are_listed() {
+    const WEB: &str = "spiffe://edge.cluster.local/ns/edge/sa/edgerush-proxy-web";
+    const API: &str = "spiffe://edge.cluster.local/ns/edge/sa/edgerush-proxy-api";
+    let web = harness_planes(&[("DataPlane edge/web", &plane_with(&format!("id: {WEB}")))]);
+    let api = harness_planes(&[("DataPlane edge/api", &plane_with(&format!("id: {API}")))]);
+    assert_eq!(whom_once_listed(&web, None).offer_to(Some(WEB)), Ok(None));
+    let (settings, planes) = watch::channel(Planes::new());
+    let (listing, listed) = watch::channel(None::<BTreeSet<String>>);
+    let (offers, mut offered) = watch::channel(whom_once_listed(&planes.borrow(), Some(&listed)));
+    let (pods, _running) = watch::channel(Pods::new());
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let _following = tokio::task::spawn_local(follow_served(
+                planes,
+                Some(listed),
+                offers,
+                Rc::default(),
+                pods,
+            ));
+            // Settings and listing are handed on in either order.
+            settings.send_replace(web);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                offered.borrow().offer_to(Some(WEB)),
+                Err(Unserved::NotReady),
+                "known before the DataPlanes are listed"
+            );
+            listing.send_replace(Some(BTreeSet::new()));
+            let known =
+                |id: &'static str| move |served: &Served| served.offer_to(Some(id)) == Ok(None);
+            let waited = Duration::from_secs(5);
+            let served = tokio::time::timeout(waited, offered.wait_for(known(WEB)))
+                .await
+                .is_ok();
+            assert!(served, "not served once listed");
+            settings.send_replace(api);
+            let served = tokio::time::timeout(waited, offered.wait_for(known(API)))
+                .await
+                .is_ok();
+            assert!(served, "not following the settings once listed");
+        })
+        .await;
 }
 
 /// The leader's config kept in place of a follower's translation is offered to the data

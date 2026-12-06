@@ -66,6 +66,9 @@ pub enum Served {
     /// The data planes whose certificates carry these IDs alone, each offered its own, if
     /// anything yet; none, and every data plane is refused, as no DataPlane is served yet.
     Ids(BTreeMap<String, Option<Arc<Offer>>>),
+    /// Not known yet, as the control plane has yet to read its DataPlanes: every data plane
+    /// is refused as it is not ready, none judged, and dials again.
+    Unknown,
 }
 
 impl Default for Served {
@@ -84,6 +87,20 @@ pub enum Unserved {
     /// Its certificate's ID is no DataPlane's that is served.
     #[error("{0} is no DataPlane this control plane serves")]
     NotServed(String),
+    /// Whom the stream serves is not known yet ([`Served::Unknown`]).
+    #[error("this control plane is not ready: it has yet to read its DataPlanes")]
+    NotReady,
+}
+
+impl Unserved {
+    /// The status a data plane is refused with: unavailable while the control plane is not
+    /// ready, as it may be served once it is; denied where it is not served.
+    fn status(&self) -> Status {
+        match self {
+            Self::NotReady => Status::unavailable(self.to_string()),
+            Self::NoId | Self::NotServed(_) => Status::permission_denied(self.to_string()),
+        }
+    }
 }
 
 impl Served {
@@ -107,7 +124,7 @@ impl Served {
     /// serves changed.
     pub fn serve(&mut self, next: Self) -> bool {
         match (&mut *self, next) {
-            (Self::Anyone(_), Self::Anyone(_)) => false,
+            (Self::Anyone(_), Self::Anyone(_)) | (Self::Unknown, Self::Unknown) => false,
             (Self::Ids(served), Self::Ids(next)) => {
                 let before = served.len();
                 served.retain(|id, _| next.contains_key(id));
@@ -148,9 +165,10 @@ impl Served {
     ///
     /// # Errors
     ///
-    /// [`Unserved`] for a data plane not served.
+    /// [`Unserved`] for a data plane not served, or not known to be yet.
     pub fn offer_to(&self, id: Option<&str>) -> Result<Option<&Arc<Offer>>, Unserved> {
         match (self, id) {
+            (Self::Unknown, _) => Err(Unserved::NotReady),
             (Self::Anyone(offer), _) => Ok(offer.as_ref()),
             (Self::Ids(_), None) => Err(Unserved::NoId),
             (Self::Ids(served), Some(id)) => served
@@ -389,7 +407,7 @@ async fn subscribed(
     // Nothing is heard of a data plane not served, nor sent to it.
     let unserved = served.borrow().offer_to(id.as_deref()).err();
     if let Some(unserved) = unserved {
-        return Some(refuse(&sent, Status::permission_denied(unserved.to_string())).await);
+        return Some(refuse(&sent, unserved.status()).await);
     }
     let first = match said.message().await {
         Ok(Some(first)) => first,
@@ -425,7 +443,7 @@ async fn subscribed(
         let offer = match offer {
             Ok(offer) => offer,
             Err(unserved) => {
-                return Some(refuse(&sent, Status::permission_denied(unserved.to_string())).await);
+                return Some(refuse(&sent, unserved.status()).await);
             }
         };
         // The gateway's addresses first, so that none is sent to by a config it runs.
