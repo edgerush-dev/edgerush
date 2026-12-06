@@ -54,6 +54,7 @@ use edgerush_gateway_api::reference_grant::ReferenceGrant;
 use edgerush_gateway_api::tcp_route::TCPRoute;
 use edgerush_gateway_api::tls_route::TLSRoute;
 use edgerush_gateway_api::udp_route::UDPRoute;
+use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service};
 use k8s_openapi::api::networking::v1::{
@@ -66,6 +67,7 @@ use std::collections::BTreeSet;
 use std::collections::btree_map::Entry;
 use std::fmt;
 
+mod auth;
 mod backend_tls;
 mod events;
 pub mod gateway;
@@ -79,6 +81,7 @@ mod tcp_route;
 mod tls_route;
 mod udp_route;
 
+pub use auth::{AUTH_AFFECTED, auth_policy_refused_alone};
 pub use events::Told;
 pub use gateway::{
     Allowed, GatewayOutcome, ListenerOutcome, ListenerProblem, Namespaces, Requirement, Selector,
@@ -91,8 +94,8 @@ pub use protection::{
 };
 pub use rate_limits::{AFFECTED, AcceptedPolicy, data_plane_limit, policy_refused_alone};
 pub use status::{
-    Condition, GatewayStatus, LimitPolicyStatus, ListenerSetStatus, ListenerStatus, ParentStatus,
-    PolicyStatus, RouteStatus,
+    AuthPolicyStatus, Condition, GatewayStatus, LimitPolicyStatus, ListenerSetStatus,
+    ListenerStatus, ParentStatus, PolicyStatus, RouteStatus,
 };
 
 /// The controller an IngressClass names to be served by EdgeRush (02 §2).
@@ -426,6 +429,9 @@ pub struct Cluster {
     /// Every RateLimitPolicy seen: each adds limits to what it targets, and may remove less
     /// specific ones, on Gateway API's objects and on Ingresses alike (04 §4).
     pub rate_limit_policies: Vec<RateLimitPolicy>,
+    /// Every AuthPolicy seen: the most specific of those on a rule's objects says what its
+    /// requests must carry, on Gateway API's objects and on Ingresses alike (04 §4).
+    pub auth_policies: Vec<AuthPolicy>,
     /// Every Namespace seen, where the data plane is a Gateway: their labels are what a
     /// listener's selector of namespaces matches.
     pub namespaces: Vec<Namespace>,
@@ -490,6 +496,10 @@ pub struct Translation {
     /// this data plane serves: its Gateway, or Ingresses of its class; oldest first, then by
     /// namespace and name (04 §6).
     pub limit_policy_statuses: Vec<LimitPolicyStatus>,
+    /// What each AuthPolicy's status is to say of the ancestors its targets reach that this
+    /// data plane serves: its Gateway, or Ingresses of its class; oldest first, then by
+    /// namespace and name (04 §6).
+    pub auth_policy_statuses: Vec<AuthPolicyStatus>,
     /// The hosts a claim of one API takes from a claim of the other, which no longer serves
     /// them: said, so that a move from one API to the other meets no surprise (04).
     pub taken: Vec<Taken>,
@@ -504,9 +514,9 @@ impl Problem {
     /// Whether this is a note on what is served as the spec has it, not a fault: said, but
     /// no reason to refuse anything (04 §2). A retry's attempts taken as the data
     /// plane's most are one, and a host an Ingress serves over plain HTTP alone served over
-    /// HTTPS by a Gateway listener another; so is a rule past half the most limits, and a
+    /// HTTPS by a Gateway listener another; so is a rule past half the most limits, a
     /// RateLimitPolicy's target not there or forwarding nothing, which it applies to once
-    /// it is there and forwards (04 §4).
+    /// it is there and forwards, and an AuthPolicy's target not there (04 §4).
     #[must_use]
     pub fn is_note(&self) -> bool {
         matches!(
@@ -518,6 +528,7 @@ impl Problem {
                 | Self::LimitsMany { .. }
                 | Self::LimitTargetNotFound { .. }
                 | Self::LimitNotForwarding(_)
+                | Self::AuthTargetNotFound { .. }
         )
     }
 }
@@ -1115,6 +1126,46 @@ pub enum Problem {
         /// How many limits it is under.
         count: usize,
     },
+    /// An AuthPolicy's target, or its `sectionName`, that is not there: the policy is kept,
+    /// and applies to it once it is (04 §4).
+    #[error("applies nothing to {target}: {why}")]
+    AuthTargetNotFound {
+        /// The target, as it is written.
+        target: String,
+        /// Why.
+        why: String,
+    },
+    /// An AuthPolicy no object of whose targets is there: likely a mistake, and reaching
+    /// nothing, the policy has no status to say so, as a RateLimitPolicy's (04 §4).
+    #[error("none of its targets is there, so it applies nothing and has no status")]
+    AuthTargetsNoneThere,
+    /// An AuthPolicy's target that an older AuthPolicy targets too: the older holds it, and
+    /// this one applies to its other targets alone (04 §4).
+    #[error("applies nothing to {target}: {by} targets it, and is older")]
+    AuthConflicted {
+        /// The target, as it is written.
+        target: String,
+        /// The policy that holds it.
+        by: Object,
+    },
+    /// An AuthPolicy's issuer that cannot be served, beside others that can: its tokens are
+    /// answered 503, as those of an issuer whose keys are not known (04 §4).
+    #[error("tokens of its issuer {issuer} are answered 503: {why}")]
+    AuthIssuerUnusable {
+        /// The issuer, its `iss`.
+        issuer: String,
+        /// Why.
+        why: String,
+    },
+    /// An AuthPolicy that cannot be served: what it applies to is answered 500, never let
+    /// through (04 §4).
+    #[error("what it applies to is answered 500: {0}")]
+    AuthPolicyFailing(String),
+    /// An AuthPolicy whose status holds as many ancestors as it can, none of them one this
+    /// data plane writes: it cannot be implemented here (GEP-713), and fails closed, what it
+    /// targets answered 500 (04 §6).
+    #[error("what it targets is answered 500: {0}")]
+    AuthPolicyUnimplementable(String),
     /// A TLSRoute's hostname on a data-plane listener that an earlier TLSRoute has there
     /// too: the earlier serves it, as the one rule ranks them (04 §2).
     #[error("{hostname} on {listener} is served by {by}, which comes first")]
@@ -1439,6 +1490,18 @@ fn translated(
         .iter()
         .map(|ingress| Object::of("Ingress", &ingress.metadata))
         .collect();
+    // Each AuthPolicy judged, and which holds each target, before any rule is translated:
+    // the most specific applies to each rule as its route is (04 §4).
+    let auth = {
+        let routed: Vec<&RouteOutcome> = http_routes.iter().chain(&grpc_routes).collect();
+        auth::Auth::of(
+            cluster,
+            gateway.as_ref(),
+            &routed,
+            &of_the_class,
+            &mut report,
+        )
+    };
     for ingress in ingresses {
         let object = || Object::of("Ingress", &ingress.metadata);
         let dated = ingress.metadata.creation_timestamp.is_some();
@@ -1661,12 +1724,16 @@ fn translated(
             served_ingresses.push(object.clone());
         }
         // Under the DataPlane's limits and its own policies', never the Gateway's: the
-        // Gateway is not an Ingress's parent (04 §4).
+        // Gateway is not an Ingress's parent (04 §4). Its auth is its own policy's, else the
+        // Gateway's, which covers it, on every rule: a redirect to HTTPS is let by in the
+        // data plane (03 §5).
         let under = rate_limits.of_ingress(&object);
+        let asks = auth.of_ingress(&object);
         for rule in routes.iter_mut().flat_map(|route| &mut route.rules) {
             if rule.forward.is_some() {
                 rule.rate_limits.clone_from(&under);
             }
+            rule.auth.clone_from(&asks);
         }
         ranked.push(Ranked {
             rank,
@@ -1727,6 +1794,7 @@ fn translated(
                 &policies,
                 &unprotected,
                 &rate_limits,
+                &auth,
                 |rule, upstreams| refused("httproute", rule, upstreams),
             );
             rules_said(
@@ -1765,6 +1833,7 @@ fn translated(
                 &policies,
                 &unprotected,
                 &rate_limits,
+                &auth,
                 |rule, upstreams| refused("grpcroute", rule, upstreams),
             );
             let rules = route.spec.rules.as_ref().map_or(0, Vec::len);
@@ -2166,6 +2235,7 @@ fn translated(
             &plane.system_authorities,
         )
     };
+    config.issuers = auth.issuers();
     config.tls_routes = passthrough;
     config.tcp_routes = tcp;
     config.udp_routes = udp;
@@ -2278,6 +2348,7 @@ fn translated(
         .as_ref()
         .map(|gateway| status::gateway(gateway, &route_statuses, &routes));
     rate_limits.mark_affected(cluster, gateway_status.as_mut(), &mut route_statuses);
+    auth.mark_affected(gateway_status.as_mut(), &mut route_statuses);
     let policy_statuses = if gateway.is_some() {
         policies.statuses()
     } else {
@@ -2285,6 +2356,7 @@ fn translated(
     };
     let limit_policy_statuses =
         rate_limits.statuses(gateway.as_ref(), &routes, &of_the_class, &report);
+    let auth_policy_statuses = auth.statuses();
     Translation {
         config,
         report,
@@ -2304,6 +2376,7 @@ fn translated(
         route_statuses,
         policy_statuses,
         limit_policy_statuses,
+        auth_policy_statuses,
         taken,
         rate_limit_policies: rate_limits.accepted,
     }

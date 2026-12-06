@@ -1,0 +1,8 @@
+Gateway, generation 0: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AuthPolicyAffected=True/Accepted (affected by AuthPolicy shop/gateway)
+listener http: HTTPRoute, GRPCRoute, attached 2: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/other, generation 0, parent web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/web, generation 0, parent web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AuthPolicyAffected=True/Accepted (affected by AuthPolicy shop/route, AuthPolicy shop/health)
+AuthPolicy shop/gateway, generation 1, of Gateway shop/web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; Overridden=True/Overridden (replaced, whole, by AuthPolicy shop/route, AuthPolicy shop/health)
+AuthPolicy shop/route, generation 2, of Gateway shop/web: Accepted=True/Accepted; ResolvedRefs=False/InvalidKeys (issuer https://private.example/: key 0 holds private material (d); a key set is public keys alone); Overridden=True/Overridden (replaced, whole, by AuthPolicy shop/health)
+AuthPolicy shop/health, generation 1, of Gateway shop/web: Accepted=True/Accepted
+AuthPolicy shop/late, generation 1, of Gateway shop/web: Accepted=False/Conflicted (applies nothing to HTTPRoute shop/web: AuthPolicy shop/route targets it, and is older); ResolvedRefs=True/ResolvedRefs

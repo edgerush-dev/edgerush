@@ -43,10 +43,10 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The API group of the Gateway API's kinds.
-const GATEWAY_GROUP: &str = "gateway.networking.k8s.io";
+pub(crate) const GATEWAY_GROUP: &str = "gateway.networking.k8s.io";
 
 /// The API group of Ingress.
-const INGRESS_GROUP: &str = "networking.k8s.io";
+pub(crate) const INGRESS_GROUP: &str = "networking.k8s.io";
 
 /// The condition on an object a RateLimitPolicy that applies targets, as GEP-713 has a
 /// policy say so on its target, so that `kubectl describe` shows it (04 §6).
@@ -425,7 +425,7 @@ pub(crate) fn refuse_overfull(
 /// Why `target`, of a policy of `namespace`, is not in `cluster`, if it is not: the object
 /// it names, or its `sectionName`, a listener of a Gateway or a ListenerSet, or a rule of a
 /// route, by name.
-fn not_there(cluster: &Cluster, namespace: &str, target: &Target) -> Option<String> {
+pub(crate) fn not_there(cluster: &Cluster, namespace: &str, target: &Target) -> Option<String> {
     let Some(sections) = sections_of(cluster, namespace, target) else {
         return Some("it is not there".to_owned());
     };
@@ -441,7 +441,7 @@ fn not_there(cluster: &Cluster, namespace: &str, target: &Target) -> Option<Stri
 /// The names of the sections of the object `target`, of a policy of `namespace`, names in
 /// `cluster`, a Gateway's or a ListenerSet's listeners or a route's rules (none for a rule
 /// of no name, and none at all for an Ingress), if it is there.
-fn sections_of<'a>(
+pub(crate) fn sections_of<'a>(
     cluster: &'a Cluster,
     namespace: &str,
     target: &Target,
@@ -575,11 +575,11 @@ enum Ignore {
 
 /// One of a policy's targets, in the policy's own namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Target {
-    group: String,
-    kind: String,
-    name: String,
-    section: Option<String>,
+pub(crate) struct Target {
+    pub(crate) group: String,
+    pub(crate) kind: String,
+    pub(crate) name: String,
+    pub(crate) section: Option<String>,
 }
 
 /// A policy taken: its targets, the names of its limits and what it ignores.
@@ -608,7 +608,7 @@ impl Target {
     }
 
     /// The target as a finding says it, of a policy of `namespace`.
-    fn said(&self, namespace: &str) -> String {
+    pub(crate) fn said(&self, namespace: &str) -> String {
         match &self.section {
             Some(section) => format!("{} {namespace}/{} section {section}", self.kind, self.name),
             None => format!("{} {namespace}/{}", self.kind, self.name),

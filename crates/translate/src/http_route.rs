@@ -7,6 +7,7 @@
 //! matches, one whose matches cannot be built left out; and every host a claim of one API
 //! takes from a claim of the other.
 
+use crate::auth::Auth;
 use crate::backend_tls::Policies;
 use crate::gateway::{GatewayOutcome, ListenerOutcome};
 use crate::protection::Unprotected;
@@ -661,6 +662,7 @@ pub(crate) fn translated(
     policies: &Policies<'_>,
     unprotected: &Unprotected,
     rate_limits: &RateLimits,
+    auth: &Auth,
     refused: impl Fn(&Rule, &BTreeMap<String, Upstream>) -> Option<String>,
 ) -> Translated {
     let mut translated = Translated::default();
@@ -780,7 +782,7 @@ pub(crate) fn translated(
         rules.push((compiled, rule.name.as_deref()));
     }
     if !rules.is_empty() {
-        translated.routes = config_routes("httproute", outcome, gateway, &rules, rate_limits);
+        translated.routes = config_routes("httproute", outcome, gateway, &rules, rate_limits, auth);
     }
     translated
 }
@@ -812,6 +814,7 @@ pub(crate) fn config_routes(
     gateway: &GatewayOutcome,
     rules: &[(Rule, Option<&str>)],
     rate_limits: &RateLimits,
+    auth: &Auth,
 ) -> Vec<Route> {
     let mut routes: Vec<Route> = Vec::new();
     for parent in &outcome.parents {
@@ -839,17 +842,21 @@ pub(crate) fn config_routes(
                     .iter()
                     .map(|(rule, rule_name)| {
                         let mut rule = on_port(rule, listener.port);
-                        // A rule that redirects is under none (07 §2).
+                        let place = Place {
+                            attachment,
+                            route: &outcome.route,
+                            rule: *rule_name,
+                        };
+                        // A rule that redirects is under no limits (07 §2), and under auth
+                        // as any other, but for a redirect to HTTPS, which the data plane
+                        // lets by (03 §5).
                         if rule.forward.is_some() {
                             rate_limits.forwards(&outcome.route);
-                            rule.rate_limits = rate_limits.of_rule(&Place {
-                                attachment,
-                                route: &outcome.route,
-                                rule: *rule_name,
-                            });
+                            rule.rate_limits = rate_limits.of_rule(&place);
                         } else {
                             rate_limits.redirects(&outcome.route, *rule_name);
                         }
+                        rule.auth = auth.of_rule(&place);
                         rule
                     })
                     .collect(),

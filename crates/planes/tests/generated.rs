@@ -22,7 +22,8 @@ use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::{
 };
 
 /// Each kind's CRD in `install/` and the module written from it, at `v1alpha1`.
-const KINDS: [(&str, &str); 4] = [
+const KINDS: [(&str, &str); 5] = [
+    ("gateway.edgerush.dev_authpolicies.yaml", "auth_policy.rs"),
     (
         "gateway.edgerush.dev_controlplanes.yaml",
         "control_plane.rs",
@@ -46,6 +47,9 @@ const PLATFORM_DEFAULTS: &str = "gateway.edgerush.dev_platformdefaults.yaml";
 
 /// The RateLimitPolicy's CRD.
 const RATE_LIMIT_POLICY: &str = "gateway.edgerush.dev_ratelimitpolicies.yaml";
+
+/// The AuthPolicy's CRD.
+const AUTH_POLICY: &str = "gateway.edgerush.dev_authpolicies.yaml";
 
 /// The Gateway's fields the DataPlane's `spec.gateway` holds.
 const GATEWAY_FIELDS: [&str; 3] = ["allowedListeners", "listeners", "tls"];
@@ -84,7 +88,7 @@ const LIMIT_COPY: Markers = Markers {
     indent: "                  ",
 };
 
-/// Gateway API's PolicyStatus in the RateLimitPolicy's CRD, under `status.properties`.
+/// Gateway API's PolicyStatus in each policy's CRD, under `status.properties`.
 const POLICY_STATUS_COPY: Markers = Markers {
     starts_after: "              # Gateway API's PolicyStatus, copied by the test; not to be edited.",
     ends_before: "              # End of Gateway API's PolicyStatus.",
@@ -266,6 +270,7 @@ fn the_copies_are_what_they_copy_and_the_modules_what_the_crds_make() {
     let data_plane = path("install", DATA_PLANE);
     let platform_defaults = path("install", PLATFORM_DEFAULTS);
     let rate_limit_policy = path("install", RATE_LIMIT_POLICY);
+    let auth_policy = path("install", AUTH_POLICY);
     if write {
         let yaml = with_copy(&read(&data_plane), &GATEWAY_COPY, &gateway_fields());
         std::fs::write(&data_plane, yaml).expect("the CRD is written");
@@ -277,6 +282,8 @@ fn the_copies_are_what_they_copy_and_the_modules_what_the_crds_make() {
         let policy = with_copy(&policy, &LIMIT_COPY, &limit(&read(&data_plane)));
         let policy = with_copy(&policy, &POLICY_STATUS_COPY, &policy_status());
         std::fs::write(&rate_limit_policy, policy).expect("the CRD is written");
+        let policy = with_copy(&read(&auth_policy), &POLICY_STATUS_COPY, &policy_status());
+        std::fs::write(&auth_policy, policy).expect("the CRD is written");
     }
     let copy_is_the_gateways = copied_gateway_fields(&read(&data_plane)) == gateway_fields();
     let copy_is_the_data_planes = copied_data_plane_fields(&read(&platform_defaults))
@@ -284,6 +291,7 @@ fn the_copies_are_what_they_copy_and_the_modules_what_the_crds_make() {
     let limit_is_the_data_planes =
         copied_limit(&read(&rate_limit_policy)) == limit(&read(&data_plane));
     let status_is_gateway_apis = copied_policy_status(&read(&rate_limit_policy)) == policy_status();
+    let auth_status_is_gateway_apis = copied_policy_status(&read(&auth_policy)) == policy_status();
 
     let mut stale = Vec::new();
     for (crd, module_file) in KINDS {
@@ -317,6 +325,11 @@ fn the_copies_are_what_they_copy_and_the_modules_what_the_crds_make() {
     assert!(
         status_is_gateway_apis,
         "the RateLimitPolicy's status is not Gateway API's PolicyStatus; write it again with \
+         EDGERUSH_WRITE_TYPES=1 cargo test -p edgerush-planes --test generated"
+    );
+    assert!(
+        auth_status_is_gateway_apis,
+        "the AuthPolicy's status is not Gateway API's PolicyStatus; write it again with \
          EDGERUSH_WRITE_TYPES=1 cargo test -p edgerush-planes --test generated"
     );
     assert!(

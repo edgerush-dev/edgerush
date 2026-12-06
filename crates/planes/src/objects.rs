@@ -50,6 +50,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use serde::Serialize;
 
+use crate::auth_policy::AuthPolicy;
 use crate::control_plane::{ControlPlane, ControlPlaneWatchNamespacesSelector};
 use crate::data_plane::{DataPlane, DataPlaneRateLimiting};
 use crate::gateway_first::carried;
@@ -898,8 +899,9 @@ pub fn registration_name(control_plane: &str) -> String {
 }
 
 /// `control_plane`'s webhook registration, trusting `bundle`, its Service named `service`:
-/// Ingresses and RateLimitPolicies made or changed in its watch scope sent there for
-/// review, and admitted as for an outage where no answer comes (04 §3). Each kind is a
+/// Ingresses, RateLimitPolicies and AuthPolicies made or changed in its watch scope sent
+/// there for review, and admitted as for an outage where no answer comes (04 §3): an
+/// AuthPolicy admitted so that cannot be served answers 500, never letting a request by. Each kind is a
 /// webhook of its own, so that a refusal names what judged it.
 fn registration(
     control_plane: &ControlPlane,
@@ -944,6 +946,11 @@ fn registration(
                 RateLimitPolicy::GROUP,
                 RateLimitPolicy::VERSION,
                 RateLimitPolicy::URL_PATH_SEGMENT,
+            ),
+            hook(
+                AuthPolicy::GROUP,
+                AuthPolicy::VERSION,
+                AuthPolicy::URL_PATH_SEGMENT,
             ),
         ]),
     }

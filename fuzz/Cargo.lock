@@ -536,6 +536,7 @@ dependencies = [
  "edgerush-certificates",
  "edgerush-config",
  "edgerush-gateway-api",
+ "edgerush-jwt",
  "edgerush-planes",
  "k8s-openapi",
  "serde",

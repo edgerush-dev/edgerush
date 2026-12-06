@@ -464,12 +464,14 @@ fn a_webhook_is_registered_only_once_its_authority_s_bundle_is_published() {
         names,
         [
             "payments.ingresses.gateway.edgerush.dev",
-            "payments.ratelimitpolicies.gateway.edgerush.dev"
+            "payments.ratelimitpolicies.gateway.edgerush.dev",
+            "payments.authpolicies.gateway.edgerush.dev"
         ]
     );
     for (webhook, (group, version, resource)) in webhooks.iter().zip([
         ("networking.k8s.io", "v1", "ingresses"),
         ("gateway.edgerush.dev", "v1alpha1", "ratelimitpolicies"),
+        ("gateway.edgerush.dev", "v1alpha1", "authpolicies"),
     ]) {
         a_webhook_reviewing(webhook, group, version, resource);
     }

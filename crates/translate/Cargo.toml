@@ -13,7 +13,9 @@ edgerush-certificates.workspace = true
 edgerush-config.workspace = true
 # The Gateway API kinds translated.
 edgerush-gateway-api.workspace = true
-# RateLimitPolicies, EdgeRush's own kind, as the API server holds them; and the DataPlane's
+# An AuthPolicy's key set read as the data plane will read it, by the same code.
+edgerush-jwt.workspace = true
+# RateLimitPolicies and AuthPolicies, EdgeRush's own kinds, as the API server holds them; and the DataPlane's
 # limit, which a policy's limits are copies of, read alike.
 edgerush-planes.workspace = true
 k8s-openapi.workspace = true

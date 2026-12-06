@@ -177,10 +177,11 @@ k apply --server-side -f "$install/gateway.edgerush.dev_controlplanes.yaml" \
     -f "$install/gateway.edgerush.dev_dataplanes.yaml" \
     -f "$install/gateway.edgerush.dev_platformdefaults.yaml" \
     -f "$install/gateway.edgerush.dev_ratelimitpolicies.yaml" \
+    -f "$install/gateway.edgerush.dev_authpolicies.yaml" \
     -f "$install/roles.yaml" -f "$install/admission.yaml" >/dev/null
 k wait --for condition=Established --timeout=60s \
     crd/controlplanes.gateway.edgerush.dev crd/dataplanes.gateway.edgerush.dev \
-    crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev >/dev/null
+    crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev >/dev/null
 k apply --server-side -f "$install/operator.yaml" >/dev/null
 k -n edgerush-system rollout status deploy/edgerush-operator --timeout=120s >/dev/null ||
     fail "the operator never ran"
@@ -1190,6 +1191,27 @@ echo "$refused" | grep -qF 'admission webhook "hooked.ratelimitpolicies.gateway.
     fail "a RateLimitPolicy refused, but not by its webhook or not for why: $refused"
 admitted=$(windowed_policy 1m) || fail "a RateLimitPolicy whose limits compile was refused: $admitted"
 pass "a RateLimitPolicy whose limits do not compile is refused at admission, with why, by a webhook of its own; one whose do, admitted"
+
+# An AuthPolicy trusting one issuer of the key set `$1`, which the CRD's schema lets by;
+# judged alone, its route not there.
+keyed_policy() {
+    k -n hooked apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AuthPolicy
+metadata: { name: checkout }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: shop }]
+  jwt: { issuers: [{ issuer: 'https://idp.example/', jwks: { inline: '$1' } }] }
+EOF
+}
+modulus="$(printf 'wcHB%.0s' $(seq 85))wQ"
+refused=$(keyed_policy "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"$modulus\",\"e\":\"AQAB\",\"d\":\"AQAB\"}]}") &&
+    fail "an AuthPolicy of a key set holding private material was admitted: $refused"
+echo "$refused" | grep -qF 'admission webhook "hooked.authpolicies.gateway.edgerush.dev" denied the request: none of its issuers can be served (https://idp.example/: key 0 holds private material (d); a key set is public keys alone)' ||
+    fail "an AuthPolicy refused, but not by its webhook or not for why: $refused"
+admitted=$(keyed_policy "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"$modulus\",\"e\":\"AQAB\"}]}") ||
+    fail "an AuthPolicy whose issuer can be served was refused: $admitted"
+pass "an AuthPolicy of an issuer that cannot be served is refused at admission, with why, by a webhook of its own; one whose can, admitted"
 
 # Turned off: no registration, no listener, and the Ingress judged in status alone.
 k -n hooked patch controlplane hooked --type=merge -p '{"spec":{"webhook":{"enabled":false}}}' >/dev/null
