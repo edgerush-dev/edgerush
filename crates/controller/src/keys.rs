@@ -232,7 +232,9 @@ pub(crate) async fn fetch(
             for url in schedule.take(Instant::now()) {
                 let fetching = Rc::clone(&fetching);
                 running.spawn_local(async move {
-                    let outcome = fetching.fetcher.fetch(&url, &*fetching.refusal).await;
+                    // Every URL wanted is one the platform and its issuer permit, plain
+                    // http among them (`fetched_urls`).
+                    let outcome = fetching.fetcher.fetch(&url, &*fetching.refusal, true).await;
                     (url, outcome)
                 });
             }

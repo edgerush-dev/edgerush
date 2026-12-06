@@ -6,6 +6,7 @@ use edgerush_control_stream::Staging;
 use edgerush_controller::status::address;
 use edgerush_kubernetes::Timing;
 use edgerush_kubernetes::testing::{Answer, Fake, answer, token};
+use edgerush_planes::platform_defaults::PlatformDefaults;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -286,6 +287,9 @@ async fn cluster() -> Fake {
             "/apis/gateway.edgerush.dev/v1alpha1/authpolicies" => {
                 list("AuthPolicy", "gateway.edgerush.dev/v1alpha1", "")
             }
+            "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults" => {
+                list("PlatformDefaults", "gateway.edgerush.dev/v1alpha1", "")
+            }
             // The control plane's own Service's endpoints, one not ready, and another
             // Service's, which are not the gateway's.
             "/apis/discovery.k8s.io/v1/namespaces/edge/endpointslices" => list(
@@ -399,7 +403,7 @@ async fn each_translation_is_said_and_written_as_a_harness_file() {
         lines[0],
         "waiting to have listed ingressclasses in the cluster, ingresses in the cluster, \
          services in the cluster, secrets in the cluster, ratelimitpolicies in the cluster, \
-         authpolicies in the cluster"
+         authpolicies in the cluster, platformdefaults in the cluster"
     );
     assert!(
         lines.iter().any(|line| line.starts_with(
@@ -795,6 +799,68 @@ fn classes(listed: bool) -> Listed<IngressClass> {
     }
 }
 
+/// The platform's PlatformDefaults, `default`, listed or not, its `keyFetch` the YAML
+/// `key_fetch`.
+fn defaults(listed: bool, key_fetch: &str) -> Listed<PlatformDefaults> {
+    Listed {
+        listed,
+        objects: vec![
+            serde_saphyr::from_str(&format!(
+                "metadata: {{ name: default }}\nspec: {{ keyFetch: {key_fetch} }}\n"
+            ))
+            .unwrap(),
+        ],
+    }
+}
+
+/// A review of AuthPolicy `shop`, its one issuer's key set fetched from `uri`.
+fn auth_review_of(uid: &str, uri: &str) -> Vec<u8> {
+    format!(
+        r#"{{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{{"uid":"{uid}","kind":{{"group":"gateway.edgerush.dev","version":"v1alpha1","kind":"AuthPolicy"}},"operation":"CREATE","object":{{"metadata":{{"name":"shop","namespace":"shop"}},"spec":{{"targetRefs":[{{"group":"gateway.networking.k8s.io","kind":"HTTPRoute","name":"shop"}}],"jwt":{{"issuers":[{{"issuer":"https://idp.example/","jwks":{{"uri":"{uri}"}}}}]}}}}}}}}}}"#
+    )
+    .into_bytes()
+}
+
+/// An AuthPolicy is judged by what the platform's PlatformDefaults allows of the key sets
+/// fetched: 503 until they are listed, as there is nothing yet to judge it by; refused
+/// with why where its URL's host is off the platform's list, admitted where it is on it.
+#[test]
+fn an_auth_policy_is_judged_by_the_platforms_list() {
+    let planes = harness_planes(&[("", &plane())]);
+    let answer = review(
+        &planes,
+        &classes(true),
+        &defaults(false, "{}"),
+        &auth_review_of("u-1", "https://idp.example/keys"),
+    );
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        String::from_utf8(answer.body).unwrap(),
+        "the PlatformDefaults are not listed yet"
+    );
+    let listing = defaults(true, "{ hosts: [keycloak.auth.svc] }");
+    let answered = |uri: &str| {
+        let answer = review(
+            &planes,
+            &classes(true),
+            &listing,
+            &auth_review_of("u-2", uri),
+        );
+        assert_eq!(answer.status, StatusCode::OK);
+        serde_json::from_slice::<serde_json::Value>(&answer.body).unwrap()
+    };
+    let refused = answered("https://idp.example/keys");
+    assert_eq!(refused["response"]["allowed"], false);
+    assert_eq!(
+        refused["response"]["status"]["message"],
+        "none of its issuers can be served (https://idp.example/: its keys at \
+         https://idp.example/keys may not be fetched: idp.example is not one of the hosts the \
+         platform lists)"
+    );
+    let admitted = answered("https://keycloak.auth.svc/certs");
+    assert_eq!(admitted["response"]["allowed"], true);
+}
+
 /// With --control-plane, the data plane's settings are its DataPlane's, in the cluster's
 /// own domain unless one is given; never with --data-plane too.
 #[test]
@@ -850,7 +916,12 @@ fn a_control_plane_reads_its_data_plane_or_a_file_is_given_but_not_both() {
 /// a review is answered 503, as there is nothing to judge it for.
 #[test]
 fn a_review_waits_on_the_data_planes_settings() {
-    let answer = review(&Planes::new(), &classes(true), &review_of("u-1", "{}"));
+    let answer = review(
+        &Planes::new(),
+        &classes(true),
+        &defaults(true, "{}"),
+        &review_of("u-1", "{}"),
+    );
     assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         String::from_utf8(answer.body).unwrap(),
@@ -862,7 +933,7 @@ fn a_review_waits_on_the_data_planes_settings() {
 fn a_review_is_answered_once_the_classes_are_listed_and_what_is_none_is_a_bad_request() {
     let planes = harness_planes(&[("", &plane())]);
     let answered = |listed: bool, body: &[u8]| {
-        let answer = review(&planes, &classes(listed), body);
+        let answer = review(&planes, &classes(listed), &defaults(true, "{}"), body);
         (answer.status, String::from_utf8(answer.body).unwrap())
     };
     let (status, body) = answered(false, &review_of("u-1", "{}"));
@@ -902,7 +973,7 @@ fn a_rate_limit_policy_is_judged_without_waiting_on_settings_or_classes() {
     let planes = harness_planes(&[("", &plane())]);
     for (planes, listed) in [(&Planes::new(), false), (&planes, false), (&planes, true)] {
         let answered = |body: &[u8]| {
-            let answer = review(planes, &classes(listed), body);
+            let answer = review(planes, &classes(listed), &defaults(true, "{}"), body);
             assert_eq!(answer.status, StatusCode::OK);
             serde_json::from_slice::<serde_json::Value>(&answer.body).unwrap()
         };
@@ -942,7 +1013,12 @@ fn harness_planes(planes: &[(&str, &str)]) -> Planes {
 fn a_review_is_judged_by_the_data_plane_of_the_ingresss_class() {
     let other = plane_with("").replace("ingress_class: edge", "ingress_class: other");
     let judged = |planes: &Planes, uid: &str, annotations: &str| {
-        let answer = review(planes, &classes(true), &review_of(uid, annotations));
+        let answer = review(
+            planes,
+            &classes(true),
+            &defaults(true, "{}"),
+            &review_of(uid, annotations),
+        );
         assert_eq!(answer.status, StatusCode::OK);
         let body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
         body["response"]["allowed"].as_bool().unwrap()
@@ -1913,6 +1989,9 @@ async fn secured_cluster(certificate: &Certificate) -> Fake {
             }
             "/apis/gateway.edgerush.dev/v1alpha1/authpolicies" => {
                 list("AuthPolicy", "gateway.edgerush.dev/v1alpha1", "")
+            }
+            "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults" => {
+                list("PlatformDefaults", "gateway.edgerush.dev/v1alpha1", "")
             }
             _ => answer(500, ""),
         }

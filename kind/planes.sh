@@ -31,7 +31,9 @@
 #     watch, with a selector where it takes none or none where it takes one, of a scope it
 #     cannot allow, or of an operator Kubernetes does not have; a DataPlane naming a
 #     Gateway beside a gateway or ingress of its own; a Gateway-first entry holding
-#     ingress, or two entries of one class; rate limiting of a mode the DataPlane does not
+#     ingress, or two entries of one class; a key fetch's host in upper case, of a port,
+#     its wildcard not leftmost or alone, a host twice or more than 64, or plain http of a
+#     value other than Allow; rate limiting of a mode the DataPlane does not
 #     take or of none, a bound on keys with it disabled or that, with half as much again,
 #     its memory limit cannot hold (by an admission policy), the synchronous mode without how
 #     a request waits or that given in another mode, a wait without what decides an owner
@@ -53,9 +55,12 @@
 #     both, anonymous holding a field, of no issuer or more than 16, naming an issuer
 #     twice, of an empty issuer, of no key set or an empty one, naming an audience twice,
 #     or of more than 64 audiences, of a key set both inline and fetched or neither, or
-#     fetched from a URL not https, naming a user or a fragment, or that is no URL; and
-#     AuthPolicies on each level it takes, whole and by section, asking a token of 16
-#     issuers, of a key set fetched, and asking none, are admitted;
+#     fetched from a URL neither https nor http, over http without plainHttp Allow, naming
+#     a user or a fragment, or that is no URL, or plainHttp of a value other than Allow;
+#     and AuthPolicies on each level it takes, whole and by section, asking a token of 16
+#     issuers, of a key set fetched, over https and over http allowed, and asking none, are
+#     admitted, and PlatformDefaults of a key fetch's list, exact and wildcard, and plain
+#     http allowed;
 #   - a naming of the rate-limiting service's pods in a ControlPlane's status is read back
 #     as it was written, a member id of 64 bits among it, and is refused of no generation,
 #     of a member id that is no number or begins with a zero, or of no table;
@@ -249,6 +254,17 @@ refused "a Gateway-first entry holding ingress" "unknown field" "$(platform_defa
       dataPlane: { ingress: { httpPort: 80, httpsPort: 443 } }')"
 refused "two Gateway-first entries of one class" "Duplicate value" "$(platform_defaults default 'spec:
   gatewayClasses: [{ name: payments }, { name: payments }]')"
+# `key_fetch <keyFetch>`: PlatformDefaults of that key fetch.
+key_fetch() { platform_defaults default "spec: { keyFetch: $1 }"; }
+admitted "PlatformDefaults of a key fetch's list and plain http" "$(key_fetch "{ hosts: [keycloak.auth.svc, '*.okta.com'], plainHttp: Allow }")"
+admitted "PlatformDefaults of a key fetch of 64 hosts" "$(key_fetch "{ hosts: [$(seq -s, -f 'idp%g.example' 1 64)] }")"
+refused "a key fetch's host in upper case" "spec.keyFetch.hosts[0]" "$(key_fetch '{ hosts: [Keycloak.auth.svc] }')"
+refused "a key fetch's host of a port" "spec.keyFetch.hosts[0]" "$(key_fetch "{ hosts: ['idp.example:443'] }")"
+refused "a key fetch's wildcard not leftmost" "spec.keyFetch.hosts[0]" "$(key_fetch "{ hosts: ['idp.*.example'] }")"
+refused "a key fetch's wildcard alone" "spec.keyFetch.hosts[0]" "$(key_fetch "{ hosts: ['*'] }")"
+refused "a key fetch's host twice" "Duplicate value" "$(key_fetch '{ hosts: [idp.example, idp.example] }')"
+refused "a key fetch of more than 64 hosts" "spec.keyFetch.hosts" "$(key_fetch "{ hosts: [$(seq -s, -f 'idp%g.example' 1 65)] }")"
+refused "a key fetch's plain http of another value" "spec.keyFetch.plainHttp" "$(key_fetch '{ plainHttp: Yes }')"
 
 # What the DataPlane's rules refuse.
 refused "a DataPlane whose name is no DNS label" "must be a DNS label" "$(data_plane pub.lic '  ingress: { httpPort: 80, httpsPort: 443 }')"
@@ -534,10 +550,19 @@ refused "an AuthPolicy of a key set inline and fetched" "exactly one of the two"
   jwt: { issuers: [{ issuer: 'https://idp.example/', jwks: { inline: '{}', uri: 'https://idp.example/keys' } }] }")"
 refused "an AuthPolicy of a key set neither inline nor fetched" "exactly one of the two" "$(auth "  targetRefs: [$(target Gateway web)]
   jwt: { issuers: [{ issuer: 'https://idp.example/', jwks: {} }] }")"
-refused "an AuthPolicy fetching over plain http" "an https URL" "$(fetched 'http://idp.example/keys')"
-refused "an AuthPolicy fetching from a URL naming a user" "an https URL" "$(fetched 'https://me@idp.example/keys')"
-refused "an AuthPolicy fetching from a URL of a fragment" "an https URL" "$(fetched 'https://idp.example/keys#k1')"
-refused "an AuthPolicy fetching from no URL" "an https URL" "$(fetched 'https://')"
+# `fetched_over <uri> <plainHttp>`: the same, its plainHttp `plainHttp`.
+fetched_over() {
+    auth "  targetRefs: [$(target Gateway web)]
+  jwt: { issuers: [{ issuer: 'https://idp.example/', jwks: { uri: '$1', plainHttp: $2 } }] }"
+}
+admitted "an AuthPolicy fetching over plain http, plainHttp Allow" "$(fetched_over 'http://keycloak.auth.svc/certs' Allow)"
+admitted "an AuthPolicy fetching over https, plainHttp Allow beside it" "$(fetched_over 'https://idp.example/keys' Allow)"
+refused "an AuthPolicy fetching over plain http without plainHttp Allow" "an http uri needs plainHttp Allow" "$(fetched 'http://idp.example/keys')"
+refused "an AuthPolicy's plainHttp of another value" "spec.jwt.issuers[0].jwks.plainHttp" "$(fetched_over 'http://idp.example/keys' Yes)"
+refused "an AuthPolicy fetching from a URL of another scheme" "an https or http URL" "$(fetched 'ftp://idp.example/keys')"
+refused "an AuthPolicy fetching from a URL naming a user" "an https or http URL" "$(fetched 'https://me@idp.example/keys')"
+refused "an AuthPolicy fetching from a URL of a fragment" "an https or http URL" "$(fetched 'https://idp.example/keys#k1')"
+refused "an AuthPolicy fetching from no URL" "an https or http URL" "$(fetched 'https://')"
 refused "an AuthPolicy naming an audience twice" "Duplicate value" "$(auth "  targetRefs: [$(target Gateway web)]
   jwt: { issuers: [{ issuer: 'https://idp.example/', audiences: [shop, shop], jwks: { inline: '{}' } }] }")"
 refused "an AuthPolicy of 65 audiences" "spec.jwt.issuers[0].audiences" "$(auth "  targetRefs: [$(target Gateway web)]

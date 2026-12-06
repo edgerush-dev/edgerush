@@ -78,7 +78,10 @@
 #     an Ingress of its class that would be left out is refused with why, one that
 #     translates admitted, one of another class admitted however it is; a RateLimitPolicy
 #     whose limit does not compile, though the CRD's schema lets it by, refused with why by
-#     a webhook of its own, one whose limits do admitted; the webhook turned
+#     a webhook of its own, one whose limits do admitted; an AuthPolicy of an issuer that
+#     cannot be served refused with why by a webhook of its own, one whose can admitted,
+#     and one whose key set is fetched from a host PlatformDefaults `default` leaves off
+#     its list refused with why, one on it admitted; the webhook turned
 #     off, the registration and the listener gone, that Ingress and that policy admitted,
 #     the Ingress judged by the control plane alone; on again and the ControlPlane deleted,
 #     the registration gone;
@@ -1212,6 +1215,33 @@ echo "$refused" | grep -qF 'admission webhook "hooked.authpolicies.gateway.edger
 admitted=$(keyed_policy "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"$modulus\",\"e\":\"AQAB\"}]}") ||
     fail "an AuthPolicy whose issuer can be served was refused: $admitted"
 pass "an AuthPolicy of an issuer that cannot be served is refused at admission, with why, by a webhook of its own; one whose can, admitted"
+
+# An AuthPolicy whose issuer's key set is fetched from `$1`, judged by the platform's list.
+fetched_policy() {
+    k -n hooked apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AuthPolicy
+metadata: { name: checkout }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: shop }]
+  jwt: { issuers: [{ issuer: 'https://idp.example/', jwks: { uri: '$1' } }] }
+EOF
+}
+k apply -f - >/dev/null <<EOF
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: PlatformDefaults
+metadata: { name: default }
+spec:
+  keyFetch: { hosts: ['*.keys.example'] }
+EOF
+off_list='admission webhook "hooked.authpolicies.gateway.edgerush.dev" denied the request: none of its issuers can be served (https://idp.example/: its keys at https://idp.example/keys may not be fetched: idp.example is not one of the hosts the platform lists)'
+# Its answer read whole: refused, kubectl fails, which a pipe would take for the outcome.
+until_true '[[ $(fetched_policy https://idp.example/keys) == *"$off_list"* ]]' 60 ||
+    fail "an AuthPolicy whose key set's host is off the platform's list is not refused by its webhook, or not for why: $(fetched_policy https://idp.example/keys)"
+admitted=$(fetched_policy https://tenant.keys.example/keys) ||
+    fail "an AuthPolicy whose key set's host is on the platform's list was refused: $admitted"
+pass "an AuthPolicy whose key set's host PlatformDefaults leaves off its list is refused at admission, with why; one on it, admitted"
+k delete platformdefaults default >/dev/null
 
 # Turned off: no registration, no listener, and the Ingress judged in status alone.
 k -n hooked patch controlplane hooked --type=merge -p '{"spec":{"webhook":{"enabled":false}}}' >/dev/null

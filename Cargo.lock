@@ -736,6 +736,7 @@ dependencies = [
  "edgerush-jwt",
  "edgerush-planes",
  "k8s-openapi",
+ "proptest",
  "serde",
  "serde-saphyr",
  "thiserror",

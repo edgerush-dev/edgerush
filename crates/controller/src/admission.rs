@@ -5,8 +5,10 @@
 //! An Ingress is judged alone, translated with no other Ingress, Service or Secret, and
 //! refused only where it does not translate into something the proxy accepts. A
 //! RateLimitPolicy is judged alone likewise, with no other policy, no target and no
-//! DataPlane, and refused only where its limits do not compile; an AuthPolicy alike, and
-//! refused only where an issuer of it cannot be served. So nothing
+//! DataPlane, and refused only where its limits do not compile; an AuthPolicy alike, but
+//! for what the platform's PlatformDefaults allows of the key sets fetched, and refused
+//! only where an issuer of it cannot be served or may not be fetched from where it says. So
+//! nothing
 //! is said of what hangs on other objects, and nothing answered names one: anyone who can
 //! reach the webhook can send it a review, not only the API server. For the same reason
 //! what is read is untrusted. A review that is not one is an error, which the listener
@@ -15,6 +17,7 @@
 
 use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
+use edgerush_translate::key_fetch::KeyFetch;
 use edgerush_translate::{
     Cluster, Plane, auth_policy_refused_alone, policy_refused_alone, translate,
 };
@@ -173,11 +176,12 @@ pub fn judge_policy(policy: &RateLimitPolicy) -> Option<String> {
 
 /// Why `policy` is refused, if it is: alone, it says both `jwt` and `anonymous`, or
 /// neither, or an issuer of it cannot be served, as its key set is not one the data plane
-/// takes or BoringSSL takes none of its keys. Its targets, and whose they are, are for its
-/// status to say.
+/// takes or BoringSSL takes none of its keys, or may not be fetched from where it says, as
+/// `platform`, what the platform's PlatformDefaults allows, has it. Its targets, and whose
+/// they are, are for its status to say.
 #[must_use]
-pub fn judge_auth_policy(policy: &AuthPolicy) -> Option<String> {
-    auth_policy_refused_alone(&policy.spec)
+pub fn judge_auth_policy(policy: &AuthPolicy, platform: &KeyFetch) -> Option<String> {
+    auth_policy_refused_alone(&policy.spec, platform)
 }
 
 /// The answer to the review `uid`: admitted, or refused for the reason given.
@@ -381,11 +385,11 @@ mod tests {
             panic!("not read as an AuthPolicy: {:?}", review.asked);
         };
         assert_eq!(policy.metadata.name.as_deref(), Some("shop"));
-        assert_eq!(judge_auth_policy(&policy), None);
+        assert_eq!(judge_auth_policy(&policy, &KeyFetch::default()), None);
         let private = good_keys().replace(r#""e":"AQAB""#, r#""e":"AQAB","d":"AQAB""#);
         let refused: AuthPolicy = serde_json::from_value(shop_auth(&private)).unwrap();
         assert_eq!(
-            judge_auth_policy(&refused).as_deref(),
+            judge_auth_policy(&refused, &KeyFetch::default()).as_deref(),
             Some(
                 "none of its issuers can be served (https://idp.example/: key 0 holds private \
                  material (d); a key set is public keys alone)"
