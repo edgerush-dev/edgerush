@@ -157,7 +157,7 @@ pub fn render_store(observed: Observed) -> String {
     let name = "edgerush_rate_limit_paced_copy_bytes_sent_total";
     let help = "Bytes, by the store's count, of whole copies and copies in parts sent to \
                 replicas, parts sent again among them: a catch-up shows as a rate held at the \
-                pace, 12 MiB a second, for as long as it lasts.";
+                pace, 24 MiB a second, for as long as it lasts.";
     scrape.family(name, Kind::Counter, help);
     scrape.sample(name, &[], observed.paced_sent);
     let name = "edgerush_rate_limit_paced_copy_bytes_taken_total";
