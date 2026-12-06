@@ -7,7 +7,7 @@
 #   kind/served.sh 1.37          make the cluster, run every check, delete the cluster
 #   KEEP=1 kind/served.sh 1.37   the same, the cluster left for a look
 #
-# The binary is built and installed as kind/operator.sh does it. ControlPlane `edge` runs
+# The binaries are built and installed as kind/operator.sh does it. ControlPlane `edge` runs
 # two replicas; DataPlane `web` limits locally, and serves Ingress `shop`. Then:
 #   - RateLimitPolicy `holder`, generous, holds the limit name `taken`; `shop`, made after
 #     it, limits each client of the Ingress to 2 a minute: the data plane answers 429 once
@@ -77,11 +77,11 @@ condition_is() {
     return 1
 }
 
-echo "== building the binary and its image"
-cargo build -q --release --locked -p edgerush
+echo "== building the binaries and their image"
+cargo build -q --release --locked -p edgerush -p edgerush-ratelimit-service
 image=target/kind/image
 rm -rf "$image" && mkdir -p "$image"
-cp target/release/edgerush "$image/"
+cp target/release/edgerush target/release/edgerush-ratelimit-service "$image/"
 sed "s|BASE|$BASE|" kind/discovery/Dockerfile > "$image/Dockerfile"
 docker build -q -t edgerush:dev "$image" >/dev/null
 kind load docker-image edgerush:dev --name "$name" >/dev/null
