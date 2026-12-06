@@ -88,9 +88,10 @@ impl Config {
     /// and taken out after 600 ms, elections spread over 200 ms, copies every 10 ms, 256 shards
     /// with two replicas each, a gone member's slots refilled after 2 minutes, forming
     /// waiting 5 s on a pod holding the latest table, no cap
-    /// on keys, copies in parts of 1 MiB, 2 MiB of them unanswered at most, at 12 MiB a second
-    /// (a third of a store's thread on the laptop it was measured on, #616), and a warning of
-    /// a peer's wall clock 250 ms off.
+    /// on keys, copies in parts of 1 MiB, 2 MiB of them unanswered at most, at 24 MiB a second
+    /// (a catch-up half as long as at 12, its replaced pod's asks waiting up to ~70 ms as it
+    /// ends at a 3 GiB cap, against ~36 ms at 12, #727), and a warning of a peer's wall clock
+    /// 250 ms off.
     #[must_use]
     pub const fn defaults() -> Self {
         Self {
@@ -106,7 +107,7 @@ impl Config {
             max_key_bytes: None,
             part_bytes: 1 << 20,
             window_bytes: 2 << 20,
-            pace_bytes: 12 << 20,
+            pace_bytes: 24 << 20,
             skew_warning: ms(250),
         }
     }
