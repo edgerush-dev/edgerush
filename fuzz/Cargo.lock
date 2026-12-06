@@ -295,7 +295,9 @@ dependencies = [
  "edgerush-cluster",
  "edgerush-config",
  "edgerush-control-stream",
+ "edgerush-egress",
  "edgerush-gateway-api",
+ "edgerush-key-fetch",
  "edgerush-kubernetes",
  "edgerush-planes",
  "edgerush-ratelimit-service",
@@ -322,6 +324,10 @@ version = "0.0.0"
 dependencies = [
  "thiserror",
 ]
+
+[[package]]
+name = "edgerush-egress"
+version = "0.0.0"
 
 [[package]]
 name = "edgerush-explain"
@@ -394,6 +400,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "edgerush-key-fetch"
+version = "0.0.0"
+dependencies = [
+ "boring",
+ "bytes",
+ "edgerush-egress",
+ "edgerush-jwt",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "thiserror",
+ "tokio",
+ "tokio-boring",
+]
+
+[[package]]
 name = "edgerush-kubernetes"
 version = "0.0.0"
 dependencies = [
@@ -443,6 +466,7 @@ dependencies = [
  "edgerush-cluster-asynchronous",
  "edgerush-config",
  "edgerush-discovery",
+ "edgerush-egress",
  "edgerush-filters",
  "edgerush-jwt",
  "edgerush-kubernetes",

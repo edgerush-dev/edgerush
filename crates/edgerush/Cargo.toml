@@ -32,6 +32,9 @@ edgerush-proxy.workspace = true
 edgerush-translate.workspace = true
 # What `dns` upstreams' names resolve to: the queries and answers (03 §6).
 edgerush-dns.workspace = true
+# The key sets AuthPolicies' issuers are fetched from, by the control plane's leader
+# (04 §4).
+edgerush-key-fetch.workspace = true
 # The webhook's answers, by status.
 http.workspace = true
 k8s-openapi.workspace = true

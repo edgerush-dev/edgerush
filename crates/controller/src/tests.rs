@@ -322,6 +322,11 @@ fn hear(heard: &Rc<RefCell<Heard>>) -> impl Fn(Said<'_>) + 'static {
                 Some(error) => format!("events forbidden: {error}"),
                 None => "events written again".to_owned(),
             },
+            Said::KeysFetched { uri, outcome } => match outcome {
+                Ok(_) => format!("keys of {uri} fetched"),
+                Err(failure) => format!("keys of {uri} not fetched: {failure}"),
+            },
+            Said::KeysHeld(held) => format!("keys held: {}", held.len()),
         };
         heard.lines.push(line);
     }
@@ -799,7 +804,7 @@ async fn the_gateway_apis_kinds_are_followed_as_their_crds_say() {
                         Debounce::default(),
                         None,
                         acks(),
-                        None,
+                        None, None,
                         "replica".to_owned(),
                         said,
                     )
@@ -1207,6 +1212,7 @@ async fn the_cluster_is_translated_once_every_kind_is_listed_and_again_when_it_c
                         None,
                         acks(),
                         None,
+                        None,
                         "replica".to_owned(),
                         said,
                     )
@@ -1396,6 +1402,7 @@ async fn held_back_then_taken_on(snapshots: bool) {
                             snapshot: watch::channel(None).0,
                             settings: Rc::new(|_| None),
                         }),
+                        None,
                         "replica".to_owned(),
                         said,
                     )
@@ -1542,6 +1549,7 @@ async fn a_data_planes_served_says_which_generation_is_served_and_why_one_is_hel
                         Debounce::default(),
                         Some(leading),
                         acks(),
+                        None,
                         None,
                         "replica".to_owned(),
                         said,
@@ -1752,6 +1760,7 @@ async fn the_settings_are_followed_as_they_change() {
                         None,
                         acks(),
                         None,
+                        None,
                         "replica".to_owned(),
                         said,
                     )
@@ -1859,6 +1868,7 @@ async fn secrets_are_followed_in_the_gateways_namespace_beside_the_scope() {
                     None,
                     acks(),
                     None,
+                    None,
                     "replica".to_owned(),
                     |_| {},
                 )
@@ -1930,6 +1940,7 @@ async fn each_namespace_of_the_scope_is_followed_and_all_are_translated_together
                         Debounce::default(),
                         None,
                         acks(),
+                        None,
                         None,
                         "replica".to_owned(),
                         said,
@@ -2196,6 +2207,7 @@ async fn each_ingress_status_is_written_as_the_config_handed_on_serves_it() {
                         None,
                         acks(),
                         None,
+                        None,
                         "replica".to_owned(),
                         said,
                     )
@@ -2298,6 +2310,7 @@ async fn a_rate_limit_policys_status_is_written_of_the_ingress_it_reaches_and_on
                         Debounce::default(),
                         None,
                         acks(),
+                        None,
                         None,
                         "replica".to_owned(),
                         said,
@@ -2413,6 +2426,7 @@ async fn an_auth_policys_status_is_written_of_the_ingress_it_reaches_and_once() 
                         None,
                         acks(),
                         None,
+                        None,
                         "replica".to_owned(),
                         said,
                     )
@@ -2478,6 +2492,285 @@ async fn an_auth_policys_status_is_written_of_the_ingress_it_reaches_and_once() 
     assert_eq!(said, [(&accepted, &true_, &two), (&resolved, &true_, &two)]);
 }
 
+/// An issuer's key set, of one RSA key of 2048 bits, `kid` `k1`, with a member not read.
+fn issuers_key_set() -> String {
+    format!(
+        r#"{{"keys":[{{"kty":"RSA","kid":"k1","x5t":"abc","n":"{}wQ","e":"AQAB"}}]}}"#,
+        "wcHB".repeat(85)
+    )
+}
+
+/// An issuer serving its key set over TLS on a port of 127.0.0.1, its certificate signed
+/// by `authority` for that address: the port, and how many requests it was sent.
+async fn key_issuer(
+    authority: &edgerush_certificates::testing::Authority,
+) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let certificate = authority.issue(&["127.0.0.1"]);
+    let mut acceptor =
+        boring::ssl::SslAcceptor::mozilla_intermediate_v5(boring::ssl::SslMethod::tls()).unwrap();
+    acceptor
+        .set_certificate(&boring::x509::X509::from_pem(certificate.chain.as_bytes()).unwrap())
+        .unwrap();
+    acceptor
+        .set_private_key(
+            &boring::pkey::PKey::private_key_from_pem(certificate.key.as_bytes()).unwrap(),
+        )
+        .unwrap();
+    let acceptor = Arc::new(acceptor.build());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            let (acceptor, counted) = (Arc::clone(&acceptor), Arc::clone(&counted));
+            tokio::spawn(async move {
+                let Ok(mut secured) = tokio_boring::accept(&acceptor, socket).await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if secured.read(&mut byte).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = issuers_key_set();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _written = secured.write_all(answer.as_bytes()).await;
+                let _closed = secured.shutdown().await;
+            });
+        }
+    });
+    (port, asked)
+}
+
+/// The leader fetches the key set an AuthPolicy's issuer names, and the first config that
+/// brings the policy brings its keys, as read and written back, translation having waited
+/// for the fetch; the snapshot holds them, and when they were fetched; the fetch is said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_set_fetched_is_in_the_first_config_and_the_snapshot() {
+    let authority = edgerush_certificates::testing::Authority::new("issuers");
+    let (port, asked) = key_issuer(&authority).await;
+    let uri = format!("https://127.0.0.1:{port}/keys");
+    let policies = format!(
+        r#"{{"kind":"AuthPolicyList","metadata":{{"resourceVersion":"5"}},"items":[{{"apiVersion":"gateway.edgerush.dev/v1alpha1","kind":"AuthPolicy","metadata":{{"name":"shop","namespace":"shop","uid":"shop-uid","generation":1}},"spec":{{"targetRefs":[{{"group":"networking.k8s.io","kind":"Ingress","name":"web"}}],"jwt":{{"issuers":[{{"issuer":"https://idp.example/","jwks":{{"uri":"{uri}"}}}}]}}}}}}]}}"#
+    );
+    let fake = Fake::start(&["127.0.0.1"], move |path| {
+        if path.ends_with("/status") {
+            return answer(200, "{}");
+        }
+        if path.contains("watch=true") {
+            return open();
+        }
+        if path.starts_with("/apis/networking.k8s.io/v1/ingressclasses?") {
+            page(&[class()])
+        } else if path.starts_with("/apis/networking.k8s.io/v1/ingresses?") {
+            page(&[ingress("shop", "web", "shop.example")])
+        } else if path.starts_with("/api/v1/services?") {
+            page(&[service("shop")])
+        } else if path.starts_with("/api/v1/secrets?") {
+            page(&[secret("shop", &["shop.example"])])
+        } else if path.starts_with("/apis/gateway.edgerush.dev/v1alpha1/authpolicies?") {
+            answer(200, &policies)
+        } else {
+            otherwise(path)
+        }
+    })
+    .await;
+    let api = fake.client(&token("controller-keys", "secret"), Timing::default());
+    let heard: Rc<RefCell<Heard>> = Rc::default();
+    let (snapshot, snapped) = watch::channel(None);
+    let fetching = keys::Fetching {
+        fetcher: edgerush_key_fetch::Fetcher::new(&authority.pem()).unwrap(),
+        refusal: Box::new(|_| None),
+        clock: || 1_765_033_200,
+    };
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let controlling = tokio::task::spawn_local({
+                let said = hear(&heard);
+                async move {
+                    control(
+                        api,
+                        &WatchScope::Parts(vec![Scope::Cluster]),
+                        fixed(&limiting(&[])),
+                        None,
+                        Debounce::default(),
+                        None,
+                        acks(),
+                        Some(Snapshots {
+                            snapshot,
+                            settings: Rc::new(|_| None),
+                        }),
+                        Some(fetching),
+                        "replica".to_owned(),
+                        said,
+                    )
+                    .await;
+                }
+            });
+            until("a translation", || !heard.borrow().translations.is_empty()).await;
+            until("the snapshot's keys", || {
+                snapped
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|taken: &Arc<Snapshot>| !taken.keys.is_empty())
+            })
+            .await;
+            controlling.abort();
+        })
+        .await;
+    let written = edgerush_jwt::KeySet::parse(&issuers_key_set())
+        .unwrap()
+        .document();
+    let heard = heard.borrow();
+    for translation in &heard.translations {
+        assert_eq!(
+            translation.config.issuers["shop/shop/0"].keys,
+            edgerush_config::IssuerKeys::Jwks(written.clone()),
+            "the first config waited for the keys"
+        );
+    }
+    let taken = snapped.borrow().clone().unwrap();
+    assert_eq!(
+        taken.keys[&uri],
+        keys::HeldKeys {
+            keys: Some(written),
+            fetched: Some(1_765_033_200),
+            failing: None,
+        }
+    );
+    assert!(
+        heard
+            .lines
+            .iter()
+            .any(|line| *line == format!("keys of {uri} fetched")),
+        "{:?}",
+        heard.lines
+    );
+    assert_eq!(
+        asked.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "fetched once"
+    );
+}
+
+/// A follower fetches nothing: it translates from the keys the leader's snapshot holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_fetches_nothing_and_takes_the_leaders_keys() {
+    let authority = edgerush_certificates::testing::Authority::new("issuers");
+    let (port, asked) = key_issuer(&authority).await;
+    let uri = format!("https://127.0.0.1:{port}/keys");
+    let policies = format!(
+        r#"{{"kind":"AuthPolicyList","metadata":{{"resourceVersion":"5"}},"items":[{{"apiVersion":"gateway.edgerush.dev/v1alpha1","kind":"AuthPolicy","metadata":{{"name":"shop","namespace":"shop","uid":"shop-uid","generation":1}},"spec":{{"targetRefs":[{{"group":"networking.k8s.io","kind":"Ingress","name":"web"}}],"jwt":{{"issuers":[{{"issuer":"https://idp.example/","jwks":{{"uri":"{uri}"}}}}]}}}}}}]}}"#
+    );
+    let fake = Fake::start(&["127.0.0.1"], move |path| {
+        if path.ends_with("/status") {
+            return answer(200, "{}");
+        }
+        if path.contains("watch=true") {
+            return open();
+        }
+        if path.starts_with("/apis/networking.k8s.io/v1/ingressclasses?") {
+            page(&[class()])
+        } else if path.starts_with("/apis/networking.k8s.io/v1/ingresses?") {
+            page(&[ingress("shop", "web", "shop.example")])
+        } else if path.starts_with("/api/v1/services?") {
+            page(&[service("shop")])
+        } else if path.starts_with("/api/v1/secrets?") {
+            page(&[secret("shop", &["shop.example"])])
+        } else if path.starts_with("/apis/gateway.edgerush.dev/v1alpha1/authpolicies?") {
+            answer(200, &policies)
+        } else {
+            otherwise(path)
+        }
+    })
+    .await;
+    let api = fake.client(
+        &token("controller-keys-follower", "secret"),
+        Timing::default(),
+    );
+    let heard: Rc<RefCell<Heard>> = Rc::default();
+    // The leader's, holding keys it fetched.
+    let leaders = edgerush_jwt::KeySet::parse(&issuers_key_set())
+        .unwrap()
+        .document();
+    let (snapshot, _snapped) = watch::channel(Some(Arc::new(Snapshot {
+        count: 3,
+        planes: BTreeMap::new(),
+        keys: BTreeMap::from([(
+            uri.clone(),
+            keys::HeldKeys {
+                keys: Some(leaders.clone()),
+                fetched: Some(1_765_033_200),
+                failing: None,
+            },
+        )]),
+    })));
+    let (_leads, leading) = watch::channel(false);
+    let fetching = keys::Fetching {
+        fetcher: edgerush_key_fetch::Fetcher::new(&authority.pem()).unwrap(),
+        refusal: Box::new(|_| None),
+        clock: || 1_765_033_200,
+    };
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let controlling = tokio::task::spawn_local({
+                let said = hear(&heard);
+                async move {
+                    control(
+                        api,
+                        &WatchScope::Parts(vec![Scope::Cluster]),
+                        fixed(&limiting(&[])),
+                        None,
+                        Debounce::default(),
+                        Some(leading),
+                        acks(),
+                        Some(Snapshots {
+                            snapshot,
+                            settings: Rc::new(|_| None),
+                        }),
+                        Some(fetching),
+                        "replica".to_owned(),
+                        said,
+                    )
+                    .await;
+                }
+            });
+            until("a translation", || !heard.borrow().translations.is_empty()).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            controlling.abort();
+        })
+        .await;
+    let heard = heard.borrow();
+    assert_eq!(
+        heard.translations[0].config.issuers["shop/shop/0"].keys,
+        edgerush_config::IssuerKeys::Jwks(leaders)
+    );
+    assert_eq!(
+        asked.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a follower fetches nothing"
+    );
+    assert!(
+        !heard.lines.iter().any(|line| line.starts_with("keys of ")),
+        "{:?}",
+        heard.lines
+    );
+}
+
 /// The data plane's Service not to be read: translation goes on all the same, and no status,
 /// nor the Service, is written until it is listed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2523,6 +2816,7 @@ async fn a_config_is_not_held_up_by_its_status() {
                         Debounce::default(),
                         None,
                         acks(),
+                        None,
                         None,
                         "replica".to_owned(),
                         said,
@@ -2610,6 +2904,7 @@ async fn only_the_leader_writes_status_and_it_does_as_it_comes_to_lead() {
                         Debounce::default(),
                         Some(leading),
                         acks(),
+                        None,
                         None,
                         "replica".to_owned(),
                         said,
@@ -3264,6 +3559,7 @@ async fn a_selectors_namespaces_are_followed_and_each_that_comes_to_match_taken_
                         None,
                         acks(),
                         None,
+                        None,
                         "replica".to_owned(),
                         said,
                     )
@@ -3419,6 +3715,7 @@ async fn a_selectors_first_namespaces_are_waited_on_as_the_start_is() {
                         Debounce::default(),
                         None,
                         acks(),
+                        None,
                         None,
                         "replica".to_owned(),
                         said,
@@ -3663,6 +3960,7 @@ async fn the_data_planes_service_is_written_as_wanted_and_not_again_until_that_c
                         None,
                         acks(),
                         None,
+                        None,
                         "replica".to_owned(),
                         said,
                     )
@@ -3733,6 +4031,7 @@ async fn a_service_of_its_name_not_its_data_planes_is_left_alone() {
                         None,
                         acks(),
                         None,
+                        None,
                         "replica".to_owned(),
                         said,
                     )
@@ -3779,6 +4078,7 @@ async fn a_service_refused_is_said() {
                         Debounce::default(),
                         None,
                         acks(),
+                        None,
                         None,
                         "replica".to_owned(),
                         said,
@@ -3894,6 +4194,7 @@ async fn each_data_plane_is_translated_and_its_statuses_written_on_its_own() {
                         Debounce::default(),
                         None,
                         acks(),
+                        None,
                         None,
                         "replica".to_owned(),
                         said,
@@ -4031,6 +4332,7 @@ async fn the_last_data_planes_ingresses_lose_their_address_once_it_is_let_go_of(
                         None,
                         acks(),
                         None,
+                        None,
                         "replica".to_owned(),
                         said,
                     )
@@ -4113,6 +4415,7 @@ async fn a_control_plane_serving_no_data_plane_lets_go_of_its_classes_once_they_
                         Debounce::default(),
                         Some(leading),
                         acks(),
+                        None,
                         None,
                         "replica".to_owned(),
                         said,
@@ -4203,7 +4506,7 @@ async fn a_data_plane_added_refused_or_let_go_of_leaves_the_others_as_they_were(
                         Debounce::default(),
                         None,
                         acks(),
-                        None,
+                        None, None,
                         "replica".to_owned(),
                         said,
                     )
@@ -4300,6 +4603,7 @@ async fn a_data_plane_of_ingress_alone_does_not_wait_on_the_gateway_apis_kinds()
                         Debounce::default(),
                         None,
                         acks(),
+                        None,
                         None,
                         "replica".to_owned(),
                         said,
@@ -4686,6 +4990,7 @@ async fn a_control_plane_serving_no_gateway_follows_the_classes_alone() {
                         None,
                         acks(),
                         None,
+                        None,
                         "replica".to_owned(),
                         said,
                     )
@@ -4860,17 +5165,26 @@ fn a_snapshot_is_counted_on_only_as_it_changes() {
     let count = |taken: &mut watch::Receiver<Option<Arc<Snapshot>>>| {
         taken.borrow_and_update().as_ref().map(|taken| taken.count)
     };
-    take(&snapshots, planes(None));
+    take(&snapshots, planes(None), &BTreeMap::new());
     assert_eq!(count(&mut taken), Some(1));
-    take(&snapshots, planes(None));
+    take(&snapshots, planes(None), &BTreeMap::new());
     assert!(!taken.has_changed().unwrap(), "the same taken again");
-    take(&snapshots, planes(Some(web_data_plane(""))));
+    take(
+        &snapshots,
+        planes(Some(web_data_plane(""))),
+        &BTreeMap::new(),
+    );
     assert_eq!(count(&mut taken), Some(2));
     snapshots.send_replace(Some(Arc::new(Snapshot {
         count: 7,
         planes: planes(None),
+        keys: BTreeMap::new(),
     })));
-    take(&snapshots, planes(Some(web_data_plane(""))));
+    take(
+        &snapshots,
+        planes(Some(web_data_plane(""))),
+        &BTreeMap::new(),
+    );
     assert_eq!(count(&mut taken), Some(8));
 }
 
@@ -4919,6 +5233,7 @@ async fn the_records_are_taken_into_the_snapshot_each_round() {
                             snapshot: snapshots,
                             settings: Rc::new(|_| None),
                         }),
+                        None,
                         "replica".to_owned(),
                         said,
                     )
@@ -5092,6 +5407,7 @@ async fn a_follower_translates_from_the_snapshot_and_counts_on_from_it_once_it_l
     let followed = Arc::new(Snapshot {
         count: 3,
         planes: BTreeMap::from([(String::new(), record)]),
+        keys: BTreeMap::new(),
     });
     let api = fake.client(&token("controller-follower", "secret"), Timing::default());
     let heard: Rc<RefCell<Heard>> = Rc::default();
@@ -5118,6 +5434,7 @@ async fn a_follower_translates_from_the_snapshot_and_counts_on_from_it_once_it_l
                             snapshot,
                             settings: Rc::new(|_| None),
                         }),
+                        None,
                         "replica".to_owned(),
                         said,
                     )
@@ -5204,11 +5521,13 @@ async fn a_replica_coming_to_lead_leads_from_the_snapshot_it_took() {
     let followed = Arc::new(Snapshot {
         count: 3,
         planes: BTreeMap::from([(String::new(), leaders_record(&plane, &accepted))]),
+        keys: BTreeMap::new(),
     });
     // Taken from a ready replica as it comes to lead, newer: no version of it applies.
     let gathered = Arc::new(Snapshot {
         count: 9,
         planes: BTreeMap::from([(String::new(), Record::default())]),
+        keys: BTreeMap::new(),
     });
     let api = fake.client(&token("controller-taking", "secret"), Timing::default());
     let heard: Rc<RefCell<Heard>> = Rc::default();
@@ -5234,6 +5553,7 @@ async fn a_replica_coming_to_lead_leads_from_the_snapshot_it_took() {
                             snapshot,
                             settings: Rc::new(|_| None),
                         }),
+                        None,
                         "replica".to_owned(),
                         said,
                     )
@@ -5351,6 +5671,7 @@ spec:
                         Debounce::default(),
                         Some(leads),
                         acks(),
+                        None,
                         None,
                         "replica".to_owned(),
                         said,
@@ -5489,6 +5810,7 @@ async fn served_says_a_data_plane_sharing_counts_is_served_as_local_for_want_of_
                         Debounce::default(),
                         Some(leading),
                         acks(),
+                        None,
                         None,
                         "replica".to_owned(),
                         said,

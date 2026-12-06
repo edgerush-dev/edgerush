@@ -156,6 +156,7 @@ impl Problem {
             Self::AuthTargetsNoneThere => "AuthTargetsNoneThere",
             Self::AuthConflicted { .. } => "AuthConflicted",
             Self::AuthIssuerUnusable { .. } => "AuthIssuerUnusable",
+            Self::AuthKeysStale { .. } => "AuthKeysStale",
             Self::AuthPolicyFailing(_) => "AuthPolicyFailing",
             Self::AuthPolicyUnimplementable(_) => "AuthPolicyUnimplementable",
             Self::HostnameTaken { .. } => "HostnameTaken",

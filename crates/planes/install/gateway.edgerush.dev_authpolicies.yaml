@@ -101,7 +101,9 @@ spec:
                           minLength: 1
                           type: string
                         jwks:
-                          description: Jwks is where its keys come from.
+                          description: |-
+                            Jwks is where its keys come from: written inline, or fetched
+                            from a URL, exactly one of the two.
                           properties:
                             inline:
                               description: |-
@@ -112,9 +114,28 @@ spec:
                               maxLength: 1048576
                               minLength: 1
                               type: string
-                          required:
-                          - inline
+                            uri:
+                              description: |-
+                                URI is where the issuer publishes its key set: an https URL,
+                                naming no user and no fragment. The control plane fetches
+                                it, every 5 minutes, each minute after a failure, and
+                                writes the keys into its data planes' configs; a data plane
+                                never fetches. No redirect is followed, and no address the
+                                gateway never sends to is connected to: loopback,
+                                link-local, the API server's and the gateway's own pods'.
+                                Until its keys are first fetched, a token of the issuer is
+                                answered 503; keys fetched once serve on while a refresh
+                                fails.
+                              maxLength: 2048
+                              minLength: 1
+                              type: string
+                              x-kubernetes-validations:
+                              - message: a uri is an https URL naming a host, no user and no fragment
+                                rule: isURL(self) && self.matches('^https://[^/?#@]+([/?][^#]*)?$')
                           type: object
+                          x-kubernetes-validations:
+                          - message: a key set is written inline or fetched from a uri, exactly one of the two
+                            rule: has(self.inline) != has(self.uri)
                       required:
                       - issuer
                       - jwks

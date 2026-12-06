@@ -1,4 +1,5 @@
 use super::*;
+use proptest::prelude::*;
 
 fn b64(bytes: impl AsRef<[u8]>) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
@@ -326,4 +327,120 @@ fn a_set_is_an_object_with_keys_and_one_usable() {
     ))
     .unwrap();
     assert_eq!(set.keys().len(), 1);
+}
+
+/// A set written back holds its keys that can check a token alone, each with its `kid` and
+/// `alg`, and reads back as the same keys; a key set aside, and every member not read, of
+/// the set or of a key, is left out.
+#[test]
+fn a_set_written_back_holds_its_usable_keys_alone() {
+    let set = KeySet::parse(&format!(
+        r#"{{"keys":[{},{},{},{},{}],"issuer":"x"}}"#,
+        rsa(r#","kid":"r","alg":"PS256","x5c":["MIIB"],"x5t":"abc""#),
+        rsa(r#","use":"enc""#),
+        ec("P-256", 32, r#","kid":"e\"256""#),
+        ec("P-384", 48, r#","key_ops":["verify","sign"]"#),
+        okp("Ed25519", r#","alg":"EdDSA""#),
+    ))
+    .unwrap();
+    assert_eq!(set.set_aside().len(), 1);
+    let written = set.document();
+    let read = KeySet::parse(&written).unwrap();
+    assert_eq!(read.keys(), set.keys());
+    assert!(read.set_aside().is_empty());
+    for member in ["x5c", "x5t", "issuer", "use", "key_ops", "enc"] {
+        assert!(!written.contains(member), "{member} in {written}");
+    }
+}
+
+/// A material of any kind, with any `kid` and an `alg` of its kind or none.
+fn published() -> impl Strategy<Value = String> {
+    let rsa = (
+        proptest::collection::vec(any::<u8>(), 254..=510),
+        prop_oneof![
+            Just(vec![1, 0, 1]),
+            Just(vec![3]),
+            Just(vec![1, 0, 0, 0, 1])
+        ],
+        prop_oneof![
+            Just(None),
+            Just(Some("RS256")),
+            Just(Some("RS512")),
+            Just(Some("PS384"))
+        ],
+    )
+        .prop_map(|(mut modulus, exponent, alg)| {
+            // Of 2048 bits at least, and odd, as a key BoringSSL takes.
+            modulus.insert(0, 0x80 | modulus.first().copied().unwrap_or(0));
+            modulus.insert(1, 0);
+            if let Some(last) = modulus.last_mut() {
+                *last |= 1;
+            }
+            (
+                format!(
+                    r#""kty":"RSA","n":"{}","e":"{}""#,
+                    b64(&modulus),
+                    b64(&exponent)
+                ),
+                alg,
+            )
+        });
+    let ec = prop_oneof![
+        (
+            proptest::collection::vec(any::<u8>(), 32),
+            proptest::collection::vec(any::<u8>(), 32)
+        )
+            .prop_map(|(x, y)| ("P-256", "ES256", x, y)),
+        (
+            proptest::collection::vec(any::<u8>(), 48),
+            proptest::collection::vec(any::<u8>(), 48)
+        )
+            .prop_map(|(x, y)| ("P-384", "ES384", x, y)),
+    ]
+    .prop_flat_map(|(crv, alg, x, y)| {
+        prop_oneof![Just(None), Just(Some(alg))].prop_map(move |alg| {
+            (
+                format!(
+                    r#""kty":"EC","crv":"{crv}","x":"{}","y":"{}""#,
+                    b64(&x),
+                    b64(&y)
+                ),
+                alg,
+            )
+        })
+    });
+    let okp = (
+        any::<[u8; 32]>(),
+        prop_oneof![Just(None), Just(Some("EdDSA"))],
+    )
+        .prop_map(|(x, alg)| {
+            (
+                format!(r#""kty":"OKP","crv":"Ed25519","x":"{}""#, b64(x)),
+                alg,
+            )
+        });
+    (prop_oneof![rsa, ec, okp], proptest::option::of(".{0,12}")).prop_map(
+        |((material, alg), kid)| {
+            let mut key = format!("{{{material}");
+            if let Some(alg) = alg {
+                key.push_str(&format!(r#","alg":"{alg}""#));
+            }
+            if let Some(kid) = kid {
+                key.push_str(&format!(r#","kid":{}"#, serde_json::Value::String(kid)));
+            }
+            key.push('}');
+            key
+        },
+    )
+}
+
+proptest! {
+    /// Any set, written back, reads as the same keys, in the same order.
+    #[test]
+    fn any_set_written_back_reads_as_its_keys(keys in proptest::collection::vec(published(), 1..6)) {
+        let set = set_of(&keys).unwrap();
+        prop_assert_eq!(set.keys().len(), keys.len());
+        let read = KeySet::parse(&set.document()).unwrap();
+        prop_assert_eq!(read.keys(), set.keys());
+    }
 }

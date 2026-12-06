@@ -73,6 +73,7 @@ pub mod expiry;
 pub mod forming;
 mod gateway_status;
 pub mod issuing;
+pub mod keys;
 pub mod own_pods;
 pub mod service;
 pub mod snapshot;
@@ -341,6 +342,17 @@ pub enum Said<'a> {
     /// Events refused for want of the rights to write them, said as it starts, with the
     /// refusal; and with none as one is written again.
     EventsForbidden(Option<&'a ApiError>),
+    /// The leader fetched the key set at a URL an AuthPolicy names, or failed to (04 §4):
+    /// the addresses passed over, or why it failed.
+    KeysFetched {
+        /// The URL.
+        uri: &'a str,
+        /// The addresses its host gave that were never connected to, or the failure.
+        outcome: Result<&'a [(IpAddr, edgerush_egress::Refusal)], &'a edgerush_key_fetch::Failure>,
+    },
+    /// The key sets held are now these: the leader's own, or as a follower takes them from
+    /// the leader's snapshot. Said as they change, for what is shown of them.
+    KeysHeld(&'a BTreeMap<String, keys::HeldKeys>),
 }
 
 /// What became of the data plane's Service.
@@ -427,11 +439,34 @@ pub async fn control(
     leading: Option<watch::Receiver<bool>>,
     acks: Acks,
     snapshots: Option<Snapshots>,
+    fetching: Option<keys::Fetching>,
     instance: String,
     said: impl Fn(Said<'_>) + 'static,
 ) {
     let api = Rc::new(api);
     let said: Rc<dyn Fn(Said<'_>)> = Rc::new(said);
+    // The key sets AuthPolicies' issuers are fetched from, on a task of their own, by the
+    // leader alone; ended with this. Without a fetcher, none is fetched, and an issuer
+    // whose keys are fetched has its tokens answered 503.
+    let (wanting_keys, wanted_keys) = watch::channel(BTreeSet::new());
+    let (holding, held) = watch::channel(BTreeMap::new());
+    let mut fetches = JoinSet::new();
+    if let Some(fetching) = fetching {
+        fetches.spawn_local(keys::fetch(
+            Rc::new(fetching),
+            wanted_keys,
+            leading.clone(),
+            snapshots
+                .as_ref()
+                .map(|snapshots| snapshots.snapshot.subscribe()),
+            holding,
+            Rc::clone(&said),
+        ));
+    }
+    let keys = Keys {
+        wanted: wanting_keys,
+        held,
+    };
     // The Events, on a task of their own, so that a slow API server holds up no status or
     // config; ended with this.
     let (wanting, wanted) = watch::channel(BTreeSet::new());
@@ -460,11 +495,19 @@ pub async fn control(
             leading.as_ref(),
             &acks,
             snapshots.as_ref(),
+            &keys,
             &wanting,
             &said,
         )
         .await;
     }
+}
+
+/// The leader's fetching of key sets, as a round sees it: the URLs the policies followed
+/// name, which it is told, and what it holds of them.
+struct Keys {
+    wanted: watch::Sender<BTreeSet<String>>,
+    held: watch::Receiver<BTreeMap<String, keys::HeldKeys>>,
 }
 
 /// What the data planes served shape of what is followed for them all: the namespaces of
@@ -769,11 +812,21 @@ async fn serve(
     leading: Option<&watch::Receiver<bool>>,
     acks: &Acks,
     snapshots: Option<&Snapshots>,
+    keys: &Keys,
     wanting: &watch::Sender<BTreeSet<events::Wanted>>,
     said: &Rc<dyn Fn(Said<'_>)>,
 ) {
     let changed = Rc::new(Notify::new());
     let mut tasks = JoinSet::new();
+    // What the leader holds of the key sets changing is a change.
+    {
+        let (mut told, changed) = (keys.held.clone(), Rc::clone(&changed));
+        tasks.spawn_local(async move {
+            while told.changed().await.is_ok() {
+                changed.notify_one();
+            }
+        });
+    }
     // The settings changing is a change, and so are the classes kept.
     {
         let (mut told, changed) = (planes.clone(), Rc::clone(&changed));
@@ -878,6 +931,10 @@ async fn serve(
     let mut taken_on = false;
     // The count of the snapshot this replica last took, while it leads.
     let mut took = None;
+    // When each URL a policy names was first seen, for the wait for its first attempt; and
+    // the key sets last said held.
+    let mut first_seen: BTreeMap<String, Instant> = BTreeMap::new();
+    let mut said_held: Option<BTreeMap<String, keys::HeldKeys>> = None;
     loop {
         // New settings, or a generation taken on: what those served alone need followed
         // started, what none needs any more stopped, the rest followed on. A sender gone
@@ -962,9 +1019,43 @@ async fn serve(
         let following = snapshots
             .and_then(|snapshots| snapshots.snapshot.borrow().clone())
             .filter(|held| follows || Some(held.count) != took);
+        // The key sets the policies followed name, fetched by the leader; following, as the
+        // leader's snapshot holds them. A URL newly named holds every translation up to
+        // the time of an attempt, so that the config that brings its policy brings its keys
+        // (04 §4); one not fetched by then is answered 503 meanwhile.
+        let urls = edgerush_translate::fetched_urls(&objects(&followed.auth_policies));
+        keys.wanted.send_if_modified(|wanted| {
+            let changed = *wanted != urls;
+            if changed {
+                wanted.clone_from(&urls);
+            }
+            changed
+        });
+        let held_keys = match (&following, follows) {
+            (Some(snapshot), true) => snapshot.keys.clone(),
+            _ => keys.held.borrow().clone(),
+        };
+        if said_held.as_ref() != Some(&held_keys) {
+            said(Said::KeysHeld(&held_keys));
+            said_held = Some(held_keys.clone());
+        }
+        let now = Instant::now();
+        first_seen.retain(|url, _| urls.contains(url));
+        for url in &urls {
+            first_seen.entry(url.clone()).or_insert(now);
+        }
+        let keys_due = first_seen
+            .iter()
+            .filter(|(url, _)| !held_keys.contains_key(*url))
+            .map(|(_, seen)| *seen + keys::FIRST_WAIT)
+            .filter(|due| *due > now)
+            .min();
         for (name, served) in &mut serving {
             let is_gateway = served.settings.plane.gateway.is_some();
-            if !unlisted.is_empty() || (is_gateway && !unlisted_api.is_empty()) {
+            if !unlisted.is_empty()
+                || (is_gateway && !unlisted_api.is_empty())
+                || keys_due.is_some()
+            {
                 continue;
             }
             // Following, the leader's record of it in place of its own: a generation the
@@ -992,8 +1083,11 @@ async fn serve(
                 }
                 continue;
             }
-            let cluster =
-                cluster.get_or_insert_with(|| of_control_plane(followed.cluster(), classes));
+            let cluster = cluster.get_or_insert_with(|| {
+                let mut cluster = of_control_plane(followed.cluster(), classes);
+                cluster.fetched = keys::translated(&held_keys);
+                cluster
+            });
             // A generation that adds global limits, judged against the objects as they are:
             // taken on, and translated next round once what it needs is followed; or held
             // back, which is said, the settings served translated meanwhile (04 §4). The
@@ -1075,7 +1169,7 @@ async fn serve(
                     (name.clone(), served.record(held))
                 })
                 .collect();
-            take(&snapshots.snapshot, planes);
+            take(&snapshots.snapshot, planes, &held_keys);
             took = snapshots
                 .snapshot
                 .borrow()
@@ -1173,6 +1267,7 @@ async fn serve(
             .values()
             .filter_map(|served| served.handed_since)
             .map(|(_, since)| since + PROGRAMMED_WITHIN)
+            .chain(keys_due)
             .filter(|bound| *bound > now)
             .min();
         match bound {
@@ -1200,15 +1295,26 @@ async fn serve(
     }
 }
 
-/// `planes` taken as the next snapshot where they differ from the last one's, counted on
-/// from it, so that the newest is the highest (04 §2).
-fn take(snapshots: &watch::Sender<Option<Arc<Snapshot>>>, planes: BTreeMap<String, Record>) {
+/// `planes` and the key sets `keys` taken as the next snapshot where they differ from the
+/// last one's, counted on from it, so that the newest is the highest (04 §2).
+fn take(
+    snapshots: &watch::Sender<Option<Arc<Snapshot>>>,
+    planes: BTreeMap<String, Record>,
+    keys: &BTreeMap<String, keys::HeldKeys>,
+) {
     snapshots.send_if_modified(|last| {
-        if last.as_ref().is_some_and(|last| last.planes == planes) {
+        if last
+            .as_ref()
+            .is_some_and(|last| last.planes == planes && last.keys == *keys)
+        {
             return false;
         }
         let count = last.as_ref().map_or(0, |last| last.count).saturating_add(1);
-        *last = Some(Arc::new(Snapshot { count, planes }));
+        *last = Some(Arc::new(Snapshot {
+            count,
+            planes,
+            keys: keys.clone(),
+        }));
         true
     });
 }
@@ -2571,6 +2677,7 @@ impl Followed {
             config_maps: of(gateway_api.and_then(|g| g.config_maps.as_ref())),
             rate_limit_policies: objects(&self.rate_limit_policies),
             auth_policies: objects(&self.auth_policies),
+            fetched: BTreeMap::new(),
             namespaces: gateway_api
                 .map(|g| objects(&g.namespaces))
                 .unwrap_or_default(),

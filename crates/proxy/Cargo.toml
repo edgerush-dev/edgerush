@@ -29,6 +29,8 @@ edgerush-certificates.workspace = true
 edgerush-cluster.workspace = true
 edgerush-cluster-asynchronous.workspace = true
 edgerush-config.workspace = true
+# The addresses a data plane never sends to (03 §6).
+edgerush-egress.workspace = true
 # Which of a Service's EndpointSlices' endpoints take requests.
 edgerush-discovery.workspace = true
 # The list and watch of the namespaces discovered upstreams are in.

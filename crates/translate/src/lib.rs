@@ -81,7 +81,7 @@ mod tcp_route;
 mod tls_route;
 mod udp_route;
 
-pub use auth::{AUTH_AFFECTED, auth_policy_refused_alone};
+pub use auth::{AUTH_AFFECTED, Failing, FetchedKeys, auth_policy_refused_alone, fetched_urls};
 pub use events::Told;
 pub use gateway::{
     Allowed, GatewayOutcome, ListenerOutcome, ListenerProblem, Namespaces, Requirement, Selector,
@@ -432,6 +432,9 @@ pub struct Cluster {
     /// Every AuthPolicy seen: the most specific of those on a rule's objects says what its
     /// requests must carry, on Gateway API's objects and on Ingresses alike (04 §4).
     pub auth_policies: Vec<AuthPolicy>,
+    /// What the control plane holds of each key set an AuthPolicy's issuer is fetched from,
+    /// by its URL (04 §4): an issuer whose URL is not here was never fetched.
+    pub fetched: BTreeMap<String, FetchedKeys>,
     /// Every Namespace seen, where the data plane is a Gateway: their labels are what a
     /// listener's selector of namespaces matches.
     pub namespaces: Vec<Namespace>,
@@ -529,6 +532,7 @@ impl Problem {
                 | Self::LimitTargetNotFound { .. }
                 | Self::LimitNotForwarding(_)
                 | Self::AuthTargetNotFound { .. }
+                | Self::AuthKeysStale { .. }
         )
     }
 }
@@ -1155,6 +1159,15 @@ pub enum Problem {
         /// The issuer, its `iss`.
         issuer: String,
         /// Why.
+        why: String,
+    },
+    /// An AuthPolicy's issuer whose keys, fetched once, serve on while a refresh fails: a
+    /// note (04 §4).
+    #[error("the keys of its issuer {issuer} serve on: {why}")]
+    AuthKeysStale {
+        /// The issuer, its `iss`.
+        issuer: String,
+        /// What is said of them.
         why: String,
     },
     /// An AuthPolicy that cannot be served: what it applies to is answered 500, never let
