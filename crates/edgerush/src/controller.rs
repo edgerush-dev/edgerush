@@ -1299,10 +1299,12 @@ async fn control_until(
     let mut served = None;
     let offering = match listeners.stream {
         Some(serving) => {
-            let (offers, offered) = watch::channel(Served::default());
             // Whom the stream serves follows the settings, so that a data plane is let in or
             // refused as its DataPlane is served or not, before anything is translated for it;
-            // what was offered to one no longer served is forgotten with it.
+            // what was offered to one no longer served is forgotten with it. It starts as they
+            // are now: the stream judges data planes on other threads from the moment it
+            // starts, which may be before the task that follows them has run.
+            let (offers, offered) = watch::channel(whom(&planes.borrow()));
             let (mut told, whose) = (planes.clone(), offers.clone());
             let (forgetting, telling_pods) = (Rc::clone(&runs), pods.clone());
             tasks.push(tokio::task::spawn_local(async move {

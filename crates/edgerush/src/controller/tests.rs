@@ -308,6 +308,20 @@ async fn run_until(
     listeners: Listeners,
     done: impl Fn(&[String]) -> bool,
 ) -> Vec<String> {
+    run_holding_until(fake, name, plane, write_config, listeners, || {}, done).await
+}
+
+/// As [`run_until`], with `hold` run on the control plane's own thread when it first waits
+/// to be stopped: its listeners started, and none of its local tasks run yet.
+async fn run_holding_until(
+    fake: &Fake,
+    name: &str,
+    plane: &str,
+    write_config: Option<PathBuf>,
+    listeners: Listeners,
+    hold: impl FnOnce(),
+    done: impl Fn(&[String]) -> bool,
+) -> Vec<String> {
     let api = fake.client(&token(name, "secret"), Timing::default());
     let plane: Plane = serde_saphyr::from_str(plane).unwrap();
     let lines: Rc<RefCell<Vec<String>>> = Rc::default();
@@ -326,6 +340,7 @@ async fn run_until(
     let stop = {
         let lines = Rc::clone(&lines);
         async move {
+            hold();
             tokio::time::timeout(Duration::from_secs(10), async {
                 while !done(&lines.borrow()) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1466,6 +1481,89 @@ fn a_translation_is_offered_to_the_data_plane_it_was_made_for_alone() {
             .map(|offer| offer.version()),
         Some(other.as_str())
     );
+}
+
+/// A data plane the settings serve is served from the stream's start: one judged before the
+/// control plane has done anything else is let in, not refused for want of whom it serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_data_plane_dialling_as_the_stream_starts_is_served() {
+    const WEB: &str = "spiffe://edge.cluster.local/ns/edge/sa/edgerush-proxy-web";
+    let fake = cluster().await;
+    let authority = Authority::new("stream");
+    let files = stream_files("served-from-the-start", &authority, "control.test");
+    let credentials = files.read().await.unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let serving = Serving {
+        listener,
+        credentials: Credentialing::Files {
+            files,
+            credentials,
+            reread: Duration::from_secs(1),
+        },
+        versions: Versions::new(7),
+        own: None,
+    };
+    let tls = edgerush_control_service::connector(&Credentials {
+        certificate: authority.issue(&["data-plane", WEB]),
+        authorities: authority.pem(),
+    })
+    .unwrap();
+    let (ran, mut running) = tokio::sync::mpsc::unbounded_channel();
+    let (ending, ended) = std::sync::mpsc::channel();
+    // It dials now, and waits in the listener's backlog until the stream accepts it.
+    let following = tokio::spawn(async move {
+        let mut staging = Staging::new();
+        let end = edgerush_control_service::follow(
+            &address,
+            "control.test",
+            &tls,
+            &mut staging,
+            |config| {
+                let _ = ran.send(*config);
+                std::future::ready(Ok(()))
+            },
+            |_| {},
+            None,
+        )
+        .await;
+        let _ = ending.send(());
+        end
+    });
+    let lines = run_holding_until(
+        &fake,
+        "controller-serves-from-the-start",
+        &plane_with(&format!("id: {WEB}")),
+        None,
+        Listeners {
+            stream: Some(serving),
+            webhook: None,
+            metrics: None,
+            health: None,
+            peers: None,
+        },
+        // The stream judges it on another thread meanwhile: a refusal ends its stream at once,
+        // and a second is ample for one to come.
+        || {
+            let _ = ended.recv_timeout(Duration::from_secs(1));
+        },
+        |lines| {
+            lines.iter().any(|line| {
+                line.contains(": runs config 7.") || line.contains(": the stream ended: ")
+            })
+        },
+    )
+    .await;
+    let config = running
+        .try_recv()
+        .unwrap_or_else(|_| panic!("never served: {lines:?}"));
+    let routes: Vec<&str> = config
+        .routes
+        .iter()
+        .map(|route| route.name.as_str())
+        .collect();
+    assert_eq!(routes, ["ingress/shop/web/shop.example"], "{lines:?}");
+    let _stopped = tokio::time::timeout(Duration::from_secs(5), following).await;
 }
 
 /// Where the settings state the ID their data plane's certificate carries, the data plane
