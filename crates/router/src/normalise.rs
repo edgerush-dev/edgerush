@@ -22,8 +22,8 @@
 //! Where a rule takes them ([`EncodedSlash::Keep`]), an encoded slash (`%2F`) may stand
 //! inside a segment, for APIs that carry one there (GitLab's `group%2Fproject`): it is part
 //! of its segment, matched and forwarded as `%2F`. Split at its encoded slashes, such a
-//! segment has no empty piece and no `.` or `..` piece however spelt, which an upstream that
-//! decodes it would merge or resolve.
+//! segment has no empty piece and no `.` or `..` piece however spelt (a piece of parameters
+//! alone, `;x`, is empty), which an upstream that decodes it would merge or resolve.
 
 use std::borrow::Cow;
 
@@ -223,9 +223,11 @@ fn write_segment(
 
 /// Holds a piece of a segment between encoded slashes to what an upstream that decodes
 /// them would take for a segment of its own: neither empty nor dots, however spelt (the
-/// piece is canonical by now, an encoded dot decoded).
+/// piece is canonical by now, an encoded dot decoded). A piece of parameters alone (`;x`,
+/// `%3Bx`) is empty to one that sets them aside, as [`dot_segment`] reads them.
 fn check_piece(piece: &str) -> Result<(), NormaliseError> {
-    if piece.is_empty() || dot_segment(piece.as_bytes()).is_some() {
+    let parameters_alone = piece.starts_with(';') || piece.starts_with("%3B");
+    if piece.is_empty() || parameters_alone || dot_segment(piece.as_bytes()).is_some() {
         return Err(NormaliseError::AmbiguousEncodedSlash);
     }
     Ok(())
@@ -317,8 +319,8 @@ pub enum NormaliseError {
     #[error("path contains an encoded backslash")]
     EncodedBackslash,
     /// An encoded slash taken where it stands beside an empty, `.` or `..` piece of its
-    /// segment (`a%2F..%2Fb`, `a%2F%2Fb`), which an upstream that decodes it would resolve
-    /// or merge.
+    /// segment (`a%2F..%2Fb`, `a%2F%2Fb`, `a%2F;x`), which an upstream that decodes it
+    /// would resolve or merge.
     #[error("path contains an encoded slash beside an empty or dot piece")]
     AmbiguousEncodedSlash,
     /// A backslash, which some servers read as a slash.
@@ -549,8 +551,11 @@ mod tests {
             "/api/v4/projects/group%2Fproject/x/z"
         );
         assert_eq!(kept("/a%2F%61/b%2Fc%2Fd"), "/a%2Fa/b%2Fc%2Fd");
-        // Names that merely have dots in them are names.
+        // Names that merely have dots in them are names, and a piece with a name before
+        // its parameters is a piece.
         assert_eq!(kept("/a%2F...%2F.b%2Fc."), "/a%2F...%2F.b%2Fc.");
+        assert_eq!(kept("/a;x%2Fb;y/c"), "/a;x%2Fb;y/c");
+        assert_eq!(kept("/a%2Fb%3Bx"), "/a%2Fb%3Bx");
         // A path in normal form is still returned as it is.
         assert!(matches!(
             normalise_path_with("/shop/cart", EncodedSlash::Keep),
@@ -580,6 +585,15 @@ mod tests {
             "/a%2F",
             "/%2F",
             "/a/%2F/b",
+            // A piece of parameters alone is empty to an upstream that sets them aside,
+            // their `;` encoded or not.
+            "/a%2F;",
+            "/a%2F;x",
+            "/a%2F;x%2Fb",
+            "/;%2Fa",
+            "/;x%2Fa",
+            "/a%2F%3Bx",
+            "/a%2F%3bx%2Fb",
         ] {
             assert_eq!(
                 normalise_path_with(path, EncodedSlash::Keep),
@@ -632,18 +646,19 @@ mod tests {
         let segments: Vec<&str> = rest.split('/').collect();
         let (last, others) = segments.split_last().unwrap();
         // Up to the first `;`, however it is written.
-        let is_dots = |text: &str| {
+        let name = |text: &str| {
             let name = text.split(';').next().unwrap();
-            let name = name.split("%3B").next().unwrap();
-            name == "." || name == ".."
+            name.split("%3B").next().unwrap().to_owned()
         };
+        let is_dots = |text: &str| matches!(&*name(text), "." | "..");
         let well_formed = |segment: &str| {
-            // Split at encoded slashes, where they are taken: no piece empty or dots.
+            // Split at encoded slashes, where they are taken: no piece empty or dots, once
+            // its parameters are set aside.
             let pieces: Vec<&str> = segment.split("%2F").collect();
             let pieces_well_formed = pieces.len() == 1
                 || pieces
                     .iter()
-                    .all(|piece| !piece.is_empty() && !is_dots(piece));
+                    .all(|piece| !name(piece).is_empty() && !is_dots(piece));
             let mut rest = segment.as_bytes();
             let mut encodings_are_canonical = true;
             while let Some((&byte, tail)) = rest.split_first() {

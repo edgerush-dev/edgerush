@@ -10,3 +10,6 @@ cc c063e03269325abae7b702763b289ed2410ae49495c38622b9a4717c8d0cd511 # shrinks to
 cc a573a12ea3d5f578a0eeb8a1abd066cd7a26610c40127cf1b2ec15418ded94b2 # shrinks to path = "/%2f "
 cc 0694f6b39b85dcd4a5abdd29a6544492d84b1d32838b76a58c851bbd36a38a11 # shrinks to path = "/%2e%2f%61"
 cc 9c7e0f16e0ef89410423dfbcb3baef91dd8ca563aaf1f6fa55139b34c3673666 # shrinks to path = "/ %2fa"
+cc 93d01afdd30bf80ec3fc6ba0dc8e51b5e87184f6b33229d0d484f0f622b32b6c # shrinks to path = "/a%2f;"
+cc 404b5d18de6c4b5c952db67a1ed6d5349342f66302ae6becbc82fd4f3239e04e # shrinks to path = "/ %2f;"
+cc d9d1b07e4a6eb67fc7a14932a0eaff58fbb052a38662558afc296abb3f9cabd2 # shrinks to path = "/;%2f;"
