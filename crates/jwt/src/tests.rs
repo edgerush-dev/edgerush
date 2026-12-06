@@ -341,6 +341,60 @@ fn an_issuer_without_keys_is_unavailable() {
     );
 }
 
+/// An issuer whose keys the verifier cannot use is as one whose keys are not known: its
+/// tokens are not looked at further; another issuer's are checked as ever.
+#[test]
+fn an_issuer_the_verifier_cannot_use_is_unavailable() {
+    struct NoneOfSeven(Named);
+    impl Verify for NoneOfSeven {
+        fn verify(
+            &self,
+            issuer: usize,
+            key: usize,
+            algorithm: Algorithm,
+            signed: &[u8],
+            signature: &[u8],
+        ) -> bool {
+            self.0.verify(issuer, key, algorithm, signed, signature)
+        }
+        fn usable(&self, issuer: usize) -> bool {
+            issuer != 7
+        }
+    }
+    let verify = NoneOfSeven(Named::default());
+    let other = Issuer::new(
+        3,
+        "https://other.example.com/".to_owned(),
+        Vec::new(),
+        Some(set(&[rsa("a", None)])),
+    );
+    let ours = issuer();
+    let header = r#"{"alg":"RS256","kid":"a"}"#;
+    assert_eq!(
+        check(
+            &token(header, &claims(""), "7/0"),
+            [&ours, &other],
+            &verify,
+            NOW
+        ),
+        Err(Refusal::Unavailable)
+    );
+    assert!(verify.0.asked.borrow().is_empty());
+    let theirs = format!(
+        r#"{{"iss":"https://other.example.com/","exp":{}}}"#,
+        NOW + 60
+    );
+    assert_eq!(
+        check(
+            &token(header, &theirs, "3/0"),
+            [&ours, &other],
+            &verify,
+            NOW
+        ),
+        Ok(())
+    );
+}
+
 #[test]
 fn a_kid_names_the_keys_tried() {
     let verify = Named::default();

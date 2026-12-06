@@ -292,6 +292,7 @@ version = "0.0.0"
 dependencies = [
  "boring",
  "edgerush-config",
+ "edgerush-jwt",
  "thiserror",
 ]
 

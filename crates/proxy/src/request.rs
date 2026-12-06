@@ -228,7 +228,8 @@ pub enum Rejection {
     #[error("auth: {0}")]
     Auth(Refusal),
     /// Its rule's auth cannot be served: the control plane could not make the policy that
-    /// would say it (07 §1), or BoringSSL takes none of an issuer's keys, and nothing passes.
+    /// would say it (07 §1), or BoringSSL takes none of any of its issuers' keys, and nothing
+    /// passes.
     #[error("auth cannot be served")]
     InvalidAuth,
 }
@@ -555,9 +556,10 @@ fn decide_with<'a, H: Head>(
         match auth {
             CompiledAuth::Invalid(_) => return Err(Rejection::InvalidAuth),
             CompiledAuth::Jwt { issuers, .. } => {
-                // An issuer of whose keys BoringSSL takes none cannot be served, nor so the
-                // rule that trusts it, whatever token comes.
-                if issuers.iter().any(|issuer| keys.none_taken(issuer.id())) {
+                // A rule none of whose issuers can be served, BoringSSL taking none of their
+                // keys, serves nothing, whatever token comes; one issuer that cannot has its
+                // own tokens refused, 503, by the check.
+                if issuers.iter().all(|issuer| keys.none_taken(issuer.id())) {
                     return Err(Rejection::InvalidAuth);
                 }
                 let fields = head.fields();
@@ -3516,6 +3518,9 @@ routes:
       - matches: [{{ path: {{ prefix: /curveless }} }}]
         auth: {{ jwt: {{ issuers: [idp, curveless] }} }}
         forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /only-curveless }} }}]
+        auth: {{ jwt: {{ issuers: [curveless] }} }}
+        forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
 upstreams:
   orders: {{ load_balancer: p2c, endpoints: {{ listed: ["127.0.0.1:9000"] }} }}
   copies: {{ load_balancer: p2c, endpoints: {{ listed: ["127.0.0.1:9001"] }} }}
@@ -3703,15 +3708,26 @@ issuers:
         assert_eq!(broken.reason(), "auth_invalid");
     }
 
-    /// A rule that trusts an issuer of whose keys BoringSSL takes none cannot be served:
-    /// 500, whatever the token, even one of another issuer it trusts.
+    /// An issuer of whose keys BoringSSL takes none has its own tokens refused, 503, and
+    /// another issuer's tokens on the same rule pass; a rule none of whose issuers can be
+    /// served answers 500, whatever the token.
     #[test]
-    fn an_issuer_boringssl_takes_no_key_of_is_500_on_its_rules() {
+    fn an_issuer_boringssl_takes_no_key_of_refuses_its_own_tokens() {
         let issuing = crate::jwt::testing::Issuing::new("k1");
         let under = under_auth(&issuing.jwks());
         let good = format!("Bearer {}", issuing.token(&claims()));
+        assert!(decided_under(&under, "web", &mut head_with("/curveless", &good)).is_ok());
+        let curveless = format!(
+            r#"{{"iss":"https://curveless.example.com/","exp":{}}}"#,
+            NOW + 60
+        );
+        let theirs = format!("Bearer {}", issuing.token(&curveless));
+        let unavailable =
+            decided_under(&under, "web", &mut head_with("/curveless", &theirs)).unwrap_err();
+        assert_eq!(unavailable, Rejection::Auth(Refusal::Unavailable));
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
         let refused =
-            decided_under(&under, "web", &mut head_with("/curveless", &good)).unwrap_err();
+            decided_under(&under, "web", &mut head_with("/only-curveless", &good)).unwrap_err();
         assert_eq!(refused, Rejection::InvalidAuth);
         assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
         // The rest of the config runs.

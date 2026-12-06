@@ -3,9 +3,12 @@ use super::*;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use boring::bn::BigNumContext;
+use boring::ec::EcGroup;
+use boring::nid::Nid;
 use boring::pkey::{Id, Private};
+use boring::rsa::Rsa;
 use boring::sign::Signer;
-use edgerush_jwt::{KeySet, Refusal, check};
+use edgerush_jwt::{Family, KeySet, Refusal, check};
 
 fn b64(bytes: impl AsRef<[u8]>) -> String {
     URL_SAFE_NO_PAD.encode(bytes)

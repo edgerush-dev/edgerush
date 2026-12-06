@@ -1,35 +1,31 @@
 //! The signatures of JSON Web Tokens, checked over BoringSSL: the cryptography
 //! `edgerush-jwt` leaves to its caller ([`Verify`]).
 //!
-//! Each issuer's keys are made into BoringSSL's once, when a config is taken in, so that a
-//! request's check builds no key. A key BoringSSL will not take — a point not on its curve,
+//! Each issuer's keys are made into BoringSSL's once, when a config is taken in, by
+//! `edgerush-certificates` as translation judges them, so that a request's check builds no
+//! key. A key BoringSSL will not take — a point not on its curve,
 //! the one fault the key set's own reading cannot find — is set aside as the key set's
-//! unusable keys are. An issuer of whose keys it takes none cannot be served, and every rule
-//! that trusts it answers 500, as the control plane makes such a policy's rules answer; the
-//! rest of the config runs (03 §5).
+//! unusable keys are. An issuer of whose keys it takes none cannot be served: its tokens are
+//! refused as those of an issuer whose keys are not known, 503, and a rule none of whose
+//! issuers can be served answers 500, as the control plane makes such a policy's rules
+//! answer; the rest of the config runs (03 §5).
 
 use boring::bn::BigNum;
-use boring::ec::{EcGroup, EcKey};
+use boring::ec::EcKey;
 use boring::ecdsa::EcdsaSig;
 use boring::error::ErrorStack;
 use boring::hash::{MessageDigest, hash};
-use boring::nid::Nid;
 use boring::pkey::{PKey, Public};
-use boring::rsa::{Padding, Rsa};
+use boring::rsa::Padding;
 use boring::sign::{RsaPssSaltlen, Verifier};
-use edgerush_jwt::{Algorithm, Digest, Family, Issuer, Material, Verify};
-
-/// What an Ed25519 public key's SubjectPublicKeyInfo (RFC 8410 §4) holds before the key's
-/// 32 bytes, which is how BoringSSL takes one in.
-const ED25519_INFO: [u8; 12] = [
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-];
+use edgerush_certificates::jwt::{JwtKey, jwt_key};
+use edgerush_jwt::{Algorithm, Digest, Issuer, Verify};
 
 /// Every issuer's keys, as BoringSSL's: by an issuer's [`Issuer::id`], then by a key's
 /// position among its [`edgerush_jwt::KeySet::keys`]. A key set aside has no place.
 #[derive(Default)]
 pub struct JwtKeys {
-    issuers: Vec<Vec<Option<Checker>>>,
+    issuers: Vec<Vec<Option<JwtKey>>>,
 }
 
 impl std::fmt::Debug for JwtKeys {
@@ -38,13 +34,6 @@ impl std::fmt::Debug for JwtKeys {
             .field("issuers", &self.issuers.len())
             .finish_non_exhaustive()
     }
-}
-
-/// A key, made into what checks its signatures.
-enum Checker {
-    Rsa(PKey<Public>),
-    Ec(EcKey<Public>),
-    Ed25519(PKey<Public>),
 }
 
 /// A key BoringSSL would not take, set aside.
@@ -70,12 +59,12 @@ impl JwtKeys {
             let Some(keys) = issuer.keys() else {
                 continue;
             };
-            let checkers: Vec<Option<Checker>> = keys
+            let checkers: Vec<Option<JwtKey>> = keys
                 .keys()
                 .iter()
                 .enumerate()
                 .map(|(at, key)| {
-                    checker(key.material())
+                    jwt_key(key.material())
                         .map_err(|why| {
                             refused.push(KeyRefused {
                                 issuer: issuer.issuer().to_owned(),
@@ -106,41 +95,6 @@ impl JwtKeys {
     }
 }
 
-/// What checks the signatures of the key `material` states, or what BoringSSL said of it.
-fn checker(material: &Material) -> Result<Checker, String> {
-    let made = match material {
-        // The key set took only what BoringSSL's checks of a public key take.
-        Material::Rsa { modulus, exponent } => (|| -> Result<Checker, ErrorStack> {
-            let rsa = Rsa::from_public_components(
-                BigNum::from_slice(modulus)?,
-                BigNum::from_slice(exponent)?,
-            )?;
-            Ok(Checker::Rsa(PKey::from_rsa(rsa)?))
-        })(),
-        Material::Ec { curve, x, y } => {
-            let curve = match curve {
-                Family::P256 => Nid::X9_62_PRIME256V1,
-                Family::P384 => Nid::SECP384R1,
-                Family::Rsa | Family::Ed25519 => return Err("not a curve".to_owned()),
-            };
-            (|| -> Result<Checker, ErrorStack> {
-                let group = EcGroup::from_curve_name(curve)?;
-                // Refused unless the point is on the curve.
-                let (x, y) = (BigNum::from_slice(x)?, BigNum::from_slice(y)?);
-                let key = EcKey::from_public_key_affine_coordinates(&group, &x, &y)?;
-                key.check_key()?;
-                Ok(Checker::Ec(key))
-            })()
-        }
-        Material::Ed25519 { public } => {
-            let mut info = ED25519_INFO.to_vec();
-            info.extend_from_slice(public);
-            PKey::public_key_from_der(&info).map(Checker::Ed25519)
-        }
-    };
-    made.map_err(|error: ErrorStack| error.to_string())
-}
-
 fn message_digest(digest: Digest) -> MessageDigest {
     match digest {
         Digest::Sha256 => MessageDigest::sha256(),
@@ -150,6 +104,10 @@ fn message_digest(digest: Digest) -> MessageDigest {
 }
 
 impl Verify for JwtKeys {
+    fn usable(&self, issuer: usize) -> bool {
+        !self.none_taken(issuer)
+    }
+
     fn verify(
         &self,
         issuer: usize,
@@ -162,17 +120,17 @@ impl Verify for JwtKeys {
             return false;
         };
         let checked = match (checker, algorithm.digest()) {
-            (Checker::Rsa(key), Some(digest)) => rsa(
+            (JwtKey::Rsa(key), Some(digest)) => rsa(
                 key,
                 message_digest(digest),
                 algorithm.is_pss(),
                 signed,
                 signature,
             ),
-            (Checker::Ec(key), Some(digest)) => {
+            (JwtKey::Ec(key), Some(digest)) => {
                 ecdsa(key, message_digest(digest), signed, signature)
             }
-            (Checker::Ed25519(key), None) => Verifier::new_without_digest(key)
+            (JwtKey::Ed25519(key), None) => Verifier::new_without_digest(key)
                 .and_then(|mut verifier| verifier.verify_oneshot(signature, signed)),
             _ => Ok(false),
         };

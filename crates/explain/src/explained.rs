@@ -532,7 +532,7 @@ fn auth_said(
             issuer.issuer()
         ));
         if snapshot.keys.none_taken(issuer.id()) {
-            said.push("  BoringSSL takes none of its keys: the rule answers 500".to_owned());
+            said.push("  BoringSSL takes none of its keys: its tokens answer 503".to_owned());
         }
         for aside in issuer.keys().iter().flat_map(|keys| keys.set_aside()) {
             said.push(format!("  set aside: {aside}"));
@@ -551,6 +551,17 @@ fn auth_said(
                 refused.key, refused.why
             ));
         }
+    }
+    let trusted: Vec<usize> = jwt
+        .issuers
+        .iter()
+        .filter_map(|name| {
+            (0..compiled.issuers().len())
+                .find(|id| compiled.issuer_name(*id) == Some(name.as_str()))
+        })
+        .collect();
+    if trusted.iter().all(|id| snapshot.keys.none_taken(*id)) {
+        said.push("none of its issuers can be served: the rule answers 500".to_owned());
     }
     said.push(
         if jwt.forward_token {
@@ -1605,7 +1616,7 @@ auth      jwt idp: https://idp.example.com/, for orders, 1 key
     }
 
     /// An issuer of whose keys BoringSSL takes none is shown so, the key it set aside with
-    /// why, and its rule answers 500.
+    /// why; its tokens answer 503, and a rule that trusts it alone answers 500.
     #[test]
     fn an_issuer_boringssl_takes_no_key_of_is_shown_and_answers_500() {
         let off = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
@@ -1619,7 +1630,13 @@ auth      jwt idp: https://idp.example.com/, for orders, 1 key
             .unwrap()
             .text();
         assert!(
-            text.contains("\n            BoringSSL takes none of its keys: the rule answers 500\n"),
+            text.contains(
+                "\n            BoringSSL takes none of its keys: its tokens answer 503\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("\n          none of its issuers can be served: the rule answers 500\n"),
             "{text}"
         );
         assert!(

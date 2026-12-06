@@ -51,8 +51,8 @@ pub enum Refusal {
     /// Of no issuer the rule trusts, or stating none.
     #[error("not of an issuer trusted")]
     Issuer,
-    /// Of an issuer whose keys are not known yet: the token is not looked at further, and so
-    /// is not called bad.
+    /// Of an issuer whose keys are not known yet, or none of whose keys can be used: the
+    /// token is not looked at further, and so is not called bad.
     #[error("the issuer's keys are not known")]
     Unavailable,
     /// Its issuer has no key for its algorithm of its `kid` or of none, or, for a token
@@ -157,6 +157,13 @@ pub trait Verify {
         signed: &[u8],
         signature: &[u8],
     ) -> bool;
+
+    /// Whether the issuer known as `issuer` has keys this can check signatures with: one of
+    /// whose keys none can be used has its tokens refused as one whose keys are not known.
+    fn usable(&self, issuer: usize) -> bool {
+        let _ = issuer;
+        true
+    }
 }
 
 /// The bearer token of a request whose `Authorization` field values are `values` (RFC 6750
@@ -223,7 +230,11 @@ pub fn check<'i, V: Verify + ?Sized>(
         .into_iter()
         .find(|issuer| issuer.issuer == iss)
         .ok_or(Refusal::Issuer)?;
-    let keys = issuer.keys.as_ref().ok_or(Refusal::Unavailable)?;
+    let keys = issuer
+        .keys
+        .as_ref()
+        .filter(|_| verify.usable(issuer.id))
+        .ok_or(Refusal::Unavailable)?;
     let (mut named, mut fitting) = (false, false);
     let mut passed = false;
     for (at, key) in keys.keys().iter().enumerate() {
