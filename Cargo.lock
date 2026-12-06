@@ -512,6 +512,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "edgerush-key-fetch"
+version = "0.0.0"
+dependencies = [
+ "boring",
+ "bytes",
+ "edgerush-certificates",
+ "edgerush-egress",
+ "edgerush-jwt",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "thiserror",
+ "tokio",
+ "tokio-boring",
+]
+
+[[package]]
 name = "edgerush-kubernetes"
 version = "0.0.0"
 dependencies = [

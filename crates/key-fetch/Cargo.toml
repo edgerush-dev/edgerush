@@ -1,0 +1,32 @@
+[package]
+name = "edgerush-key-fetch"
+description = "EdgeRush's fetch of an issuer's key set: a URL in, its keys out, held to the gateway's egress rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+boring.workspace = true
+bytes.workspace = true
+# The addresses never connected to, as the data plane never sends to them (03 §6).
+edgerush-egress.workspace = true
+# What is fetched is read as the data plane reads a key set, and written back from that.
+edgerush-jwt.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+# One HTTP/1.1 GET: hyper's client, beside the server side the tree already has.
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-boring.workspace = true
+
+[dev-dependencies]
+# The issuer's certificate, and an authority to sign it.
+edgerush-certificates = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
