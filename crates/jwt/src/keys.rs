@@ -229,6 +229,59 @@ impl KeySet {
     pub fn set_aside(&self) -> &[SetAside] {
         &self.set_aside
     }
+
+    /// The set written back as a document of its keys that can check a token alone, each
+    /// with its numbers, its `kid` and its `alg` where it has them, in their order: what a
+    /// control plane writes into a config of a set it fetched, never the bytes it was sent,
+    /// which may hold anything beside the keys, and which a config may show again to
+    /// whoever reads it.
+    #[must_use]
+    pub fn document(&self) -> String {
+        let keys: Vec<Value> = self.keys.iter().filter_map(Key::published).collect();
+        let mut set = Map::new();
+        set.insert("keys".to_owned(), Value::Array(keys));
+        Value::Object(set).to_string()
+    }
+}
+
+impl Key {
+    /// The key as a key set publishes it: its kind, numbers, `kid` and `alg`. None for an
+    /// elliptic curve's point of no curve taken, which [`KeySet::parse`] never makes.
+    fn published(&self) -> Option<Value> {
+        let number = |octets: &[u8]| Value::String(URL_SAFE_NO_PAD.encode(octets));
+        let text = |text: &str| Value::String(text.to_owned());
+        let mut members = Map::new();
+        match &self.material {
+            Material::Rsa { modulus, exponent } => {
+                members.insert("kty".to_owned(), text("RSA"));
+                members.insert("n".to_owned(), number(modulus));
+                members.insert("e".to_owned(), number(exponent));
+            }
+            Material::Ec { curve, x, y } => {
+                let crv = match curve {
+                    Family::P256 => "P-256",
+                    Family::P384 => "P-384",
+                    Family::Rsa | Family::Ed25519 => return None,
+                };
+                members.insert("kty".to_owned(), text("EC"));
+                members.insert("crv".to_owned(), text(crv));
+                members.insert("x".to_owned(), number(x));
+                members.insert("y".to_owned(), number(y));
+            }
+            Material::Ed25519 { public } => {
+                members.insert("kty".to_owned(), text("OKP"));
+                members.insert("crv".to_owned(), text("Ed25519"));
+                members.insert("x".to_owned(), number(public));
+            }
+        }
+        if let Some(kid) = &self.kid {
+            members.insert("kid".to_owned(), text(kid));
+        }
+        if let Some(alg) = self.alg {
+            members.insert("alg".to_owned(), text(alg.name()));
+        }
+        Some(Value::Object(members))
+    }
 }
 
 impl fmt::Display for SetAside {
