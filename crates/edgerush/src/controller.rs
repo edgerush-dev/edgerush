@@ -35,6 +35,8 @@ use edgerush_key_fetch::Fetcher;
 use edgerush_kubernetes::lease::{self, elect};
 use edgerush_kubernetes::{ApiError, ApiServer, Listed, Retry, SERVICE_ACCOUNT, Scope, follow};
 use edgerush_planes::data_plane::DataPlane;
+use edgerush_planes::platform_defaults::PlatformDefaults;
+use edgerush_translate::key_fetch::KeyFetch;
 use edgerush_translate::{Plane, Translation};
 use http::StatusCode;
 use k8s_openapi::api::networking::v1::IngressClass;
@@ -1995,11 +1997,27 @@ fn hook(
             let serving = async move {
                 let (listed, classes) = watch::channel(Arc::new(Listed::<IngressClass>::default()));
                 let failed = said.clone();
-                let api = hooking.api;
-                let following = tokio::task::spawn_local(async move {
+                let api = Rc::new(hooking.api);
+                let following = tokio::task::spawn_local({
+                    let api = Rc::clone(&api);
+                    async move {
+                        follow(&api, &Scope::Cluster, Retry::default(), listed, |failure| {
+                            let _gone = failed.send(format!(
+                                "ingressclasses in the cluster, for the webhook: {failure}"
+                            ));
+                        })
+                        .await;
+                    }
+                });
+                // What the platform allows of the key sets AuthPolicies' issuers are fetched
+                // from (05 §4), which an AuthPolicy is judged by.
+                let (listed, defaults) =
+                    watch::channel(Arc::new(Listed::<PlatformDefaults>::default()));
+                let failed = said.clone();
+                let following_defaults = tokio::task::spawn_local(async move {
                     follow(&api, &Scope::Cluster, Retry::default(), listed, |failure| {
                         let _gone = failed.send(format!(
-                            "ingressclasses in the cluster, for the webhook: {failure}"
+                            "platformdefaults in the cluster, for the webhook: {failure}"
                         ));
                     })
                     .await;
@@ -2035,6 +2053,7 @@ fn hook(
                         };
                         let Some(first) = first else {
                             following.abort();
+                            following_defaults.abort();
                             return;
                         };
                         let tls = watch::Sender::new(Arc::new(first));
@@ -2048,6 +2067,7 @@ fn hook(
                     }
                     (Certifying::Files { .. }, None) => {
                         following.abort();
+                        following_defaults.abort();
                         return;
                     }
                 };
@@ -2057,7 +2077,14 @@ fn hook(
                             listener,
                             accepting,
                             Bounds::default(),
-                            move |body| review(&planes.borrow(), &classes.borrow(), body),
+                            move |body| {
+                                review(
+                                    &planes.borrow(),
+                                    &classes.borrow(),
+                                    &defaults.borrow(),
+                                    body,
+                                )
+                            },
                             async move {
                                 let _ = stop.await;
                             },
@@ -2069,6 +2096,7 @@ fn hook(
                     }
                 }
                 following.abort();
+                following_defaults.abort();
                 rereading.abort();
             };
             tokio::task::LocalSet::new().block_on(&runtime, serving);
@@ -2079,9 +2107,16 @@ fn hook(
 
 /// The webhook's answer to the review `body`: an Ingress of the data plane `plane`
 /// describes judged alone, as `classes` say which is its, 503 until there are settings and
-/// the classes are listed, as there is nothing to say which is; a RateLimitPolicy or an
-/// AuthPolicy judged alone, which needs neither; 400 for what is not a review.
-fn review(planes: &Planes, classes: &Listed<IngressClass>, body: &[u8]) -> webhook::Answer {
+/// the classes are listed, as there is nothing to say which is; a RateLimitPolicy judged
+/// alone, which needs neither; an AuthPolicy judged alone but for what the platform's
+/// PlatformDefaults, of `defaults`, allows of the key sets fetched, 503 until they are
+/// listed; 400 for what is not a review.
+fn review(
+    planes: &Planes,
+    classes: &Listed<IngressClass>,
+    defaults: &Listed<PlatformDefaults>,
+    body: &[u8],
+) -> webhook::Answer {
     let answer = |status, body: Vec<u8>| webhook::Answer { status, body };
     let review = match admission::read(body) {
         Ok(review) => review,
@@ -2101,7 +2136,18 @@ fn review(planes: &Planes, classes: &Listed<IngressClass>, body: &[u8]) -> webho
             .values()
             .find_map(|settings| admission::judge(&settings.plane, &classes.objects, ingress)),
         Asked::RateLimitPolicy(policy) => admission::judge_policy(policy),
-        Asked::AuthPolicy(policy) => admission::judge_auth_policy(policy),
+        Asked::AuthPolicy(_) if !defaults.listed => {
+            let why = "the PlatformDefaults are not listed yet";
+            return answer(StatusCode::SERVICE_UNAVAILABLE, why.as_bytes().to_vec());
+        }
+        Asked::AuthPolicy(policy) => {
+            let said = defaults
+                .objects
+                .iter()
+                .find(|defaults| defaults.metadata.name.as_deref() == Some("default"))
+                .and_then(|defaults| defaults.spec.key_fetch.as_ref());
+            admission::judge_auth_policy(policy, &KeyFetch::of(said))
+        }
         Asked::Other => None,
     };
     answer(

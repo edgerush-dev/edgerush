@@ -105,13 +105,23 @@ pub struct AuthPolicyJwtIssuersJwks {
     /// check a token, cannot be served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline: Option<String>,
+    /// PlainHTTP Allow lets an http URI be fetched, where the
+    /// platform's PlatformDefaults allows plain http too; left out,
+    /// https alone. Beside an https URI it changes nothing.
+    ///
+    /// The schema's values: `Allow`. Another is read as it is.
+    #[serde(rename = "plainHttp")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_http: Option<String>,
     /// URI is where the issuer publishes its key set: an https URL,
-    /// naming no user and no fragment. The control plane fetches
-    /// it, every 5 minutes, each minute after a failure, and
-    /// writes the keys into its data planes' configs; a data plane
-    /// never fetches. No redirect is followed, and no address the
-    /// gateway never sends to is connected to: loopback,
-    /// link-local, the API server's and the gateway's own pods'.
+    /// or an http one beside plainHttp Allow, naming no user and no
+    /// fragment. The control plane fetches it, every 5 minutes,
+    /// each minute after a failure, and writes the keys into its
+    /// data planes' configs; a data plane never fetches. No
+    /// redirect is followed, and no address the gateway never
+    /// sends to is connected to: loopback, link-local, the API
+    /// server's and the gateway's own pods'. Its host must be one
+    /// the platform's PlatformDefaults lists, where it lists any.
     /// Until its keys are first fetched, a token of the issuer is
     /// answered 503; keys fetched once serve on while a refresh
     /// fails.

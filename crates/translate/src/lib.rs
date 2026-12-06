@@ -73,6 +73,7 @@ mod events;
 pub mod gateway;
 mod grpc_route;
 pub mod http_route;
+pub mod key_fetch;
 pub mod listeners;
 mod protection;
 mod rate_limits;
@@ -435,6 +436,9 @@ pub struct Cluster {
     /// What the control plane holds of each key set an AuthPolicy's issuer is fetched from,
     /// by its URL (04 §4): an issuer whose URL is not here was never fetched.
     pub fetched: BTreeMap<String, FetchedKeys>,
+    /// What the platform allows of the key sets fetched, as its PlatformDefaults says it
+    /// (05 §4): none said, any host over https alone.
+    pub key_fetch: key_fetch::KeyFetch,
     /// Every Namespace seen, where the data plane is a Gateway: their labels are what a
     /// listener's selector of namespaces matches.
     pub namespaces: Vec<Namespace>,

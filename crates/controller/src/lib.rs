@@ -40,6 +40,7 @@ use edgerush_planes::data_plane::DataPlane;
 use edgerush_planes::objects::{
     ProxyService, SERVICE_MANAGED_BY, Transports, control_plane_labels,
 };
+use edgerush_planes::platform_defaults::PlatformDefaults;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use edgerush_translate::{
     AcceptedPolicy, AuthPolicyStatus, Cluster, GATEWAY_CONTROLLER, GatewayStatus,
@@ -866,6 +867,7 @@ async fn serve(
     };
     let mut followed = Followed {
         ingress_classes: start.follows(&[Scope::Cluster]),
+        platform_defaults: start.follows(&[Scope::Cluster]),
         ingresses: start.follows(&parts),
         services: start.follows(&parts),
         secrets: start.follows(&with_gateway_namespaces(&parts, &shape.gateways)),
@@ -1023,7 +1025,10 @@ async fn serve(
         // leader's snapshot holds them. A URL newly named holds every translation up to
         // the time of an attempt, so that the config that brings its policy brings its keys
         // (04 §4); one not fetched by then is answered 503 meanwhile.
-        let urls = edgerush_translate::fetched_urls(&objects(&followed.auth_policies));
+        let urls = edgerush_translate::fetched_urls(
+            &objects(&followed.auth_policies),
+            &followed.key_fetch(),
+        );
         keys.wanted.send_if_modified(|wanted| {
             let changed = *wanted != urls;
             if changed {
@@ -2485,6 +2490,9 @@ fn unlisted<K>(follows: &[Follow<K>]) -> impl Iterator<Item = String> + '_ {
 /// Every follow, by kind.
 struct Followed {
     ingress_classes: Vec<Follow<IngressClass>>,
+    /// The platform's PlatformDefaults, for what it allows of the key sets fetched
+    /// (05 §4): the one named `default` is read.
+    platform_defaults: Vec<Follow<PlatformDefaults>>,
     ingresses: Vec<Follow<Ingress>>,
     services: Vec<Follow<Service>>,
     secrets: Vec<Follow<Secret>>,
@@ -2537,6 +2545,7 @@ impl Followed {
                 .chain(unlisted(&self.secrets))
                 .chain(unlisted(&self.rate_limit_policies))
                 .chain(unlisted(&self.auth_policies))
+                .chain(unlisted(&self.platform_defaults))
                 .collect(),
             self.gateway_api
                 .iter()
@@ -2634,6 +2643,17 @@ impl Followed {
             .collect()
     }
 
+    /// What the platform allows of the key sets fetched, as the PlatformDefaults named
+    /// `default` says it; none there, any host over https alone (05 §4).
+    fn key_fetch(&self) -> edgerush_translate::key_fetch::KeyFetch {
+        let defaults = objects(&self.platform_defaults);
+        let said = defaults
+            .iter()
+            .find(|defaults| defaults.metadata.name.as_deref() == Some("default"))
+            .and_then(|defaults| defaults.spec.key_fetch.as_ref());
+        edgerush_translate::key_fetch::KeyFetch::of(said)
+    }
+
     /// The Ingresses followed, as they are now.
     fn ingresses(&self) -> Vec<Ingress> {
         objects(&self.ingresses)
@@ -2678,6 +2698,7 @@ impl Followed {
             rate_limit_policies: objects(&self.rate_limit_policies),
             auth_policies: objects(&self.auth_policies),
             fetched: BTreeMap::new(),
+            key_fetch: self.key_fetch(),
             namespaces: gateway_api
                 .map(|g| objects(&g.namespaces))
                 .unwrap_or_default(),

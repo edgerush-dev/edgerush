@@ -25,7 +25,12 @@
 #   - AuthPolicy `account` asks a token of Ingress `account` of an issuer whose key set it
 #     holds: a request with none is answered 401 `WWW-Authenticate: Bearer`, one with a
 #     token of another key 401 `invalid_token`, and one with a token the issuer signed is
-#     served, the policy's status accepting it.
+#     served, the policy's status accepting it;
+#   - an issuer in the cluster, nginx serving its key set from a ConfigMap over plain http,
+#     PlatformDefaults `default` listing its host and allowing plain http: `account`
+#     trusting it beside the first, its key set fetched by the control plane, a token it
+#     signed is served; the list narrowed, its host left off, its tokens are answered 503
+#     and the policy's status says RefNotPermitted, the first issuer's tokens still served.
 #
 # Linux only (kind, docker); on Ubuntu 26.04 as the laptop is.
 set -euo pipefail
@@ -36,6 +41,8 @@ cd "$(dirname "$0")/.."
 BASE="ubuntu:26.04@sha256:c098726dd9b9733f3e885f8de0ef375206a311b0a317eadc40d347b1115fb944"
 # agnhost's netexec, the backend: it answers /hostname with its pod's name.
 AGNHOST="registry.k8s.io/e2e-test-images/agnhost:2.56@sha256:352a050380078cb2a1c246357a0dfa2fcf243ee416b92ff28b44a01d1b4b0294"
+# nginx, the issuer in the cluster: it serves a key set from a ConfigMap.
+NGINX="nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de"
 
 version=${1:?usage: kind/served.sh <Kubernetes version>}
 name="edgerush-${version//./-}"
@@ -275,11 +282,11 @@ modulus() {
     openssl rsa -in "$keys/$1.pem" -noout -modulus | cut -d= -f2 |
         python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read().strip()))' | b64url
 }
-# `token <name>`: a token of https://idp.example/ for `account`, for an hour, signed by
-# key `<name>`.
+# `token <name> [issuer]`: a token of `issuer`, https://idp.example/ unless given, for
+# `account`, for an hour, signed by key `<name>`.
 token() {
     local signed
-    signed="$(printf '{"alg":"RS256","kid":"k1","typ":"JWT"}' | b64url).$(printf '{"iss":"https://idp.example/","aud":"account","exp":%d}' $(($(date +%s) + 3600)) | b64url)"
+    signed="$(printf '{"alg":"RS256","kid":"k1","typ":"JWT"}' | b64url).$(printf '{"iss":"%s","aud":"account","exp":%d}' "${2:-https://idp.example/}" $(($(date +%s) + 3600)) | b64url)"
     printf '%s.%s' "$signed" "$(printf '%s' "$signed" | openssl dgst -sha256 -sign "$keys/$1.pem" -binary | b64url)"
 }
 key issuer
@@ -328,4 +335,82 @@ pass "a token of another key is answered 401 invalid_token"
 until_true '[ "$(k -n edge get authpolicy account -o jsonpath="{.status.ancestors[0].conditions[?(@.type==\"Accepted\")].status}")" = True ]' 60 ||
     fail "AuthPolicy account's status does not accept it: $(k -n edge get authpolicy account -o jsonpath='{.status}')"
 pass "a token the issuer signed is served, and AuthPolicy account's status accepts it"
+
+echo "== a key set fetched from an issuer in the cluster, over plain http"
+key fetched
+fetched_jwks="{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k1\",\"alg\":\"RS256\",\"use\":\"sig\",\"n\":\"$(modulus fetched)\",\"e\":\"AQAB\"}]}"
+k create namespace auth >/dev/null
+k -n auth create configmap keys --from-literal=certs="$fetched_jwks" >/dev/null
+k apply -f - >/dev/null <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: issuer, namespace: auth }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: issuer } }
+  template:
+    metadata: { labels: { app: issuer } }
+    spec:
+      containers:
+        - name: nginx
+          image: $NGINX
+          ports: [{ name: http, containerPort: 80 }]
+          volumeMounts: [{ name: keys, mountPath: /usr/share/nginx/html }]
+          readinessProbe: { httpGet: { path: /certs, port: 80 }, periodSeconds: 1 }
+      volumes: [{ name: keys, configMap: { name: keys } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: issuer, namespace: auth }
+spec:
+  selector: { app: issuer }
+  ports: [{ name: http, port: 80, targetPort: http }]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: PlatformDefaults
+metadata: { name: default }
+spec:
+  keyFetch: { hosts: [issuer.auth.svc], plainHttp: Allow }
+EOF
+k -n auth rollout status deploy/issuer --timeout=120s >/dev/null || fail "the issuer in the cluster never ran"
+in_cluster=http://issuer.auth.svc/realms/shop
+# AuthPolicy account, trusting the issuer in the cluster beside the first.
+two_issuers() {
+    cat <<EOF
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AuthPolicy
+metadata: { name: account, namespace: edge }
+spec:
+  targetRefs: [{ group: networking.k8s.io, kind: Ingress, name: account }]
+  jwt:
+    issuers:
+      - issuer: https://idp.example/
+        audiences: [account]
+        jwks: { inline: '$jwks' }
+      - issuer: $in_cluster
+        audiences: [account]
+        jwks: { uri: http://issuer.auth.svc/certs, plainHttp: Allow }
+EOF
+}
+# Refused by the webhook until it has seen the PlatformDefaults, which allow plain http.
+until_true 'two_issuers | k apply -f -' 60 ||
+    fail "AuthPolicy account, trusting the issuer in the cluster, is refused: $(two_issuers | k apply -f - 2>&1)"
+until_true '[ "$(asked "$(token fetched "$in_cluster")")" = "200 " ]' 60 ||
+    fail "a token the issuer in the cluster signed is not served: $(asked "$(token fetched "$in_cluster")")"
+[ "$(asked "$(token issuer)")" = "200 " ] ||
+    fail "beside the issuer in the cluster, the first issuer's tokens are not served: $(asked "$(token issuer)")"
+pass "a token the issuer in the cluster signed is served, its key set fetched over plain http as PlatformDefaults allows"
+
+echo "== the platform's list narrowed"
+k patch platformdefaults default --type merge -p '{"spec":{"keyFetch":{"hosts":["elsewhere.auth.svc"]}}}' >/dev/null
+until_true '[ "$(asked "$(token fetched "$in_cluster")")" = "503 " ]' 60 ||
+    fail "the list narrowed, a token the issuer in the cluster signed is not answered 503: $(asked "$(token fetched "$in_cluster")")"
+[ "$(asked "$(token issuer)")" = "200 " ] ||
+    fail "the list narrowed, the first issuer's tokens are not served: $(asked "$(token issuer)")"
+resolved() {
+    k -n edge get authpolicy account -o jsonpath='{.status.ancestors[0].conditions[?(@.type=="ResolvedRefs")].reason}'
+}
+until_true '[ "$(resolved)" = RefNotPermitted ]' 60 ||
+    fail "the list narrowed, AuthPolicy account's status does not say RefNotPermitted: $(k -n edge get authpolicy account -o jsonpath='{.status}')"
+pass "the list narrowed, the issuer in the cluster's tokens are answered 503 and AuthPolicy account's status says RefNotPermitted; the first issuer's still served"
 rm -rf "$keys"

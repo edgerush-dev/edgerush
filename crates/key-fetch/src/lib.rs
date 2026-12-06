@@ -18,9 +18,10 @@
 //! the bytes sent, which may hold anything beside them. A failure says what kind it is,
 //! never what was sent.
 //!
-//! https alone, trusting the authorities it is given (the system's, in the control plane),
-//! TLS 1.2 at least, the certificate checked against the URL's host; one GET over
-//! HTTP/1.1, the connection closed after.
+//! https, trusting the authorities it is given (the system's, in the control plane), TLS
+//! 1.2 at least, the certificate checked against the URL's host; or plain http, where the
+//! caller says it may (the platform and the issuer having both allowed it, 05 §4), held to
+//! the same rules but for TLS. One GET over HTTP/1.1, the connection closed after.
 
 use boring::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
 use boring::x509::X509;
@@ -75,7 +76,8 @@ pub enum SetupError {
 /// Why a key set was not fetched: its kind, and what is known of it, never what was sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
-    /// The URL is not one fetched: not https, or naming a user or a fragment.
+    /// The URL is not one fetched: not https, nor http where that is allowed, or naming
+    /// a user or a fragment.
     Uri(String),
     /// Its host's name did not resolve.
     Dns(String),
@@ -180,7 +182,8 @@ impl Fetcher {
     }
 
     /// The key set at `uri`, its host's addresses held to `refusal`, which says why one is
-    /// never connected to, if it is not.
+    /// never connected to, if it is not; over plain http only where `plain_http` says it
+    /// may be.
     ///
     /// # Errors
     ///
@@ -189,9 +192,10 @@ impl Fetcher {
         &self,
         uri: &str,
         refusal: &(dyn Fn(IpAddr) -> Option<Refusal> + Sync),
+        plain_http: bool,
     ) -> Result<Fetched, Failure> {
-        let target = Target::of(uri)?;
-        if self.trusts_none {
+        let target = Target::of(uri, plain_http)?;
+        if !target.plain && self.trusts_none {
             return Err(Failure::Tls(
                 "no authority is trusted to sign its certificate".to_owned(),
             ));
@@ -249,60 +253,72 @@ impl Fetcher {
             }
         }
         let socket = socket.ok_or(Failure::Connect(failed))?;
-        let configured = self
-            .connector
-            .configure()
-            .map_err(|error| Failure::Tls(error.to_string()))?;
-        // The certificate is checked against the host as the URL names it, an address as
-        // an address.
-        let secured = tokio_boring::connect(configured, &target.host, socket)
-            .await
-            .map_err(|error| Failure::Tls(format!("{error:?}")))?;
-        let (mut send, connection) = hyper::client::conn::http1::handshake(TokioIo::new(secured))
-            .await
-            .map_err(|error| Failure::Connect(error.to_string()))?;
-        // Driven while the answer is read, and stopped with the fetch, however it ends.
-        let _driven = Driven(tokio::spawn(async move {
-            let _ended = connection.await;
-        }));
-        let request = Request::get(target.path.as_str())
-            .header(header::HOST, target.authority.as_str())
-            .header(header::ACCEPT, "application/json")
-            .header(header::USER_AGENT, "edgerush")
-            .header(header::CONNECTION, "close")
-            .body(Empty::<Bytes>::new())
-            .map_err(|error| Failure::Uri(error.to_string()))?;
-        let answer = send
-            .send_request(request)
-            .await
-            .map_err(|error| Failure::Connect(error.to_string()))?;
-        if answer.status() != StatusCode::OK {
-            return Err(Failure::Status(answer.status().as_u16()));
-        }
-        let stated = answer
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|length| length.to_str().ok())
-            .and_then(|length| length.parse::<u64>().ok());
-        if stated.is_some_and(|length| length > MOST_BYTES as u64) {
-            return Err(Failure::TooLarge);
-        }
-        let body = Limited::new(answer.into_body(), MOST_BYTES)
-            .collect()
-            .await
-            .map_err(|error| {
-                if error.is::<http_body_util::LengthLimitError>() {
-                    Failure::TooLarge
-                } else {
-                    Failure::Connect(error.to_string())
-                }
-            })?
-            .to_bytes();
-        let text = std::str::from_utf8(&body)
-            .map_err(|_| Failure::NotAKeySet("it is not UTF-8".to_owned()))?;
-        let keys = KeySet::parse(text).map_err(|error| Failure::NotAKeySet(error.to_string()))?;
+        let keys = if target.plain {
+            asked(TokioIo::new(socket), target).await?
+        } else {
+            let configured = self
+                .connector
+                .configure()
+                .map_err(|error| Failure::Tls(error.to_string()))?;
+            // The certificate is checked against the host as the URL names it, an address
+            // as an address.
+            let secured = tokio_boring::connect(configured, &target.host, socket)
+                .await
+                .map_err(|error| Failure::Tls(format!("{error:?}")))?;
+            asked(TokioIo::new(secured), target).await?
+        };
         Ok(Fetched { keys, passed_over })
     }
+}
+
+/// The key set `target` answers, asked over `io`, a connection made to it.
+async fn asked<IO>(io: IO, target: &Target) -> Result<KeySet, Failure>
+where
+    IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let (mut send, connection) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|error| Failure::Connect(error.to_string()))?;
+    // Driven while the answer is read, and stopped with the fetch, however it ends.
+    let _driven = Driven(tokio::spawn(async move {
+        let _ended = connection.await;
+    }));
+    let request = Request::get(target.path.as_str())
+        .header(header::HOST, target.authority.as_str())
+        .header(header::ACCEPT, "application/json")
+        .header(header::USER_AGENT, "edgerush")
+        .header(header::CONNECTION, "close")
+        .body(Empty::<Bytes>::new())
+        .map_err(|error| Failure::Uri(error.to_string()))?;
+    let answer = send
+        .send_request(request)
+        .await
+        .map_err(|error| Failure::Connect(error.to_string()))?;
+    if answer.status() != StatusCode::OK {
+        return Err(Failure::Status(answer.status().as_u16()));
+    }
+    let stated = answer
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok())
+        .and_then(|length| length.parse::<u64>().ok());
+    if stated.is_some_and(|length| length > MOST_BYTES as u64) {
+        return Err(Failure::TooLarge);
+    }
+    let body = Limited::new(answer.into_body(), MOST_BYTES)
+        .collect()
+        .await
+        .map_err(|error| {
+            if error.is::<http_body_util::LengthLimitError>() {
+                Failure::TooLarge
+            } else {
+                Failure::Connect(error.to_string())
+            }
+        })?
+        .to_bytes();
+    let text = std::str::from_utf8(&body)
+        .map_err(|_| Failure::NotAKeySet("it is not UTF-8".to_owned()))?;
+    KeySet::parse(text).map_err(|error| Failure::NotAKeySet(error.to_string()))
 }
 
 /// A task stopped when this is dropped.
@@ -315,28 +331,33 @@ impl Drop for Driven {
 }
 
 /// Where a URL leads: its host, as resolved and as its certificate names it; its port; its
-/// authority, as the `Host` field says it; and the path and query asked for.
+/// authority, as the `Host` field says it; the path and query asked for; and whether it is
+/// plain http.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
     host: String,
     port: u16,
     authority: String,
     path: String,
+    plain: bool,
 }
 
 impl Target {
-    /// Where `uri` leads, if it is one fetched: absolute, https, naming no user and no
-    /// fragment.
-    fn of(uri: &str) -> Result<Self, Failure> {
+    /// Where `uri` leads, if it is one fetched: absolute, https or, where `plain_http`
+    /// says it may be, http, naming no user and no fragment.
+    fn of(uri: &str, plain_http: bool) -> Result<Self, Failure> {
         if uri.contains('#') {
             return Err(Failure::Uri("it has a fragment".to_owned()));
         }
         let parsed: Uri = uri
             .parse()
             .map_err(|_| Failure::Uri("it is not a URL".to_owned()))?;
-        if parsed.scheme_str() != Some("https") {
-            return Err(Failure::Uri("it is not https".to_owned()));
-        }
+        let plain = match parsed.scheme_str() {
+            Some("https") => false,
+            Some("http") if plain_http => true,
+            Some("http") => return Err(Failure::Uri("plain http is not allowed".to_owned())),
+            _ => return Err(Failure::Uri("it is not https".to_owned())),
+        };
         let Some(authority) = parsed.authority() else {
             return Err(Failure::Uri("it names no host".to_owned()));
         };
@@ -353,11 +374,12 @@ impl Target {
         }
         Ok(Self {
             host,
-            port: authority.port_u16().unwrap_or(443),
+            port: authority.port_u16().unwrap_or(if plain { 80 } else { 443 }),
             authority: authority.as_str().to_owned(),
             path: parsed
                 .path_and_query()
                 .map_or_else(|| "/".to_owned(), |path| path.as_str().to_owned()),
+            plain,
         })
     }
 }

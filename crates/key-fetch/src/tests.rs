@@ -122,7 +122,7 @@ async fn a_key_set_is_fetched_and_read() {
     .await;
     let uri = format!("https://127.0.0.1:{}/keys?v=1", issuer.port);
     let fetched = fetcher(&authority)
-        .fetch(&uri, &none_refused)
+        .fetch(&uri, &none_refused, false)
         .await
         .unwrap();
     assert_eq!(fetched.keys.keys().len(), 1);
@@ -154,7 +154,10 @@ async fn a_name_is_resolved_and_an_address_refused_passed_over() {
     // The issuer listens on IPv4 alone: IPv6's loopback, where the name gives it, is
     // passed over.
     let no_v6 = |address: IpAddr| address.is_ipv6().then_some(Refusal::Loopback);
-    let fetched = fetcher(&authority).fetch(&uri, &no_v6).await.unwrap();
+    let fetched = fetcher(&authority)
+        .fetch(&uri, &no_v6, false)
+        .await
+        .unwrap();
     assert_eq!(fetched.keys.keys().len(), 1);
     assert!(
         fetched
@@ -177,7 +180,7 @@ async fn an_address_the_gateway_never_sends_to_is_never_connected_to() {
     let uri = format!("https://127.0.0.1:{}/", issuer.port);
     let denied = Denied::default();
     let refused = fetcher(&authority)
-        .fetch(&uri, &|address| denied.refusal(address))
+        .fetch(&uri, &|address| denied.refusal(address), false)
         .await
         .unwrap_err();
     assert_eq!(
@@ -212,7 +215,7 @@ async fn an_answer_other_than_200_is_a_failure_and_a_redirect_not_followed() {
         .await;
         let uri = format!("https://127.0.0.1:{}/", issuer.port);
         let failed = fetcher(&authority)
-            .fetch(&uri, &none_refused)
+            .fetch(&uri, &none_refused, false)
             .await
             .unwrap_err();
         assert_eq!(failed, Failure::Status(code));
@@ -230,7 +233,7 @@ async fn an_answer_too_large_is_refused() {
     .await;
     let uri = format!("https://127.0.0.1:{}/", stated.port);
     let failed = fetcher(&authority)
-        .fetch(&uri, &none_refused)
+        .fetch(&uri, &none_refused, false)
         .await
         .unwrap_err();
     assert_eq!(failed, Failure::TooLarge);
@@ -246,7 +249,7 @@ async fn an_answer_too_large_is_refused() {
     .await;
     let uri = format!("https://127.0.0.1:{}/", chunked.port);
     let failed = fetcher(&authority)
-        .fetch(&uri, &none_refused)
+        .fetch(&uri, &none_refused, false)
         .await
         .unwrap_err();
     assert_eq!(failed, Failure::TooLarge);
@@ -271,7 +274,7 @@ async fn an_answer_that_is_no_key_set_is_refused_without_repeating_it() {
         .await;
         let uri = format!("https://127.0.0.1:{}/", issuer.port);
         let failed = fetcher(&authority)
-            .fetch(&uri, &none_refused)
+            .fetch(&uri, &none_refused, false)
             .await
             .unwrap_err();
         assert!(
@@ -290,7 +293,7 @@ async fn an_issuer_that_says_nothing_is_given_up_on_in_time() {
     let uri = format!("https://127.0.0.1:{}/", issuer.port);
     let failed = fetcher(&authority)
         .waiting(Duration::from_millis(300))
-        .fetch(&uri, &none_refused)
+        .fetch(&uri, &none_refused, false)
         .await
         .unwrap_err();
     assert_eq!(failed, Failure::Timeout);
@@ -304,7 +307,7 @@ async fn a_certificate_not_trusted_or_not_the_hosts_fails() {
     let theirs = issuer(&other, &["127.0.0.1"], || answered("200 OK", &key_set())).await;
     let uri = format!("https://127.0.0.1:{}/", theirs.port);
     let failed = fetcher(&trusted)
-        .fetch(&uri, &none_refused)
+        .fetch(&uri, &none_refused, false)
         .await
         .unwrap_err();
     assert!(matches!(failed, Failure::Tls(_)), "{failed:?}");
@@ -314,7 +317,7 @@ async fn a_certificate_not_trusted_or_not_the_hosts_fails() {
     .await;
     let uri = format!("https://127.0.0.1:{}/", elsewhere.port);
     let failed = fetcher(&trusted)
-        .fetch(&uri, &none_refused)
+        .fetch(&uri, &none_refused, false)
         .await
         .unwrap_err();
     assert!(matches!(failed, Failure::Tls(_)), "{failed:?}");
@@ -331,7 +334,7 @@ async fn nothing_listening_is_a_failure_to_connect() {
     drop(closed);
     let uri = format!("https://127.0.0.1:{port}/");
     let failed = fetcher(&authority)
-        .fetch(&uri, &none_refused)
+        .fetch(&uri, &none_refused, false)
         .await
         .unwrap_err();
     assert!(matches!(failed, Failure::Connect(_)), "{failed:?}");
@@ -350,7 +353,7 @@ async fn only_an_https_url_of_no_user_or_fragment_is_fetched() {
         "https:///keys",
     ] {
         let failed = fetcher(&authority)
-            .fetch(uri, &none_refused)
+            .fetch(uri, &none_refused, false)
             .await
             .unwrap_err();
         assert!(matches!(failed, Failure::Uri(_)), "{uri}: {failed:?}");
@@ -360,12 +363,12 @@ async fn only_an_https_url_of_no_user_or_fragment_is_fetched() {
 /// A target's host, port and authority, as a URL names them.
 #[test]
 fn a_url_is_taken_apart() {
-    let target = Target::of("https://[::1]:8443/a/b?c=d").unwrap();
+    let target = Target::of("https://[::1]:8443/a/b?c=d", false).unwrap();
     assert_eq!(target.host, "::1");
     assert_eq!(target.port, 8443);
     assert_eq!(target.authority, "[::1]:8443");
     assert_eq!(target.path, "/a/b?c=d");
-    let target = Target::of("https://idp.example").unwrap();
+    let target = Target::of("https://idp.example", false).unwrap();
     assert_eq!((target.host.as_str(), target.port), ("idp.example", 443));
     assert_eq!(target.path, "/");
 }
@@ -383,7 +386,7 @@ async fn a_fetcher_trusting_no_authority_says_so_of_every_fetch() {
     for none in ["", "not a certificate"] {
         let failed = Fetcher::new(none)
             .unwrap()
-            .fetch(&uri, &none_refused)
+            .fetch(&uri, &none_refused, false)
             .await
             .unwrap_err();
         assert_eq!(
@@ -392,4 +395,86 @@ async fn a_fetcher_trusting_no_authority_says_so_of_every_fetch() {
         );
     }
     assert!(issuer.heads.lock().unwrap().is_empty());
+}
+
+/// An issuer on a port of 127.0.0.1 over plain http, answering every request as `answer`
+/// says.
+async fn plain_issuer(answer: impl Fn() -> Answer + Send + Sync + 'static) -> Issuer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let (seen, answer) = (Arc::clone(&heads), Arc::new(answer));
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let (seen, answer) = (Arc::clone(&seen), Arc::clone(&answer));
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).into_owned());
+                if let Some(bytes) = answer() {
+                    let _written = socket.write_all(&bytes).await;
+                    let _closed = socket.shutdown().await;
+                }
+            });
+        }
+    });
+    Issuer { port, heads }
+}
+
+/// Plain http is fetched where the caller says it may be, with no TLS, so trusting no
+/// authority at all; and refused where it may not be, nothing dialled.
+#[tokio::test]
+async fn plain_http_is_fetched_only_where_allowed() {
+    let issuer = plain_issuer(|| answered("200 OK", &key_set())).await;
+    let uri = format!("http://127.0.0.1:{}/keys", issuer.port);
+    let refused = Fetcher::new("")
+        .unwrap()
+        .fetch(&uri, &none_refused, false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        Failure::Uri("plain http is not allowed".to_owned())
+    );
+    assert!(issuer.heads.lock().unwrap().is_empty());
+    let fetched = Fetcher::new("")
+        .unwrap()
+        .fetch(&uri, &none_refused, true)
+        .await
+        .unwrap();
+    assert_eq!(fetched.keys.keys().len(), 1);
+    let heads = issuer.heads.lock().unwrap().clone();
+    assert_eq!(heads.len(), 1);
+    assert!(
+        heads[0]
+            .to_ascii_lowercase()
+            .starts_with("get /keys http/1.1\r\n")
+    );
+    // The gateway's egress rules hold over plain http too.
+    let denied = Denied::default();
+    let refused = Fetcher::new("")
+        .unwrap()
+        .fetch(&uri, &|address| denied.refusal(address), true)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.label(), "refused_address");
+}
+
+/// A plain http URL's port is 80 unless it states one.
+#[test]
+fn a_plain_url_is_of_port_80() {
+    let target = Target::of("http://keycloak.auth.svc/certs", true).unwrap();
+    assert_eq!((target.port, target.plain), (80, true));
+    assert_eq!(target.authority, "keycloak.auth.svc");
 }

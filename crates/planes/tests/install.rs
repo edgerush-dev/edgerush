@@ -88,6 +88,7 @@ fn only_the_control_plane_cluster_role_reads_cluster_scoped_kinds() {
         "gatewayclasses/status",
         "namespaces",
         "customresourcedefinitions",
+        "platformdefaults",
     ];
     let roles: Vec<ClusterRole> = serde_saphyr::from_multiple(&read("roles.yaml")).unwrap();
     for role in roles {

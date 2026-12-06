@@ -26,6 +26,7 @@
 
 use crate::gateway::GatewayOutcome;
 use crate::http_route::RouteOutcome;
+use crate::key_fetch::KeyFetch;
 use crate::rate_limits::{GATEWAY_GROUP, INGRESS_GROUP, Place, Target, not_there, sections_of};
 use crate::status::{AuthPolicyStatus, Condition, GatewayStatus, RouteStatus};
 use crate::{Cluster, Finding, GATEWAY_CONTROLLER, Object, Problem, namespace};
@@ -53,6 +54,9 @@ struct Asked {
     unusable: Vec<(String, String)>,
     /// Each of its issuers whose fetched key set was never fetched yet, and why.
     unavailable: Vec<(String, String)>,
+    /// Each of its issuers whose key set may not be fetched from where it says, as the
+    /// platform allows, and why.
+    not_permitted: Vec<(String, String)>,
     /// Each of its issuers whose keys, fetched once, serve on while a refresh fails, and
     /// what is said of them.
     stale: Vec<(String, String)>,
@@ -201,14 +205,15 @@ impl Auth {
             if !targets.is_empty() && none_there {
                 say(Problem::AuthTargetsNoneThere);
             }
-            let asked = asked(&object, &policy.spec, &cluster.fetched);
+            let asked = asked(&object, &policy.spec, &cluster.fetched, &cluster.key_fetch);
             let unimplementable = unimplementable(policy, &ancestors);
             if let Some(why) = &unimplementable {
                 say(Problem::AuthPolicyUnimplementable(why.clone()));
             } else if let Some(why) = &asked.invalid {
                 say(Problem::AuthPolicyFailing(why.clone()));
             } else {
-                for (issuer, why) in asked.unusable.iter().chain(&asked.unavailable) {
+                let unserved = asked.unusable.iter().chain(&asked.not_permitted);
+                for (issuer, why) in unserved.chain(&asked.unavailable) {
                     say(Problem::AuthIssuerUnusable {
                         issuer: issuer.clone(),
                         why: why.clone(),
@@ -495,12 +500,18 @@ fn unimplementable(policy: &AuthPolicy, ancestors: &[Object]) -> Option<String> 
 
 /// What `spec`, of the policy `object`, asks, judged alone, its fetched key sets as
 /// `fetched` holds them: its issuers named for the config as `<namespace>/<name>/<position>`.
-fn asked(object: &Object, spec: &AuthPolicySpec, fetched: &BTreeMap<String, FetchedKeys>) -> Asked {
+fn asked(
+    object: &Object,
+    spec: &AuthPolicySpec,
+    fetched: &BTreeMap<String, FetchedKeys>,
+    platform: &KeyFetch,
+) -> Asked {
     let invalid = |why: &str| Asked {
         auth: Some(RuleAuth::Invalid(why.to_owned())),
         issuers: Vec::new(),
         unusable: Vec::new(),
         unavailable: Vec::new(),
+        not_permitted: Vec::new(),
         stale: Vec::new(),
         invalid: Some(why.to_owned()),
         jwt: false,
@@ -514,6 +525,7 @@ fn asked(object: &Object, spec: &AuthPolicySpec, fetched: &BTreeMap<String, Fetc
                 issuers: Vec::new(),
                 unusable: Vec::new(),
                 unavailable: Vec::new(),
+                not_permitted: Vec::new(),
                 stale: Vec::new(),
                 invalid: None,
                 jwt: false,
@@ -525,10 +537,11 @@ fn asked(object: &Object, spec: &AuthPolicySpec, fetched: &BTreeMap<String, Fetc
     let mut issuers = Vec::new();
     let mut unusable = Vec::new();
     let mut unavailable = Vec::new();
+    let mut not_permitted = Vec::new();
     let mut stale = Vec::new();
     for (at, issuer) in jwt.issuers.iter().enumerate() {
         let name = format!("{}/{}/{at}", object.namespace, object.name);
-        let keys = match material(issuer, fetched) {
+        let keys = match material(issuer, fetched, platform) {
             Material::Document(document) => match usable(&issuer.issuer, &document) {
                 Ok(()) => IssuerKeys::Jwks(document),
                 Err(why) => {
@@ -542,6 +555,10 @@ fn asked(object: &Object, spec: &AuthPolicySpec, fetched: &BTreeMap<String, Fetc
             }
             Material::Unavailable(why) => {
                 unavailable.push((issuer.issuer.clone(), why));
+                IssuerKeys::Unknown
+            }
+            Material::NotPermitted(why) => {
+                not_permitted.push((issuer.issuer.clone(), why));
                 IssuerKeys::Unknown
             }
         };
@@ -569,9 +586,10 @@ fn asked(object: &Object, spec: &AuthPolicySpec, fetched: &BTreeMap<String, Fetc
             "it names {} issuers, more than the {MOST_ISSUERS} a policy may",
             jwt.issuers.len()
         ))
-    } else if unusable.len() == issuers.len() {
+    } else if unusable.len() + not_permitted.len() == issuers.len() {
         let whys: Vec<String> = unusable
             .iter()
+            .chain(&not_permitted)
             .map(|(issuer, why)| format!("{issuer}: {why}"))
             .collect();
         Some(format!(
@@ -586,6 +604,7 @@ fn asked(object: &Object, spec: &AuthPolicySpec, fetched: &BTreeMap<String, Fetc
             jwt: true,
             unusable,
             unavailable,
+            not_permitted,
             ..invalid(&why)
         };
     }
@@ -597,6 +616,7 @@ fn asked(object: &Object, spec: &AuthPolicySpec, fetched: &BTreeMap<String, Fetc
         issuers,
         unusable,
         unavailable,
+        not_permitted,
         stale,
         invalid: None,
         jwt: true,
@@ -611,14 +631,26 @@ enum Material {
     Unusable(String),
     /// None fetched yet, and why.
     Unavailable(String),
+    /// None that may be fetched, as the platform's PlatformDefaults says, and why.
+    NotPermitted(String),
 }
 
-/// `issuer`'s key set: written inline, or fetched from its `uri`, as `fetched` holds it.
-fn material(issuer: &AuthPolicyJwtIssuers, fetched: &BTreeMap<String, FetchedKeys>) -> Material {
+/// `issuer`'s key set: written inline, or fetched from its `uri`, where `platform` permits
+/// it, as `fetched` holds it.
+fn material(
+    issuer: &AuthPolicyJwtIssuers,
+    fetched: &BTreeMap<String, FetchedKeys>,
+    platform: &KeyFetch,
+) -> Material {
     let jwks = &issuer.jwks;
     match (&jwks.inline, &jwks.uri) {
         (Some(inline), None) => Material::Document(inline.clone()),
         (None, Some(uri)) => {
+            if let Err(why) = platform.permits(uri, plain_http(issuer)) {
+                return Material::NotPermitted(format!(
+                    "its keys at {uri} may not be fetched: {why}"
+                ));
+            }
             let held = fetched.get(uri);
             match (
                 held.and_then(|held| held.keys.clone()),
@@ -657,17 +689,27 @@ fn stale_of(
     ))
 }
 
-/// The URLs every policy of `policies` names an issuer's key set at: the key sets the
-/// control plane fetches, whether or not the policy applies anywhere yet, so that its keys
-/// are there once its target is.
+/// The URLs every policy of `policies` names an issuer's key set at that `platform`
+/// permits: the key sets the control plane fetches, whether or not the policy applies
+/// anywhere yet, so that its keys are there once its target is. One not permitted is never
+/// fetched.
 #[must_use]
-pub fn fetched_urls(policies: &[AuthPolicy]) -> BTreeSet<String> {
+pub fn fetched_urls(policies: &[AuthPolicy], platform: &KeyFetch) -> BTreeSet<String> {
     policies
         .iter()
         .filter_map(|policy| policy.spec.jwt.as_ref())
         .flat_map(|jwt| &jwt.issuers)
-        .filter_map(|issuer| issuer.jwks.uri.clone())
+        .filter_map(|issuer| {
+            let uri = issuer.jwks.uri.as_ref()?;
+            platform.permits(uri, plain_http(issuer)).ok()?;
+            Some(uri.clone())
+        })
         .collect()
+}
+
+/// Whether `issuer` allows its key set to be fetched over plain http.
+fn plain_http(issuer: &AuthPolicyJwtIssuers) -> bool {
+    issuer.jwks.plain_http.as_deref() == Some("Allow")
 }
 
 /// What the control plane holds of a key set it fetches, by its URL
@@ -714,24 +756,26 @@ fn usable(issuer: &str, document: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Why `spec` cannot be served as written, judged alone, as the admission webhook judges a
-/// policy (04 §3): it says both `jwt` and `anonymous`, or neither; or an issuer of it
-/// cannot be served, each said. A key set fetched from a `uri` is not fetched here, and
-/// not judged. None where it can.
+/// Why `spec` cannot be served as written, judged alone but for `platform`, what the
+/// platform allows of the key sets fetched, as the admission webhook judges a policy
+/// (04 §3): it says both `jwt` and `anonymous`, or neither; or an issuer of it cannot be
+/// served, or may not be fetched from where it says, each said. A key set fetched from a
+/// `uri` is not fetched here, and not judged. None where it can.
 #[must_use]
-pub fn auth_policy_refused_alone(spec: &AuthPolicySpec) -> Option<String> {
+pub fn auth_policy_refused_alone(spec: &AuthPolicySpec, platform: &KeyFetch) -> Option<String> {
     let object = Object {
         kind: "AuthPolicy",
         namespace: String::new(),
         name: String::new(),
     };
-    let asked = asked(&object, spec, &BTreeMap::new());
+    let asked = asked(&object, spec, &BTreeMap::new(), platform);
     if let Some(why) = asked.invalid {
         return Some(why);
     }
     let whys: Vec<String> = asked
         .unusable
         .iter()
+        .chain(&asked.not_permitted)
         .map(|(issuer, why)| format!("its issuer {issuer} cannot be served: {why}"))
         .collect();
     (!whys.is_empty()).then(|| whys.join("; "))
@@ -771,9 +815,11 @@ fn accepted(judged: &Judged) -> Condition {
 }
 
 /// A policy's `ResolvedRefs`, of one that asks a token: false `InvalidKeys` naming each
-/// issuer that cannot be served and why, as BackendTLSPolicy's of its CA certificates, and
-/// each whose fetched keys were never fetched; else false `KeysUnavailable` naming those;
-/// else true, naming each whose keys, fetched once, serve on while a refresh fails.
+/// issuer that cannot be served and why, as BackendTLSPolicy's of its CA certificates, then
+/// each whose key set may not be fetched from where it says and each whose fetched keys
+/// were never fetched; else false `RefNotPermitted`, Gateway API's own, naming those not
+/// permitted, then those never fetched; else false `KeysUnavailable` naming those; else
+/// true, naming each whose keys, fetched once, serve on while a refresh fails.
 fn resolved(asked: &Asked) -> Condition {
     let said = |issuers: &[(String, String)]| -> Vec<String> {
         issuers
@@ -782,9 +828,14 @@ fn resolved(asked: &Asked) -> Condition {
             .collect()
     };
     let (unusable, unavailable) = (said(&asked.unusable), said(&asked.unavailable));
+    let not_permitted = said(&asked.not_permitted);
     if !unusable.is_empty() {
-        let whys = [unusable, unavailable].concat();
+        let whys = [unusable, not_permitted, unavailable].concat();
         return Condition::new("ResolvedRefs", false, "InvalidKeys", whys.join("; "));
+    }
+    if !not_permitted.is_empty() {
+        let whys = [not_permitted, unavailable].concat();
+        return Condition::new("ResolvedRefs", false, "RefNotPermitted", whys.join("; "));
     }
     if !unavailable.is_empty() {
         return Condition::new(

@@ -26,6 +26,8 @@ thiserror.workspace = true
 # Golden tests read manifests and configs the way files hold them, and write each config
 # translated as the control plane does. The crate knows no format.
 serde-saphyr = { workspace = true, features = ["serialize"] }
+# The platform's hosts matched against a plain restatement of the match.
+proptest.workspace = true
 
 [lints]
 workspace = true

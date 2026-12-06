@@ -1,6 +1,7 @@
 use super::*;
 use crate::{Plane, Translation, translate};
 use edgerush_config::Route;
+use edgerush_planes::platform_defaults::PlatformDefaultsKeyFetch;
 
 /// A key set the data plane takes: one RSA key of 2048 bits.
 fn good() -> String {
@@ -473,17 +474,23 @@ fn a_policy_alone_is_refused_where_an_issuer_cannot_be_served() {
         .unwrap()
     };
     assert_eq!(
-        auth_policy_refused_alone(&spec(&jwt("https://idp.example/", &good()))),
+        auth_policy_refused_alone(
+            &spec(&jwt("https://idp.example/", &good())),
+            &KeyFetch::default()
+        ),
         None
     );
-    assert_eq!(auth_policy_refused_alone(&spec("anonymous: {}")), None);
+    assert_eq!(
+        auth_policy_refused_alone(&spec("anonymous: {}"), &KeyFetch::default()),
+        None
+    );
     let two = format!(
         "jwt: {{ issuers: [{{ issuer: 'https://good.example/', jwks: {{ inline: '{}' }} }}, \
          {{ issuer: 'https://bad.example/', jwks: {{ inline: '{{}}' }} }}] }}",
         good()
     );
     assert_eq!(
-        auth_policy_refused_alone(&spec(&two)),
+        auth_policy_refused_alone(&spec(&two), &KeyFetch::default()),
         Some(
             "its issuer https://bad.example/ cannot be served: it is not a key set: no keys \
              array"
@@ -491,10 +498,13 @@ fn a_policy_alone_is_refused_where_an_issuer_cannot_be_served() {
         )
     );
     assert_eq!(
-        auth_policy_refused_alone(&spec(&format!(
-            "{}\nanonymous: {{}}",
-            jwt("https://idp.example/", &good())
-        ))),
+        auth_policy_refused_alone(
+            &spec(&format!(
+                "{}\nanonymous: {{}}",
+                jwt("https://idp.example/", &good())
+            )),
+            &KeyFetch::default()
+        ),
         Some("it says both jwt and anonymous".to_owned())
     );
 }
@@ -679,7 +689,7 @@ fn a_policy_of_fetched_keys_alone_is_not_refused_for_them() {
         fetched_jwt("https://idp.example/", KEYS_URI)
     ))
     .unwrap();
-    assert_eq!(auth_policy_refused_alone(&spec), None);
+    assert_eq!(auth_policy_refused_alone(&spec, &KeyFetch::default()), None);
 }
 
 /// The URLs fetched are every policy's, whether or not it applies anywhere, each once.
@@ -708,7 +718,121 @@ fn every_policys_urls_are_fetched_each_once() {
     .concat())
     .unwrap();
     assert_eq!(
-        fetched_urls(&policies).into_iter().collect::<Vec<_>>(),
+        fetched_urls(&policies, &KeyFetch::default())
+            .into_iter()
+            .collect::<Vec<_>>(),
         [KEYS_URI, "https://other.example/jwks"]
+    );
+}
+
+/// The platform's allowance: the hosts listed, plain http allowed or not.
+fn platform(hosts: &[&str], plain_http: bool) -> KeyFetch {
+    KeyFetch::of(Some(&PlatformDefaultsKeyFetch {
+        hosts: Some(hosts.iter().map(|&host| host.to_owned()).collect()),
+        plain_http: plain_http.then(|| "Allow".to_owned()),
+    }))
+}
+
+/// An issuer whose URL the platform does not permit cannot be served: written without
+/// keys, its tokens answered 503, ResolvedRefs false RefNotPermitted naming why; the
+/// policy's other issuers checked as ever. Its URL is never fetched.
+#[test]
+fn an_issuer_the_platform_does_not_permit_cannot_be_served() {
+    let asks = format!(
+        "jwt: {{ issuers: [{{ issuer: 'https://inline.example/', jwks: {{ inline: '{}' }} }}, \
+         {{ issuer: 'https://idp.example/', jwks: {{ uri: '{KEYS_URI}' }} }}] }}",
+        good()
+    );
+    let policies = policy("two", 1, &on("HTTPRoute", "other", None), &asks);
+    let plane: Plane = serde_saphyr::from_str(PLANE).unwrap();
+    let mut cluster = cluster(&policies);
+    cluster.key_fetch = platform(&["keycloak.auth.svc"], false);
+    let translation = translate(&plane, &cluster);
+    assert!(edgerush_config::compile(&translation.config).is_ok());
+    assert_eq!(
+        translation.config.issuers["shop/two/1"].keys,
+        IssuerKeys::Unknown
+    );
+    assert_eq!(
+        translation.config.issuers["shop/two/0"].keys,
+        IssuerKeys::Jwks(good())
+    );
+    let why = format!(
+        "its keys at {KEYS_URI} may not be fetched: idp.example is not one of the hosts the \
+         platform lists"
+    );
+    assert_eq!(
+        report(&translation),
+        [format!(
+            "AuthPolicy shop/two: tokens of its issuer https://idp.example/ are answered 503: \
+             {why}"
+        )]
+    );
+    let status = &translation.auth_policy_statuses[0];
+    assert_eq!(status.conditions[0].to_string(), "Accepted=True/Accepted");
+    assert_eq!(
+        status.conditions[1].to_string(),
+        format!("ResolvedRefs=False/RefNotPermitted (issuer https://idp.example/: {why})")
+    );
+    let policies: Vec<AuthPolicy> = serde_saphyr::from_multiple(&policies).unwrap();
+    assert!(fetched_urls(&policies, &cluster.key_fetch).is_empty());
+    assert_eq!(
+        fetched_urls(&policies, &platform(&["*.example"], false))
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [KEYS_URI]
+    );
+}
+
+/// A policy none of whose issuers the platform permits cannot be served: 500.
+#[test]
+fn a_policy_no_issuer_of_which_is_permitted_cannot_be_served() {
+    let asks = "jwt: { issuers: [{ issuer: 'http://keycloak.auth.svc/realms/shop', jwks: \
+                { uri: 'http://keycloak.auth.svc/certs', plainHttp: Allow } }] }";
+    let policies = policy("plain", 1, &on("HTTPRoute", "other", None), asks);
+    let plane: Plane = serde_saphyr::from_str(PLANE).unwrap();
+    let cluster = cluster(&policies);
+    let translation = translate(&plane, &cluster);
+    let rules = auth_of(&translation, "httproute/shop/other/");
+    assert!(
+        matches!(&rules[0], Some(RuleAuth::Invalid(why)) if why.contains("plain http is not allowed by the platform")),
+        "{rules:?}"
+    );
+    assert!(
+        translation.auth_policy_statuses[0].conditions[1]
+            .to_string()
+            .starts_with("ResolvedRefs=False/RefNotPermitted"),
+        "{}",
+        translation.auth_policy_statuses[0]
+    );
+    // Allowed by the platform, and asked for by the issuer, it is fetched.
+    let policies: Vec<AuthPolicy> = serde_saphyr::from_multiple(&policies).unwrap();
+    assert_eq!(
+        fetched_urls(&policies, &platform(&[], true))
+            .into_iter()
+            .collect::<Vec<_>>(),
+        ["http://keycloak.auth.svc/certs"]
+    );
+}
+
+/// The webhook refuses an issuer the platform does not permit, saying why.
+#[test]
+fn a_policy_alone_is_refused_where_the_platform_does_not_permit_an_issuer() {
+    let spec: AuthPolicySpec = serde_saphyr::from_str(&format!(
+        "targetRefs: {}\n{}\n",
+        on("HTTPRoute", "web", None),
+        fetched_jwt("https://idp.example/", KEYS_URI)
+    ))
+    .unwrap();
+    assert_eq!(
+        auth_policy_refused_alone(&spec, &platform(&["keycloak.auth.svc"], false)),
+        Some(format!(
+            "none of its issuers can be served (https://idp.example/: its keys at {KEYS_URI} \
+             may not be fetched: idp.example is not one of the hosts the platform lists)"
+        ))
+    );
+    assert_eq!(
+        auth_policy_refused_alone(&spec, &platform(&["idp.example"], false)),
+        None
     );
 }

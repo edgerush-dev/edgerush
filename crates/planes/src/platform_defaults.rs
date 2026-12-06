@@ -30,6 +30,13 @@ pub struct PlatformDefaultsSpec {
     #[serde(rename = "gatewayClasses")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_classes: Option<Vec<PlatformDefaultsGatewayClasses>>,
+    /// KeyFetch is where AuthPolicies' issuers' key sets may be fetched from by
+    /// the control planes, beside the rules no fetch ever breaks (no redirect
+    /// followed; no loopback, link-local, API server's or gateway's own
+    /// address connected to). Left out, any host, over https alone.
+    #[serde(rename = "keyFetch")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_fetch: Option<PlatformDefaultsKeyFetch>,
     /// WatchScopes is which namespaces ControlPlanes may watch beyond their own,
     /// each an allowance for the ControlPlanes it picks. A ControlPlane may use any
     /// allowance that picks it; one asking for more than every one of them allows
@@ -534,6 +541,28 @@ pub struct PlatformDefaultsGatewayClassesDataPlaneService {
     /// The schema's values: `ClusterIP`, `NodePort`, `LoadBalancer`. Another is read as it is.
     #[serde(default = "default_platform_defaults_gateway_classes_data_plane_service_type")]
     pub r#type: String,
+}
+
+/// KeyFetch is where AuthPolicies' issuers' key sets may be fetched from by
+/// the control planes, beside the rules no fetch ever breaks (no redirect
+/// followed; no loopback, link-local, API server's or gateway's own
+/// address connected to). Left out, any host, over https alone.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct PlatformDefaultsKeyFetch {
+    /// Hosts is the hosts a key set may be fetched from, each a name as a
+    /// Gateway API hostname is written, an exact name or one whose leftmost
+    /// label is `*` for every name below it, matched against the URL's host,
+    /// case ignored. Left out or empty, any host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<Vec<String>>,
+    /// PlainHTTP Allow lets a key set be fetched over plain http, from an
+    /// AuthPolicy whose issuer says plainHttp Allow too; left out, https
+    /// alone.
+    ///
+    /// The schema's values: `Allow`. Another is read as it is.
+    #[serde(rename = "plainHttp")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_http: Option<String>,
 }
 
 /// WatchScope is one allowance.

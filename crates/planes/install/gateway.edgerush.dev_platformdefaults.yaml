@@ -683,6 +683,36 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              keyFetch:
+                description: |-
+                  KeyFetch is where AuthPolicies' issuers' key sets may be fetched from by
+                  the control planes, beside the rules no fetch ever breaks (no redirect
+                  followed; no loopback, link-local, API server's or gateway's own
+                  address connected to). Left out, any host, over https alone.
+                properties:
+                  hosts:
+                    description: |-
+                      Hosts is the hosts a key set may be fetched from, each a name as a
+                      Gateway API hostname is written, an exact name or one whose leftmost
+                      label is `*` for every name below it, matched against the URL's host,
+                      case ignored. Left out or empty, any host.
+                    items:
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^(\*\.)?[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                      type: string
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-type: set
+                  plainHttp:
+                    description: |-
+                      PlainHTTP Allow lets a key set be fetched over plain http, from an
+                      AuthPolicy whose issuer says plainHttp Allow too; left out, https
+                      alone.
+                    enum:
+                    - Allow
+                    type: string
+                type: object
               watchScopes:
                 description: |-
                   WatchScopes is which namespaces ControlPlanes may watch beyond their own,

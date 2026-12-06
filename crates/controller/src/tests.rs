@@ -187,6 +187,8 @@ fn otherwise(path: &str) -> Answer {
         "RateLimitPolicyList"
     } else if path.contains("/authpolicies?") {
         "AuthPolicyList"
+    } else if path.contains("/platformdefaults?") {
+        "PlatformDefaultsList"
     } else {
         return answer(500, "");
     };
@@ -402,6 +404,7 @@ fn every_follows_objects_are_translated_and_its_secrets_looked_at() {
             }],
         )],
         auth_policies: Vec::new(),
+        platform_defaults: Vec::new(),
         own_services: Vec::new(),
         gateway_api: None,
         own_class: false,
@@ -541,6 +544,7 @@ fn a_gateway_api_kind_is_waited_on_and_translated_only_while_it_is_followed() {
         secrets: Vec::new(),
         rate_limit_policies: Vec::new(),
         auth_policies: Vec::new(),
+        platform_defaults: Vec::new(),
         own_services: Vec::new(),
         gateway_api: Some(gateway_api),
         own_class: false,
@@ -1244,7 +1248,8 @@ async fn the_cluster_is_translated_once_every_kind_is_listed_and_again_when_it_c
                 heard.borrow().lines[0],
                 "waiting on ingressclasses in the cluster, ingresses in the cluster, \
                  services in the cluster, secrets in the cluster, \
-                 ratelimitpolicies in the cluster, authpolicies in the cluster"
+                 ratelimitpolicies in the cluster, authpolicies in the cluster, \
+                 platformdefaults in the cluster"
             );
 
             secrets_allowed.store(true, Ordering::SeqCst);
@@ -1982,6 +1987,7 @@ async fn each_namespace_of_the_scope_is_followed_and_all_are_translated_together
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/blog/ratelimitpolicies",
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/shop/authpolicies",
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/shop/ratelimitpolicies",
+            "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults",
             "/apis/networking.k8s.io/v1/ingressclasses",
             "/apis/networking.k8s.io/v1/namespaces/blog/ingresses",
             "/apis/networking.k8s.io/v1/namespaces/shop/ingresses",
@@ -2664,6 +2670,236 @@ async fn a_key_set_fetched_is_in_the_first_config_and_the_snapshot() {
         1,
         "fetched once"
     );
+}
+
+/// The platform's PlatformDefaults followed: a URL whose host its list leaves out is never
+/// fetched, its issuer written without keys and its policy's status saying why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_url_the_platform_does_not_list_is_never_fetched() {
+    let authority = edgerush_certificates::testing::Authority::new("issuers");
+    let (port, asked) = key_issuer(&authority).await;
+    let uri = format!("https://127.0.0.1:{port}/keys");
+    let policies = format!(
+        r#"{{"kind":"AuthPolicyList","metadata":{{"resourceVersion":"5"}},"items":[{{"apiVersion":"gateway.edgerush.dev/v1alpha1","kind":"AuthPolicy","metadata":{{"name":"shop","namespace":"shop","uid":"shop-uid","generation":1}},"spec":{{"targetRefs":[{{"group":"networking.k8s.io","kind":"Ingress","name":"web"}}],"jwt":{{"issuers":[{{"issuer":"https://idp.example/","jwks":{{"uri":"{uri}"}}}}]}}}}}}]}}"#
+    );
+    let defaults = r#"{"kind":"PlatformDefaultsList","metadata":{"resourceVersion":"5"},"items":[{"apiVersion":"gateway.edgerush.dev/v1alpha1","kind":"PlatformDefaults","metadata":{"name":"default"},"spec":{"keyFetch":{"hosts":["idp.example"]}}}]}"#;
+    let fake = Fake::start(&["127.0.0.1"], move |path| {
+        if path.ends_with("/status") {
+            return answer(200, "{}");
+        }
+        if path.contains("watch=true") {
+            return open();
+        }
+        if path.starts_with("/apis/networking.k8s.io/v1/ingressclasses?") {
+            page(&[class()])
+        } else if path.starts_with("/apis/networking.k8s.io/v1/ingresses?") {
+            page(&[ingress("shop", "web", "shop.example")])
+        } else if path.starts_with("/api/v1/services?") {
+            page(&[service("shop")])
+        } else if path.starts_with("/api/v1/secrets?") {
+            page(&[secret("shop", &["shop.example"])])
+        } else if path.starts_with("/apis/gateway.edgerush.dev/v1alpha1/authpolicies?") {
+            answer(200, &policies)
+        } else if path.starts_with("/apis/gateway.edgerush.dev/v1alpha1/platformdefaults?") {
+            answer(200, defaults)
+        } else {
+            otherwise(path)
+        }
+    })
+    .await;
+    let api = fake.client(
+        &token("controller-keys-listed", "secret"),
+        Timing::default(),
+    );
+    let heard: Rc<RefCell<Heard>> = Rc::default();
+    let fetching = keys::Fetching {
+        fetcher: edgerush_key_fetch::Fetcher::new(&authority.pem()).unwrap(),
+        refusal: Box::new(|_| None),
+        clock: || 1_765_033_200,
+    };
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let controlling = tokio::task::spawn_local({
+                let said = hear(&heard);
+                async move {
+                    control(
+                        api,
+                        &WatchScope::Parts(vec![Scope::Cluster]),
+                        fixed(&limiting(&[])),
+                        None,
+                        Debounce::default(),
+                        None,
+                        acks(),
+                        None,
+                        Some(fetching),
+                        "replica".to_owned(),
+                        said,
+                    )
+                    .await;
+                }
+            });
+            until("a translation", || !heard.borrow().translations.is_empty()).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            controlling.abort();
+        })
+        .await;
+    let heard = heard.borrow();
+    let translation = &heard.translations[0];
+    // Its one issuer cannot be served, so neither can it: its rule answers 500.
+    assert!(translation.config.issuers.is_empty());
+    let rule = &translation.config.routes[0].rules[0];
+    assert!(
+        matches!(&rule.auth, Some(edgerush_config::RuleAuth::Invalid(why)) if why.contains("is not one of the hosts the platform lists")),
+        "{:?}",
+        rule.auth
+    );
+    let status = &translation.auth_policy_statuses[0];
+    assert!(
+        status.conditions[1]
+            .to_string()
+            .starts_with("ResolvedRefs=False/RefNotPermitted"),
+        "{status}"
+    );
+    assert_eq!(
+        asked.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "never fetched"
+    );
+}
+
+/// The platform's list narrowed while the controller runs: the URL it no longer allows is
+/// let go, its keys with it, and never fetched again; its issuer cannot be served, and its
+/// policy's status says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_narrowed_lets_its_url_and_keys_go() {
+    let authority = edgerush_certificates::testing::Authority::new("issuers");
+    let (port, asked) = key_issuer(&authority).await;
+    let uri = format!("https://127.0.0.1:{port}/keys");
+    let policies = format!(
+        r#"{{"kind":"AuthPolicyList","metadata":{{"resourceVersion":"5"}},"items":[{{"apiVersion":"gateway.edgerush.dev/v1alpha1","kind":"AuthPolicy","metadata":{{"name":"shop","namespace":"shop","uid":"shop-uid","generation":1}},"spec":{{"targetRefs":[{{"group":"networking.k8s.io","kind":"Ingress","name":"web"}}],"jwt":{{"issuers":[{{"issuer":"https://idp.example/","jwks":{{"uri":"{uri}"}}}}]}}}}}}]}}"#
+    );
+    let narrowed: serde_json::Value = serde_json::from_str(
+        r#"{"apiVersion":"gateway.edgerush.dev/v1alpha1","kind":"PlatformDefaults","metadata":{"name":"default","resourceVersion":"6"},"spec":{"keyFetch":{"hosts":["idp.example"]}}}"#,
+    )
+    .unwrap();
+    let narrow = Arc::new(AtomicBool::new(false));
+    let told = Arc::clone(&narrow);
+    let fake = Fake::start(&["127.0.0.1"], move |path| {
+        if path.ends_with("/status") {
+            return answer(200, "{}");
+        }
+        if path.contains("/platformdefaults?") && path.contains("watch=true") {
+            return if told.swap(false, Ordering::SeqCst) {
+                Answer {
+                    chunks: vec![event("ADDED", &narrowed)],
+                    ..short()
+                }
+            } else {
+                short()
+            };
+        }
+        if path.contains("watch=true") {
+            return open();
+        }
+        if path.starts_with("/apis/networking.k8s.io/v1/ingressclasses?") {
+            page(&[class()])
+        } else if path.starts_with("/apis/networking.k8s.io/v1/ingresses?") {
+            page(&[ingress("shop", "web", "shop.example")])
+        } else if path.starts_with("/api/v1/services?") {
+            page(&[service("shop")])
+        } else if path.starts_with("/api/v1/secrets?") {
+            page(&[secret("shop", &["shop.example"])])
+        } else if path.starts_with("/apis/gateway.edgerush.dev/v1alpha1/authpolicies?") {
+            answer(200, &policies)
+        } else {
+            otherwise(path)
+        }
+    })
+    .await;
+    let api = fake.client(
+        &token("controller-keys-narrowed", "secret"),
+        Timing::default(),
+    );
+    let heard: Rc<RefCell<Heard>> = Rc::default();
+    let (snapshot, snapped) = watch::channel(None);
+    let fetching = keys::Fetching {
+        fetcher: edgerush_key_fetch::Fetcher::new(&authority.pem()).unwrap(),
+        refusal: Box::new(|_| None),
+        clock: || 1_765_033_200,
+    };
+    let not_permitted = |translation: &Translation| {
+        translation
+            .auth_policy_statuses
+            .first()
+            .is_some_and(|status| {
+                status.conditions[1]
+                    .to_string()
+                    .starts_with("ResolvedRefs=False/RefNotPermitted")
+            })
+    };
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let controlling = tokio::task::spawn_local({
+                let said = hear(&heard);
+                async move {
+                    control(
+                        api,
+                        &WatchScope::Parts(vec![Scope::Cluster]),
+                        fixed(&limiting(&[])),
+                        None,
+                        Debounce::default(),
+                        None,
+                        acks(),
+                        Some(Snapshots {
+                            snapshot,
+                            settings: Rc::new(|_| None),
+                        }),
+                        Some(fetching),
+                        "replica".to_owned(),
+                        said,
+                    )
+                    .await;
+                }
+            });
+            until("the snapshot's keys", || {
+                snapped
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|taken: &Arc<Snapshot>| taken.keys.contains_key(&uri))
+            })
+            .await;
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "fetched, the list unset");
+            narrow.store(true, Ordering::SeqCst);
+            until("the issuer not permitted", || {
+                heard
+                    .borrow()
+                    .translations
+                    .last()
+                    .is_some_and(not_permitted)
+            })
+            .await;
+            until("the keys let go", || {
+                snapped
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|taken: &Arc<Snapshot>| taken.keys.is_empty())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            controlling.abort();
+        })
+        .await;
+    let heard = heard.borrow();
+    let last = heard.translations.last().unwrap();
+    assert!(last.config.issuers.is_empty(), "{:?}", last.config.issuers);
+    assert!(
+        matches!(&last.config.routes[0].rules[0].auth, Some(edgerush_config::RuleAuth::Invalid(why)) if why.contains("idp.example")),
+        "{:?}",
+        last.config.routes[0].rules[0].auth
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "never fetched again");
 }
 
 /// A follower fetches nothing: it translates from the keys the leader's snapshot holds.
@@ -3389,6 +3625,7 @@ fn the_leader_merges_every_replicas_report_and_counts_the_ready_pods() {
         secrets: Vec::new(),
         rate_limit_policies: Vec::new(),
         auth_policies: Vec::new(),
+        platform_defaults: Vec::new(),
         own_services: Vec::new(),
         gateway_api: None,
         own_class: false,
@@ -3573,7 +3810,8 @@ async fn a_selectors_namespaces_are_followed_and_each_that_comes_to_match_taken_
             );
             assert_eq!(
                 heard.borrow().lines[0],
-                "waiting on namespaces labelled team=payments, ingressclasses in the cluster"
+                "waiting on namespaces labelled team=payments, ingressclasses in the cluster, \
+                 platformdefaults in the cluster"
             );
 
             script.labelled_in.store(true, Ordering::SeqCst);
@@ -3780,6 +4018,7 @@ async fn the_gateways_namespace_joining_keeps_its_secrets_translated() {
                 },
                 rate_limit_policies: Vec::new(),
                 auth_policies: Vec::new(),
+                platform_defaults: Vec::new(),
                 own_services: Vec::new(),
                 gateway_api: None,
                 own_class: false,
