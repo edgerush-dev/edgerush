@@ -37,7 +37,7 @@ use edgerush_translate::{Plane, Translation};
 use http::StatusCode;
 use k8s_openapi::api::networking::v1::IngressClass;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::{Future, poll_fn};
 use std::io::{self, Write};
@@ -1299,29 +1299,19 @@ async fn control_until(
     let mut served = None;
     let offering = match listeners.stream {
         Some(serving) => {
-            // Whom the stream serves follows the settings, so that a data plane is let in or
-            // refused as its DataPlane is served or not, before anything is translated for it;
-            // what was offered to one no longer served is forgotten with it. It starts as they
-            // are now: the stream judges data planes on other threads from the moment it
-            // starts, which may be before the task that follows them has run.
-            let (offers, offered) = watch::channel(whom(&planes.borrow()));
-            let (mut told, whose) = (planes.clone(), offers.clone());
-            let (forgetting, telling_pods) = (Rc::clone(&runs), pods.clone());
-            tasks.push(tokio::task::spawn_local(async move {
-                loop {
-                    let next = {
-                        let now = told.borrow_and_update();
-                        let mut runs = forgetting.borrow_mut();
-                        runs.serving(now.values().map(|settings| settings.plane.id.as_deref()));
-                        said_runs(&telling_pods, &runs);
-                        whom(&now)
-                    };
-                    whose.send_if_modified(|served| served.serve(next));
-                    if told.changed().await.is_err() {
-                        return;
-                    }
-                }
-            }));
+            // It starts as the settings are now: the stream judges data planes on other
+            // threads from the moment it starts, which may be before the task that follows
+            // them has run.
+            let listing = classes.as_ref().map(|classes| classes.kept.clone());
+            let (offers, offered) =
+                watch::channel(whom_once_listed(&planes.borrow(), listing.as_ref()));
+            tasks.push(tokio::task::spawn_local(follow_served(
+                planes.clone(),
+                listing,
+                offers.clone(),
+                Rc::clone(&runs),
+                pods.clone(),
+            )));
             let (gateway, addresses) = watch::channel::<Arc<[IpAddr]>>(Arc::from([]));
             let (replicas_out, replicas) = watch::channel::<Arc<[Replica]>>(Arc::from([]));
             if let Some(own) = serving.own {
@@ -1532,6 +1522,9 @@ async fn control_until(
     };
     tasks.push(tokio::task::spawn_local(readiness(
         streaming,
+        offering
+            .as_ref()
+            .map(|offering| offering.served.subscribe()),
         snapshot.as_ref().map(watch::Sender::subscribe),
         readies,
     )));
@@ -1671,31 +1664,52 @@ async fn control_until(
 }
 
 /// Publishes on `readies` whether this replica is ready, as each part changes: once the
-/// stream serves, as `streaming` says, and, where the replicas share a snapshot, once this
-/// one holds one in `holding` (04 §2), the leader its own, taken as it translates, a
-/// follower the leader's. Once the stream is done saying, the last it said stands.
+/// stream serves, as `streaming` says, once whom it serves is known, as `served` says,
+/// and, where the replicas share a snapshot, once this one holds one in `holding` (04 §2),
+/// the leader its own, taken as it translates, a follower the leader's. Once the stream is
+/// done saying, the last it said stands.
 async fn readiness(
     mut streaming: watch::Receiver<bool>,
+    mut served: Option<watch::Receiver<Served>>,
     mut holding: Option<watch::Receiver<Option<Arc<Snapshot>>>>,
     readies: watch::Sender<bool>,
 ) {
     let mut open = true;
+    // Once known, it stays known: no offer after it need be looked at.
+    let mut known = served.is_none();
     loop {
+        if let Some(now) = &mut served
+            && !matches!(*now.borrow_and_update(), Served::Unknown)
+        {
+            known = true;
+            served = None;
+        }
         let holds = holding
             .as_mut()
             .is_none_or(|holding| holding.borrow_and_update().is_some());
-        let now = *streaming.borrow_and_update() && holds;
+        let now = *streaming.borrow_and_update() && known && holds;
         readies.send_if_modified(|ready| std::mem::replace(ready, now) != now);
+        let knowing = async {
+            match served.as_mut() {
+                Some(served) => served.changed().await.is_ok(),
+                None => std::future::pending().await,
+            }
+        };
         let held = async {
             match holding.as_mut() {
                 Some(holding) => holding.changed().await.is_ok(),
                 None => std::future::pending().await,
             }
         };
+        let mut unknown_for_good = false;
         tokio::select! {
             changed = streaming.changed(), if open => open = changed.is_ok(),
+            still = knowing => unknown_for_good = !still,
             still = held => if !still { return },
             () = readies.closed() => return,
+        }
+        if unknown_for_good {
+            served = None;
         }
     }
 }
@@ -1747,6 +1761,59 @@ impl Offering {
 /// none, and none without settings (05 §3).
 fn whom(planes: &Planes) -> Served {
     Served::of(planes.values().map(|settings| settings.plane.id.as_deref()))
+}
+
+/// Says whether the DataPlanes the settings are made of have been listed: [`Classes`]'s
+/// `kept`, none until they are.
+type Listing = watch::Receiver<Option<BTreeSet<String>>>;
+
+/// Whom the stream serves of `planes`, as [`whom`] has it, once it is known: not while
+/// `listing` says the DataPlanes they are made of are yet to be listed, as `planes` say
+/// nothing of them then; fixed settings, of no `listing`, are known from the start.
+fn whom_once_listed(planes: &Planes, listing: Option<&Listing>) -> Served {
+    match listing {
+        Some(listing) if listing.borrow().is_none() => Served::Unknown,
+        _ => whom(planes),
+    }
+}
+
+/// Follows whom the stream serves into `served` as the settings `told` change, once known
+/// ([`whom_once_listed`]), so that a data plane is let in or refused as its DataPlane is
+/// served or not, before anything is translated for it; what was offered to one no longer
+/// served is forgotten with it, of `runs` too, as `pods` say. Runs until the settings are
+/// no longer said. For a `LocalSet`.
+async fn follow_served(
+    mut told: watch::Receiver<Planes>,
+    mut listing: Option<Listing>,
+    served: watch::Sender<Served>,
+    runs: Rc<RefCell<Runs>>,
+    pods: watch::Sender<Pods>,
+) {
+    loop {
+        let next = {
+            let now = told.borrow_and_update();
+            let mut runs = runs.borrow_mut();
+            runs.serving(now.values().map(|settings| settings.plane.id.as_deref()));
+            said_runs(&pods, &runs);
+            let next = whom_once_listed(&now, listing.as_ref());
+            if !matches!(next, Served::Unknown) {
+                // Listed once is listed for good.
+                listing = None;
+            }
+            next
+        };
+        served.send_if_modified(|served| served.serve(next));
+        let listed = async {
+            match listing.as_mut() {
+                Some(listing) => listing.changed().await.is_ok(),
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            changed = told.changed() => if changed.is_err() { return },
+            still = listed => if !still { return },
+        }
+    }
 }
 
 /// What a data plane said of the config it holds or runs.

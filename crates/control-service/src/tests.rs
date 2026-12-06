@@ -1328,6 +1328,65 @@ fn staging_hello() -> wire::FromDataPlane {
     Staging::new().hello()
 }
 
+/// A data plane that dials before whom the stream serves is known is refused as the control
+/// plane is not ready, not judged, and dials again on its backoff: served once it is known.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_plane_dialling_before_whom_it_serves_is_known_is_served_once_it_is() {
+    let authority = Authority::new("stream");
+    let mut plane = Plane::serving(&credentials(&authority, &["127.0.0.1"]), Served::Unknown);
+    let files = data_plane_files("served-once-known", &authority, &authority);
+    let issued = authority.issue(&["data-plane", WEB]);
+    std::fs::write(&files.certificate, &issued.chain).unwrap();
+    std::fs::write(&files.key, &issued.key).unwrap();
+    let presented = files.read().await.unwrap();
+    let (mut running, mut told, subscribing) =
+        subscriber(&plane.address, files, presented, quick());
+    let not_ready = Unserved::NotReady.to_string();
+    let Following::Ended { ended, .. } = within(&mut told, "a dial refused, not ready").await
+    else {
+        panic!("not ended")
+    };
+    assert_eq!(ended, Ended::Ended(not_ready.clone()));
+    assert_eq!(plane.next().await, Heard::Closed(Some(not_ready)));
+    let offer = Offer::new(&config(80), None, &mut Versions::new(7)).unwrap();
+    plane
+        .offers
+        .send_replace(ids(&[(WEB, Some(Arc::new(offer)))]));
+    assert_eq!(
+        within(&mut running, "the config, once known").await,
+        config(80)
+    );
+    subscribing.abort();
+    plane.signal();
+    plane.join().await;
+}
+
+/// Until whom the stream serves is known, every data plane is refused as the control plane
+/// is not ready, whatever its certificate carries; then each is judged as it is served.
+#[test]
+fn until_whom_it_serves_is_known_no_data_plane_is_judged() {
+    for id in [Some(WEB), None] {
+        assert_eq!(
+            Served::Unknown.offer_to(id),
+            Err(Unserved::NotReady),
+            "{id:?}"
+        );
+    }
+    let mut served = Served::Unknown;
+    assert!(!served.serve(Served::Unknown));
+    assert!(served.serve(Served::of([Some(WEB)])));
+    assert_eq!(served.offer_to(Some(WEB)), Ok(None));
+    let mut served = Served::Unknown;
+    assert!(served.serve(Served::default()));
+    assert_eq!(
+        served.offer_to(Some(WEB)),
+        Err(Unserved::NotServed(WEB.to_owned()))
+    );
+    let mut served = Served::Unknown;
+    assert!(served.serve(Served::of([None])));
+    assert_eq!(served.offer_to(None), Ok(None));
+}
+
 /// A data plane refused, as its DataPlane is not served, dials again on its backoff and is
 /// served once it is; and once it is served no longer, its stream is ended, told why, and
 /// what is offered to another never reaches it.
