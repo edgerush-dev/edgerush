@@ -558,10 +558,14 @@ impl<V: Held> Node<V> {
     }
 
     /// The room it has reserved for whole copies coming and not yet built: for each, the bytes
-    /// its owner said the shard takes, less what has been built of it, which
+    /// its owner said the shard takes, less what it holds of the shard in place, which the copy
+    /// frees once put in its place, and less what has been built of it, both of which
     /// [`key_bytes`](Self::key_bytes) counts. Counted with those toward `max_key_bytes`, so
     /// that a pod taking copies in makes room for them before they come, a few keys each
-    /// cycle, not as each lands (#727). A sum over its reservations, not its keys.
+    /// cycle, not as each lands; a copy replacing one it holds reserves only what it adds, and
+    /// past that counts as it is built (#727: reserved whole on top of the copy held, a pod
+    /// copied whole a shard it held after a failover evicted the shard's worth at once). A sum
+    /// over its reservations, not its keys.
     #[must_use]
     pub fn reserved_bytes(&self) -> u64 {
         self.reserved
@@ -573,7 +577,10 @@ impl<V: Held> Node<V> {
                     .filter(|building| (building.shard, building.from) == (shard, from))
                     .map(|building| building.bytes)
                     .sum();
-                reservation.bytes.saturating_sub(built)
+                reservation
+                    .bytes
+                    .saturating_sub(self.data.bytes_of_shard(shard))
+                    .saturating_sub(built)
             })
             .sum()
     }
@@ -8856,6 +8863,45 @@ mod tests {
             let _ = taker.receive_built(1, word, ms(3));
         }
         assert_eq!(taker.reserved_bytes(), 2 * bytes);
+    }
+
+    /// A copy said for a shard the taker holds a copy of reserves only what it adds over what
+    /// the taker holds of the shard, since putting it in place frees the copy held; at its
+    /// cap, a copy no larger than that evicts nothing (#727: reserved whole on top of the copy
+    /// held, a pod copied whole a shard it held after a failover, at a 3 GiB cap, evicted
+    /// ~350k keys in 2 s, its asks waiting ~600 ms).
+    #[test]
+    fn a_copy_replacing_one_held_reserves_only_what_it_adds() {
+        let (mut owner, mut taker, sent) = owner_saying_coming(config());
+        let answer = taker.receive_built(
+            1,
+            Message::Coming {
+                coming: coming_to(&sent, 2),
+            },
+            ms(3),
+        );
+        let mut out = Outbox::new();
+        for (_, message) in answer.into_iter().filter(|(to, _)| *to == 1) {
+            out.extend(owner.receive_built(2, message, ms(4)));
+        }
+        pass_between_1_and_2(&mut owner, &mut taker, out, ms(4));
+        assert_eq!(taker.reserved_bytes(), 0, "copies not in");
+        let Some(shard) = copied_from_1_to_2(&owner).into_iter().next() else {
+            panic!("1 copies nothing to 2");
+        };
+        let (_, term, assignment, _) = taker.have[&shard];
+        let held = taker.data.bytes_of_shard(shard);
+        assert!(held > 0, "2 holds nothing of shard {shard}");
+        for (said, room) in [(held + 1_000, 1_000), (held / 2, 0), (held, 0)] {
+            let word = Message::Coming {
+                coming: vec![(shard, term, assignment + 1, said)],
+            };
+            let _ = taker.receive_built(1, word, ms(5));
+            assert_eq!(taker.reserved_bytes(), room, "said {said}, holding {held}");
+        }
+        taker.config.max_key_bytes = Some(taker.key_bytes());
+        let _ = taker.tick(ms(6));
+        assert_eq!(taker.evicted(), 0, "evicted for room the copy frees");
     }
 
     /// The keys 1 keeps for 2's repair after its copy of `shard`.
