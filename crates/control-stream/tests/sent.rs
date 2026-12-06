@@ -21,7 +21,10 @@ fn every_config_sent_arrives_the_same() {
         "examples/docker-compose/config/edgerush.yaml",
     ] {
         let file: HarnessFile = serde_saphyr::from_str(&read(&root.join(path))).unwrap();
-        configs.push((path.to_owned(), file.into_config(BTreeMap::new(), None)));
+        configs.push((
+            path.to_owned(),
+            file.into_config(BTreeMap::new(), None, BTreeMap::new()),
+        ));
     }
     let golden = root.join("crates/translate/tests/golden");
     let mut cases: Vec<_> = fs::read_dir(&golden)
@@ -84,7 +87,7 @@ limits:
 ",
     )
     .unwrap();
-    let config = file.into_config(BTreeMap::new(), Some(limits));
+    let config = file.into_config(BTreeMap::new(), Some(limits), BTreeMap::new());
     let offer = Offer::new(&config, None, &mut Versions::new(7)).unwrap();
     let mut staging = Staging::new();
     let mut session = Session::open(staging.hello()).unwrap();

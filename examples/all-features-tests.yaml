@@ -127,3 +127,30 @@ tests:
     expect:
       route: dns_forward
       forward: { backends: [{ upstream: dns_backend, weight: 1 }] }
+  - name: a JSON Web Token for the admin audience passes, and is taken off
+    request:
+      listener: internal
+      client: 127.0.0.1
+      protocol: "1.1"
+      method: GET
+      url: http://localhost:8081/admin/users
+      headers:
+        - { name: Authorization, value: "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3QifQ.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbS8iLCJzdWIiOiJhbm4iLCJhdWQiOiJhZG1pbiIsImV4cCI6MTgwMDAwMzYwMH0.x4Kgxb8E9ZqEszy-pvjhe2QFr8gA_NoOpEFNI3wrdCLO0HZT4EuQDJwSc1UsSLjDW_KDj3Zcs7EiUbmYSVlOCw" }
+      # When it is asked, in seconds since the epoch: the token expires an hour after.
+      at: 1800000000
+    expect:
+      route: internal_status
+      rule: 1
+      forward:
+        backends: [{ upstream: web_backend, weight: 1 }]
+      upstream_request:
+        headers: [{ name: Authorization, absent: true }]
+  - name: no token is answered 401, saying how to authenticate
+    request: { listener: internal, client: 127.0.0.1, protocol: "1.1", method: GET, url: "http://localhost:8081/admin/users", headers: [], at: 1800000000 }
+    expect:
+      route: internal_status
+      rule: 1
+      answer: auth_missing
+      response:
+        status: 401
+        headers: [{ name: WWW-Authenticate, value: Bearer }]

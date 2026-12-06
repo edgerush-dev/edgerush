@@ -140,6 +140,10 @@ pub struct Rule {
     /// or none, and charged to all or none. Only with `forward`.
     #[serde(default)]
     pub rate_limits: Vec<String>,
+    /// Who its requests must be before they go on, or are redirected (03 §5); left out,
+    /// anyone. A plain-HTTP request the rule redirects to `https` is not asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<crate::RuleAuth>,
 }
 
 /// How a rule takes request paths.

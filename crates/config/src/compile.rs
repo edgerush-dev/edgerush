@@ -2,6 +2,7 @@
 //! names are resolved to positions, and every problem is reported with its place, not only
 //! the first.
 
+use crate::auth::{CompiledAuth, MOST_ISSUERS, compile_issuers, rule_auth};
 #[cfg(test)]
 use crate::backends::Destination;
 use crate::backends::{UpstreamId, WeightedBackends};
@@ -120,6 +121,10 @@ pub struct Compiled {
     rate_limiting: CompiledRateLimiting,
     /// The engine's limits, each at its position.
     limits: Vec<Arc<CompiledLimit>>,
+    /// The issuers of JSON Web Tokens, by id: in the order of their names.
+    issuers: Vec<Arc<edgerush_jwt::Issuer>>,
+    /// By id: the issuer's name.
+    issuer_names: Vec<String>,
 }
 
 /// How a data plane enforces its rate limits, checked: its mode, with what the mode needs
@@ -311,6 +316,18 @@ impl Compiled {
     #[must_use]
     pub fn limits(&self) -> &[Arc<CompiledLimit>] {
         &self.limits
+    }
+
+    /// The issuers of JSON Web Tokens, each at its [id](edgerush_jwt::Issuer::id).
+    #[must_use]
+    pub fn issuers(&self) -> &[Arc<edgerush_jwt::Issuer>] {
+        &self.issuers
+    }
+
+    /// The name of the issuer of JSON Web Tokens known by `id`.
+    #[must_use]
+    pub fn issuer_name(&self, id: usize) -> Option<&str> {
+        self.issuer_names.get(id).map(String::as_str)
     }
 
     /// What to do with a request that was routed to `id`.
@@ -523,6 +540,9 @@ pub struct CompiledRule {
     /// The limits its requests are under — the data plane's, its route's and its own —
     /// in the order a decision takes them, the smallest bucket first; empty for none.
     pub limits: Box<[Arc<CompiledLimit>]>,
+    /// Who its requests must be, if it asks ([03 §5](../../../docs/03-data-plane.md)): none
+    /// costs a request one branch.
+    pub auth: Option<CompiledAuth>,
 }
 
 impl CompiledRule {
@@ -1824,6 +1844,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
             }
         }
     }
+    let issuers = compile_issuers(&config.issuers, &mut errors);
     let mut rules = Vec::new();
     let mut names = HashSet::new();
     // The routes of every listener, by the listener's name.
@@ -1911,6 +1932,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 mirrors,
                 keeps_encoded_slash: encoded_slash(rule) == edgerush_router::EncodedSlash::Keep,
                 limits: rule_limits(&engine, route, rule, &place, &mut errors),
+                auth: rule_auth(rule.auth.as_ref(), &issuers, &place, &mut errors),
             }));
         }
         rules.push(compiled_rules);
@@ -2015,6 +2037,8 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
             data_plane,
             rate_limiting,
             limits: engine.all(),
+            issuers: issuers.all(),
+            issuer_names: issuers.names(),
         };
         let sni = if keep {
             sni.into_iter()
@@ -3045,6 +3069,8 @@ pub enum Object {
     Limit(String),
     /// The rate-limiting engine's configuration as a whole.
     Limits,
+    /// The issuer of JSON Web Tokens of this name.
+    Issuer(String),
 }
 
 /// A place in a config: a listener, or a route, a rule in it, a match or a backend in the
@@ -3104,6 +3130,7 @@ impl fmt::Display for Place {
             Object::DataPlane => write!(f, "the data plane")?,
             Object::Limit(name) => write!(f, "limit `{name}`")?,
             Object::Limits => write!(f, "the rate limits")?,
+            Object::Issuer(name) => write!(f, "issuer `{name}`")?,
         }
         if let Some(rule) = self.rule {
             write!(f, ", rules[{rule}]")?;
@@ -3670,6 +3697,28 @@ pub enum Problem {
         /// What is wrong with the condition.
         reason: QueryPredicateError,
     },
+    /// An issuer whose tokens would have to say nothing as their `iss`.
+    #[error("`issuer` is empty")]
+    IssuerEmpty,
+    /// An issuer's key set cannot be used.
+    #[error("keys: {0}")]
+    KeySet(edgerush_jwt::KeySetError),
+    /// A rule's JWT trusts no issuer, so that nothing could pass.
+    #[error("`auth.jwt.issuers` names no issuer")]
+    AuthNoIssuers,
+    /// A rule trusts more issuers than it may.
+    #[error("`auth.jwt.issuers` names {0} issuers, at most {MOST_ISSUERS}")]
+    AuthIssuersTooMany(usize),
+    /// A rule names an issuer twice.
+    #[error("`auth.jwt.issuers` names `{0}` twice")]
+    AuthIssuerTwice(String),
+    /// A rule trusts two issuers of one `iss`: a token of it would only ever be checked
+    /// against the first.
+    #[error("`auth.jwt.issuers` names two issuers whose tokens say `{0}`")]
+    AuthIssTwice(String),
+    /// A rule names an issuer the config does not have.
+    #[error("there is no issuer `{0}`")]
+    UnknownIssuer(String),
 }
 
 #[cfg(test)]

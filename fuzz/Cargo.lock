@@ -245,6 +245,7 @@ name = "edgerush-config"
 version = "0.0.0"
 dependencies = [
  "edgerush-filters",
+ "edgerush-jwt",
  "edgerush-router",
  "edgerush-rules",
  "http",

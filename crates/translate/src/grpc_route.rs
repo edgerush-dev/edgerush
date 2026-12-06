@@ -102,6 +102,7 @@ pub(crate) fn translated(
                 redirect: None,
                 paths: None,
                 rate_limits: Vec::new(),
+                auth: None,
             },
         };
         if let Some(why) = refused(&compiled, &upstreams) {

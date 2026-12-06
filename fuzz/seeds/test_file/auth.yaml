@@ -1,0 +1,22 @@
+tests:
+  - name: a token for the orders
+    request:
+      listener: passing
+      client: 203.0.113.7
+      protocol: "1.1"
+      method: GET
+      url: http://api.example.com/orders/7
+      headers:
+        - { name: Authorization, value: "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3QifQ.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbS8iLCJhdWQiOiJvcmRlcnMiLCJleHAiOjE4MDAwMDM2MDB9.DIcKjIrHkIoeUWM2ZQf5fnTMWj9iF3iTd1aU8abT8XTvg1a-Xi9hdvuIlMcLsxIPxYEcwTOaKZlVDqWSbbTaCQ" }
+      at: 1800000000
+    expect:
+      route: guarded
+      rule: 0
+      forward: { backends: [{ upstream: api, weight: 1 }] }
+      upstream_request: { headers: [{ name: Authorization, absent: true }] }
+  - name: no token
+    request: { listener: passing, client: 203.0.113.7, protocol: "2", method: GET, url: "http://api.example.com/orders", headers: [], at: 1800000000 }
+    expect: { route: guarded, rule: 0, answer: auth_missing, response: { status: 401, headers: [{ name: WWW-Authenticate, value: Bearer }] } }
+  - name: no time
+    request: { listener: passing, client: 203.0.113.7, protocol: "1.1", method: GET, url: "http://api.example.com/broken", headers: [] }
+    expect: { route: guarded, rule: 1, answer: auth_invalid }

@@ -23,7 +23,7 @@ fn issuer(iss: &str, keys: &str) -> Issuer {
 
 /// `token` checked at `now` against `issuer`'s keys, made into BoringSSL's.
 fn checked(token: &str, issuer: &Issuer, now: u64) -> Result<(), Refusal> {
-    let (keys, refused) = JwtKeys::of([issuer]).unwrap();
+    let (keys, refused) = JwtKeys::of([issuer]);
     assert_eq!(refused, []);
     check(token, [issuer], &keys, now)
 }
@@ -174,7 +174,7 @@ fn each_algorithm_checks_its_own_signatures() {
             Vec::new(),
             Some(KeySet::parse(&set).unwrap()),
         );
-        let (keys, refused) = JwtKeys::of([&issuer]).unwrap();
+        let (keys, refused) = JwtKeys::of([&issuer]);
         assert_eq!(refused, []);
         let signature = sign(signed);
         assert!(
@@ -238,7 +238,7 @@ fn a_pss_signature_is_salted_as_long_as_its_hash() {
         Vec::new(),
         Some(KeySet::parse(&format!(r#"{{"keys":[{jwk}]}}"#)).unwrap()),
     );
-    let (keys, _) = JwtKeys::of([&issuer]).unwrap();
+    let (keys, _) = JwtKeys::of([&issuer]);
     let salted = |salt: RsaPssSaltlen| {
         let mut signer = Signer::new(MessageDigest::sha256(), &key).unwrap();
         signer.set_rsa_padding(Padding::PKCS1_PSS).unwrap();
@@ -267,7 +267,7 @@ fn an_ecdsa_signature_is_r_then_s_not_der() {
         Vec::new(),
         Some(KeySet::parse(&format!(r#"{{"keys":[{jwk}]}}"#)).unwrap()),
     );
-    let (keys, _) = JwtKeys::of([&issuer]).unwrap();
+    let (keys, _) = JwtKeys::of([&issuer]);
     let signature = sign(b"signed");
     let der = EcdsaSig::from_private_components(
         BigNum::from_slice(&signature[..32]).unwrap(),
@@ -296,7 +296,7 @@ fn a_failed_check_leaves_no_error_behind() {
             Vec::new(),
             Some(KeySet::parse(&format!(r#"{{"keys":[{jwk}]}}"#)).unwrap()),
         );
-        let (keys, _) = JwtKeys::of([&issuer]).unwrap();
+        let (keys, _) = JwtKeys::of([&issuer]);
         let mut signature = sign(b"signed");
         signature[3] ^= 0x40;
         for bad in [&signature[..], &[0; 64], &[], &[0xFF; 512]] {
@@ -306,8 +306,9 @@ fn a_failed_check_leaves_no_error_behind() {
     }
 }
 
-/// A key the key set takes but BoringSSL does not — a point off its curve, an exponent it
-/// refuses — is set aside, and an issuer left with none refuses the config.
+/// A key the key set takes but BoringSSL does not — a point off its curve — is set aside;
+/// an issuer left with none is one BoringSSL takes none of, which cannot be served, and the
+/// rest are made all the same.
 #[test]
 fn keys_boringssl_refuses_are_set_aside() {
     let off_curve = format!(
@@ -315,36 +316,32 @@ fn keys_boringssl_refuses_are_set_aside() {
         b64([1; 32]),
         b64([2; 32])
     );
-    let (_, good) = key_pair(Algorithm::EdDsa);
-    let even_exponent = format!(
-        r#"{{"kty":"RSA","n":"{}","e":"Ag"}}"#,
-        b64(Rsa::generate(2048).unwrap().n().to_vec())
+    let (sign, good) = key_pair(Algorithm::EdDsa);
+    let set = |keys: &str| Some(KeySet::parse(&format!(r#"{{"keys":[{keys}]}}"#)).unwrap());
+    let mixed = Issuer::new(
+        0,
+        "i".to_owned(),
+        Vec::new(),
+        set(&format!("{off_curve},{good}")),
     );
-    let mixed = issuer(
-        "i",
-        &format!(r#"{{"keys":[{off_curve},{good},{even_exponent}]}}"#),
-    );
-    let (keys, refused) = JwtKeys::of([&mixed]).unwrap();
+    let none = Issuer::new(1, "j".to_owned(), Vec::new(), set(&off_curve));
+    let unknown = Issuer::new(2, "k".to_owned(), Vec::new(), None);
+    let (keys, refused) = JwtKeys::of([&mixed, &none, &unknown]);
     assert_eq!(
         refused
             .iter()
-            .map(|refused| (refused.key, refused.kid.as_deref()))
+            .map(|refused| (refused.issuer.as_str(), refused.key, refused.kid.as_deref()))
             .collect::<Vec<_>>(),
-        [(0, Some("off")), (2, None)]
+        [("i", 0, Some("off")), ("j", 0, Some("off"))]
     );
-    assert!(
-        refused
-            .iter()
-            .all(|refused| refused.issuer == "i" && !refused.why.is_empty())
-    );
+    assert!(refused.iter().all(|refused| !refused.why.is_empty()));
     assert!(!keys.verify(0, 0, Algorithm::Es256, b"x", &[1; 64]));
-    let none = issuer("j", &format!(r#"{{"keys":[{off_curve}]}}"#));
-    assert_eq!(
-        JwtKeys::of([&mixed, &none]).map(|_| ()),
-        Err(JwtKeysError {
-            issuer: "j".to_owned()
-        })
-    );
+    assert!(keys.verify(0, 1, Algorithm::EdDsa, b"x", &sign(b"x")));
+    assert!(!keys.none_taken(0));
+    assert!(keys.none_taken(1));
+    // Keys not known are not keys refused: those answer 503, not 500.
+    assert!(!keys.none_taken(2));
+    assert!(!keys.none_taken(3));
 }
 
 /// An issuer's keys are found by its id, wherever it comes among the issuers; one whose
@@ -355,7 +352,7 @@ fn keys_are_found_by_their_issuers_id() {
     let set = KeySet::parse(&format!(r#"{{"keys":[{jwk}]}}"#)).unwrap();
     let late = Issuer::new(5, "late".to_owned(), Vec::new(), Some(set.clone()));
     let unknown = Issuer::new(1, "unknown".to_owned(), Vec::new(), None);
-    let (keys, _) = JwtKeys::of([&late, &unknown]).unwrap();
+    let (keys, _) = JwtKeys::of([&late, &unknown]);
     let signature = sign(b"x");
     assert!(keys.verify(5, 0, Algorithm::EdDsa, b"x", &signature));
     assert!(!keys.verify(1, 0, Algorithm::EdDsa, b"x", &signature));

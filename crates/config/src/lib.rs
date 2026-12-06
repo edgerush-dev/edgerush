@@ -16,6 +16,7 @@
 //! from its file ([`ServiceFile`]); and how a data plane's memory limit is shared out
 //! ([`memory`]).
 
+mod auth;
 mod backends;
 mod compile;
 mod config;
@@ -27,6 +28,7 @@ pub mod memory;
 mod route;
 mod service_file;
 
+pub use auth::{CompiledAuth, IssuerKeys, JwtAuth, JwtIssuer, MOST_ISSUERS, RuleAuth};
 pub use backends::{Destination, UpstreamId, WeightedBackends};
 pub use compile::{
     Compiled, CompiledDataPlane, CompiledForwarding, CompiledListener, CompiledMirror,
@@ -48,7 +50,7 @@ pub use config::{
     VerifiedName, WellKnownAuthorities, WhenUnreachable,
 };
 pub use dns::{DnsName, DnsNameError};
-pub use harness_file::{CertificateFiles, HarnessFile};
+pub use harness_file::{CertificateFiles, HarnessFile, IssuerFile};
 pub use kubernetes::{KubernetesService, ServiceName, ServiceNameError, ServicePort};
 pub use limits::{
     Bucket, CompiledLimit, CompiledModel, Global, Limit, LimitMatch, Limits, Model, Rolling, Window,

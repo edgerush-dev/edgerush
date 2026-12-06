@@ -37,6 +37,25 @@ fn okp(crv: &str, more: &str) -> String {
     )
 }
 
+/// `number` made even.
+fn even(mut number: Vec<u8>) -> Vec<u8> {
+    if let Some(last) = number.last_mut() {
+        *last &= !1;
+    }
+    number
+}
+
+/// The longest exponent BoringSSL takes, of 33 bits, is taken.
+#[test]
+fn an_exponent_of_33_bits_is_taken() {
+    let key = format!(
+        r#"{{"kty":"RSA","n":"{}","e":"{}"}}"#,
+        b64(modulus(2048)),
+        b64([1, 0, 0, 0, 1])
+    );
+    assert_eq!(set_of(&[key]).unwrap().keys().len(), 1);
+}
+
 #[test]
 fn a_set_holds_the_keys_that_can_check_a_token() {
     let set = set_of(&[
@@ -178,6 +197,31 @@ fn keys_that_cannot_check_a_token_are_set_aside() {
                 b64(modulus(16_385))
             ),
             Unusable::RsaSize,
+        ),
+        // What BoringSSL refuses of an RSA key: an even modulus, an even exponent, 1, and
+        // one of 34 bits.
+        (
+            format!(
+                r#"{{"kty":"RSA","n":"{}","e":"AQAB"}}"#,
+                b64(even(modulus(2048)))
+            ),
+            Unusable::RsaNumbers,
+        ),
+        (
+            format!(r#"{{"kty":"RSA","n":"{}","e":"AQAA"}}"#, b64(modulus(2048))),
+            Unusable::RsaNumbers,
+        ),
+        (
+            format!(r#"{{"kty":"RSA","n":"{}","e":"AQ"}}"#, b64(modulus(2048))),
+            Unusable::RsaNumbers,
+        ),
+        (
+            format!(
+                r#"{{"kty":"RSA","n":"{}","e":"{}"}}"#,
+                b64(modulus(2048)),
+                b64([2, 0, 0, 0, 1])
+            ),
+            Unusable::RsaNumbers,
         ),
     ];
     for (key, why) in aside {

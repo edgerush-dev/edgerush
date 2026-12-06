@@ -1,8 +1,9 @@
 //! Fuzzes reading an issuer's key set and making its keys BoringSSL's: whatever an issuer
 //! publishes, or a config file names, reading it never fails, a set taken has a key that can
 //! check a token and holds no private material, each key published is taken or set aside
-//! once, and what is taken is as RFC 7518 states it; making the keys BoringSSL's never fails
-//! either, and a key it sets aside is one the set took.
+//! once, and what is taken is as RFC 7518 states it and as BoringSSL takes it; making the
+//! keys BoringSSL's never fails either, and BoringSSL sets none aside but a point off its
+//! curve.
 //!
 //! Input: the key set, JSON.
 
@@ -41,6 +42,11 @@ fuzz_target!(|document: &str| {
                 assert_ne!(modulus.first(), Some(&0));
                 assert_ne!(exponent.first(), Some(&0));
                 assert!(!exponent.is_empty());
+                // BoringSSL's own: odd numbers, an exponent of 2 to 33 bits.
+                assert_eq!(modulus.last().map(|last| last & 1), Some(1));
+                assert_eq!(exponent.last().map(|last| last & 1), Some(1));
+                let exponent_bits = exponent.len() * 8 - exponent[0].leading_zeros() as usize;
+                assert!((2..=33).contains(&exponent_bits));
                 let bits = modulus.len() * 8 - modulus[0].leading_zeros() as usize;
                 assert!((RSA_FEWEST_BITS..=RSA_MOST_BITS).contains(&bits));
             }
@@ -61,8 +67,15 @@ fuzz_target!(|document: &str| {
         }
     }
     let issuer = Issuer::new(0, "i".to_owned(), Vec::new(), Some(set.clone()));
-    if let Ok((_, refused)) = JwtKeys::of([&issuer]) {
-        assert!(refused.len() < set.keys().len());
-        assert!(refused.iter().all(|refused| refused.key < set.keys().len()));
+    // BoringSSL refuses nothing the set took but an EC point off its curve; an issuer it
+    // takes none of is one it cannot serve.
+    let (keys, refused) = JwtKeys::of([&issuer]);
+    assert!(refused.iter().all(|refused| refused.key < set.keys().len()));
+    for refused in &refused {
+        assert!(
+            matches!(set.keys()[refused.key].material(), Material::Ec { .. }),
+            "BoringSSL refused {refused:?}"
+        );
     }
+    assert_eq!(keys.none_taken(0), refused.len() == set.keys().len());
 });

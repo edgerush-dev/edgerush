@@ -20,6 +20,13 @@
         "set_aside_ms": null
       }
     },
+    "issuers": {
+      "description": "The issuers of JSON Web Tokens that rules trust, by name, each naming the file of its\nkey set.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/IssuerFile"
+      }
+    },
     "limits_file": {
       "description": "The file of the rate-limiting engine's limits, which routes and route rules name,\nrelative to the config file's directory unless it is absolute: read and looked at\nagain with the config file. Left out, rate limiting is off and no limit can be named.",
       "type": [
@@ -676,6 +683,94 @@
         }
       },
       "additionalProperties": false
+    },
+    "IssuerFile": {
+      "description": "An issuer of JSON Web Tokens as the harness file states one: as the config states it,\nits keys inline, or read from the file of its key set, one of the two, as Envoy's\n`local_jwks` takes either. The harness reads that file again, as it reads a\ncertificate's, so that keys rotated into it are taken; a standalone data plane can have\nit kept current by whatever fetches the issuer's keys. A config written as YAML, its keys\ninline, is a harness file again.",
+      "type": "object",
+      "properties": {
+        "audiences": {
+          "description": "The audiences its tokens may be for, any one of them; left out or empty, any.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "issuer": {
+          "description": "The `iss` of its tokens, matched exactly.",
+          "type": "string"
+        },
+        "jwks_file": {
+          "description": "The file of its key set, a JWK Set in JSON (RFC 7517 §5), relative to the config\nfile's directory unless it is absolute; in place of `keys`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "keys": {
+          "description": "Its keys, as the config states them; in place of `jwks_file`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssuerKeys"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "issuer"
+      ]
+    },
+    "IssuerKeys": {
+      "description": "An issuer's keys.",
+      "oneOf": [
+        {
+          "description": "Its key set as it publishes it: a JWK Set, in JSON (RFC 7517 §5). Keys that cannot\ncheck a token are set aside; one that holds private material refuses the config.",
+          "type": "object",
+          "properties": {
+            "jwks": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "jwks"
+          ]
+        },
+        {
+          "description": "None known yet, as before the control plane first fetched them: a token of this\nissuer is answered 503, not looked at further.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "JwtAuth": {
+      "description": "A rule's JSON Web Token: whose, and whether the backend is sent it.",
+      "type": "object",
+      "properties": {
+        "forward_token": {
+          "description": "Whether a request that passed is sent on with its token. Left out, its\n`Authorization` field is taken off before it goes to a backend or a mirror.",
+          "type": "boolean"
+        },
+        "issuers": {
+          "description": "The issuers trusted, by their names in the config's `issuers`: a token of any one of\nthem passes. At least one, and at most 16, each once, no two of one `issuer`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 16,
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "issuers"
+      ]
     },
     "Keepalive": {
       "description": "PINGs on an HTTP/2 upstream's idle-looking connections, as gRPC's keepalive has them.\nA gRPC server takes a PING more often than every five minutes as abuse, and says so\nwith GOAWAY(ENHANCE_YOUR_CALM), so nothing shorter is allowed unless the backend is\nsaid to take it.",
@@ -1642,6 +1737,17 @@
       "description": "A rule: the requests it is for, what is done to them on the way, and what becomes of\nthem.",
       "type": "object",
       "properties": {
+        "auth": {
+          "description": "Who its requests must be before they go on, or are redirected (03 §5); left out,\nanyone. A plain-HTTP request the rule redirects to `https` is not asked.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuleAuth"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "filters": {
           "description": "What is done to a request and its response. Each kind of filter at most once.",
           "type": "array",
@@ -1706,6 +1812,37 @@
       "additionalProperties": false,
       "required": [
         "matches"
+      ]
+    },
+    "RuleAuth": {
+      "description": "What a rule asks of its requests before they go on.",
+      "oneOf": [
+        {
+          "description": "A JSON Web Token of an issuer it trusts.",
+          "type": "object",
+          "properties": {
+            "jwt": {
+              "$ref": "#/$defs/JwtAuth"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "jwt"
+          ]
+        },
+        {
+          "description": "Nothing can pass: the policy that would say what cannot be served, and every request\nis answered 500 (a gRPC call `UNAVAILABLE`), as a backend the control plane could not\nfollow is. Why, for `explain` and `test` to show; nothing acts on it.",
+          "type": "object",
+          "properties": {
+            "invalid": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "invalid"
+          ]
+        }
       ]
     },
     "RulePaths": {

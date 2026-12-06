@@ -10,21 +10,26 @@
 use crate::asked::{Asked, Invalid};
 use edgerush_config::{
     Compiled, CompiledLimit, CompiledListener, CompiledModel, Config, ConfigError, EncodedSlash,
-    Filter, HeaderChanges, MatchId, Matches, PathChange, Protocol, RequestId, Rule,
-    compile_with_matches,
+    Filter, HeaderChanges, MatchId, Matches, PathChange, Protocol, RequestId, Rule, RuleAuth,
+    Scheme, compile_with_matches,
 };
 use edgerush_proxy::Asked as Handshake;
-use edgerush_proxy::{Client, Decision, Rejection, decide_routed};
+use edgerush_proxy::{Client, Decision, JwtKeys, KeyRefused, Rejection, decide_routed};
 use edgerush_router::{Explanation, Failure, Key, Seen, Verdict, Wanted, explain};
 use http::header::{HeaderMap, HeaderValue};
 use http::{Method, Version};
 
-/// A config as `explain` and `test` read it: compiled, with every listener's matches kept.
+/// A config as `explain` and `test` read it: compiled, with every listener's matches kept,
+/// and its issuers' keys made BoringSSL's, as a data plane makes them.
 #[derive(Debug)]
 pub struct Snapshot {
     pub(crate) config: Config,
     pub(crate) compiled: Compiled,
     pub(crate) matches: Matches,
+    pub(crate) keys: JwtKeys,
+    /// The keys the key sets took and BoringSSL did not, set aside as a data plane sets
+    /// them aside.
+    pub(crate) refused: Vec<KeyRefused>,
 }
 
 /// Why a request could not be explained.
@@ -51,21 +56,37 @@ pub enum Unexplained {
     /// The walk named another winner than the router: a bug.
     #[error("explain and the router chose differently, which is a bug; please report it")]
     Disagreed,
+    /// A request that reached a rule with auth without saying when it is asked: a token's
+    /// times are checked against it ([22 §2](../../../docs/22-explain-and-test.md)).
+    #[error(
+        "the request reaches a rule with auth, which checks a token's times: say when it is asked (seconds since the epoch)"
+    )]
+    Untimed,
 }
 
 impl Snapshot {
-    /// Compiles `config` as the harness compiles it, keeping every listener's matches.
+    /// Compiles `config` as the harness compiles it, keeping every listener's matches, and
+    /// makes its issuers' keys BoringSSL's.
     ///
     /// # Errors
     ///
     /// Every problem the config has, as [`edgerush_config::compile`] gives them.
     pub fn new(config: Config) -> Result<Self, Vec<ConfigError>> {
         let (compiled, matches) = compile_with_matches(&config)?;
+        let (keys, refused) = JwtKeys::of(compiled.issuers().iter().map(|issuer| &**issuer));
         Ok(Self {
             config,
             compiled,
             matches,
+            keys,
+            refused,
         })
+    }
+
+    /// The config, compiled.
+    #[must_use]
+    pub fn compiled(&self) -> &Compiled {
+        &self.compiled
     }
 
     /// The listener called `name`, if there is one.
@@ -98,7 +119,10 @@ impl Snapshot {
             ));
         }
         let Self {
-            compiled, matches, ..
+            compiled,
+            matches,
+            keys,
+            ..
         } = self;
         let mut head = asked.head(listener)?;
         let before = head.headers.clone();
@@ -114,12 +138,20 @@ impl Snapshot {
         if let (Some(shared), Some(sni)) = (shared, &asked.sni) {
             client.asked(Handshake::new(shared, sni.as_deref()));
         }
+        // Asked only of a rule with auth, which checks a token's times against it.
+        let mut asked_the_time = false;
+        let mut clock = || {
+            asked_the_time = true;
+            asked.at.unwrap_or(0)
+        };
         let decided = decide_routed(
             compiled,
+            keys,
             listener,
             &mut head,
             &client,
             &mut draw,
+            &mut clock,
             id.as_ref(),
             |request| {
                 routed = listener.router.route(request).copied();
@@ -139,6 +171,9 @@ impl Snapshot {
             && walk.explanation.chosen().map(|chosen| chosen.value.rule) != routed
         {
             return Err(Unexplained::Disagreed);
+        }
+        if asked_the_time && asked.at.is_none() {
+            return Err(Unexplained::Untimed);
         }
         Ok(Explained {
             snapshot: self,
@@ -171,13 +206,7 @@ impl<'s> Explained<'s> {
     #[must_use]
     pub fn text(&self) -> String {
         let snapshot = self.snapshot;
-        text(
-            &snapshot.config,
-            &snapshot.compiled,
-            self.listener,
-            &self.asked,
-            self,
-        )
+        text(snapshot, self.listener, &self.asked, self)
     }
 
     /// The route the request was routed to, by name, and its rule as the config states it,
@@ -223,12 +252,14 @@ fn draw() -> u64 {
 
 /// The explanation, as text.
 fn text(
-    config: &Config,
-    compiled: &Compiled,
+    snapshot: &Snapshot,
     listener: &CompiledListener,
     asked: &Asked,
     outcome: &Explained<'_>,
 ) -> String {
+    let Snapshot {
+        config, compiled, ..
+    } = snapshot;
     let sni = match &asked.sni {
         None => String::new(),
         Some(None) => "  no SNI".to_owned(),
@@ -326,6 +357,13 @@ fn text(
                 EncodedSlash::Refuse => "encoded slash refused",
             };
             field(&mut lines, "paths", vec![said.to_owned()]);
+        }
+        if let Some(auth) = &rule.auth {
+            field(
+                &mut lines,
+                "auth",
+                auth_said(snapshot, listener, rule, auth),
+            );
         }
         if let Some(forward) = &rule.forward {
             if let Some(timeouts) = &forward.timeouts {
@@ -446,6 +484,83 @@ fn text(
     let mut text = lines.join("\n");
     text.push('\n');
     text
+}
+
+/// What a rule's auth asks of a request on `listener`, a line each: the issuers it trusts,
+/// with their keys and those set aside, and whether the token goes on.
+fn auth_said(
+    snapshot: &Snapshot,
+    listener: &CompiledListener,
+    rule: &Rule,
+    auth: &RuleAuth,
+) -> Vec<String> {
+    let jwt = match auth {
+        RuleAuth::Invalid(why) => return vec![format!("cannot be served: {why}")],
+        RuleAuth::Jwt(jwt) => jwt,
+    };
+    let mut said = Vec::new();
+    let to_https = listener.protocol == Protocol::Http
+        && rule
+            .redirect
+            .as_ref()
+            .is_some_and(|redirect| redirect.scheme == Some(Scheme::Https));
+    if to_https {
+        said.push("not asked: plain HTTP sent to https".to_owned());
+    }
+    let compiled = &snapshot.compiled;
+    for name in &jwt.issuers {
+        let Some(issuer) = (0..compiled.issuers().len())
+            .find(|id| compiled.issuer_name(*id) == Some(name.as_str()))
+            .and_then(|id| compiled.issuers().get(id))
+        else {
+            continue;
+        };
+        let audiences = if issuer.audiences().is_empty() {
+            "any audience".to_owned()
+        } else {
+            format!("for {}", issuer.audiences().join(", "))
+        };
+        let keys = match issuer.keys() {
+            None => "keys not known yet, its tokens 503".to_owned(),
+            Some(keys) => match keys.keys().len() {
+                1 => "1 key".to_owned(),
+                many => format!("{many} keys"),
+            },
+        };
+        said.push(format!(
+            "jwt {name}: {}, {audiences}, {keys}",
+            issuer.issuer()
+        ));
+        if snapshot.keys.none_taken(issuer.id()) {
+            said.push("  BoringSSL takes none of its keys: the rule answers 500".to_owned());
+        }
+        for aside in issuer.keys().iter().flat_map(|keys| keys.set_aside()) {
+            said.push(format!("  set aside: {aside}"));
+        }
+        for refused in snapshot
+            .refused
+            .iter()
+            .filter(|refused| refused.issuer == issuer.issuer())
+        {
+            let kid = refused
+                .kid
+                .as_ref()
+                .map_or(String::new(), |kid| format!(" (kid {kid:?})"));
+            said.push(format!(
+                "  set aside by BoringSSL: usable key {}{kid}: {}",
+                refused.key, refused.why
+            ));
+        }
+    }
+    said.push(
+        if jwt.forward_token {
+            "the token goes on to the backend"
+        } else {
+            "the token is taken off"
+        }
+        .to_owned(),
+    );
+    said
 }
 
 /// The rate limits a forwarded request is under, of its rule's, in the order they are
@@ -777,6 +892,7 @@ tcp_routes:
                 .collect(),
             connect_protocol: None,
             sni: None,
+            at: None,
         }
     }
 
@@ -1343,5 +1459,173 @@ upstream  GET /git;v=2/a;b
             Some(Unexplained::Invalid(Invalid::NoHttp3("web".to_owned())))
         );
         assert!(snapshot.listener("nowhere").is_none());
+    }
+
+    use crate::fixtures::{FOR_MAIL, FOR_ORDERS, JWKS};
+
+    /// A config whose `/orders` takes `idp`'s tokens for `orders`, and whose `/old` sends
+    /// plain HTTP to https under the same auth.
+    fn under_auth() -> Snapshot {
+        let yaml = format!(
+            r#"
+listeners:
+  web: {{ address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{{ name: api.example.com, falls_through: false }}]
+    rules:
+      - matches: [{{ path: {{ prefix: /orders }} }}]
+        auth: {{ jwt: {{ issuers: [idp, cold] }} }}
+        forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /old }} }}]
+        auth: {{ jwt: {{ issuers: [idp], forward_token: true }} }}
+        redirect: {{ status: 308, scheme: https, query: keep }}
+      - matches: [{{ path: {{ prefix: /broken }} }}]
+        auth: {{ invalid: "AuthPolicy api/orders: no host allowed" }}
+        forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
+upstreams:
+  orders: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }}
+issuers:
+  idp: {{ issuer: "https://idp.example.com/", audiences: [orders], keys: {{ jwks: '{JWKS}' }} }}
+  cold: {{ issuer: "https://cold.example.com/", keys: unknown }}
+"#
+        );
+        Snapshot::new(serde_saphyr::from_str(&yaml).unwrap()).unwrap()
+    }
+
+    /// A rule's auth is shown with its issuers and keys; the request is decided at the time
+    /// it states, its token checked as a data plane checks it, and taken off.
+    #[test]
+    fn a_rule_with_auth_shows_its_issuers_and_checks_the_token_at_the_time_stated() {
+        let snapshot = under_auth();
+        let web = snapshot.listener("web").unwrap();
+        let bearer = format!("Authorization: Bearer {FOR_ORDERS}");
+        let asked_at = |token: &str, at: Option<u64>| Asked {
+            at,
+            ..asked("1.1", "GET", "http://api.example.com/orders/7", &[token])
+        };
+        let text = snapshot
+            .explain(web, &asked_at(&bearer, Some(1_800_000_000)))
+            .unwrap()
+            .text();
+        let auth = "\
+auth      jwt idp: https://idp.example.com/, for orders, 1 key
+          jwt cold: https://cold.example.com/, any audience, keys not known yet, its tokens 503
+          the token is taken off
+";
+        assert!(text.contains(auth), "{text}");
+        assert!(text.contains("\n          - authorization: "), "{text}");
+        assert!(
+            text.ends_with("backends  orders (weight 1)\nmirrors   none\n"),
+            "{text}"
+        );
+        // Past its expiry, and a minute more.
+        let expired = snapshot
+            .explain(web, &asked_at(&bearer, Some(1_800_003_660)))
+            .unwrap()
+            .text();
+        assert!(
+            expired.ends_with("answer    401 auth_expired\n"),
+            "{expired}"
+        );
+        let elsewhere = format!("Authorization: Bearer {FOR_MAIL}");
+        let forbidden = snapshot
+            .explain(web, &asked_at(&elsewhere, Some(1_800_000_000)))
+            .unwrap()
+            .text();
+        assert!(
+            forbidden.ends_with("answer    403 auth_audience\n"),
+            "{forbidden}"
+        );
+        assert_eq!(
+            snapshot.explain(web, &asked_at(&bearer, None)).err(),
+            Some(Unexplained::Untimed)
+        );
+    }
+
+    /// A plain-HTTP request sent to https is not asked who it is, nor when; auth that
+    /// cannot be served says why.
+    #[test]
+    fn a_redirect_to_https_asks_nothing_and_broken_auth_says_why() {
+        let snapshot = under_auth();
+        let web = snapshot.listener("web").unwrap();
+        let old = snapshot
+            .explain(web, &asked("1.1", "GET", "http://api.example.com/old", &[]))
+            .unwrap()
+            .text();
+        assert!(
+            old.contains("\nauth      not asked: plain HTTP sent to https\n"),
+            "{old}"
+        );
+        assert!(old.contains("the token goes on to the backend\n"), "{old}");
+        assert!(
+            old.ends_with("redirect  308 to https://api.example.com/old\n"),
+            "{old}"
+        );
+        let broken = snapshot
+            .explain(
+                web,
+                &asked("1.1", "GET", "http://api.example.com/broken", &[]),
+            )
+            .unwrap()
+            .text();
+        assert!(
+            broken
+                .contains("\nauth      cannot be served: AuthPolicy api/orders: no host allowed\n"),
+            "{broken}"
+        );
+        assert!(broken.ends_with("answer    500 auth_invalid\n"), "{broken}");
+    }
+
+    /// Keys a key set publishes and cannot use are shown set aside, with why.
+    #[test]
+    fn keys_set_aside_are_shown_with_why() {
+        let jwks = JWKS.replace(
+            "]}",
+            r#",{"kty":"RSA","kid":"old","use":"enc","n":"AQAB","e":"AQAB"}]}"#,
+        );
+        let config: Config = serde_saphyr::from_str(&format!(
+            "listeners: {{ web: {{ address: \"[::]:8080\", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }} }}\nroutes: [{{ name: r, listeners: [web], hostnames: [{{ name: a.example.com, falls_through: false }}], rules: [{{ matches: [{{ path: {{ prefix: / }} }}], auth: {{ jwt: {{ issuers: [idp] }} }}, forward: {{ backends: [{{ upstream: u, weight: 1 }}] }} }}] }}]\nupstreams: {{ u: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }} }}\nissuers: {{ idp: {{ issuer: i, keys: {{ jwks: '{jwks}' }} }} }}\n"
+        ))
+        .unwrap();
+        let snapshot = Snapshot::new(config).unwrap();
+        let web = snapshot.listener("web").unwrap();
+        let text = snapshot
+            .explain(web, &asked("1.1", "GET", "http://a.example.com/", &[]))
+            .unwrap()
+            .text();
+        assert!(
+            text.contains(
+                "jwt idp: i, any audience, 1 key\n            set aside: key 1 (kid \"old\"): it is not for checking signatures\n"
+            ),
+            "{text}"
+        );
+        assert!(text.ends_with("answer    401 auth_missing\n"), "{text}");
+    }
+
+    /// An issuer of whose keys BoringSSL takes none is shown so, the key it set aside with
+    /// why, and its rule answers 500.
+    #[test]
+    fn an_issuer_boringssl_takes_no_key_of_is_shown_and_answers_500() {
+        let off = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+        let yaml = format!(
+            "listeners: {{ web: {{ address: \"[::]:8080\", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }} }}\nroutes: [{{ name: r, listeners: [web], hostnames: [{{ name: a.example.com, falls_through: false }}], rules: [{{ matches: [{{ path: {{ prefix: / }} }}], auth: {{ jwt: {{ issuers: [idp] }} }}, forward: {{ backends: [{{ upstream: u, weight: 1 }}] }} }}] }}]\nupstreams: {{ u: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }} }}\nissuers: {{ idp: {{ issuer: i, keys: {{ jwks: '{{\"keys\":[{{\"kty\":\"EC\",\"kid\":\"off\",\"crv\":\"P-256\",\"x\":\"{off}\",\"y\":\"{off}\"}}]}}' }} }} }}\n"
+        );
+        let snapshot = Snapshot::new(serde_saphyr::from_str(&yaml).unwrap()).unwrap();
+        let web = snapshot.listener("web").unwrap();
+        let text = snapshot
+            .explain(web, &asked("1.1", "GET", "http://a.example.com/", &[]))
+            .unwrap()
+            .text();
+        assert!(
+            text.contains("\n            BoringSSL takes none of its keys: the rule answers 500\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\n            set aside by BoringSSL: usable key 0 (kid \"off\"): "),
+            "{text}"
+        );
+        assert!(text.ends_with("answer    500 auth_invalid\n"), "{text}");
     }
 }

@@ -19,7 +19,7 @@ use crate::websocket::{self, Key, WEBSOCKET};
 use edgerush_config::CompiledListener;
 use edgerush_filters::{HeaderModifier, request_id};
 use edgerush_router::Fields;
-use http::header::{CONTENT_TYPE, LOCATION, SEC_WEBSOCKET_ACCEPT, UPGRADE};
+use http::header::{CONTENT_TYPE, LOCATION, SEC_WEBSOCKET_ACCEPT, UPGRADE, WWW_AUTHENTICATE};
 use http::{HeaderName, HeaderValue, Method, Response, StatusCode, Version};
 
 /// An answer's head, as the way back edits it: its status and its fields.
@@ -300,7 +300,26 @@ pub fn is_grpc_call<F: Fields + ?Sized>(version: Version, method: &Method, field
 /// trailers-only answer, 200 with the status gRPC gives the cause, which is how gRPC answers
 /// a call it fails before any message (15 §6).
 pub fn call_rejected<A: AnswerHead + ?Sized>(answer: &mut A, rejection: Rejection) {
-    call_answer(answer, rejection.into());
+    let reason = Answer::from(rejection);
+    call_answer(answer, reason);
+    challenge(answer, reason);
+}
+
+/// Makes `answer` the data plane's own answer to a request it refused for `rejection`: its
+/// status, and for a token refused, what `WWW-Authenticate` says of it (RFC 6750 §3), as
+/// the data plane's answer says.
+pub fn rejected<A: AnswerHead + ?Sized>(answer: &mut A, rejection: Rejection) {
+    let reason = Answer::from(rejection);
+    answer.set_status(reason.status());
+    challenge(answer, reason);
+}
+
+/// Says in `answer` what `reason`, a token refused, says of it, if it is one.
+pub(crate) fn challenge<A: AnswerHead + ?Sized>(answer: &mut A, reason: Answer) {
+    if let Some(challenge) = reason.challenge() {
+        // An answer of the gateway's own holds this and more: nothing here fails.
+        let _told = answer.set_field(WWW_AUTHENTICATE, challenge);
+    }
 }
 
 /// The same for a gRPC call its rule redirects: no gRPC client follows a redirect.

@@ -14,6 +14,8 @@ schema = ["dep:schemars"]
 
 [dependencies]
 edgerush-filters.workspace = true
+# The issuers' key sets read, and their compiled form, which each rule shares.
+edgerush-jwt.workspace = true
 edgerush-router.workspace = true
 edgerush-rules.workspace = true
 http.workspace = true

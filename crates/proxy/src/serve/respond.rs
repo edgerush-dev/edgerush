@@ -969,13 +969,15 @@ impl Proxy {
         response
     }
 
-    /// An answer of the data plane's own, counted by its reason.
+    /// An answer of the data plane's own, counted by its reason; a token refused says so
+    /// in `WWW-Authenticate` (RFC 6750 §3).
     pub(super) fn answer(&self, listener: usize, answer: Answer) -> Response<Body> {
         if let Some(counters) = self.metrics.listener(listener) {
             counters.answered(answer);
         }
         let mut response = Response::new(Body::Empty);
         *response.status_mut() = answer.status();
+        way_back::challenge(&mut response, answer);
         response.extensions_mut().insert(h1::Local(answer));
         response
     }
@@ -1026,7 +1028,16 @@ impl Proxy {
             .flatten()
             .and_then(|position| snapshot.config.listeners().get(position))
             .ok_or(Answer::NoRoute)?;
-        let decided = match decide(&snapshot.config, listener, head, client, &mut random, id) {
+        let decided = match decide(
+            &snapshot.config,
+            &snapshot.jwt_keys,
+            listener,
+            head,
+            client,
+            &mut random,
+            &mut unix_seconds,
+            id,
+        ) {
             Err(Rejection::MaxForwards { options }) => {
                 return Ok(Directing::FinalRecipient { options });
             }
@@ -1466,6 +1477,11 @@ fn request_length<F: Fields + ?Sized>(headers: &F) -> Option<u64> {
 
 /// Milliseconds since the Unix epoch, for a request's ID: read for each, since the date the
 /// worker keeps is of whole seconds.
+/// Seconds since the epoch, as a token's times are said: what a rule's auth checks them at.
+fn unix_seconds() -> u64 {
+    unix_millis() / 1_000
+}
+
 fn unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -133,7 +133,7 @@ fn setup(algorithm: Algorithm, forged: bool) -> (JwtKeys, Algorithm, Vec<u8>) {
         Vec::new(),
         Some(set),
     );
-    let (keys, _) = JwtKeys::of([&issuer]).expect("BoringSSL's keys");
+    let (keys, _) = JwtKeys::of([&issuer]);
     (keys, algorithm, signature)
 }
 

@@ -74,6 +74,8 @@ pub struct Requested<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Redirect {
     status: StatusCode,
+    /// The scheme stated, if one is.
+    scheme: Option<Scheme>,
     origin: Origin,
     path: Option<PathModifier>,
     query: Query,
@@ -144,6 +146,7 @@ impl Redirect {
         };
         Ok(Self {
             status,
+            scheme,
             origin,
             path,
             query,
@@ -154,6 +157,12 @@ impl Redirect {
     #[must_use]
     pub fn status(&self) -> StatusCode {
         self.status
+    }
+
+    /// The scheme it sends the client to, if it states one; none keeps the request's.
+    #[must_use]
+    pub fn scheme(&self) -> Option<Scheme> {
+        self.scheme
     }
 
     /// The path change, if the redirect makes one.
@@ -435,6 +444,28 @@ mod tests {
             location(&to_secure, &ignoring("/old;a=1/page")),
             "https://shop.example.com/old;a=1/page"
         );
+    }
+
+    /// The scheme a redirect states is told, whether the rest of its origin is stated with
+    /// it or not; one that states none keeps the request's.
+    #[test]
+    fn a_redirect_tells_the_scheme_it_states() {
+        let scheme = |scheme, host| {
+            Redirect::new(301, scheme, host, None, None, Query::Keep)
+                .unwrap()
+                .scheme()
+        };
+        assert_eq!(scheme(Some(Scheme::Https), None), Some(Scheme::Https));
+        assert_eq!(
+            scheme(Some(Scheme::Https), Some("shop.example.com")),
+            Some(Scheme::Https)
+        );
+        assert_eq!(
+            scheme(Some(Scheme::Http), Some("shop.example.com")),
+            Some(Scheme::Http)
+        );
+        assert_eq!(scheme(None, Some("shop.example.com")), None);
+        assert_eq!(scheme(None, None), None);
     }
 
     #[test]

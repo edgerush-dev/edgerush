@@ -141,6 +141,10 @@ pub enum Unusable {
     /// An RSA modulus of fewer than 2048 bits, or more than 16,384.
     #[error("its RSA modulus is shorter than 2048 bits or longer than 16384")]
     RsaSize,
+    /// An RSA key BoringSSL would refuse: an even modulus, or an exponent that is even, 1,
+    /// or longer than 33 bits.
+    #[error("its RSA modulus is even, or its exponent even, 1 or longer than 33 bits")]
+    RsaNumbers,
 }
 
 /// Why a key set cannot be used at all.
@@ -277,6 +281,13 @@ fn key(members: &Map<String, Value>) -> Result<Key, Unusable> {
             }
             if !(RSA_FEWEST_BITS..=RSA_MOST_BITS).contains(&bits(&modulus)) {
                 return Err(Unusable::RsaSize);
+            }
+            // BoringSSL's own checks of an RSA public key, which it makes as it checks each
+            // signature: made here, so that a key this takes is one BoringSSL takes, and a
+            // control plane that reads key sets with this alone sends none it refuses.
+            let odd = |number: &[u8]| number.last().is_some_and(|last| last & 1 == 1);
+            if !odd(&modulus) || !odd(&exponent) || !(2..=33).contains(&bits(&exponent)) {
+                return Err(Unusable::RsaNumbers);
             }
             Material::Rsa { modulus, exponent }
         }

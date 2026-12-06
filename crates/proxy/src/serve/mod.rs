@@ -895,6 +895,9 @@ struct Snapshot {
     /// What the rate-limiting service's pods are reached with, if with TLS (06 §4): made as
     /// the config is taken in, so that one whose certificate cannot be used is refused.
     service_tls: Option<SslConnector>,
+    /// Every issuer's keys, made BoringSSL's as the config is taken in, so that no request's
+    /// check builds a key (03 §5). Kept for the same config.
+    jwt_keys: Arc<crate::jwt::JwtKeys>,
 }
 
 impl Snapshot {

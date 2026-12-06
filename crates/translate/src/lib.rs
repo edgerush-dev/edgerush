@@ -2869,6 +2869,8 @@ fn config_of(
             .map(|(name, certificate, _)| (name.clone(), certificate.clone()))
             .collect(),
         limits: None,
+        // No AuthPolicy is translated yet.
+        issuers: BTreeMap::new(),
     }
 }
 
@@ -3363,6 +3365,7 @@ fn https_redirect(route: &Route, listeners: Vec<String>, port: Option<u16>, max_
             }),
             paths: rule.paths.clone(),
             rate_limits: Vec::new(),
+            auth: None,
         })
         .collect();
     Route {
@@ -3393,6 +3396,7 @@ fn forward(path: PathMatch, backend: Backend) -> Rule {
         redirect: None,
         paths: None,
         rate_limits: Vec::new(),
+        auth: None,
     }
 }
 

@@ -153,7 +153,7 @@ pub use fields::OverlayFull;
 pub use forwarding::{Asked, Client};
 pub use hop_by_hop::ConnectionError;
 pub use host::HostError;
-pub use jwt::{JwtKeys, JwtKeysError, KeyRefused};
+pub use jwt::{JwtKeys, KeyRefused};
 pub use metrics::AcceptPause;
 pub use request::{
     Copied, Decision, Forward, Mirroring, Opening, Redirected, Rejection, decide, decide_routed,

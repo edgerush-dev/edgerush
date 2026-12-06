@@ -3,9 +3,10 @@
 //!
 //! Each issuer's keys are made into BoringSSL's once, when a config is taken in, so that a
 //! request's check builds no key. A key BoringSSL will not take — a point not on its curve,
-//! an even RSA modulus, an exponent it refuses — is set aside as the key set's own unusable
-//! keys are; an issuer left with none refuses the config, as a key set with no usable key
-//! does.
+//! the one fault the key set's own reading cannot find — is set aside as the key set's
+//! unusable keys are. An issuer of whose keys it takes none cannot be served, and every rule
+//! that trusts it answers 500, as the control plane makes such a policy's rules answer; the
+//! rest of the config runs (03 §5).
 
 use boring::bn::BigNum;
 use boring::ec::{EcGroup, EcKey};
@@ -59,23 +60,10 @@ pub struct KeyRefused {
     pub why: String,
 }
 
-/// Why an issuer's keys cannot be used at all.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("issuer {issuer}: BoringSSL takes none of its keys")]
-pub struct JwtKeysError {
-    /// The issuer's `iss`.
-    pub issuer: String,
-}
-
 impl JwtKeys {
     /// The keys of `issuers`, made into BoringSSL's, and those it would not take.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for an issuer with keys of which BoringSSL takes none.
-    pub fn of<'i>(
-        issuers: impl IntoIterator<Item = &'i Issuer>,
-    ) -> Result<(Self, Vec<KeyRefused>), JwtKeysError> {
+    #[must_use]
+    pub fn of<'i>(issuers: impl IntoIterator<Item = &'i Issuer>) -> (Self, Vec<KeyRefused>) {
         let mut made = Self::default();
         let mut refused = Vec::new();
         for issuer in issuers {
@@ -99,47 +87,36 @@ impl JwtKeys {
                         .ok()
                 })
                 .collect();
-            if checkers.iter().all(Option::is_none) {
-                return Err(JwtKeysError {
-                    issuer: issuer.issuer().to_owned(),
-                });
-            }
             let id = issuer.id();
             if made.issuers.len() <= id {
                 made.issuers.resize_with(id + 1, Vec::new);
             }
             made.issuers[id] = checkers;
         }
-        Ok((made, refused))
+        (made, refused)
+    }
+
+    /// Whether the issuer known as `issuer` ([`Issuer::id`]) has keys, of which BoringSSL
+    /// takes none: it cannot be served. Not one whose keys are not known.
+    #[must_use]
+    pub fn none_taken(&self, issuer: usize) -> bool {
+        self.issuers
+            .get(issuer)
+            .is_some_and(|keys| !keys.is_empty() && keys.iter().all(Option::is_none))
     }
 }
 
 /// What checks the signatures of the key `material` states, or what BoringSSL said of it.
 fn checker(material: &Material) -> Result<Checker, String> {
     let made = match material {
-        Material::Rsa { modulus, exponent } => {
-            // BoringSSL's own checks of a public key, which it makes as it checks each
-            // signature and fails it for, made once here: an odd modulus, and an exponent
-            // that is odd, more than 1 and of 33 bits at most. Its size the key set checked.
-            let odd = |number: &[u8]| number.last().is_some_and(|last| last & 1 == 1);
-            let exponent_bits = exponent.len() * 8
-                - exponent
-                    .first()
-                    .map_or(0, |first| first.leading_zeros() as usize);
-            if !odd(modulus) {
-                return Err("its modulus is even".to_owned());
-            }
-            if !odd(exponent) || !(2..=33).contains(&exponent_bits) {
-                return Err("its exponent is even, 1, or longer than 33 bits".to_owned());
-            }
-            (|| -> Result<Checker, ErrorStack> {
-                let rsa = Rsa::from_public_components(
-                    BigNum::from_slice(modulus)?,
-                    BigNum::from_slice(exponent)?,
-                )?;
-                Ok(Checker::Rsa(PKey::from_rsa(rsa)?))
-            })()
-        }
+        // The key set took only what BoringSSL's checks of a public key take.
+        Material::Rsa { modulus, exponent } => (|| -> Result<Checker, ErrorStack> {
+            let rsa = Rsa::from_public_components(
+                BigNum::from_slice(modulus)?,
+                BigNum::from_slice(exponent)?,
+            )?;
+            Ok(Checker::Rsa(PKey::from_rsa(rsa)?))
+        })(),
         Material::Ec { curve, x, y } => {
             let curve = match curve {
                 Family::P256 => Nid::X9_62_PRIME256V1,
@@ -246,6 +223,8 @@ fn ecdsa(
     Ok(passed)
 }
 
+#[cfg(test)]
+pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

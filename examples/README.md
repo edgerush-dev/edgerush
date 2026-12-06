@@ -6,7 +6,7 @@ harness; none of them limits requests.
 
 | Example | Shows |
 |---|---|
-| [All features](all-features.yaml) | Every implemented feature once: five listeners (HTTP, TCP, TLS passthrough and UDP), weighted and mirrored routes, every filter, redirects, gRPC, WebSockets, timeouts, retries, health checks, with [routing checks](all-features-tests.yaml) |
+| [All features](all-features.yaml) | Every implemented feature once: five listeners (HTTP, TCP, TLS passthrough and UDP), weighted and mirrored routes, every filter, redirects, gRPC, WebSockets, timeouts, retries, health checks, JSON Web Token auth, with [routing checks](all-features-tests.yaml) |
 | [Docker Compose](docker-compose/README.md) | Two NGINX backends, load balancing, health checks, rewrites, redirects, forwarding headers, access logs, metrics and config reloads |
 | [Development config](dev-harness.yaml) | An API prefix rewritten to one upstream, with other requests sent to another; JSON access logs |
 | [gRPC](grpc.yaml) | Service and method matching, HTTP/2 upstreams, health checks, retries on UNAVAILABLE and a canary mirror |
@@ -54,7 +54,7 @@ what each part demonstrates:
 | Listener | Address | Example traffic |
 |---|---|---|
 | `web` | `127.0.0.1:8080` | Weighted API backends, header/query conditions, rewrites, mirrors, redirects, gRPC, WebSocket and hostname-specific assets |
-| `internal` | `127.0.0.1:8081` | Exact `/status` route on `localhost`, preserving the caller's request ID |
+| `internal` | `127.0.0.1:8081` | Exact `/status` route on `localhost`, preserving the caller's request ID; `/admin` only with a JSON Web Token of `example_idp`'s |
 | `raw` | `127.0.0.1:10000` | TCP passthrough with an outgoing PROXY v2 header |
 | `sni` | `127.0.0.1:10443` | TLS passthrough for `*.example.com`, including multiple subdomain labels |
 | `dns` | `127.0.0.1:10053` | UDP sessions to one backend, each ended after 30 s idle |

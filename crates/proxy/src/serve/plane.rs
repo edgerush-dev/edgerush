@@ -288,6 +288,17 @@ impl Snapshot {
             }
             _ => crate::ratelimit::service_tls(&config)?,
         };
+        // Kept for the same config, as its TLS is. A key BoringSSL will not take is set
+        // aside, as the key set's own unusable keys are, and an issuer it takes none of has
+        // its rules answer 500; `explain` shows which.
+        let jwt_keys = match previous {
+            Some(previous) if Arc::ptr_eq(&previous.config, &config) => {
+                Arc::clone(&previous.jwt_keys)
+            }
+            _ => {
+                Arc::new(crate::jwt::JwtKeys::of(config.issuers().iter().map(|issuer| &**issuer)).0)
+            }
+        };
         let Endpointed {
             kept: resolved,
             zoned,
@@ -418,6 +429,7 @@ impl Snapshot {
             routed,
             logs,
             service_tls,
+            jwt_keys,
         };
         Ok((snapshot, retiring))
     }
