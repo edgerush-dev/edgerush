@@ -22,6 +22,7 @@ use edgerush_controller::events::{EventsWritten, Written as EventWritten};
 use edgerush_controller::expiry::Expiry;
 use edgerush_controller::forming;
 use edgerush_controller::issuing::{self, Issuer};
+use edgerush_controller::keys::{Fetching, Metrics as KeyMetrics};
 use edgerush_controller::own_pods::{Replica, follow_own_pods};
 use edgerush_controller::snapshot::Snapshot;
 use edgerush_controller::unimplementable::Unimplementable;
@@ -30,6 +31,7 @@ use edgerush_controller::{
     Acks, Classes, Debounce, Membership, Planes, Reports, Said, ServiceNow, SettingsOf, Snapshots,
     WatchScope, control,
 };
+use edgerush_key_fetch::Fetcher;
 use edgerush_kubernetes::lease::{self, elect};
 use edgerush_kubernetes::{ApiError, ApiServer, Listed, Retry, SERVICE_ACCOUNT, Scope, follow};
 use edgerush_planes::data_plane::DataPlane;
@@ -1164,6 +1166,12 @@ async fn control_until(
         .map(|_| watch::channel(None::<Arc<Snapshot>>).0);
     let mut settings_of: Option<Rc<SettingsOf>> = None;
     let mut peers_listener = listeners.peers;
+    // What fetches an issuer's key set (04 §4), trusting the system's authorities: made
+    // here, before any listener is served, as reading them takes a while.
+    let fetcher = Fetcher::new(&match &source {
+        Source::Fixed(plane) => plane.system_authorities.concat(),
+        Source::Followed { own, .. } => own.system_authorities.concat(),
+    });
     let (_fixed, classes) = match source {
         Source::Fixed(plane) => {
             // The development harness's one data plane, of no name: no Service is written
@@ -1225,15 +1233,19 @@ async fn control_until(
     let unprotected = RefCell::new(Unprotected::new());
     // The Events the leader writes (04 §6, 08 §1), by outcome.
     let events_written = RefCell::new(EventsWritten::new());
+    // The key sets fetched (04 §4, 08 §1): the leader's fetches, and every replica's keys.
+    let key_metrics = RefCell::new(KeyMetrics::new());
     let exposed_text = |expiry: &Expiry,
                         unimplementable: &Unimplementable,
                         unprotected: &Unprotected,
-                        events_written: &EventsWritten| {
+                        events_written: &EventsWritten,
+                        key_metrics: &KeyMetrics| {
         Bytes::from(
             expiry.exposition()
                 + &unimplementable.exposition()
                 + &unprotected.exposition()
-                + &events_written.exposition(),
+                + &events_written.exposition()
+                + &key_metrics.exposition(),
         )
     };
     let (exposed, exposition) = watch::channel(exposed_text(
@@ -1241,6 +1253,7 @@ async fn control_until(
         &unimplementable.borrow(),
         &unprotected.borrow(),
         &events_written.borrow(),
+        &key_metrics.borrow(),
     ));
     // Whether this replica is ready, for its readiness probe: once the stream serves, with
     // its first certificate, or at once where it serves none.
@@ -1297,6 +1310,8 @@ async fn control_until(
     }
     let leads = leading.clone();
     let mut served = None;
+    // The addresses of the gateway's own pods, where the stream serves: never an issuer's.
+    let mut gateway_addresses = None;
     let offering = match listeners.stream {
         Some(serving) => {
             let (offers, offered) = watch::channel(Served::default());
@@ -1321,6 +1336,7 @@ async fn control_until(
                 }
             }));
             let (gateway, addresses) = watch::channel::<Arc<[IpAddr]>>(Arc::from([]));
+            gateway_addresses = Some(addresses.clone());
             let (replicas_out, replicas) = watch::channel::<Arc<[Replica]>>(Arc::from([]));
             if let Some(own) = serving.own {
                 let telling = Rc::clone(&say);
@@ -1548,6 +1564,35 @@ async fn control_until(
             }
         }));
     }
+    // The key sets AuthPolicies' issuers are fetched from (04 §4), by the leader: over
+    // https, trusting the system's authorities, never from an address the gateway never
+    // sends to, the gateway's own pods' among them (03 §6).
+    let fetching = match fetcher {
+        Ok(fetcher) => {
+            let api_server = std::env::var("KUBERNETES_SERVICE_HOST")
+                .ok()
+                .and_then(|host| host.parse().ok());
+            Some(Fetching {
+                fetcher,
+                refusal: Box::new(move |address| {
+                    let denied = edgerush_proxy::egress::Denied {
+                        own: Vec::new(),
+                        api_server,
+                        gateway: gateway_addresses
+                            .as_ref()
+                            .map(|gateway| gateway.borrow().to_vec())
+                            .unwrap_or_default(),
+                    };
+                    denied.refusal(address)
+                }),
+                clock: unix_now,
+            })
+        }
+        Err(error) => {
+            say(&format!("no issuer's key set is fetched: {error}"));
+            None
+        }
+    };
     let telling = Rc::clone(&say);
     tasks.push(tokio::task::spawn_local(async move {
         control(
@@ -1565,8 +1610,31 @@ async fn control_until(
                 .clone()
                 .zip(settings_of)
                 .map(|(snapshot, settings)| Snapshots { snapshot, settings }),
+            fetching,
             pod_name(),
             move |said| {
+                // The key sets held, for the gauge alone; a fetch, counted and said.
+                if let Said::KeysHeld(held) = &said {
+                    key_metrics.borrow_mut().held(held);
+                    exposed.send_replace(exposed_text(
+                        &expiry.borrow(),
+                        &unimplementable.borrow(),
+                        &unprotected.borrow(),
+                        &events_written.borrow(),
+                        &key_metrics.borrow(),
+                    ));
+                    return;
+                }
+                if let Said::KeysFetched { outcome, .. } = &said {
+                    key_metrics.borrow_mut().fetch(outcome.map(|_| ()));
+                    exposed.send_replace(exposed_text(
+                        &expiry.borrow(),
+                        &unimplementable.borrow(),
+                        &unprotected.borrow(),
+                        &events_written.borrow(),
+                        &key_metrics.borrow(),
+                    ));
+                }
                 // An Event written, or not, is counted; one refused for want of the rights
                 // is said once, as that starts, not at every try.
                 if let Said::Event { forbidden, .. } = &said {
@@ -1576,6 +1644,7 @@ async fn control_until(
                         &unimplementable.borrow(),
                         &unprotected.borrow(),
                         &events_written.borrow(),
+                        &key_metrics.borrow(),
                     ));
                     if *forbidden {
                         return;
@@ -1628,6 +1697,7 @@ async fn control_until(
                         &unimplementable.borrow(),
                         &unprotected.borrow(),
                         &events_written.borrow(),
+                        &key_metrics.borrow(),
                     ));
                     for line in out_of_date {
                         telling(&line);
@@ -2286,6 +2356,23 @@ fn told(said: &Said<'_>, write_config: Option<&Path>) -> String {
             "{}its DataPlane as it now is is held back, the generation before served: {why}",
             of_data_plane(data_plane)
         ),
+        Said::KeysFetched { uri, outcome } => match outcome {
+            Ok([]) => format!("the key set at {uri} fetched"),
+            Ok(passed_over) => {
+                let passed: Vec<String> = passed_over
+                    .iter()
+                    .map(|(address, why)| format!("{address} ({why})"))
+                    .collect();
+                format!(
+                    "the key set at {uri} fetched, its host's addresses never connected to \
+                     passed over: {}",
+                    passed.join(", ")
+                )
+            }
+            Err(failure) => format!("the key set at {uri} not fetched: {failure}"),
+        },
+        // Shown in the gauge alone, and never come to here.
+        Said::KeysHeld(_) => String::new(),
     }
 }
 

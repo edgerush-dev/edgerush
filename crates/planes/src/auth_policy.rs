@@ -89,20 +89,34 @@ pub struct AuthPolicyJwtIssuers {
     /// dropped or added, no case folded.
     #[serde(default)]
     pub issuer: String,
-    /// Jwks is where its keys come from.
+    /// Jwks is where its keys come from: written inline, or fetched
+    /// from a URL, exactly one of the two.
     #[serde(default)]
     pub jwks: AuthPolicyJwtIssuersJwks,
 }
 
-/// Jwks is where its keys come from.
+/// Jwks is where its keys come from: written inline, or fetched
+/// from a URL, exactly one of the two.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct AuthPolicyJwtIssuersJwks {
     /// Inline is its key set as it publishes it, a JWK Set in JSON
     /// (RFC 7517). Keys of other uses, kinds and algorithms are set
     /// aside; one that holds private material, or none that can
     /// check a token, cannot be served.
-    #[serde(default)]
-    pub inline: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline: Option<String>,
+    /// URI is where the issuer publishes its key set: an https URL,
+    /// naming no user and no fragment. The control plane fetches
+    /// it, every 5 minutes, each minute after a failure, and
+    /// writes the keys into its data planes' configs; a data plane
+    /// never fetches. No redirect is followed, and no address the
+    /// gateway never sends to is connected to: loopback,
+    /// link-local, the API server's and the gateway's own pods'.
+    /// Until its keys are first fetched, a token of the issuer is
+    /// answered 503; keys fetched once serve on while a refresh
+    /// fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
 }
 
 /// TargetRef is one object the policy applies to, or one rule of it, as

@@ -810,6 +810,7 @@ fn one_waiting_on_the_operator_is_served_as_the_leader_accepted_it() {
     let snapshot = Snapshot {
         count: 1,
         planes: BTreeMap::from([(WEB.to_owned(), record)]),
+        keys: BTreeMap::new(),
     };
     chooser.leaders = leaders(Some(&snapshot), &own());
     let served = chooser.next(&[pending], &own()).served;

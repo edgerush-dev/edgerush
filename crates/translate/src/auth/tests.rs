@@ -498,3 +498,217 @@ fn a_policy_alone_is_refused_where_an_issuer_cannot_be_served() {
         Some("it says both jwt and anonymous".to_owned())
     );
 }
+
+/// As [`translated`], the control plane holding `fetched` of the key sets it fetches.
+fn translated_with(policies: &str, fetched: &[(&str, FetchedKeys)]) -> Translation {
+    let plane: Plane = serde_saphyr::from_str(PLANE).unwrap();
+    let mut cluster = cluster(policies);
+    cluster.fetched = fetched
+        .iter()
+        .map(|(uri, held)| ((*uri).to_owned(), held.clone()))
+        .collect();
+    let translation = translate(&plane, &cluster);
+    assert!(
+        edgerush_config::compile(&translation.config).is_ok(),
+        "the data plane takes the config: {:?}",
+        edgerush_config::compile(&translation.config).err()
+    );
+    translation
+}
+
+/// `jwt:` trusting `issuer`, its key set fetched from `uri`.
+fn fetched_jwt(issuer: &str, uri: &str) -> String {
+    format!("jwt: {{ issuers: [{{ issuer: '{issuer}', jwks: {{ uri: '{uri}' }} }}] }}")
+}
+
+const KEYS_URI: &str = "https://idp.example/keys";
+
+/// An issuer whose key set was never fetched is written without keys, so that its tokens
+/// are answered 503, not 500: no fault of the policy's. Its status says so, and why.
+#[test]
+fn an_issuer_never_fetched_is_written_without_keys_and_said_unavailable() {
+    let policies = policy(
+        "fetched",
+        1,
+        &on("HTTPRoute", "other", None),
+        &fetched_jwt("https://idp.example/", KEYS_URI),
+    );
+    for (fetched, why) in [
+        (
+            Vec::new(),
+            format!("its keys at {KEYS_URI} are not fetched yet"),
+        ),
+        (
+            vec![(
+                KEYS_URI,
+                FetchedKeys {
+                    keys: None,
+                    fetched: None,
+                    failing: Some(Failing {
+                        why: "it answered 404, not 200".to_owned(),
+                        since: "2026-12-06T15:00:00Z".to_owned(),
+                    }),
+                },
+            )],
+            format!(
+                "its keys at {KEYS_URI} were never fetched, failing since \
+                 2026-12-06T15:00:00Z: it answered 404, not 200"
+            ),
+        ),
+    ] {
+        let translation = translated_with(&policies, &fetched);
+        assert_eq!(
+            auth_of(&translation, "httproute/shop/other/"),
+            [trusting(&["shop/fetched/0"])]
+        );
+        assert_eq!(
+            translation.config.issuers["shop/fetched/0"].keys,
+            IssuerKeys::Unknown
+        );
+        assert_eq!(
+            report(&translation),
+            [format!(
+                "AuthPolicy shop/fetched: tokens of its issuer https://idp.example/ are \
+                 answered 503: {why}"
+            )]
+        );
+        let status = &translation.auth_policy_statuses[0];
+        assert_eq!(status.conditions[0].to_string(), "Accepted=True/Accepted");
+        assert_eq!(
+            status.conditions[1].to_string(),
+            format!("ResolvedRefs=False/KeysUnavailable (issuer https://idp.example/: {why})")
+        );
+    }
+}
+
+/// An issuer's key set fetched is written as it was read; one whose refresh fails since
+/// serves on, its status still true, saying since when and why, and a note in the report.
+#[test]
+fn a_key_set_fetched_is_written_and_serves_on_while_a_refresh_fails() {
+    let policies = policy(
+        "fetched",
+        1,
+        &on("HTTPRoute", "other", None),
+        &fetched_jwt("https://idp.example/", KEYS_URI),
+    );
+    let held = FetchedKeys {
+        keys: Some(good()),
+        fetched: Some("2026-12-06T14:00:00Z".to_owned()),
+        failing: None,
+    };
+    let translation = translated_with(&policies, &[(KEYS_URI, held.clone())]);
+    assert_eq!(
+        translation.config.issuers["shop/fetched/0"].keys,
+        IssuerKeys::Jwks(good())
+    );
+    assert_eq!(report(&translation), Vec::<String>::new());
+    assert_eq!(
+        translation.auth_policy_statuses[0].conditions[1].to_string(),
+        "ResolvedRefs=True/ResolvedRefs"
+    );
+    let failing = FetchedKeys {
+        failing: Some(Failing {
+            why: "no whole answer within 5 s".to_owned(),
+            since: "2026-12-06T15:00:00Z".to_owned(),
+        }),
+        ..held
+    };
+    let translation = translated_with(&policies, &[(KEYS_URI, failing)]);
+    assert_eq!(
+        translation.config.issuers["shop/fetched/0"].keys,
+        IssuerKeys::Jwks(good())
+    );
+    let said = format!(
+        "its keys at {KEYS_URI}, fetched 2026-12-06T14:00:00Z, serve on: no refresh since \
+         2026-12-06T15:00:00Z: no whole answer within 5 s"
+    );
+    assert_eq!(
+        report(&translation),
+        [format!(
+            "AuthPolicy shop/fetched: the keys of its issuer https://idp.example/ serve on: \
+             {said}"
+        )]
+    );
+    assert!(translation.report[0].problem.is_note());
+    assert_eq!(
+        translation.auth_policy_statuses[0].conditions[1].to_string(),
+        format!("ResolvedRefs=True/ResolvedRefs (issuer https://idp.example/: {said})")
+    );
+}
+
+/// A fetched key set BoringSSL takes none of is the policy's to fix: it cannot be served,
+/// and a policy of no other issuer answers 500.
+#[test]
+fn a_fetched_key_set_boringssl_refuses_cannot_be_served() {
+    let policies = policy(
+        "fetched",
+        1,
+        &on("HTTPRoute", "other", None),
+        &fetched_jwt("https://idp.example/", KEYS_URI),
+    );
+    let held = FetchedKeys {
+        keys: Some(OFF_CURVE.to_owned()),
+        fetched: Some("2026-12-06T14:00:00Z".to_owned()),
+        failing: None,
+    };
+    let translation = translated_with(&policies, &[(KEYS_URI, held)]);
+    assert!(
+        matches!(
+            &auth_of(&translation, "httproute/shop/other/")[0],
+            Some(RuleAuth::Invalid(why)) if why.starts_with("none of its issuers can be served")
+        ),
+        "{:?}",
+        auth_of(&translation, "httproute/shop/other/")
+    );
+    assert!(
+        translation.auth_policy_statuses[0].conditions[1]
+            .to_string()
+            .starts_with("ResolvedRefs=False/InvalidKeys (issuer https://idp.example/: BoringSSL"),
+        "{}",
+        translation.auth_policy_statuses[0]
+    );
+}
+
+/// The webhook judges a fetched key set nowhere: a policy whose issuer's keys are fetched
+/// is not refused for them.
+#[test]
+fn a_policy_of_fetched_keys_alone_is_not_refused_for_them() {
+    let spec: AuthPolicySpec = serde_saphyr::from_str(&format!(
+        "targetRefs: {}\n{}\n",
+        on("HTTPRoute", "web", None),
+        fetched_jwt("https://idp.example/", KEYS_URI)
+    ))
+    .unwrap();
+    assert_eq!(auth_policy_refused_alone(&spec), None);
+}
+
+/// The URLs fetched are every policy's, whether or not it applies anywhere, each once.
+#[test]
+fn every_policys_urls_are_fetched_each_once() {
+    let policies: Vec<AuthPolicy> = serde_saphyr::from_multiple(&[
+        policy(
+            "one",
+            1,
+            &on("HTTPRoute", "gone", None),
+            &fetched_jwt("https://idp.example/", KEYS_URI),
+        ),
+        policy(
+            "two",
+            2,
+            &on("HTTPRoute", "web", None),
+            &format!(
+                "jwt: {{ issuers: [{{ issuer: 'https://idp.example/', jwks: {{ uri: '{KEYS_URI}' }} }}, \
+                 {{ issuer: 'https://other.example/', jwks: {{ uri: 'https://other.example/jwks' }} }}, \
+                 {{ issuer: 'https://inline.example/', jwks: {{ inline: '{}' }} }}] }}",
+                good()
+            ),
+        ),
+        policy("open", 3, &on("HTTPRoute", "web", Some("health")), "anonymous: {}"),
+    ]
+    .concat())
+    .unwrap();
+    assert_eq!(
+        fetched_urls(&policies).into_iter().collect::<Vec<_>>(),
+        [KEYS_URI, "https://other.example/jwks"]
+    );
+}

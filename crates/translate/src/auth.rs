@@ -16,6 +16,10 @@
 //! the others' checked as ever. An issuer cannot be served where its key set is not one
 //! the data plane takes, holding private material or no key that can check a token, or
 //! where BoringSSL takes none of its keys, judged by the code the data plane checks with.
+//! An issuer whose key set is fetched from its `uri`, and was never fetched yet, is written
+//! likewise without keys, its tokens answered 503, but is no fault of the policy's: it is
+//! not counted among those that cannot be served. Keys fetched once serve on while a
+//! refresh fails, said in status.
 //! And one whose status holds as many ancestors as it can, none of them one this data plane
 //! writes, cannot be implemented here (GEP-713), and answers 500 on what it targets. No
 //! version last accepted is kept, as a RateLimitPolicy's is.
@@ -47,6 +51,11 @@ struct Asked {
     issuers: Vec<(String, JwtIssuer)>,
     /// Each of its issuers that cannot be served, by its `iss`, and why.
     unusable: Vec<(String, String)>,
+    /// Each of its issuers whose fetched key set was never fetched yet, and why.
+    unavailable: Vec<(String, String)>,
+    /// Each of its issuers whose keys, fetched once, serve on while a refresh fails, and
+    /// what is said of them.
+    stale: Vec<(String, String)>,
     /// Why it cannot be served at all, if it cannot.
     invalid: Option<String>,
     /// Whether it asks a token, so that its status says whether its keys can be used.
@@ -192,15 +201,21 @@ impl Auth {
             if !targets.is_empty() && none_there {
                 say(Problem::AuthTargetsNoneThere);
             }
-            let asked = asked(&object, &policy.spec);
+            let asked = asked(&object, &policy.spec, &cluster.fetched);
             let unimplementable = unimplementable(policy, &ancestors);
             if let Some(why) = &unimplementable {
                 say(Problem::AuthPolicyUnimplementable(why.clone()));
             } else if let Some(why) = &asked.invalid {
                 say(Problem::AuthPolicyFailing(why.clone()));
             } else {
-                for (issuer, why) in &asked.unusable {
+                for (issuer, why) in asked.unusable.iter().chain(&asked.unavailable) {
                     say(Problem::AuthIssuerUnusable {
+                        issuer: issuer.clone(),
+                        why: why.clone(),
+                    });
+                }
+                for (issuer, why) in &asked.stale {
+                    say(Problem::AuthKeysStale {
                         issuer: issuer.clone(),
                         why: why.clone(),
                     });
@@ -478,13 +493,15 @@ fn unimplementable(policy: &AuthPolicy, ancestors: &[Object]) -> Option<String> 
     })
 }
 
-/// What `spec`, of the policy `object`, asks, judged alone: its issuers named for the config
-/// as `<namespace>/<name>/<position>`.
-fn asked(object: &Object, spec: &AuthPolicySpec) -> Asked {
+/// What `spec`, of the policy `object`, asks, judged alone, its fetched key sets as
+/// `fetched` holds them: its issuers named for the config as `<namespace>/<name>/<position>`.
+fn asked(object: &Object, spec: &AuthPolicySpec, fetched: &BTreeMap<String, FetchedKeys>) -> Asked {
     let invalid = |why: &str| Asked {
         auth: Some(RuleAuth::Invalid(why.to_owned())),
         issuers: Vec::new(),
         unusable: Vec::new(),
+        unavailable: Vec::new(),
+        stale: Vec::new(),
         invalid: Some(why.to_owned()),
         jwt: false,
     };
@@ -496,6 +513,8 @@ fn asked(object: &Object, spec: &AuthPolicySpec) -> Asked {
                 auth: None,
                 issuers: Vec::new(),
                 unusable: Vec::new(),
+                unavailable: Vec::new(),
+                stale: Vec::new(),
                 invalid: None,
                 jwt: false,
             };
@@ -505,15 +524,28 @@ fn asked(object: &Object, spec: &AuthPolicySpec) -> Asked {
     };
     let mut issuers = Vec::new();
     let mut unusable = Vec::new();
+    let mut unavailable = Vec::new();
+    let mut stale = Vec::new();
     for (at, issuer) in jwt.issuers.iter().enumerate() {
         let name = format!("{}/{}/{at}", object.namespace, object.name);
-        let keys = match usable(issuer) {
-            Ok(()) => IssuerKeys::Jwks(issuer.jwks.inline.clone()),
-            Err(why) => {
+        let keys = match material(issuer, fetched) {
+            Material::Document(document) => match usable(&issuer.issuer, &document) {
+                Ok(()) => IssuerKeys::Jwks(document),
+                Err(why) => {
+                    unusable.push((issuer.issuer.clone(), why));
+                    IssuerKeys::Unknown
+                }
+            },
+            Material::Unusable(why) => {
                 unusable.push((issuer.issuer.clone(), why));
                 IssuerKeys::Unknown
             }
+            Material::Unavailable(why) => {
+                unavailable.push((issuer.issuer.clone(), why));
+                IssuerKeys::Unknown
+            }
         };
+        stale.extend(stale_of(issuer, fetched).map(|why| (issuer.issuer.clone(), why)));
         issuers.push((
             name,
             JwtIssuer {
@@ -553,6 +585,7 @@ fn asked(object: &Object, spec: &AuthPolicySpec) -> Asked {
         return Asked {
             jwt: true,
             unusable,
+            unavailable,
             ..invalid(&why)
         };
     }
@@ -563,18 +596,110 @@ fn asked(object: &Object, spec: &AuthPolicySpec) -> Asked {
         })),
         issuers,
         unusable,
+        unavailable,
+        stale,
         invalid: None,
         jwt: true,
     }
 }
 
-/// Whether `issuer` can be served, or why not: its `iss` stated, its key set one the data
-/// plane takes, and some key of it one BoringSSL takes.
-fn usable(issuer: &AuthPolicyJwtIssuers) -> Result<(), String> {
-    if issuer.issuer.is_empty() {
+/// An issuer's key set, as its policy writes it or `fetched` holds it.
+enum Material {
+    /// The key set, as it is written or was fetched.
+    Document(String),
+    /// None that can be had, by fault of the policy's, and why.
+    Unusable(String),
+    /// None fetched yet, and why.
+    Unavailable(String),
+}
+
+/// `issuer`'s key set: written inline, or fetched from its `uri`, as `fetched` holds it.
+fn material(issuer: &AuthPolicyJwtIssuers, fetched: &BTreeMap<String, FetchedKeys>) -> Material {
+    let jwks = &issuer.jwks;
+    match (&jwks.inline, &jwks.uri) {
+        (Some(inline), None) => Material::Document(inline.clone()),
+        (None, Some(uri)) => {
+            let held = fetched.get(uri);
+            match (
+                held.and_then(|held| held.keys.clone()),
+                held.and_then(|held| held.failing.as_ref()),
+            ) {
+                (Some(keys), _) => Material::Document(keys),
+                (None, Some(failing)) => Material::Unavailable(format!(
+                    "its keys at {uri} were never fetched, failing since {}: {}",
+                    failing.since, failing.why
+                )),
+                (None, None) => {
+                    Material::Unavailable(format!("its keys at {uri} are not fetched yet"))
+                }
+            }
+        }
+        // Its CRD has it say exactly one.
+        (Some(_), Some(_)) => Material::Unusable("its jwks says both inline and uri".to_owned()),
+        (None, None) => Material::Unusable("its jwks says neither inline nor uri".to_owned()),
+    }
+}
+
+/// What is said of `issuer`'s keys, fetched once, where they serve on while a refresh
+/// fails, as `fetched` holds them.
+fn stale_of(
+    issuer: &AuthPolicyJwtIssuers,
+    fetched: &BTreeMap<String, FetchedKeys>,
+) -> Option<String> {
+    let uri = issuer.jwks.uri.as_ref()?;
+    let held = fetched.get(uri)?;
+    let failing = held.failing.as_ref()?;
+    held.keys.as_ref()?;
+    let when = held.fetched.as_deref().unwrap_or("before");
+    Some(format!(
+        "its keys at {uri}, fetched {when}, serve on: no refresh since {}: {}",
+        failing.since, failing.why
+    ))
+}
+
+/// The URLs every policy of `policies` names an issuer's key set at: the key sets the
+/// control plane fetches, whether or not the policy applies anywhere yet, so that its keys
+/// are there once its target is.
+#[must_use]
+pub fn fetched_urls(policies: &[AuthPolicy]) -> BTreeSet<String> {
+    policies
+        .iter()
+        .filter_map(|policy| policy.spec.jwt.as_ref())
+        .flat_map(|jwt| &jwt.issuers)
+        .filter_map(|issuer| issuer.jwks.uri.clone())
+        .collect()
+}
+
+/// What the control plane holds of a key set it fetches, by its URL
+/// ([04 §4](../../../docs/04-control-plane.md)): what translation is given of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FetchedKeys {
+    /// The key set last fetched, as it was read and written back, never the bytes sent;
+    /// none before one is.
+    pub keys: Option<String>,
+    /// When it was fetched, as status says it.
+    pub fetched: Option<String>,
+    /// Why its fetches fail, since the last that did not; none where the last did not.
+    pub failing: Option<Failing>,
+}
+
+/// Why a key set's fetches fail, and since when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failing {
+    /// Why the last failed: its kind, never what was sent.
+    pub why: String,
+    /// When the first of those failing failed, as status says it.
+    pub since: String,
+}
+
+/// Whether the issuer `issuer` of the key set `document` can be served, or why not: its
+/// `iss` stated, its key set one the data plane takes, and some key of it one BoringSSL
+/// takes.
+fn usable(issuer: &str, document: &str) -> Result<(), String> {
+    if issuer.is_empty() {
         return Err("its issuer is empty".to_owned());
     }
-    let set = KeySet::parse(&issuer.jwks.inline).map_err(|error| error.to_string())?;
+    let set = KeySet::parse(document).map_err(|error| error.to_string())?;
     let refused = edgerush_certificates::jwt::refused(&set);
     if refused.len() == set.keys().len() {
         let whys: Vec<String> = refused
@@ -591,7 +716,8 @@ fn usable(issuer: &AuthPolicyJwtIssuers) -> Result<(), String> {
 
 /// Why `spec` cannot be served as written, judged alone, as the admission webhook judges a
 /// policy (04 §3): it says both `jwt` and `anonymous`, or neither; or an issuer of it
-/// cannot be served, each said. None where it can.
+/// cannot be served, each said. A key set fetched from a `uri` is not fetched here, and
+/// not judged. None where it can.
 #[must_use]
 pub fn auth_policy_refused_alone(spec: &AuthPolicySpec) -> Option<String> {
     let object = Object {
@@ -599,7 +725,7 @@ pub fn auth_policy_refused_alone(spec: &AuthPolicySpec) -> Option<String> {
         namespace: String::new(),
         name: String::new(),
     };
-    let asked = asked(&object, spec);
+    let asked = asked(&object, spec, &BTreeMap::new());
     if let Some(why) = asked.invalid {
         return Some(why);
     }
@@ -645,18 +771,35 @@ fn accepted(judged: &Judged) -> Condition {
 }
 
 /// A policy's `ResolvedRefs`, of one that asks a token: false `InvalidKeys` naming each
-/// issuer that cannot be served and why, as BackendTLSPolicy's of its CA certificates; else
-/// true.
+/// issuer that cannot be served and why, as BackendTLSPolicy's of its CA certificates, and
+/// each whose fetched keys were never fetched; else false `KeysUnavailable` naming those;
+/// else true, naming each whose keys, fetched once, serve on while a refresh fails.
 fn resolved(asked: &Asked) -> Condition {
-    if asked.unusable.is_empty() {
-        return Condition::new("ResolvedRefs", true, "ResolvedRefs", String::new());
+    let said = |issuers: &[(String, String)]| -> Vec<String> {
+        issuers
+            .iter()
+            .map(|(issuer, why)| format!("issuer {issuer}: {why}"))
+            .collect()
+    };
+    let (unusable, unavailable) = (said(&asked.unusable), said(&asked.unavailable));
+    if !unusable.is_empty() {
+        let whys = [unusable, unavailable].concat();
+        return Condition::new("ResolvedRefs", false, "InvalidKeys", whys.join("; "));
     }
-    let whys: Vec<String> = asked
-        .unusable
-        .iter()
-        .map(|(issuer, why)| format!("issuer {issuer}: {why}"))
-        .collect();
-    Condition::new("ResolvedRefs", false, "InvalidKeys", whys.join("; "))
+    if !unavailable.is_empty() {
+        return Condition::new(
+            "ResolvedRefs",
+            false,
+            "KeysUnavailable",
+            unavailable.join("; "),
+        );
+    }
+    Condition::new(
+        "ResolvedRefs",
+        true,
+        "ResolvedRefs",
+        said(&asked.stale).join("; "),
+    )
 }
 
 #[cfg(test)]

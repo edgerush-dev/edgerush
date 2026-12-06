@@ -176,7 +176,11 @@ fn snapshots() -> impl Strategy<Value = Snapshot> {
         ),
         0..4,
     );
-    (any::<u64>(), planes).prop_map(|(count, planes)| Snapshot { count, planes })
+    (any::<u64>(), planes).prop_map(|(count, planes)| Snapshot {
+        count,
+        planes,
+        keys: BTreeMap::new(),
+    })
 }
 
 /// `snapshot`, encoded, with `edit` made to its JSON.
@@ -241,6 +245,7 @@ shop
                 },
             ),
         ]),
+        keys: BTreeMap::new(),
     }
 }
 
@@ -347,6 +352,7 @@ fn a_data_planes_status_is_not_carried() {
                 ..Record::default()
             },
         )]),
+        keys: BTreeMap::new(),
     };
     let written: Value = serde_json::from_slice(&snapshot.encode(this()).unwrap()).unwrap();
     assert_eq!(
@@ -397,6 +403,7 @@ fn a_config_is_carried_whole_with_its_certificates_and_limits() {
                 ..Record::default()
             },
         )]),
+        keys: BTreeMap::new(),
     };
     let written: Value = serde_json::from_slice(&snapshot.encode(this()).unwrap()).unwrap();
     let carried = &written["planes"]["shop/web"]["config"];

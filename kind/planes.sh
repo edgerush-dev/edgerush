@@ -52,8 +52,10 @@
 #     twice, naming a Gateway's or an Ingress's section, of neither jwt nor anonymous or of
 #     both, anonymous holding a field, of no issuer or more than 16, naming an issuer
 #     twice, of an empty issuer, of no key set or an empty one, naming an audience twice,
-#     or of more than 64 audiences; and AuthPolicies on each level it takes, whole and by
-#     section, asking a token of 16 issuers, and asking none, are admitted;
+#     or of more than 64 audiences, of a key set both inline and fetched or neither, or
+#     fetched from a URL not https, naming a user or a fragment, or that is no URL; and
+#     AuthPolicies on each level it takes, whole and by section, asking a token of 16
+#     issuers, of a key set fetched, and asking none, are admitted;
 #   - a naming of the rate-limiting service's pods in a ControlPlane's status is read back
 #     as it was written, a member id of 64 bits among it, and is refused of no generation,
 #     of a member id that is no number or begins with a zero, or of no table;
@@ -521,6 +523,21 @@ refused "an AuthPolicy's issuer of no key set" "spec.jwt.issuers[0].jwks" "$(aut
   jwt: { issuers: [{ issuer: 'https://idp.example/' }] }")"
 refused "an AuthPolicy's empty key set" "spec.jwt.issuers[0].jwks.inline" "$(auth "  targetRefs: [$(target Gateway web)]
   jwt: { issuers: [{ issuer: 'https://idp.example/', jwks: { inline: '' } }] }")"
+# `fetched <uri>`: an AuthPolicy whose issuer's key set is fetched from `uri`.
+fetched() {
+    auth "  targetRefs: [$(target Gateway web)]
+  jwt: { issuers: [{ issuer: 'https://idp.example/', jwks: { uri: '$1' } }] }"
+}
+admitted "an AuthPolicy of a key set fetched" "$(fetched 'https://idp.example/.well-known/jwks.json?v=2')"
+admitted "an AuthPolicy of a key set fetched from an address and port" "$(fetched 'https://10.0.0.5:8443/keys')"
+refused "an AuthPolicy of a key set inline and fetched" "exactly one of the two" "$(auth "  targetRefs: [$(target Gateway web)]
+  jwt: { issuers: [{ issuer: 'https://idp.example/', jwks: { inline: '{}', uri: 'https://idp.example/keys' } }] }")"
+refused "an AuthPolicy of a key set neither inline nor fetched" "exactly one of the two" "$(auth "  targetRefs: [$(target Gateway web)]
+  jwt: { issuers: [{ issuer: 'https://idp.example/', jwks: {} }] }")"
+refused "an AuthPolicy fetching over plain http" "an https URL" "$(fetched 'http://idp.example/keys')"
+refused "an AuthPolicy fetching from a URL naming a user" "an https URL" "$(fetched 'https://me@idp.example/keys')"
+refused "an AuthPolicy fetching from a URL of a fragment" "an https URL" "$(fetched 'https://idp.example/keys#k1')"
+refused "an AuthPolicy fetching from no URL" "an https URL" "$(fetched 'https://')"
 refused "an AuthPolicy naming an audience twice" "Duplicate value" "$(auth "  targetRefs: [$(target Gateway web)]
   jwt: { issuers: [{ issuer: 'https://idp.example/', audiences: [shop, shop], jwks: { inline: '{}' } }] }")"
 refused "an AuthPolicy of 65 audiences" "spec.jwt.issuers[0].audiences" "$(auth "  targetRefs: [$(target Gateway web)]

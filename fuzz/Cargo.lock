@@ -295,7 +295,9 @@ dependencies = [
  "edgerush-cluster",
  "edgerush-config",
  "edgerush-control-stream",
+ "edgerush-egress",
  "edgerush-gateway-api",
+ "edgerush-key-fetch",
  "edgerush-kubernetes",
  "edgerush-planes",
  "edgerush-ratelimit-service",
@@ -395,6 +397,23 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "edgerush-key-fetch"
+version = "0.0.0"
+dependencies = [
+ "boring",
+ "bytes",
+ "edgerush-egress",
+ "edgerush-jwt",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "thiserror",
+ "tokio",
+ "tokio-boring",
 ]
 
 [[package]]

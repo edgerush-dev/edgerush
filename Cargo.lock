@@ -260,6 +260,7 @@ dependencies = [
  "edgerush-controller",
  "edgerush-dns",
  "edgerush-explain",
+ "edgerush-key-fetch",
  "edgerush-kubernetes",
  "edgerush-operator",
  "edgerush-planes",
@@ -407,12 +408,16 @@ dependencies = [
 name = "edgerush-controller"
 version = "0.0.0"
 dependencies = [
+ "boring",
  "bytes",
  "edgerush-certificates",
  "edgerush-cluster",
  "edgerush-config",
  "edgerush-control-stream",
+ "edgerush-egress",
  "edgerush-gateway-api",
+ "edgerush-jwt",
+ "edgerush-key-fetch",
  "edgerush-kubernetes",
  "edgerush-planes",
  "edgerush-ratelimit-service",
@@ -425,6 +430,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-boring",
 ]
 
 [[package]]

@@ -18,6 +18,7 @@
 //! starts clean, loudly. No version has added or removed anything yet, so every one is the
 //! shape this build writes.
 
+use crate::keys::HeldKeys;
 use edgerush_config::{Certificate, Config, Limits};
 use edgerush_control_stream::{CONFIG_VERSION, ConfigVersion, OLDEST_CONFIG_VERSION};
 use edgerush_planes::data_plane::{DataPlane, DataPlaneSpec};
@@ -35,6 +36,9 @@ pub struct Snapshot {
     pub count: u64,
     /// Each data plane's, by its DataPlane as [`Planes`](crate::Planes) names it.
     pub planes: BTreeMap<String, Record>,
+    /// What the leader holds of each key set an AuthPolicy's issuer is fetched from, by its
+    /// URL ([04 §4](../../../docs/04-control-plane.md)): what every replica translates from.
+    pub keys: BTreeMap<String, HeldKeys>,
 }
 
 /// What the leader holds of one data plane that its objects cannot give back.
@@ -90,6 +94,7 @@ impl Snapshot {
                 .iter()
                 .map(|(name, record)| (name.clone(), WrittenRecord::of(record)))
                 .collect(),
+            keys: self.keys.clone(),
         };
         serde_json::to_vec(&written)
     }
@@ -116,6 +121,7 @@ impl Snapshot {
                 .into_iter()
                 .map(|(name, record)| (name, record.taken()))
                 .collect(),
+            keys: written.keys,
         })
     }
 }
@@ -133,6 +139,8 @@ struct Written {
     config_version: u32,
     count: u64,
     planes: BTreeMap<String, WrittenRecord>,
+    #[serde(default)]
+    keys: BTreeMap<String, HeldKeys>,
 }
 
 /// A data plane's record as it is written.
