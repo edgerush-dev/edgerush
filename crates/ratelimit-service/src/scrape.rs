@@ -127,6 +127,12 @@ pub fn render_store(observed: Observed) -> String {
                 keeps, its place in the schedule of when it may be forgotten with it.";
     scrape.family(name, Kind::Gauge, help);
     scrape.sample(name, &[], observed.key_bytes);
+    let name = "edgerush_rate_limit_reserved_bytes";
+    let help = "Bytes reserved for whole copies of shards on their way to the pod and not yet \
+                taken in, counted with the keys' bytes against their cap: a pod taking copies \
+                in evicts to make room for them before they come.";
+    scrape.family(name, Kind::Gauge, help);
+    scrape.sample(name, &[], observed.reserved_bytes);
     if let Some(most) = observed.max_key_bytes {
         let name = "edgerush_rate_limit_max_key_bytes";
         scrape.family(name, Kind::Gauge, "Bytes the keys may hold.");
@@ -323,6 +329,7 @@ mod tests {
             keys: 10,
             owned_keys: 7,
             key_bytes: 9_710,
+            reserved_bytes: 2_048,
             max_key_bytes: Some(1 << 20),
             forgotten: 5,
             evicted: 4,
@@ -345,6 +352,7 @@ mod tests {
         for line in [
             "edgerush_rate_limit_pod_serving 1\n",
             "edgerush_rate_limit_key_bytes 9710\n",
+            "edgerush_rate_limit_reserved_bytes 2048\n",
             "edgerush_rate_limit_max_key_bytes 1048576\n",
             "edgerush_rate_limit_keys 10\n",
             "edgerush_rate_limit_keys_owned 7\n",

@@ -114,6 +114,11 @@ impl<V: Held> Keys<V> {
         self.shards.get(&shard).map_or(0, |keys| keys.held.len())
     }
 
+    /// What its keys of `shard` take, as [`bytes`](Self::bytes) counts them.
+    pub(crate) fn bytes_of_shard(&self, shard: ShardId) -> u64 {
+        self.shards.get(&shard).map_or(0, |keys| keys.bytes)
+    }
+
     /// How many keys it holds.
     pub(crate) const fn len(&self) -> usize {
         self.count

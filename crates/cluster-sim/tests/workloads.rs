@@ -394,7 +394,8 @@ fn bursts_over_30_ms_on_5_ms_links_hold_to_what_is_allowed() {
 
 /// Four data planes of one worker each taking a whole bucket at once every second: no more
 /// admitted than is allowed, held by the poll that follows each report (#137), and every
-/// admission counted once, with the key's owner lost half way and without.
+/// admission applied once, with the key's owner lost half way and without; held by the key's
+/// owner at the end where none is lost.
 #[test]
 fn bursts_on_every_data_plane_hold_to_what_is_allowed() {
     for fault in [Fault::None, Fault::OwnerLost { at: 3 * SECOND }] {
@@ -414,9 +415,16 @@ fn bursts_on_every_data_plane_hold_to_what_is_allowed() {
                 "{fault:?} {seed}: {outcome:?}"
             );
             // The owner lost too: the store copies a key to its replicas with every change, and
-            // hits sent while no pod owns it are sent again to the next (06 §4), so the new
-            // owner counts every admission still.
-            counted_once(&outcome, &format!("{fault:?} {seed}"));
+            // hits sent while no pod owns it are sent again to the next (06 §4), so every
+            // admission is applied once still. Not always held by the new owner at the end: the
+            // key refills in a second, and its replicas, hearing no hit while no pod owns it,
+            // may forget it full with its count before the failover names the next owner, who
+            // then counts only what comes after.
+            let said = format!("{fault:?} {seed}");
+            match fault {
+                Fault::None => counted_once(&outcome, &said),
+                _ => applied_once(&outcome, &said),
+            }
         }
     }
 }

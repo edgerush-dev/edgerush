@@ -54,7 +54,9 @@ impl Lane {
                 StoreMessage::Replicated { .. }
                 | StoreMessage::Took { .. }
                 | StoreMessage::Lacking { .. }
-                | StoreMessage::Continue { .. },
+                | StoreMessage::Continue { .. }
+                | StoreMessage::Coming { .. }
+                | StoreMessage::Reserved { .. },
             )
             | None => Self::Rest,
             Some(_) => Self::Coordination,
@@ -1479,7 +1481,9 @@ const fn store_kind<V>(message: &StoreMessage<V>) -> &'static str {
         | StoreMessage::Replicated { .. }
         | StoreMessage::Took { .. }
         | StoreMessage::Lacking { .. }
-        | StoreMessage::Continue { .. } => "replicate",
+        | StoreMessage::Continue { .. }
+        | StoreMessage::Coming { .. }
+        | StoreMessage::Reserved { .. } => "replicate",
         StoreMessage::Handoff { .. }
         | StoreMessage::CaughtUp { .. }
         | StoreMessage::HandedOff { .. } => "handoff",

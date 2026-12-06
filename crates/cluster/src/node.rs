@@ -2,7 +2,7 @@
 
 use crate::build::{Built, Work};
 use crate::keys::{DroppedShard, Keys, by_lower_half, seconds_passed};
-use crate::message::{Message, Stamp};
+use crate::message::{ComingCopy, Lacked, Message, Stamp};
 use crate::table::{self, Table, is_quorum, shard_of};
 use crate::{
     Config, Held, KEY_BYTES, KINDS, Kept, Key, NodeId, ShardId, Time, first_term, generation_of,
@@ -116,6 +116,15 @@ struct Building {
     bytes: u64,
 }
 
+/// Room a taker has reserved, toward `max_key_bytes`, for a whole copy an owner said is coming:
+/// under the shard term and assignment it said, the bytes it said the shard takes (#727).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reservation {
+    term: u64,
+    assignment: u64,
+    bytes: u64,
+}
+
 /// A move's word of one other replica: it, the copy it said it holds every one up to, and the
 /// keys changed since that it has not said it holds (#616).
 type Behind = (NodeId, u64, Vec<Key>);
@@ -160,6 +169,11 @@ struct Sending {
     ended: bool,
     /// Its parts unanswered, in order.
     sent: Vec<Sent>,
+    /// Whether its replica has said it has room reserved for it: a whole copy's parts go only
+    /// once it has; a repair's need none (#727).
+    agreed: bool,
+    /// Whether it has been said coming, to be said again only at a heartbeat.
+    said: bool,
     /// When a part of it went with none unanswered, a part of it was last answered, or it was
     /// last sent again: what its parts' wait for an answer is timed from.
     at: Time,
@@ -180,6 +194,22 @@ struct Sent {
 }
 
 impl Sending {
+    /// Of `changed`, those the repair after it must send, as a whole copy going: those at or
+    /// behind its last key cut, none before its first part, every one once its last part has
+    /// gone, as no part is cut after it. The parts still to come carry the rest as the shard
+    /// then holds them, a key evicted by its absence, as a whole copy replaces what its replica
+    /// held (#727). `None` for a repair, whose parts carry only the keys it names.
+    fn not_carried(&self, changed: &BTreeSet<Key>) -> Option<BTreeSet<Key>> {
+        if self.after.is_some() || self.ended {
+            return None;
+        }
+        Some(
+            self.reached
+                .map(|reached| changed.range(..=reached).copied().collect())
+                .unwrap_or_default(),
+        )
+    }
+
     /// A copy under shard term and assignment `copy`, following copy `after`, numbered
     /// `version`, under table `under`, of `keys`, or of all the shard holds; none of it sent.
     const fn new(
@@ -200,6 +230,8 @@ impl Sending {
             next: 0,
             ended: false,
             sent: Vec::new(),
+            agreed: after.is_some(),
+            said: false,
             at: 0,
         }
     }
@@ -315,6 +347,10 @@ pub struct Node<V> {
     building: BTreeMap<u64, Building>,
     building_bytes: u64,
     builds: Vec<Work<V>>,
+    /// As a replica or a move's taker: the room it has reserved for each whole copy coming,
+    /// by the shard and the owner sending it, until the copy is in or its table no longer
+    /// names it for the shard under that owner and term (#727).
+    reserved: BTreeMap<(ShardId, NodeId), Reservation>,
     next_build: u64,
     /// What its tests build its builds with, at once.
     #[cfg(test)]
@@ -453,6 +489,7 @@ impl<V: Held> Node<V> {
             building: BTreeMap::new(),
             building_bytes: 0,
             builds: Vec::new(),
+            reserved: BTreeMap::new(),
             next_build: 0,
             #[cfg(test)]
             builder: crate::Builder::default(),
@@ -518,6 +555,34 @@ impl<V: Held> Node<V> {
     #[must_use]
     pub fn key_bytes(&self) -> u64 {
         self.data.bytes().saturating_add(self.building_bytes)
+    }
+
+    /// The room it has reserved for whole copies coming and not yet built: for each, the bytes
+    /// its owner said the shard takes, less what it holds of the shard in place, which the copy
+    /// frees once put in its place, and less what has been built of it, both of which
+    /// [`key_bytes`](Self::key_bytes) counts. Counted with those toward `max_key_bytes`, so
+    /// that a pod taking copies in makes room for them before they come, a few keys each
+    /// cycle, not as each lands; a copy replacing one it holds reserves only what it adds, and
+    /// past that counts as it is built (#727: reserved whole on top of the copy held, a pod
+    /// copied whole a shard it held after a failover evicted the shard's worth at once). A sum
+    /// over its reservations, not its keys.
+    #[must_use]
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved
+            .iter()
+            .map(|(&(shard, from), reservation)| {
+                let built: u64 = self
+                    .building
+                    .values()
+                    .filter(|building| (building.shard, building.from) == (shard, from))
+                    .map(|building| building.bytes)
+                    .sum();
+                reservation
+                    .bytes
+                    .saturating_sub(self.data.bytes_of_shard(shard))
+                    .saturating_sub(built)
+            })
+            .sum()
     }
 
     /// The bytes of whole copies and copies in parts it has sent, as owner, parts sent again
@@ -1112,6 +1177,7 @@ impl<V: Held> Node<V> {
             out.extend(self.peers.iter().map(|peer| (*peer, beat.clone())));
             self.ask_in(&mut out);
             self.say_lacking(&mut out);
+            self.say_coming(true, &mut out);
         }
         if self
             .cycle_at
@@ -1119,6 +1185,7 @@ impl<V: Held> Node<V> {
         {
             self.cycle_at = Some(now);
             self.replicate(now, &mut out);
+            self.say_coming(false, &mut out);
             self.hand_on(now, &mut out);
             self.forget(now);
             self.evict();
@@ -1828,6 +1895,7 @@ impl<V: Held> Node<V> {
         }
         self.committed = Some(table);
         self.end_builds_gone();
+        self.end_reservations_gone();
         // A move it is asked for starts now, not at its next cycle.
         self.hand_on(now, out);
     }
@@ -1895,6 +1963,14 @@ impl<V: Held> Node<V> {
                     .get(&(*replica, shard))
                     .filter(|sending| sending.after.is_none())
                     .map(|sending| sending.version);
+                // Kept for the repair after a whole copy going: only what its parts to come
+                // will not carry (#727: kept from when the copy was queued, a pod replaced at a
+                // 3 GiB cap was sent ~170k keys a second its copies had carried).
+                let not_carried = self
+                    .sending
+                    .get(&(*replica, shard))
+                    .and_then(|sending| sending.not_carried(&keys));
+                let kept = not_carried.as_ref().unwrap_or(&keys);
                 let unacked = self.unacked.entry((shard, *replica)).or_default();
                 // Unanswered so long that the keys to send it again outnumber those the shard
                 // holds, gone ones among them: a new assignment in their place, the repair
@@ -1912,10 +1988,10 @@ impl<V: Held> Node<V> {
                 // The record keeps when its oldest change was made, as two records kept as one
                 // keep the older's time.
                 if behind_whole {
-                    unacked.extend_last(version, &keys);
+                    unacked.extend_last(version, kept);
                     over = unacked.last_keys() > held;
                 } else {
-                    unacked.add(version, now, &keys);
+                    unacked.add(version, now, kept);
                     if unacked.len() > UNACKED_MOST {
                         unacked.join_oldest();
                         over = unacked.keys() > held;
@@ -2034,16 +2110,19 @@ impl<V: Held> Node<V> {
     /// holds nothing from that owner, that it lacks it — unasked, so that an owner that never
     /// saw it taken off and put back, no copy to send, learns it.
     fn say_lacking(&self, out: &mut Outbox<V>) {
+        let mut by_owner: BTreeMap<NodeId, Vec<Lacked>> = BTreeMap::new();
         for (shard, owner, term) in self.lacks() {
-            out.push((
-                owner,
-                Message::Lacking {
-                    shard,
-                    term,
-                    held: self.holding(shard, owner, term),
-                },
+            by_owner.entry(owner).or_default().push((
+                shard,
+                term,
+                self.holding(shard, owner, term),
             ));
         }
+        out.extend(
+            by_owner
+                .into_iter()
+                .map(|(owner, lacked)| (owner, Message::Lacking { lacked })),
+        );
     }
 
     /// Each shard its table makes it a replica of and of which it holds no whole copy from
@@ -2076,6 +2155,38 @@ impl<V: Held> Node<V> {
             Some(None) => None,
             Some(Some(past)) if *past > version => None,
             _ => Some((from, held, version)),
+        }
+    }
+
+    /// As owner: `replica`'s word that it lacks `shard` under shard term `term`, holding
+    /// `held` of it from another owner. From a replica its table names, under its term: told
+    /// to go on from `held` where it may (`word_of`), and repaired from nothing, whatever it
+    /// said before it held.
+    fn lacked(
+        &mut self,
+        replica: NodeId,
+        (shard, term): (ShardId, u64),
+        held: Option<(NodeId, u64, u64)>,
+        now: Time,
+        out: &mut Outbox<V>,
+    ) {
+        let named = self.committed.as_ref().is_some_and(|table| {
+            table.shards.get(usize::from(shard)).is_some_and(|entry| {
+                entry.owner == Some(self.id)
+                    && entry.term == term
+                    && entry.replicas.contains(&replica)
+            })
+        });
+        if !named {
+            return;
+        }
+        self.word_of(replica, (shard, term), held, now, out);
+        let copy = (shard, replica);
+        if self.acked.get(&copy).is_some_and(|acked| *acked > 0) {
+            // Whatever it said before, it holds nothing now: its repair is all the shard
+            // holds.
+            self.acked.insert(copy, 0);
+            self.unacked.remove(&copy);
         }
     }
 
@@ -2205,6 +2316,10 @@ impl<V: Held> Node<V> {
         self.paced_to
             .retain(|_, until| *until > now.saturating_sub(slack));
         for ((replica, shard), sending) in &mut self.sending {
+            // A whole copy its replica has not said it has room for waits; the rest go on.
+            if !sending.agreed {
+                continue;
+            }
             let share = shares.get(replica).copied().unwrap_or(1);
             let held = self.data.shard(*shard);
             let keys = sending.keys.as_ref();
@@ -2458,8 +2573,9 @@ impl<V: Held> Node<V> {
         let Some(cap) = self.config.max_key_bytes else {
             return;
         };
-        // Keys being built count, but only keys in place are evicted (#701).
-        let building = self.building_bytes;
+        // Keys being built count, and the room reserved for copies coming, but only keys in
+        // place are evicted (#701, #727).
+        let building = self.building_bytes.saturating_add(self.reserved_bytes());
         self.evicting = self.data.bytes().saturating_add(building) > cap;
         if !self.evicting {
             return;
@@ -3150,6 +3266,7 @@ impl<V: Held> Node<V> {
                     });
                 if named && self.holding(shard, from, term) == Some(holding) {
                     self.have.insert(shard, (from, term, assignment, version));
+                    self.end_reservation(shard, from);
                     self.beyond.remove(&shard);
                     let senders = self.senders(now);
                     let held = Message::Replicated {
@@ -3160,6 +3277,53 @@ impl<V: Held> Node<V> {
                         senders,
                     };
                     out.push((from, held));
+                }
+            }
+            Message::Coming { coming } => {
+                // Room reserved for each copy its table names it to take from this owner under
+                // that term, and said so; one it holds already is said agreed alone, its room
+                // not reserved again. A word for any other is not answered (#727).
+                let mut reserved = Vec::new();
+                for (shard, term, assignment, bytes) in coming {
+                    let named = self
+                        .committed
+                        .as_deref()
+                        .is_some_and(|table| named_for(table, self.id, shard, from, term));
+                    if !named {
+                        continue;
+                    }
+                    let holds = self.have.get(&shard).is_some_and(|(owner, had, given, _)| {
+                        (*owner, *had, *given) == (from, term, assignment)
+                    });
+                    if !holds {
+                        let room = Reservation {
+                            term,
+                            assignment,
+                            bytes,
+                        };
+                        self.reserved.insert((shard, from), room);
+                    }
+                    reserved.push((shard, term, assignment));
+                }
+                if !reserved.is_empty() {
+                    out.push((from, Message::Reserved { reserved }));
+                }
+            }
+            Message::Reserved { reserved } => {
+                // Its parts go once the replica has room for it; an answer for a copy no
+                // longer going, or another assignment's, changes nothing.
+                let mut agreed = false;
+                for (shard, term, assignment) in reserved {
+                    if let Some(sending) = self.sending.get_mut(&(from, shard))
+                        && !sending.agreed
+                        && (sending.term, sending.assignment) == (term, assignment)
+                    {
+                        sending.agreed = true;
+                        agreed = true;
+                    }
+                }
+                if agreed {
+                    self.pace(now, &mut out);
                 }
             }
             Message::Took {
@@ -3195,23 +3359,9 @@ impl<V: Held> Node<V> {
                     }
                 }
             }
-            Message::Lacking { shard, term, held } => {
-                let replica = self.committed.as_ref().is_some_and(|table| {
-                    table.shards.get(usize::from(shard)).is_some_and(|entry| {
-                        entry.owner == Some(self.id)
-                            && entry.term == term
-                            && entry.replicas.contains(&from)
-                    })
-                });
-                if replica {
-                    self.word_of(from, (shard, term), held, now, &mut out);
-                }
-                let copy = (shard, from);
-                if replica && self.acked.get(&copy).is_some_and(|acked| *acked > 0) {
-                    // Whatever it said before, it holds nothing now: its repair is all the
-                    // shard holds.
-                    self.acked.insert(copy, 0);
-                    self.unacked.remove(&copy);
+            Message::Lacking { lacked } => {
+                for (shard, term, held) in lacked {
+                    self.lacked(from, (shard, term), held, now, &mut out);
                 }
             }
             Message::Handoff {
@@ -3545,6 +3695,7 @@ impl<V: Held> Node<V> {
         if follows && further {
             self.have.insert(shard, (from, term, assignment, version));
         }
+        self.end_reservation(shard, from);
         self.have
             .get(&shard)
             .filter(|(owner, had, given, _)| (*owner, *had, *given) == (from, term, assignment))
@@ -3624,6 +3775,64 @@ impl<V: Held> Node<V> {
             self.end_taking(taking);
         }
     }
+
+    /// Lets go of the room reserved for a copy of `shard` from `from` once it holds that copy:
+    /// what it says it holds from that owner is under the reservation's term and assignment.
+    fn end_reservation(&mut self, shard: ShardId, from: NodeId) {
+        let holds = |reservation: &Reservation| {
+            self.have
+                .get(&shard)
+                .is_some_and(|(owner, term, assignment, _)| {
+                    (*owner, *term, *assignment) == (from, reservation.term, reservation.assignment)
+                })
+        };
+        if self.reserved.get(&(shard, from)).is_some_and(holds) {
+            self.reserved.remove(&(shard, from));
+        }
+    }
+
+    /// Lets go of the room reserved for each copy its table no longer names it for: the
+    /// sender no longer the shard's owner, the shard term moved on, or this pod no longer a
+    /// replica of it nor its taker (#727).
+    fn end_reservations_gone(&mut self) {
+        let table = self.committed.as_deref();
+        let id = self.id;
+        self.reserved.retain(|&(shard, from), reservation| {
+            table.is_some_and(|table| named_for(table, id, shard, from, reservation.term))
+        });
+    }
+
+    /// As owner: to each pod it copies shards to, in one word, each whole copy going to it
+    /// that it has not yet said it has room for, with what the shard takes, so that it reserves
+    /// the room before any part goes (#727). At a heartbeat, `again`, every such copy; between,
+    /// those queued since, so that a copy waits a round trip, not a heartbeat.
+    fn say_coming(&mut self, again: bool, out: &mut Outbox<V>) {
+        let mut by_taker: BTreeMap<NodeId, Vec<ComingCopy>> = BTreeMap::new();
+        for (&(taker, shard), sending) in &mut self.sending {
+            if sending.agreed || (sending.said && !again) {
+                continue;
+            }
+            sending.said = true;
+            let bytes = self.data.bytes_of_shard(shard);
+            let coming = (shard, sending.term, sending.assignment, bytes);
+            by_taker.entry(taker).or_default().push(coming);
+        }
+        out.extend(
+            by_taker
+                .into_iter()
+                .map(|(taker, coming)| (taker, Message::Coming { coming })),
+        );
+    }
+}
+
+/// Whether `table` names pod `id` to take copies of `shard` from `from` under shard term
+/// `term`: `from` its owner under that term, and `id` a replica of it or its taker.
+fn named_for(table: &Table, id: NodeId, shard: ShardId, from: NodeId, term: u64) -> bool {
+    table
+        .shards
+        .get(usize::from(shard))
+        .is_some_and(|entry| entry.owner == Some(from) && entry.term == term)
+        && copies_to(table, shard).contains(&id)
 }
 
 /// Pushes `message`, a [`Message::Replicate`] or [`Message::Handoff`] with all its keys, to
@@ -4154,6 +4363,73 @@ mod tests {
         (0..).find(|key| shard_of(*key, 4) == shard).unwrap_or(0)
     }
 
+    /// What `owner`, having sent `sent`, sends by `now` once each pod it copies a shard whole
+    /// to says it has room for it: the word of the whole copies coming that it would say at
+    /// its next cycle said now, and each answered as a pod with room answers it (#727). `sent`
+    /// but for those words, and the parts each answer lets go. For tests of what follows the
+    /// agreement; the word and the agreement have tests of their own.
+    fn agreed(owner: &mut Node, mut sent: Outbox, now: Time) -> Outbox {
+        owner.say_coming(false, &mut sent);
+        let mut out = Outbox::new();
+        for (to, message) in sent {
+            if let Message::Coming { coming } = message {
+                let reserved = coming
+                    .into_iter()
+                    .map(|(shard, term, assignment, _)| (shard, term, assignment))
+                    .collect();
+                out.extend(owner.receive_built(to, Message::Reserved { reserved }, now));
+            } else {
+                out.push((to, message));
+            }
+        }
+        out
+    }
+
+    /// What `owner` sends at its tick at `now`, each whole copy it says is coming agreed to
+    /// as [`agreed`] agrees to it.
+    fn tick_agreed(owner: &mut Node, now: Time) -> Outbox {
+        let out = owner.tick(now);
+        agreed(owner, out, now)
+    }
+
+    /// A replica says what it lacks in one word a heartbeat to each owner, naming every shard
+    /// it lacks from that owner, not one word a shard (#727: a pod taking ~170 shards whole
+    /// sent ~1,700 a second).
+    #[test]
+    fn a_replica_says_what_it_lacks_in_one_word_to_each_owner() {
+        let mut config = config();
+        config.shards = 16;
+        let mut node = Node::new(2, address(2), config, [1, 3]);
+        let table = table::first(&named(&[1, 2, 3]), 16, 2, 1);
+        let mut expected: BTreeMap<NodeId, Vec<ShardId>> = BTreeMap::new();
+        for (index, entry) in table.shards.iter().enumerate() {
+            if let (Some(owner), Ok(shard)) = (entry.owner, ShardId::try_from(index))
+                && entry.replicas.contains(&2)
+            {
+                expected.entry(owner).or_default().push(shard);
+            }
+        }
+        assert!(
+            expected.values().all(|shards| shards.len() > 1),
+            "{expected:?}"
+        );
+        let _ = node.receive_built(1, Message::TableReply { table }, ms(1));
+        for at in [ms(2), ms(2) + config.heartbeat] {
+            let mut said: BTreeMap<NodeId, Vec<Vec<ShardId>>> = BTreeMap::new();
+            for (to, message) in node.tick(at) {
+                if let Message::Lacking { lacked } = message {
+                    let shards = lacked.iter().map(|(shard, _, _)| *shard).collect();
+                    said.entry(to).or_default().push(shards);
+                }
+            }
+            let once: BTreeMap<NodeId, Vec<Vec<ShardId>>> = expected
+                .iter()
+                .map(|(owner, shards)| (*owner, vec![shards.clone()]))
+                .collect();
+            assert_eq!(said, once, "at {at}");
+        }
+    }
+
     /// The first table carries the addresses the control plane named the pods with, and a pod
     /// asking to join gives its own, which the leader's next table carries to every member.
     #[test]
@@ -4266,6 +4542,7 @@ mod tests {
         let members = named(&[1, 2, 3]);
         let table = table::first(&members, 4, 2, 1);
         let sent = node.receive_built(2, Message::TableReply { table }, ms(1));
+        let sent = agreed(&mut node, sent, ms(1));
         // Each replica holding its whole copy, so that what changes goes to it.
         for (replica, copy) in sent {
             if let Message::Replicate {
@@ -5702,7 +5979,8 @@ mod tests {
 
     /// Pods 1 and 2 holding the first table of 1, 2 and 3 over 8 shards, copies cut at three
     /// keys a part, two parts' worth unanswered at most, 1 holding `per` keys of count 1 in each shard it owns before it takes the
-    /// table, so that its first copies to its replicas carry them; with what 1 sent 2 then.
+    /// table, so that its first copies to its replicas carry them; with what 1 sent 2 then,
+    /// 2 having said it has room for each whole copy.
     fn owner_of_many_parts(per: usize) -> (Node, Node, Outbox) {
         owner_copying_over(8, per)
     }
@@ -5730,6 +6008,7 @@ mod tests {
         };
         let _ = replica.receive_built(1, reply, ms(1));
         let sent = owner.receive_built(2, Message::TableReply { table: first }, ms(1));
+        let sent = agreed(&mut owner, sent, ms(1));
         (owner, replica, sent)
     }
 
@@ -6332,13 +6611,13 @@ mod tests {
         let _ = node.receive_built(3, Message::TableReply { table: failed }, ms(3));
         let said = |out: &Outbox| -> Vec<Option<(NodeId, u64, u64)>> {
             out.iter()
-                .filter_map(|(to, message)| match message {
-                    Message::Lacking {
-                        shard: lacked,
-                        held,
-                        ..
-                    } if *to == 3 && *lacked == shard => Some(*held),
-                    _ => None,
+                .flat_map(|(to, message)| match message {
+                    Message::Lacking { lacked } if *to == 3 => lacked
+                        .iter()
+                        .filter(|(lacked, _, _)| *lacked == shard)
+                        .map(|(_, _, held)| *held)
+                        .collect(),
+                    _ => Vec::new(),
                 })
                 .collect()
         };
@@ -6440,9 +6719,13 @@ mod tests {
             let failed = failed_over(&table, shard, 2, &[3]);
             let term = failed.shards[usize::from(shard)].term;
             let out = node.receive_built(1, Message::TableReply { table: failed }, ms(3));
+            let out = agreed(&mut node, out, ms(3));
             assert_eq!(told(&out, 3, shard), (Vec::new(), Vec::new()), "at once");
-            let word = Message::Lacking { shard, term, held };
+            let word = Message::Lacking {
+                lacked: vec![(shard, term, held)],
+            };
             let out = node.receive_built(3, word, ms(4));
+            let out = agreed(&mut node, out, ms(4));
             let expected = if goes_on {
                 (Vec::new(), vec![3])
             } else {
@@ -6455,6 +6738,7 @@ mod tests {
         let table = node.committed().cloned().unwrap();
         let failed = failed_over(&table, shard, 2, &[3, 4]);
         let out = node.receive_built(1, Message::TableReply { table: failed }, ms(3));
+        let out = agreed(&mut node, out, ms(3));
         assert_eq!(told(&out, 4, shard), (vec![None], Vec::new()), "new to it");
         assert_eq!(
             told(&out, 3, shard),
@@ -6465,13 +6749,17 @@ mod tests {
         let table = node.committed().cloned().unwrap();
         let failed = failed_over(&table, shard, 2, &[3]);
         let _ = node.receive_built(1, Message::TableReply { table: failed }, ms(3));
-        let early: Outbox = (4..250).flat_map(|at| node.tick(ms(at))).collect();
+        let early: Outbox = (4..250)
+            .flat_map(|at| tick_agreed(&mut node, ms(at)))
+            .collect();
         assert_eq!(
             told(&early, 3, shard).0,
             Vec::new(),
             "copied whole while it might say"
         );
-        let late: Outbox = (250..500).flat_map(|at| node.tick(ms(at))).collect();
+        let late: Outbox = (250..500)
+            .flat_map(|at| tick_agreed(&mut node, ms(at)))
+            .collect();
         assert_eq!(told(&late, 3, shard).0, [None], "never copied whole");
     }
 
@@ -6504,9 +6792,13 @@ mod tests {
             "{replicas:?}"
         );
         let out = node.receive_built(1, Message::TableReply { table: moved }, ms(4));
+        let out = agreed(&mut node, out, ms(4));
         assert_eq!(told(&out, 3, shard), (Vec::new(), Vec::new()), "at once");
-        let word = |held| Message::Lacking { shard, term, held };
+        let word = |held| Message::Lacking {
+            lacked: vec![(shard, term, held)],
+        };
         let out = node.receive_built(3, word(Some((1, 1, 3))), ms(5));
+        let out = agreed(&mut node, out, ms(5));
         assert_eq!(
             told(&out, 3, shard),
             (Vec::new(), Vec::new()),
@@ -6543,6 +6835,7 @@ mod tests {
         let out = node.receive_built(1, word(Some((1, 1, 4))), ms(9));
         assert_eq!(told(&out, 1, shard), (Vec::new(), vec![3]), "the old owner");
         let out = node.receive_built(1, word(Some((1, 1, 2))), ms(10));
+        let out = agreed(&mut node, out, ms(10));
         assert_eq!(
             told(&out, 1, shard),
             (vec![None], Vec::new()),
@@ -6578,6 +6871,7 @@ mod tests {
         let table = node.committed().cloned().unwrap();
         let failed = failed_over(&table, shard, 2, &[3]);
         let out = node.receive_built(1, Message::TableReply { table: failed }, ms(3));
+        let out = agreed(&mut node, out, ms(3));
         assert_eq!(told(&out, 3, shard), (vec![None], Vec::new()), "a failover");
         let (mut node, shard, key) = holding_from_1(3);
         past(&mut node, shard, key);
@@ -6598,6 +6892,7 @@ mod tests {
         moved.version = 3;
         let term = moved.shards[usize::from(shard)].term;
         let out = node.receive_built(1, Message::TableReply { table: moved }, ms(4));
+        let out = agreed(&mut node, out, ms(4));
         assert_eq!(
             told(&out, 3, shard),
             (Vec::new(), Vec::new()),
@@ -6614,9 +6909,7 @@ mod tests {
         };
         let _ = node.receive_built(1, last, ms(5));
         let word = Message::Lacking {
-            shard,
-            term,
-            held: Some((1, 1, 3)),
+            lacked: vec![(shard, term, Some((1, 1, 3)))],
         };
         let out = node.receive_built(3, word, ms(6));
         assert_eq!(
@@ -7713,7 +8006,7 @@ mod tests {
                 kept.forget_at = Time::MAX;
                 ((), Changed::Whole)
             });
-            for (to, message) in owner.tick(now) {
+            for (to, message) in tick_agreed(&mut owner, now) {
                 match message {
                     Message::Replicate {
                         term,
@@ -7820,8 +8113,8 @@ mod tests {
                     .flatten()
             })
         };
-        let mut whole =
-            whole_in(&owner.receive_built(1, Message::TableReply { table: moving }, ms(3)));
+        let sent = owner.receive_built(1, Message::TableReply { table: moving }, ms(3));
+        let mut whole = whole_in(&agreed(&mut owner, sent, ms(3)));
         let cycle = owner.config.cycle;
         let at = |step: u64| ms(3) + step * cycle;
         for step in 1..=12 {
@@ -8037,7 +8330,8 @@ mod tests {
     }
 
     /// Pod 1 holding the first table of 1, 2 and 3, a shard of its own copied to 2, and the
-    /// whole copy it sent 2: its shard, the copy's assignment and number.
+    /// whole copy it sent 2 once 2 said it had room for it: its shard, the copy's assignment
+    /// and number.
     fn owner_copying_to_2() -> (Node, ShardId, u64, u64) {
         owner_copying_to_2_under(config())
     }
@@ -8053,6 +8347,7 @@ mod tests {
             panic!("no shard of 1 copied to 2");
         };
         let sent = owner.receive_built(2, Message::TableReply { table: first }, ms(1));
+        let sent = agreed(&mut owner, sent, ms(1));
         let Some((assignment, version)) = sent.iter().find_map(|(to, message)| match message {
             Message::Replicate {
                 shard: copied,
@@ -8079,7 +8374,7 @@ mod tests {
         let mut again: Vec<(Time, u64)> = vec![(ms(1), version)];
         for step in 1..450 {
             let now = ms(1 + step * 5);
-            for (to, message) in owner.tick(now) {
+            for (to, message) in tick_agreed(&mut owner, now) {
                 if let Message::Replicate {
                     shard: copied,
                     after: None,
@@ -8120,7 +8415,7 @@ mod tests {
         let _ = owner.receive_built(2, said(version), ms(2));
         let _ = owner.receive_built(2, said(0), ms(3));
         let again = (1..40).any(|at| {
-            owner.tick(ms(3 + at * 5)).iter().any(|(to, message)| {
+            tick_agreed(&mut owner, ms(3 + at * 5)).iter().any(|(to, message)| {
                 *to == 2
                     && matches!(
                         message,
@@ -8164,7 +8459,7 @@ mod tests {
             .count();
         assert!(following >= 2, "changes and a repair: {following}");
         let _ = owner.receive_built(2, said(0), ms(153));
-        let whole = (1..40).any(|at| sent_to_2(&owner.tick(ms(153 + at * 5)), true));
+        let whole = (1..40).any(|at| sent_to_2(&tick_agreed(&mut owner, ms(153 + at * 5)), true));
         assert!(whole, "never sent the shard whole");
     }
 
@@ -8267,6 +8562,529 @@ mod tests {
             }
         }
         assert_eq!(repaired, keys.iter().copied().collect::<BTreeSet<_>>());
+    }
+
+    /// Pod 1 owning its share of the first table of 1, 2 and 3, 12 keys a shard, and pod 2
+    /// holding the table under `config`; with what 1 sent once it had the table and had run its
+    /// first heartbeat and cycle.
+    fn owner_saying_coming(config: Config) -> (Node, Node, Outbox) {
+        let first = table::first(&named(&[1, 2, 3]), 4, 2, 1);
+        let mut owner = Node::new(1, address(1), self::config(), [2, 3]);
+        for shard in first.owned_by(1).collect::<Vec<_>>() {
+            for key in (0..).filter(|key| shard_of(*key, 4) == shard).take(12) {
+                owner.load(key, Counts::of(1));
+            }
+        }
+        let mut taker = Node::new(2, address(2), config, [1, 3]);
+        let reply = Message::TableReply {
+            table: first.clone(),
+        };
+        let _ = taker.receive_built(1, reply, ms(1));
+        let mut sent = owner.receive_built(2, Message::TableReply { table: first }, ms(1));
+        sent.extend(owner.tick(ms(2)));
+        (owner, taker, sent)
+    }
+
+    /// The whole copies `out` says are coming to pod `to`.
+    fn coming_to(out: &Outbox, to: NodeId) -> Vec<ComingCopy> {
+        out.iter()
+            .filter(|(sent_to, _)| *sent_to == to)
+            .flat_map(|(_, message)| match message {
+                Message::Coming { coming } => coming.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// The shards of the whole copies' parts `out` sends pod `to`.
+    fn whole_parts_to(out: &Outbox, to: NodeId) -> BTreeSet<ShardId> {
+        out.iter()
+            .filter_map(|(sent_to, message)| match message {
+                Message::Replicate {
+                    shard, after: None, ..
+                } if *sent_to == to => Some(*shard),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The shards pod 1 owns by `owner`'s table that it copies to pod 2.
+    fn copied_from_1_to_2(owner: &Node) -> BTreeSet<ShardId> {
+        let table = owner
+            .committed()
+            .cloned()
+            .unwrap_or_else(|| panic!("no table"));
+        table
+            .owned_by(1)
+            .filter(|shard| copies_to(&table, *shard).contains(&2))
+            .collect()
+    }
+
+    /// Passes `out`, what pod 1 sent, between pods 1 and 2 at `now`, and what each answers,
+    /// until neither sends the other anything more.
+    fn pass_between_1_and_2(owner: &mut Node, taker: &mut Node, out: Outbox, now: Time) {
+        let mut going: Vec<(NodeId, NodeId, Message<Counts>)> = out
+            .into_iter()
+            .map(|(to, message)| (1, to, message))
+            .collect();
+        for _ in 0..100 {
+            let mut next = Vec::new();
+            for (from, to, message) in going {
+                let node = match (from, to) {
+                    (1, 2) => &mut *taker,
+                    (2, 1) => &mut *owner,
+                    _ => continue,
+                };
+                let answers = node.receive_built(from, message, now);
+                next.extend(
+                    answers
+                        .into_iter()
+                        .map(|(next_to, sent)| (to, next_to, sent)),
+                );
+            }
+            if next.is_empty() {
+                return;
+            }
+            going = next;
+        }
+        panic!("1 and 2 never fell quiet");
+    }
+
+    /// An owner says each whole copy it queues to its taker, with what the shard takes, and
+    /// sends no part of it until the taker says it has room reserved for it; then its parts
+    /// go. Said again at every heartbeat while unanswered, a word lost is followed by the
+    /// next (#727).
+    #[test]
+    fn no_part_of_a_whole_copy_goes_before_its_taker_has_room_for_it() {
+        let (mut owner, mut taker, sent) = owner_saying_coming(config());
+        let copied = copied_from_1_to_2(&owner);
+        assert!(!copied.is_empty(), "1 copies nothing to 2");
+        let coming = coming_to(&sent, 2);
+        let said: BTreeSet<ShardId> = coming.iter().map(|copy| copy.0).collect();
+        assert_eq!(said, copied, "said coming");
+        for (shard, _, _, bytes) in &coming {
+            assert_eq!(*bytes, owner.data.bytes_of_shard(*shard));
+            assert!(*bytes > 0, "shard {shard} said empty");
+        }
+        assert!(
+            whole_parts_to(&sent, 2).is_empty(),
+            "sent before agreed: {sent:?}"
+        );
+        let waiting: Outbox = (3..=110).flat_map(|at| owner.tick(ms(at))).collect();
+        assert!(
+            whole_parts_to(&waiting, 2).is_empty(),
+            "sent unagreed: {waiting:?}"
+        );
+        let again: BTreeSet<ShardId> = coming_to(&waiting, 2).iter().map(|copy| copy.0).collect();
+        assert_eq!(again, copied, "said again at the next heartbeat");
+        let answer = taker.receive_built(1, Message::Coming { coming }, ms(111));
+        let Some(reserved) = answer.into_iter().find_map(|(to, message)| {
+            (to == 1 && matches!(message, Message::Reserved { .. })).then_some(message)
+        }) else {
+            panic!("2 never agreed");
+        };
+        let parts = owner.receive_built(2, reserved, ms(112));
+        assert_eq!(whole_parts_to(&parts, 2), copied, "agreed, not sent");
+    }
+
+    /// A taker reserves the room each copy coming takes, counted beside its keys, and lets it
+    /// go as the copy is in, the copy's keys counted in its place. A word come late, for a
+    /// copy it holds, is agreed to with nothing reserved (#727).
+    #[test]
+    fn a_taker_reserves_room_for_each_copy_coming_until_it_is_in() {
+        let (mut owner, mut taker, sent) = owner_saying_coming(config());
+        let coming = coming_to(&sent, 2);
+        let said: u64 = coming.iter().map(|copy| copy.3).sum();
+        let before = taker.key_bytes();
+        let word = Message::Coming {
+            coming: coming.clone(),
+        };
+        let answer = taker.receive_built(1, word.clone(), ms(3));
+        assert_eq!(taker.reserved_bytes(), said);
+        assert_eq!(taker.key_bytes(), before, "counted as keys before any came");
+        let to_owner: Outbox = answer.into_iter().filter(|(to, _)| *to == 1).collect();
+        let mut out = Outbox::new();
+        for (_, message) in to_owner {
+            out.extend(owner.receive_built(2, message, ms(4)));
+        }
+        pass_between_1_and_2(&mut owner, &mut taker, out, ms(4));
+        for shard in copied_from_1_to_2(&owner) {
+            assert_eq!(taker.keys_of(shard), owner.keys_of(shard), "shard {shard}");
+        }
+        assert_eq!(taker.reserved_bytes(), 0, "kept once in");
+        assert_eq!(taker.key_bytes(), before + said);
+        let late = taker.receive_built(1, word, ms(5));
+        let agreed: Vec<_> = late
+            .iter()
+            .filter_map(|(to, message)| match message {
+                Message::Reserved { reserved } if *to == 1 => Some(reserved.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(agreed, vec![coming.len()], "late word not agreed to");
+        assert_eq!(taker.reserved_bytes(), 0, "reserved again for copies held");
+    }
+
+    /// The room reserved counts toward the cap: a taker whose keys and the room for its copies
+    /// coming pass its cap evicts before any part comes, as any pod past its cap does; one
+    /// whose keys and copies fit evicts nothing (#727).
+    #[test]
+    fn room_reserved_for_copies_coming_counts_toward_the_cap() {
+        for (case, over) in [("over", true), ("at", false)] {
+            let (_, mut taker, sent) = owner_saying_coming(config());
+            let table = taker
+                .committed()
+                .cloned()
+                .unwrap_or_else(|| panic!("no table"));
+            for shard in table.owned_by(2).collect::<Vec<_>>() {
+                for key in (0..).filter(|key| shard_of(*key, 4) == shard).take(50) {
+                    taker.load(key, Counts::of(1));
+                }
+            }
+            let coming = coming_to(&sent, 2);
+            let said: u64 = coming.iter().map(|copy| copy.3).sum();
+            let room = taker.key_bytes() + said;
+            taker.config.max_key_bytes = Some(if over { room - 1 } else { room });
+            let _ = taker.receive_built(1, Message::Coming { coming }, ms(3));
+            let _ = taker.tick(ms(4));
+            assert_eq!(
+                taker.evicted() > 0,
+                over,
+                "{case}: evicted {}",
+                taker.evicted()
+            );
+        }
+    }
+
+    /// The room reserved for a copy goes once the taker's table no longer names it for the
+    /// shard under that owner and term: the owner failed over, or the taker taken off the
+    /// shard (#727).
+    #[test]
+    fn room_reserved_goes_once_the_table_no_longer_names_the_taker() {
+        for case in ["failed over", "taken off"] {
+            let (_, mut taker, sent) = owner_saying_coming(config());
+            let coming = coming_to(&sent, 2);
+            let _ = taker.receive_built(
+                1,
+                Message::Coming {
+                    coming: coming.clone(),
+                },
+                ms(3),
+            );
+            let (shard, ..) = coming[0];
+            let table = taker
+                .committed()
+                .cloned()
+                .unwrap_or_else(|| panic!("no table"));
+            let next = if case == "failed over" {
+                failed_over(&table, shard, 3, &[2])
+            } else {
+                let mut off = table.clone();
+                off.shards[usize::from(shard)].replicas = vec![3];
+                off.version += 1;
+                off
+            };
+            let _ = taker.receive_built(1, Message::TableReply { table: next }, ms(4));
+            let left: u64 = coming[1..].iter().map(|copy| copy.3).sum();
+            assert_eq!(taker.reserved_bytes(), left, "{case}");
+        }
+    }
+
+    /// A move's taker not a replica of the shard reserves room for its copy as a replica does:
+    /// the copy goes to it as a replica's goes (#727).
+    #[test]
+    fn a_moves_taker_reserves_room_for_its_copy() {
+        let (_, mut taker, sent) = owner_saying_coming(config());
+        let coming = coming_to(&sent, 2);
+        let (shard, term, assignment, bytes) = coming[0];
+        let table = taker
+            .committed()
+            .cloned()
+            .unwrap_or_else(|| panic!("no table"));
+        let mut moving = table.clone();
+        moving.shards[usize::from(shard)].replicas = vec![3];
+        moving.moves.push(handing(shard, 2, table.stamp()));
+        moving.version += 1;
+        let _ = taker.receive_built(1, Message::TableReply { table: moving }, ms(3));
+        let word = Message::Coming {
+            coming: vec![(shard, term, assignment, bytes)],
+        };
+        let answer = taker.receive_built(1, word, ms(4));
+        assert!(
+            answer
+                .iter()
+                .any(|(to, message)| *to == 1 && matches!(message, Message::Reserved { .. })),
+            "not agreed: {answer:?}"
+        );
+        assert_eq!(taker.reserved_bytes(), bytes);
+    }
+
+    /// A word for a copy the taker's table does not name it to take, under another shard term,
+    /// is not answered and reserves nothing; an agreement for a copy not going, or under
+    /// another assignment, sends nothing (#727).
+    #[test]
+    fn words_and_agreements_for_copies_not_named_change_nothing() {
+        let (mut owner, mut taker, sent) = owner_saying_coming(config());
+        let coming = coming_to(&sent, 2);
+        let stale: Vec<ComingCopy> = coming
+            .iter()
+            .map(|(shard, term, assignment, bytes)| (*shard, term + 1, *assignment, *bytes))
+            .collect();
+        let answer = taker.receive_built(1, Message::Coming { coming: stale }, ms(3));
+        assert!(
+            !answer
+                .iter()
+                .any(|(_, message)| matches!(message, Message::Reserved { .. })),
+            "answered: {answer:?}"
+        );
+        assert_eq!(taker.reserved_bytes(), 0);
+        let mut wrong: Vec<(ShardId, u64, u64)> = coming
+            .iter()
+            .map(|(shard, term, assignment, _)| (*shard, *term, assignment + 100))
+            .collect();
+        let not_sent = (0..4).find(|shard| !copied_from_1_to_2(&owner).contains(shard));
+        wrong.extend(not_sent.map(|shard| (shard, 1, 1)));
+        let parts = owner.receive_built(2, Message::Reserved { reserved: wrong }, ms(3));
+        let later: Outbox = (4..=20).flat_map(|at| owner.tick(ms(at))).collect();
+        assert!(whole_parts_to(&parts, 2).is_empty(), "sent: {parts:?}");
+        assert!(whole_parts_to(&later, 2).is_empty(), "sent: {later:?}");
+    }
+
+    /// A copy said again under a new assignment takes the place of the one before: one
+    /// reservation a copy, at what was said last (#727).
+    #[test]
+    fn a_copy_said_under_a_new_assignment_takes_the_room_of_the_one_before() {
+        let (_, mut taker, sent) = owner_saying_coming(config());
+        let (shard, term, assignment, bytes) = coming_to(&sent, 2)[0];
+        for (given, said) in [(assignment, bytes), (assignment + 1, 2 * bytes)] {
+            let word = Message::Coming {
+                coming: vec![(shard, term, given, said)],
+            };
+            let _ = taker.receive_built(1, word, ms(3));
+        }
+        assert_eq!(taker.reserved_bytes(), 2 * bytes);
+    }
+
+    /// A copy said for a shard the taker holds a copy of reserves only what it adds over what
+    /// the taker holds of the shard, since putting it in place frees the copy held; at its
+    /// cap, a copy no larger than that evicts nothing (#727: reserved whole on top of the copy
+    /// held, a pod copied whole a shard it held after a failover, at a 3 GiB cap, evicted
+    /// ~350k keys in 2 s, its asks waiting ~600 ms).
+    #[test]
+    fn a_copy_replacing_one_held_reserves_only_what_it_adds() {
+        let (mut owner, mut taker, sent) = owner_saying_coming(config());
+        let answer = taker.receive_built(
+            1,
+            Message::Coming {
+                coming: coming_to(&sent, 2),
+            },
+            ms(3),
+        );
+        let mut out = Outbox::new();
+        for (_, message) in answer.into_iter().filter(|(to, _)| *to == 1) {
+            out.extend(owner.receive_built(2, message, ms(4)));
+        }
+        pass_between_1_and_2(&mut owner, &mut taker, out, ms(4));
+        assert_eq!(taker.reserved_bytes(), 0, "copies not in");
+        let Some(shard) = copied_from_1_to_2(&owner).into_iter().next() else {
+            panic!("1 copies nothing to 2");
+        };
+        let (_, term, assignment, _) = taker.have[&shard];
+        let held = taker.data.bytes_of_shard(shard);
+        assert!(held > 0, "2 holds nothing of shard {shard}");
+        for (said, room) in [(held + 1_000, 1_000), (held / 2, 0), (held, 0)] {
+            let word = Message::Coming {
+                coming: vec![(shard, term, assignment + 1, said)],
+            };
+            let _ = taker.receive_built(1, word, ms(5));
+            assert_eq!(taker.reserved_bytes(), room, "said {said}, holding {held}");
+        }
+        taker.config.max_key_bytes = Some(taker.key_bytes());
+        let _ = taker.tick(ms(6));
+        assert_eq!(taker.evicted(), 0, "evicted for room the copy frees");
+    }
+
+    /// The keys 1 keeps for 2's repair after its copy of `shard`.
+    fn kept_for_2(owner: &Node, shard: ShardId) -> BTreeSet<Key> {
+        owner
+            .unacked
+            .get(&(shard, 2))
+            .into_iter()
+            .flat_map(Unacked::all)
+            .copied()
+            .collect()
+    }
+
+    /// Changes `key` of `shard` at `owner` to `count`, as an ask would.
+    fn change(owner: &mut Node, shard: ShardId, key: Key, count: u64) {
+        owner.data.insert(shard, key, Kept::new(Counts::of(count)));
+        owner.dirty.entry(shard).or_default().insert(key);
+    }
+
+    /// Behind a whole copy going, the repair after it keeps only the keys changed at or
+    /// behind its last part cut: those ahead, and all of a shard whose copy has had no part
+    /// cut yet, go with the parts still to come (#727: kept from when the copy was queued, a
+    /// pod replaced at a 3 GiB cap was sent ~170k keys a second its copies already carried).
+    #[test]
+    fn behind_a_whole_copy_only_keys_it_has_passed_are_kept_for_its_repair() {
+        let (mut owner, _, sent, _) = paced_owner_of(&[1, 2], 4, 12, 1);
+        let _ = agreed(&mut owner, sent, ms(1));
+        let going = |owner: &Node, shard: ShardId| {
+            owner
+                .sending
+                .get(&(2, shard))
+                .filter(|sending| sending.after.is_none())
+                .map(|sending| (sending.next, sending.reached, sending.ended))
+        };
+        let owned = owned_by_1(&owner);
+        let Some((cut, reached)) = owned.iter().find_map(|shard| match going(&owner, *shard) {
+            Some((next, Some(reached), false)) if next > 0 => Some((*shard, reached)),
+            _ => None,
+        }) else {
+            panic!("no copy cut part way");
+        };
+        let Some(untouched) = owned
+            .iter()
+            .copied()
+            .find(|shard| matches!(going(&owner, *shard), Some((0, None, false))))
+        else {
+            panic!("no copy not yet cut");
+        };
+        let keys: Vec<Key> = (0..)
+            .filter(|key| shard_of(*key, 4) == cut)
+            .take(12)
+            .collect();
+        let (behind, ahead) = (keys[0], keys[11]);
+        assert!(behind <= reached && ahead > reached);
+        change(&mut owner, cut, behind, 7);
+        change(&mut owner, cut, ahead, 7);
+        let _ = owner.data.remove(cut, keys[10]);
+        owner.dirty.entry(cut).or_default().insert(keys[10]);
+        let other = (0..)
+            .find(|key| shard_of(*key, 4) == untouched)
+            .unwrap_or(0);
+        change(&mut owner, untouched, other, 7);
+        let _ = owner.tick(ms(2));
+        assert_eq!(going(&owner, cut).map(|(_, at, _)| at), Some(Some(reached)));
+        assert_eq!(kept_for_2(&owner, cut), BTreeSet::from([behind]));
+        assert_eq!(kept_for_2(&owner, untouched), BTreeSet::new());
+    }
+
+    /// Once a whole copy's last part has gone, no part is cut after it: every key changed
+    /// then is kept for the repair, one made past the copy's last key among them, which would
+    /// otherwise never reach the replica.
+    #[test]
+    fn behind_a_whole_copy_all_of_it_gone_every_key_changed_is_kept_for_its_repair() {
+        let (mut owner, _, sent, _) = paced_owner_of(&[1, 2], 4, 6, 40);
+        let _ = agreed(&mut owner, sent, ms(1));
+        // Its two parts gone at the pace, neither answered.
+        for at in 2..100 {
+            let _ = owner.tick(ms(at));
+        }
+        let Some(shard) = owned_by_1(&owner).into_iter().find(|shard| {
+            owner
+                .sending
+                .get(&(2, *shard))
+                .is_some_and(|sending| sending.after.is_none() && sending.ended)
+        }) else {
+            panic!("no whole copy all gone");
+        };
+        let keys: Vec<Key> = (0..)
+            .filter(|key| shard_of(*key, 4) == shard)
+            .take(7)
+            .collect();
+        change(&mut owner, shard, keys[2], 7);
+        change(&mut owner, shard, keys[6], 7);
+        let _ = owner.tick(ms(120));
+        assert_eq!(
+            kept_for_2(&owner, shard),
+            BTreeSet::from([keys[2], keys[6]])
+        );
+    }
+
+    /// Whatever changes in a shard while its whole copy goes in paced parts — before its first
+    /// part, behind the parts gone, ahead of them, a key evicted ahead — its replica ends
+    /// holding what its owner holds, the repair after the copy sending none of the keys ahead.
+    #[test]
+    fn a_replica_ends_holding_what_its_owner_does_whatever_changes_during_its_whole_copy() {
+        let (mut owner, mut replicas, sent, _) = paced_owner_of(&[1, 2], 4, 12, 40);
+        let owned = owned_by_1(&owner);
+        let in_shard = |shard: ShardId| -> Vec<Key> {
+            (0..)
+                .filter(|key| shard_of(*key, 4) == shard)
+                .take(12)
+                .collect()
+        };
+        let mut in_repairs: BTreeSet<Key> = BTreeSet::new();
+        let mut changed_ahead: BTreeSet<Key> = BTreeSet::new();
+        let mut done: BTreeSet<ShardId> = BTreeSet::new();
+        let mut going: std::collections::VecDeque<(NodeId, Message<Counts>)> = sent.into();
+        for at in 0..2_000 {
+            let now = ms(2 + at);
+            for shard in &owned {
+                let Some((next, reached, ended)) = owner
+                    .sending
+                    .get(&(2, *shard))
+                    .filter(|sending| sending.after.is_none())
+                    .map(|sending| (sending.next, sending.reached, sending.ended))
+                else {
+                    continue;
+                };
+                let keys = in_shard(*shard);
+                if next == 0 && !done.contains(shard) {
+                    // Before its first part.
+                    change(&mut owner, *shard, keys[3], 10 + at);
+                }
+                if let (Some(reached), false) = (reached, ended)
+                    && done.insert(*shard)
+                {
+                    let behind = keys.iter().copied().find(|key| *key <= reached);
+                    let ahead: Vec<Key> =
+                        keys.iter().copied().filter(|key| *key > reached).collect();
+                    if let (Some(behind), [.., evicted, last]) = (behind, ahead.as_slice()) {
+                        change(&mut owner, *shard, behind, 20 + at);
+                        change(&mut owner, *shard, *last, 20 + at);
+                        let _ = owner.data.remove(*shard, *evicted);
+                        owner.dirty.entry(*shard).or_default().insert(*evicted);
+                        changed_ahead.extend([*last, *evicted]);
+                    }
+                }
+            }
+            going.extend(owner.tick(now));
+            while let Some((to, message)) = going.pop_front() {
+                if let Message::Replicate {
+                    after: Some(_),
+                    entries,
+                    dropped,
+                    ..
+                } = &message
+                {
+                    in_repairs.extend(entries.iter().map(|(key, _)| *key));
+                    in_repairs.extend(dropped.iter().copied());
+                }
+                let Some(replica) = replicas.iter_mut().find(|replica| replica.id() == to) else {
+                    continue;
+                };
+                for (back, answer) in replica.receive_built(1, message, now) {
+                    if back == 1 {
+                        going.extend(owner.receive_built(to, answer, now));
+                    }
+                }
+            }
+        }
+        assert!(!changed_ahead.is_empty(), "no copy seen part way");
+        for shard in &owned {
+            assert_eq!(
+                replicas[0].data.shard(*shard),
+                owner.data.shard(*shard),
+                "shard {shard}"
+            );
+        }
+        let repaired_ahead: Vec<&Key> = changed_ahead.intersection(&in_repairs).collect();
+        assert!(
+            repaired_ahead.is_empty(),
+            "repaired ahead: {repaired_ahead:?}"
+        );
     }
 
     /// A repair going holds back nothing of what changes behind it: that goes at once, as to
@@ -8744,7 +9562,7 @@ mod tests {
                 kept.forget_at = Time::MAX;
                 ((), Changed::Whole)
             });
-            whole_again |= owner.tick(now).iter().any(|(to, message)| {
+            whole_again |= tick_agreed(&mut owner, now).iter().any(|(to, message)| {
                 matches!(message, Message::Replicate { shard: copied, assignment: given, after: None, .. }
                     if *to == 2 && *copied == shard && *given != assignment)
             });
@@ -8862,6 +9680,7 @@ mod tests {
             },
             ms(1),
         );
+        let sent = agreed(&mut owner, sent, ms(1));
         let Some((assignment, version)) = sent.iter().find_map(|(to, message)| match message {
             Message::Replicate {
                 shard: copied,
@@ -8884,7 +9703,8 @@ mod tests {
         let mut back = off;
         back.version = 3;
         back.shards[usize::from(shard)].replicas.push(2);
-        let _ = owner.receive_built(2, Message::TableReply { table: back }, ms(3));
+        let sent = owner.receive_built(2, Message::TableReply { table: back }, ms(3));
+        let _ = agreed(&mut owner, sent, ms(3));
         // Its answer to the first copy, sent before it was taken off, arrives now.
         let _ = owner.receive_built(
             2,
@@ -8899,7 +9719,7 @@ mod tests {
         );
         // The copy lost is going still, and goes again after `PART_AGAIN`, 250 ms.
         let again = (1..80).any(|at| {
-            owner.tick(ms(4 + at * 5)).iter().any(|(to, message)| {
+            tick_agreed(&mut owner, ms(4 + at * 5)).iter().any(|(to, message)| {
                 *to == 2
                     && matches!(
                         message,
@@ -8986,7 +9806,7 @@ mod tests {
         let lacking = |out: &Outbox| {
             out.iter().any(|(to, message)| {
                 *to == 1
-                    && matches!(message, Message::Lacking { shard: lacked, .. } if *lacked == shard)
+                    && matches!(message, Message::Lacking { lacked } if lacked.iter().any(|(lacked, _, _)| *lacked == shard))
             })
         };
         assert!(
@@ -9025,14 +9845,12 @@ mod tests {
         let _ = owner.receive_built(
             2,
             Message::Lacking {
-                shard,
-                term: 1,
-                held: None,
+                lacked: vec![(shard, 1, None)],
             },
             ms(3),
         );
         let again = (1..40).any(|at| {
-            owner.tick(ms(3 + at * 5)).iter().any(|(to, message)| {
+            tick_agreed(&mut owner, ms(3 + at * 5)).iter().any(|(to, message)| {
                 *to == 2
                     && matches!(
                         message,
