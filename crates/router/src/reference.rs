@@ -194,7 +194,8 @@ pub fn normalise_path(path: &str) -> Option<String> {
 
 /// What [`normalise_path_with`](crate::normalise_path_with) must return, the same way. A
 /// segment that takes encoded slashes is split at them first, each piece made canonical and
-/// held to being neither empty nor dots, and the pieces joined again with `%2F`.
+/// held to being neither empty nor dots once its parameters are set aside, and the pieces
+/// joined again with `%2F`.
 #[must_use]
 pub fn normalise_path_with(path: &str, slash: EncodedSlash) -> Option<String> {
     let segments: Vec<(String, bool)> = path
@@ -233,10 +234,12 @@ pub fn normalise_path_with(path: &str, slash: EncodedSlash) -> Option<String> {
 
 /// What a server that knows path parameters takes for the name of a segment: up to the
 /// first `;`, which to a server that decodes first may have been written `%3B`.
-fn is_dots(canonical: &str) -> bool {
+fn name(canonical: &str) -> String {
     let decoded = canonical.replace("%3B", ";");
-    let name = decoded.split_once(';').map_or(&*decoded, |(name, _)| name);
-    name == "." || name == ".."
+    decoded
+        .split_once(';')
+        .map_or(&*decoded, |(name, _)| name)
+        .to_owned()
 }
 
 /// [`canonical_segment`] for a segment that may hold encoded slashes, kept as `%2F`.
@@ -252,7 +255,7 @@ fn slashed_segment(segment: &str) -> Option<(String, bool)> {
     if pieces.len() > 1
         && pieces
             .iter()
-            .any(|(piece, _)| piece.is_empty() || is_dots(piece))
+            .any(|(piece, _)| matches!(&*name(piece), "" | "." | ".."))
     {
         return None;
     }
