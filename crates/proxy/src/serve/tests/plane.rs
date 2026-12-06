@@ -322,7 +322,7 @@ upstreams:
     assert_eq!(
         *told.lock().unwrap(),
         [
-            "web 10.0.0.9:8080: one of the data plane's own",
+            "web 10.0.0.9:8080: one of the pod's own",
             "web 169.254.169.254:8080: link-local",
             "named 10.96.0.1:8080: the API server's",
             "named [::1]:8080: loopback",

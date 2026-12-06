@@ -324,6 +324,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "edgerush-egress"
+version = "0.0.0"
+
+[[package]]
 name = "edgerush-explain"
 version = "0.0.0"
 dependencies = [
@@ -443,6 +447,7 @@ dependencies = [
  "edgerush-cluster-asynchronous",
  "edgerush-config",
  "edgerush-discovery",
+ "edgerush-egress",
  "edgerush-filters",
  "edgerush-jwt",
  "edgerush-kubernetes",

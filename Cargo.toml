@@ -45,6 +45,7 @@ edgerush-control-stream = { path = "crates/control-stream" }
 edgerush-controller = { path = "crates/controller" }
 edgerush-discovery = { path = "crates/discovery" }
 edgerush-dns = { path = "crates/dns" }
+edgerush-egress = { path = "crates/egress" }
 edgerush-kubernetes = { path = "crates/kubernetes" }
 edgerush-memory = { path = "crates/memory" }
 edgerush-explain = { path = "crates/explain" }
