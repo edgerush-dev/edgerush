@@ -436,3 +436,158 @@ fn auth_results_are_keys_and_nothing_else_is() {
     );
     assert_eq!(refused(r#"'auth.claims[tenant]'"#).len(), 1);
 }
+
+/// A set of API keys of `count` keys, each a caller's of its own, `caller-<n>`.
+fn api_keys(count: u32) -> String {
+    (0..count)
+        .map(|n| format!("caller-{n}:{n:064x}\n"))
+        .collect()
+}
+
+/// A config whose rule `/api` takes keys of the set `shop`, of two keys, from `header`.
+fn keyed(header: &str) -> Config {
+    let mut config = config(
+        "",
+        &format!("auth: {{ api_key: {{ keys: shop, header: {header} }} }}"),
+    );
+    config.api_keys.insert("shop".to_owned(), api_keys(2));
+    config
+}
+
+/// A rule takes the API keys of a set the config holds, from the header it names, by its
+/// name in lower case; the key taken off unless it says to forward it. It establishes the
+/// key's name, read from that header.
+#[test]
+fn a_rule_takes_api_keys_of_a_set_the_config_holds() {
+    let compiled = compile(&keyed("X-Api-Key")).unwrap();
+    let rule = compiled.rules_of(0)[0].clone();
+    let Some(
+        auth @ CompiledAuth::ApiKey {
+            keys,
+            header,
+            forward_key,
+        },
+    ) = &rule.auth
+    else {
+        panic!("{:?}", rule.auth);
+    };
+    assert_eq!(header.as_str(), "x-api-key");
+    assert_eq!(keys.len(), 2);
+    assert!(!forward_key, "left out, the key is taken off");
+    assert_eq!(auth.establishes(), Some(Method::ApiKey));
+    assert_eq!(auth.credential(), Some(("x-api-key", "`auth.api_key`")));
+    let mut forwarding = keyed("x-api-key");
+    if let Some(crate::RuleAuth::ApiKey(api_key)) = &mut forwarding.routes[0].rules[0].auth {
+        api_key.forward_key = true;
+    }
+    let compiled = compile(&forwarding).unwrap();
+    assert!(matches!(
+        compiled.rules_of(0)[0].auth,
+        Some(CompiledAuth::ApiKey {
+            forward_key: true,
+            ..
+        })
+    ));
+}
+
+/// A rule's key read from `Authorization`, or from no header, or of a set the config does
+/// not hold, is refused; and so is a set that cannot be read, by its name.
+#[test]
+fn an_api_key_that_cannot_be_read_is_refused() {
+    let rule = |problem: Problem| (Object::Route("shop".to_owned()), Some(0), problem);
+    let redirect = |problem: Problem| (Object::Route("shop".to_owned()), Some(1), problem);
+    assert_eq!(
+        problems(&keyed("Authorization")),
+        [
+            rule(Problem::AuthKeyAuthorization),
+            redirect(Problem::AuthKeyAuthorization)
+        ]
+    );
+    assert_eq!(
+        problems(&keyed("'x api key'")),
+        [
+            rule(Problem::AuthKeyHeader("x api key".to_owned())),
+            redirect(Problem::AuthKeyHeader("x api key".to_owned()))
+        ]
+    );
+    let mut other = keyed("x-api-key");
+    other.api_keys.clear();
+    assert_eq!(
+        problems(&other),
+        [
+            rule(Problem::UnknownApiKeys("shop".to_owned())),
+            redirect(Problem::UnknownApiKeys("shop".to_owned()))
+        ]
+    );
+    let mut unread = keyed("x-api-key");
+    unread
+        .api_keys
+        .insert("shop".to_owned(), "acme\n".to_owned());
+    let said: Vec<String> = compile(&unread)
+        .unwrap_err()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        said,
+        ["API keys `shop`: line 1 is not `name:digest`, the digest a key's SHA-256 in hex"],
+        "said once, of the set"
+    );
+}
+
+/// A limit keyed by an API key's name is on the rule that takes keys, and left off one that
+/// asks for a token; a header key on the key's own header is refused there, as it would
+/// count by the key itself, naming `auth.api_key` instead (#741's row 25).
+#[test]
+fn a_limit_keyed_by_an_api_keys_name_is_on_the_rule_that_takes_keys() {
+    let limits = |config: &mut Config, keyed_by: &[(&str, &str)]| {
+        let limits: Vec<String> = keyed_by
+            .iter()
+            .map(|(name, key)| {
+                format!("{{ name: {name}, key: '{key}', model: {{ bucket: {{ rate: 10/s, burst: 10 }} }} }}")
+            })
+            .collect();
+        config.limits =
+            Some(serde_saphyr::from_str(&format!("limits: [{}]", limits.join(", "))).unwrap());
+        config.rate_limiting = Some(
+            serde_saphyr::from_str("{ mode: local, experimental_header_keys: true }").unwrap(),
+        );
+        config.routes[0].rules[0].rate_limits = keyed_by
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+    };
+    let mut config = keyed("x-api-key");
+    limits(
+        &mut config,
+        &[
+            ("per-key", "auth.api_key"),
+            ("per-principal", "auth.principal"),
+        ],
+    );
+    let compiled = compile(&config).unwrap();
+    let names: Vec<&str> = compiled.rules_of(0)[0]
+        .limits
+        .iter()
+        .map(|limit| limit.name.as_str())
+        .collect();
+    assert_eq!(names, ["per-key"]);
+    assert_eq!(
+        compiled.unplaced_limits(),
+        [("per-principal".to_owned(), Method::Jwt)]
+    );
+    let mut config = keyed("x-api-key");
+    limits(&mut config, &[("per-header", r#"headers["x-api-key"]"#)]);
+    assert_eq!(
+        problems(&config),
+        [(
+            Object::Route("shop".to_owned()),
+            Some(0),
+            Problem::LimitKeyCredential {
+                limit: "per-header".to_owned(),
+                header: "x-api-key".to_owned(),
+                instead: "`auth.api_key`",
+            }
+        )]
+    );
+}

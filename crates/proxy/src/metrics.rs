@@ -10,6 +10,7 @@
 //! arbitrarily many of. A rate limit's are found the same way, by a slot of its name, of
 //! [`LIMIT_SLOTS`].
 
+use crate::api_key::ApiKeyRefusal;
 use crate::downstream::h1::codec::RequestError;
 use crate::forwarding::Cut;
 use crate::grpc::status::{Code, NAMES};
@@ -498,8 +499,8 @@ pub(crate) enum Answer {
     /// No rate-limiting thread to decide it: never started, or gone.
     RateLimitUnavailable,
     /// Under a rule with auth, it carried no bearer token
-    /// ([03 §5](../../docs/03-data-plane.md)). This and those after it, but for the last
-    /// three, are a token refused, 401.
+    /// ([03 §5](../../docs/03-data-plane.md)). This and those after it to `AuthNotYetValid`
+    /// are a token refused, 401.
     AuthMissing,
     /// More than one `Authorization` field.
     AuthRepeated,
@@ -527,10 +528,19 @@ pub(crate) enum Answer {
     AuthUnavailable,
     /// The rule's auth cannot be served: 500.
     AuthInvalid,
+    /// Under a rule asking for an API key, it carried none. This and the three after it
+    /// are a key refused, 401.
+    AuthApiKeyMissing,
+    /// More than one field of the key's header.
+    AuthApiKeyRepeated,
+    /// A key longer than any a set holds, not hashed.
+    AuthApiKeyTooLong,
+    /// A key no caller of the rule's set holds.
+    AuthApiKeyUnknown,
 }
 
 impl Answer {
-    const ALL: [Self; 48] = [
+    const ALL: [Self; 52] = [
         Self::BadHost,
         Self::BadPath,
         Self::BadConnection,
@@ -579,6 +589,10 @@ impl Answer {
         Self::AuthAudience,
         Self::AuthUnavailable,
         Self::AuthInvalid,
+        Self::AuthApiKeyMissing,
+        Self::AuthApiKeyRepeated,
+        Self::AuthApiKeyTooLong,
+        Self::AuthApiKeyUnknown,
     ];
 
     /// The status that is answered with.
@@ -627,18 +641,28 @@ impl Answer {
             | Self::AuthSignature
             | Self::AuthNoExpiry
             | Self::AuthExpired
-            | Self::AuthNotYetValid => StatusCode::UNAUTHORIZED,
+            | Self::AuthNotYetValid
+            | Self::AuthApiKeyMissing
+            | Self::AuthApiKeyRepeated
+            | Self::AuthApiKeyTooLong
+            | Self::AuthApiKeyUnknown => StatusCode::UNAUTHORIZED,
             Self::AuthAudience => StatusCode::FORBIDDEN,
             Self::AuthInvalid => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
-    /// The `WWW-Authenticate` it carries, if it is a token refused (RFC 6750 §3): a 401
-    /// says `error="invalid_token"` where a token came and was found bad, and a 403, the
-    /// one for a token for no audience taken, `insufficient_scope`, RFC 6750's code for
-    /// it. No realm: the client knows where it sent the request.
+    /// The `WWW-Authenticate` it carries, if it is a token or a key refused. A token's is
+    /// RFC 6750's (§3): a 401 says `error="invalid_token"` where a token came and was found
+    /// bad, and a 403, the one for a token for no audience taken, `insufficient_scope`,
+    /// RFC 6750's code for it. A key's is `Key`, Kong's scheme, as a 401 carries a
+    /// challenge (RFC 9110 §11.6.1) and no scheme is registered for keys. No realm: the
+    /// client knows where it sent the request.
     pub(crate) fn challenge(self) -> Option<HeaderValue> {
         match self {
+            Self::AuthApiKeyMissing
+            | Self::AuthApiKeyRepeated
+            | Self::AuthApiKeyTooLong
+            | Self::AuthApiKeyUnknown => Some(HeaderValue::from_static("Key")),
             Self::AuthMissing => Some(HeaderValue::from_static("Bearer")),
             Self::AuthAudience => Some(HeaderValue::from_static(
                 "Bearer error=\"insufficient_scope\"",
@@ -701,6 +725,10 @@ impl Answer {
             Self::AuthAudience => "auth_audience",
             Self::AuthUnavailable => "auth_unavailable",
             Self::AuthInvalid => "auth_invalid",
+            Self::AuthApiKeyMissing => "auth_api_key_missing",
+            Self::AuthApiKeyRepeated => "auth_api_key_repeated",
+            Self::AuthApiKeyTooLong => "auth_api_key_too_long",
+            Self::AuthApiKeyUnknown => "auth_api_key_unknown",
         }
     }
 
@@ -799,6 +827,10 @@ impl Answer {
                 "the keys of the call's token's issuer are not known yet",
             ),
             Self::AuthInvalid => (Code::Unavailable, "the route's auth cannot be served"),
+            Self::AuthApiKeyMissing => (Code::Unauthenticated, "the call carries no API key"),
+            Self::AuthApiKeyRepeated | Self::AuthApiKeyTooLong | Self::AuthApiKeyUnknown => {
+                (Code::Unauthenticated, "the call's API key is not taken")
+            }
         }
     }
 }
@@ -832,6 +864,12 @@ impl From<Rejection> for Answer {
                 Refusal::Expired => Self::AuthExpired,
                 Refusal::NotYetValid => Self::AuthNotYetValid,
                 Refusal::Audience => Self::AuthAudience,
+            },
+            Rejection::ApiKey(refusal) => match refusal {
+                ApiKeyRefusal::Missing => Self::AuthApiKeyMissing,
+                ApiKeyRefusal::Repeated => Self::AuthApiKeyRepeated,
+                ApiKeyRefusal::TooLong => Self::AuthApiKeyTooLong,
+                ApiKeyRefusal::Unknown => Self::AuthApiKeyUnknown,
             },
         }
     }

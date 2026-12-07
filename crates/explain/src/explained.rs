@@ -9,9 +9,9 @@
 
 use crate::asked::{Asked, Invalid};
 use edgerush_config::{
-    Compiled, CompiledAuth, CompiledLimit, CompiledListener, CompiledModel, CompiledRule, Config,
-    ConfigError, EncodedSlash, Filter, HeaderChanges, MatchId, Matches, PathChange, Protocol,
-    RequestId, Rule, RuleAuth, Scheme, compile_with_matches,
+    Compiled, CompiledApiKeys, CompiledAuth, CompiledLimit, CompiledListener, CompiledModel,
+    CompiledRule, Config, ConfigError, EncodedSlash, Filter, HeaderChanges, MatchId, Matches,
+    PathChange, Protocol, RequestId, Rule, RuleAuth, Scheme, compile_with_matches,
 };
 use edgerush_proxy::Asked as Handshake;
 use edgerush_proxy::{Client, Decision, JwtKeys, KeyRefused, Rejection, decide_routed};
@@ -474,6 +474,12 @@ fn text(
             if let Some(verified) = &forward.verified {
                 field(&mut lines, "passed", passed(forward.rule, verified));
             }
+            // And the API key: its caller's name, never the key.
+            if let Some(CompiledAuth::ApiKey { keys, .. }) = &forward.rule.auth
+                && let Some(name) = forward.api_key.and_then(|at| keys.name(at))
+            {
+                field(&mut lines, "passed", vec![format!("api key of {name}")]);
+            }
         }
         Ok(Decision::Redirect(redirected)) => {
             let location = String::from_utf8_lossy(redirected.location.as_bytes());
@@ -509,17 +515,17 @@ fn passed(rule: &CompiledRule, verified: &edgerush_jwt::Verified) -> Vec<String>
 }
 
 /// What a rule's auth asks of a request on `listener`, a line each: the issuers it trusts,
-/// with their keys and those set aside, and whether the token goes on.
+/// with their keys and those set aside, or the header and the set of its API keys, and
+/// whether the credential goes on.
 fn auth_said(
     snapshot: &Snapshot,
     listener: &CompiledListener,
     rule: &Rule,
     auth: &RuleAuth,
 ) -> Vec<String> {
-    let jwt = match auth {
-        RuleAuth::Invalid(why) => return vec![format!("cannot be served: {why}")],
-        RuleAuth::Jwt(jwt) => jwt,
-    };
+    if let RuleAuth::Invalid(why) = auth {
+        return vec![format!("cannot be served: {why}")];
+    }
     let mut said = Vec::new();
     let to_https = listener.protocol == Protocol::Http
         && rule
@@ -529,6 +535,37 @@ fn auth_said(
     if to_https {
         said.push("not asked: plain HTTP sent to https".to_owned());
     }
+    let jwt = match auth {
+        RuleAuth::Jwt(jwt) => jwt,
+        RuleAuth::ApiKey(api_key) => {
+            let held = snapshot
+                .config
+                .api_keys
+                .get(&api_key.keys)
+                .and_then(|text| CompiledApiKeys::parse(text).ok())
+                .map_or(0, |keys| keys.len());
+            let keys = match held {
+                0 => "no keys, so every request answers 401".to_owned(),
+                1 => "1 key".to_owned(),
+                many => format!("{many} keys"),
+            };
+            said.push(format!(
+                "api key in {}, of {}: {keys}",
+                api_key.header.to_ascii_lowercase(),
+                api_key.keys
+            ));
+            said.push(
+                if api_key.forward_key {
+                    "the key goes on to the backend"
+                } else {
+                    "the key is taken off"
+                }
+                .to_owned(),
+            );
+            return said;
+        }
+        RuleAuth::Invalid(_) => return said,
+    };
     let compiled = &snapshot.compiled;
     for name in &jwt.issuers {
         let Some(issuer) = (0..compiled.issuers().len())
@@ -1565,6 +1602,60 @@ rate_limiting: {{ mode: local }}
         let open = explained("/open", WITH_SUBJECT);
         assert!(!open.contains("passed"), "{open}");
         assert!(!open.contains("limits"), "{open}");
+    }
+
+    /// A rule taking API keys is shown with the header and the set it reads, how many keys
+    /// that holds, and whether the key goes on; a request that passed with one, with its
+    /// caller's name, never the key; one with none, by its reason.
+    #[test]
+    fn a_rule_taking_api_keys_shows_its_set_and_the_caller_that_passed() {
+        let yaml = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: api.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /orders } }]
+        auth: { api_key: { keys: shop, header: X-Api-Key } }
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+upstreams:
+  orders: { load_balancer: p2c, endpoints: { listed: [] } }
+"#;
+        let mut config: edgerush_config::Config = serde_saphyr::from_str(yaml).unwrap();
+        // The SHA-256 of `acme-key-0123456789`, and a key of no one's known.
+        config.api_keys.insert(
+            "shop".to_owned(),
+            format!(
+                "acme:a3c69185a3add9800cdd7372609c466230b71cc509d46597adf484e0a7851795\npartner:{}\n",
+                "0".repeat(64)
+            ),
+        );
+        let snapshot = Snapshot::new(config).unwrap();
+        let web = snapshot.listener("web").unwrap();
+        let explained = |fields: &[&str]| {
+            let asked = asked("1.1", "GET", "http://api.example.com/orders/7", fields);
+            snapshot.explain(web, &asked).unwrap().text()
+        };
+        let passed = explained(&["X-Api-Key: acme-key-0123456789"]);
+        assert!(
+            passed.contains(
+                "\nauth      api key in x-api-key, of shop: 2 keys\n          the key is taken off\n"
+            ),
+            "{passed}"
+        );
+        // The caller by its name; the key is the asker's own, shown only as it is taken off.
+        assert!(passed.contains("\npassed    api key of acme\n"), "{passed}");
+        assert!(
+            passed.contains("\n          - x-api-key: acme-key-0123456789\n"),
+            "{passed}"
+        );
+        let refused = explained(&[]);
+        assert!(
+            refused.ends_with("answer    401 auth_api_key_missing\n"),
+            "{refused}"
+        );
     }
 
     /// A config whose `/orders` takes `idp`'s tokens for `orders`, and whose `/old` sends

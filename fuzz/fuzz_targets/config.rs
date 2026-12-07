@@ -39,7 +39,12 @@ fuzz_target!(|data: &[u8]| {
         })
         .collect();
     // An issuer's key set is a file the harness reads; with none read, its keys are not known.
-    let config = file.into_config(certificates, None, std::collections::BTreeMap::new());
+    let config = file.into_config(
+        certificates,
+        None,
+        std::collections::BTreeMap::new(),
+        std::collections::BTreeMap::new(),
+    );
     match compile(&config) {
         Ok(compiled) => {
             assert_eq!(compiled.listeners().len(), config.listeners.len());

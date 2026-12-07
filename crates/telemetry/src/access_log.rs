@@ -100,6 +100,9 @@ pub struct Record<'a> {
     /// subject, written `iss/sub`, under the request context's name for it,
     /// `auth.principal`.
     pub principal: Option<(&'a str, &'a str)>,
+    /// The name of the API key the request passed with, under the request context's name
+    /// for it, `auth.api_key`: never the key.
+    pub api_key: Option<&'a str>,
     /// The upstream the request or connection went to.
     pub upstream: Option<&'a str>,
     /// The last try's endpoint.
@@ -174,6 +177,7 @@ impl Record<'_> {
             unquoted(out, subject);
             out.push(b'"');
         }
+        optional_string(out, b",\"auth.api_key\":", self.api_key);
         optional_string(out, b",\"upstream\":", self.upstream);
         if let Some(endpoint) = self.endpoint {
             out.extend_from_slice(b",\"endpoint\":\"");
@@ -545,6 +549,7 @@ mod tests {
             route: Some("api"),
             rule: Some(0),
             principal: Some(("https://idp.example.com/", "248289761001")),
+            api_key: None,
             upstream: Some("api"),
             endpoint: Some("10.1.2.3:8080".parse().unwrap()),
             tries: Some(1),
@@ -554,6 +559,24 @@ mod tests {
             duration_us: Some(1234),
             upstream_us: Some(87),
         }
+    }
+
+    /// A request that passed with an API key is said with its name, never the key, where
+    /// a token's principal would be.
+    #[test]
+    fn a_request_that_passed_with_an_api_key_says_its_name() {
+        let record = Record {
+            principal: None,
+            api_key: Some("partner-k3"),
+            ..proxied()
+        };
+        assert!(
+            line(&record).contains(
+                "\"route\":\"api\",\"rule\":0,\"auth.api_key\":\"partner-k3\",\"upstream\""
+            ),
+            "{}",
+            line(&record)
+        );
     }
 
     /// Every key in its order, as 21 §3 lists them, and only those that apply.
@@ -841,6 +864,7 @@ mod tests {
             status in proptest::option::of(any::<u16>()),
             rule in proptest::option::of(any::<usize>()),
             principal in proptest::option::of((".*", ".*")),
+            api_key in proptest::option::of(".*"),
             tries in proptest::option::of(any::<u32>()),
             bytes_out in proptest::option::of(any::<u64>()),
             duration_us in proptest::option::of(0u64..1 << 50),
@@ -856,6 +880,7 @@ mod tests {
                 status,
                 rule,
                 principal: principal.as_ref().map(|(issuer, subject)| (issuer.as_str(), subject.as_str())),
+                api_key: api_key.as_deref(),
                 tries,
                 bytes_out,
                 duration_us,
@@ -885,6 +910,7 @@ mod tests {
                 read.get("auth.principal").and_then(Value::as_str),
                 joined.as_deref()
             );
+            prop_assert_eq!(read.get("auth.api_key").and_then(Value::as_str), api_key.as_deref());
             prop_assert_eq!(read.get("tries").and_then(Value::as_u64), tries.map(u64::from));
             prop_assert_eq!(read.get("bytes_out").and_then(Value::as_u64), bytes_out);
             if let Some(us) = duration_us {

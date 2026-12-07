@@ -6,12 +6,13 @@
 //! a token, and no key that can sign, which a set holding one is refused for. A new key set
 //! is a new config.
 
-use crate::ConfigError;
 use crate::compile::{Object, Place, Problem};
+use crate::{CompiledApiKeys, ConfigError};
 use edgerush_jwt::{Issuer, KeySet};
 use edgerush_rules::Method;
+use http::HeaderName;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 /// The most issuers a rule may trust: a token of any one of them passes.
@@ -52,6 +53,8 @@ pub enum IssuerKeys {
 pub enum RuleAuth {
     /// A JSON Web Token of an issuer it trusts.
     Jwt(JwtAuth),
+    /// An API key of a set it names.
+    ApiKey(ApiKeyAuth),
     /// Nothing can pass: the policy that would say what cannot be served, and every request
     /// is answered 500 (a gRPC call `UNAVAILABLE`), as a backend the control plane could not
     /// follow is. Why, for `explain` and `test` to show; nothing acts on it.
@@ -66,9 +69,26 @@ impl RuleAuth {
     pub fn establishes(&self) -> Option<Method> {
         match self {
             Self::Jwt(_) => Some(Method::Jwt),
+            Self::ApiKey(_) => Some(Method::ApiKey),
             Self::Invalid(_) => None,
         }
     }
+}
+
+/// A rule's API key: from which header, of which set, and whether the backend is sent it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ApiKeyAuth {
+    /// The set its keys are of, by its name among the config's `api_keys`.
+    pub keys: String,
+    /// The header a request brings its key in, the whole of its value the key: never
+    /// `Authorization`, which is a token's (03 §5).
+    pub header: String,
+    /// Whether a request that passed is sent on with its key. Left out, the header is
+    /// taken off before it goes to a backend or a mirror.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_key: bool,
 }
 
 /// A rule's JSON Web Token: whose, and whether the backend is sent it.
@@ -102,6 +122,15 @@ pub enum CompiledAuth {
         /// asked for, a key finding its claim at the claim's place here.
         claims: Box<[Box<str>]>,
     },
+    /// An API key of this set, read from this header.
+    ApiKey {
+        /// The set: each key's digest, and its caller's name.
+        keys: Arc<CompiledApiKeys>,
+        /// The header the key is read from.
+        header: HeaderName,
+        /// Whether a request that passed keeps that header.
+        forward_key: bool,
+    },
     /// Nothing passes: answered 500.
     Invalid(Arc<str>),
 }
@@ -113,6 +142,7 @@ impl CompiledAuth {
     pub fn establishes(&self) -> Option<Method> {
         match self {
             Self::Jwt { .. } => Some(Method::Jwt),
+            Self::ApiKey { .. } => Some(Method::ApiKey),
             Self::Invalid(_) => None,
         }
     }
@@ -120,12 +150,13 @@ impl CompiledAuth {
     /// The header its credential is read from, by its lower-case name, and what a limit is
     /// keyed by instead of it.
     #[must_use]
-    pub fn credential(&self) -> Option<(&'static str, &'static str)> {
+    pub fn credential(&self) -> Option<(&str, &'static str)> {
         match self {
             Self::Jwt { .. } => Some((
                 "authorization",
                 "`auth.principal`, or a claim, `auth.claims[\"sub\"]`",
             )),
+            Self::ApiKey { header, .. } => Some((header.as_str(), "`auth.api_key`")),
             Self::Invalid(_) => None,
         }
     }
@@ -184,16 +215,70 @@ pub(crate) fn compile_issuers(
     CompiledIssuers { by_name }
 }
 
-/// What `auth` asks of a rule's requests, checked against `issuers`; every problem pushed to
-/// `errors` at `place`, the rule's.
+/// The sets of API keys of a config, read, by name; and the names of those refused, which
+/// a rule naming one says nothing more of.
+#[derive(Debug, Default)]
+pub(crate) struct CompiledApiKeySets {
+    by_name: BTreeMap<String, Arc<CompiledApiKeys>>,
+    refused: BTreeSet<String>,
+}
+
+/// The sets `sets` writes, by name; every problem pushed to `errors`.
+pub(crate) fn compile_api_keys(
+    sets: &BTreeMap<String, String>,
+    errors: &mut Vec<ConfigError>,
+) -> CompiledApiKeySets {
+    let mut by_name = BTreeMap::new();
+    let mut refused = BTreeSet::new();
+    for (name, text) in sets {
+        match CompiledApiKeys::parse(text) {
+            Ok(keys) => {
+                by_name.insert(name.clone(), Arc::new(keys));
+            }
+            Err(error) => {
+                errors.push(
+                    Place::of(Object::ApiKeys(name.clone())).problem(Problem::ApiKeys(error)),
+                );
+                refused.insert(name.clone());
+            }
+        }
+    }
+    CompiledApiKeySets { by_name, refused }
+}
+
+/// What `auth` asks of a rule's requests, checked against `issuers` and `api_keys`; every
+/// problem pushed to `errors` at `place`, the rule's.
 pub(crate) fn rule_auth(
     auth: Option<&RuleAuth>,
     issuers: &CompiledIssuers,
+    api_keys: &CompiledApiKeySets,
     place: &Place,
     errors: &mut Vec<ConfigError>,
 ) -> Option<CompiledAuth> {
     match auth? {
         RuleAuth::Invalid(why) => Some(CompiledAuth::Invalid(why.as_str().into())),
+        RuleAuth::ApiKey(api_key) => {
+            let header = HeaderName::from_bytes(api_key.header.as_bytes());
+            let Ok(header) = header else {
+                errors.push(place.problem(Problem::AuthKeyHeader(api_key.header.clone())));
+                return Some(CompiledAuth::Invalid("no header".into()));
+            };
+            if header == http::header::AUTHORIZATION {
+                errors.push(place.problem(Problem::AuthKeyAuthorization));
+            }
+            let Some(keys) = api_keys.by_name.get(&api_key.keys) else {
+                // A set refused is said once, of the set.
+                if !api_keys.refused.contains(&api_key.keys) {
+                    errors.push(place.problem(Problem::UnknownApiKeys(api_key.keys.clone())));
+                }
+                return Some(CompiledAuth::Invalid("no keys".into()));
+            };
+            Some(CompiledAuth::ApiKey {
+                keys: Arc::clone(keys),
+                header,
+                forward_key: api_key.forward_key,
+            })
+        }
         RuleAuth::Jwt(jwt) => {
             if jwt.issuers.is_empty() {
                 errors.push(place.problem(Problem::AuthNoIssuers));

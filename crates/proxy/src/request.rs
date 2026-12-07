@@ -18,14 +18,15 @@
 //! the request must be has its token checked once it is routed, before anything else the
 //! rule does ([03 §5](../../docs/03-data-plane.md)), and taken off unless the rule forwards it.
 
+use crate::api_key::{self, ApiKeyRefusal};
 use crate::forwarding::{Client, Requester, forward};
 use crate::head::Head;
 use crate::hop_by_hop::ConnectionError;
 use crate::host::{HostError, bare_host};
 use crate::jwt::JwtKeys;
 use edgerush_config::{
-    Compiled, CompiledAuth, CompiledListener, CompiledRule, Destination, Outcome, Protocol, RuleId,
-    Step, UpstreamId,
+    Caller, Compiled, CompiledAuth, CompiledListener, CompiledRule, Destination, Outcome, Protocol,
+    RuleId, Step, UpstreamId,
 };
 use edgerush_filters::{Requested, Scheme, UrlRewrite};
 use edgerush_jwt::{Refusal, Verified, bearer, check};
@@ -63,6 +64,9 @@ pub struct Redirected<'a> {
     pub location: HeaderValue,
     /// What its token established, under a rule that asks for one: for its record.
     pub verified: Option<Box<Verified>>,
+    /// Its API key's caller in its rule's set, under a rule that asks for a key: for its
+    /// record.
+    pub api_key: Option<Caller>,
 }
 
 /// Where a request goes.
@@ -99,6 +103,10 @@ pub struct Forward<'a> {
     /// and its record read once the token has gone from its head
     /// ([07 §2](../../../docs/07-config-and-dsl.md)).
     pub verified: Option<Box<Verified>>,
+    /// Its API key's caller in its rule's set, under a rule that asks for a key: what its
+    /// limits' keys and its record read as `auth.api_key`, the caller's name, once the key
+    /// has gone from its head.
+    pub api_key: Option<Caller>,
 }
 
 /// What a limit's match reads of a request while it is routed (07 §2): no headers, which a
@@ -237,6 +245,9 @@ pub enum Rejection {
     /// Its token does not let it through its rule ([03 §5](../../docs/03-data-plane.md)).
     #[error("auth: {0}")]
     Auth(Refusal),
+    /// Its API key does not let it through its rule ([03 §5](../../docs/03-data-plane.md)).
+    #[error("auth: {0}")]
+    ApiKey(ApiKeyRefusal),
     /// Its rule's auth cannot be served: the control plane could not make the policy that
     /// would say it (07 §1), or BoringSSL takes none of any of its issuers' keys, and nothing
     /// passes.
@@ -255,7 +266,8 @@ impl Rejection {
     /// The status to answer with: 400 for a request that cannot be read in one way only,
     /// 404 for one that no rule is for, and 500 for a rule with nowhere to send it, as
     /// Gateway API asks. A token refused is 401, or 403 for a wrong audience alone, and 503
-    /// where its issuer's keys are not known; auth that cannot be served is 500.
+    /// where its issuer's keys are not known; an API key refused is 401; auth that cannot be
+    /// served is 500.
     #[must_use]
     pub fn status(&self) -> StatusCode {
         match self {
@@ -268,7 +280,7 @@ impl Rejection {
             }
             Self::Auth(Refusal::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Auth(refusal) if refusal.is_forbidden() => StatusCode::FORBIDDEN,
-            Self::Auth(_) => StatusCode::UNAUTHORIZED,
+            Self::Auth(_) | Self::ApiKey(_) => StatusCode::UNAUTHORIZED,
             Self::Protocol => StatusCode::NOT_IMPLEMENTED,
             Self::Misdirected => StatusCode::MISDIRECTED_REQUEST,
             Self::MaxForwards { options: true } => StatusCode::OK,
@@ -561,6 +573,7 @@ fn decide_with<'a, H: Head>(
     // Who the request must be, before anything the rule does to it or answers it with
     // (03 §5), and what that establishes. A rule that asks nothing costs this one branch.
     let mut verified = None;
+    let mut api_key = None;
     if let Some(auth) = &rule.auth
         && !to_https(rule, listener)
     {
@@ -587,6 +600,11 @@ fn decide_with<'a, H: Head>(
                 .map_err(Rejection::Auth)?;
                 verified = Some(Box::new(passed));
             }
+            CompiledAuth::ApiKey { keys, header, .. } => {
+                let caller = api_key::check(head.fields().values(header), keys)
+                    .map_err(Rejection::ApiKey)?;
+                api_key = Some(caller);
+            }
         }
     }
     let backends = match &rule.outcome {
@@ -611,6 +629,7 @@ fn decide_with<'a, H: Head>(
                 status: redirect.status(),
                 location,
                 verified,
+                api_key,
             }));
         }
     };
@@ -715,15 +734,20 @@ fn decide_with<'a, H: Head>(
     if found.trailer {
         head.remove_where(|name| name.eq_ignore_ascii_case(b"trailer"))?;
     }
-    // A token that passed goes no further than the gateway unless the rule forwards it:
-    // neither to the backend nor to a mirror. A rule's own header changes, after, may set
-    // the field for the backend afresh.
-    if let Some(CompiledAuth::Jwt {
-        forward_token: false,
-        ..
-    }) = &rule.auth
-    {
-        head.remove_where(|name| name.eq_ignore_ascii_case(b"authorization"))?;
+    // A token or a key that passed goes no further than the gateway unless the rule
+    // forwards it: neither to the backend nor to a mirror. A rule's own header changes,
+    // after, may set the field for the backend afresh.
+    match &rule.auth {
+        Some(CompiledAuth::Jwt {
+            forward_token: false,
+            ..
+        }) => head.remove_where(|name| name.eq_ignore_ascii_case(b"authorization"))?,
+        Some(CompiledAuth::ApiKey {
+            header,
+            forward_key: false,
+            ..
+        }) => head.remove_where(|name| name.eq_ignore_ascii_case(header.as_str().as_bytes()))?,
+        _ => {}
     }
     // Then the rule's changes, in its order, and the copies made between them.
     for step in &rule.steps {
@@ -762,6 +786,7 @@ fn decide_with<'a, H: Head>(
         limited,
         client: address,
         verified,
+        api_key,
     }))
 }
 
@@ -3807,5 +3832,178 @@ issuers:
         );
         assert!(decided.is_ok());
         assert_eq!(open.headers[AUTHORIZATION], "Bearer anything");
+    }
+
+    /// A config of rules taking API keys of the set `shop`, from `X-Api-Key`: `/orders`,
+    /// the key taken off and its mirror placed before a header change; `/keep` forwarding
+    /// it; `/backend` setting the field afresh for its backend; `/old` redirecting to https.
+    fn under_keys() -> (Compiled, JwtKeys) {
+        let yaml = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+  secure: { address: "[::]:8443", protocol: https, proxy_protocol: off, tls: { certificates: [secure], without_sni: secure }, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: api
+    listeners: [web, secure]
+    hostnames: [{ name: api.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /orders } }]
+        auth: { api_key: { keys: shop, header: X-Api-Key } }
+        filters:
+          - { type: request_mirror, upstream: copies, fraction: { numerator: 1, denominator: 1 } }
+          - { type: request_header_modifier, set: [{ name: x-changed, value: "1" }] }
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+      - matches: [{ path: { prefix: /keep } }]
+        auth: { api_key: { keys: shop, header: x-api-key, forward_key: true } }
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+      - matches: [{ path: { prefix: /backend } }]
+        auth: { api_key: { keys: shop, header: x-api-key } }
+        filters:
+          - { type: request_header_modifier, set: [{ name: X-Api-Key, value: for-the-backend }] }
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+      - matches: [{ path: { prefix: /old } }]
+        auth: { api_key: { keys: shop, header: x-api-key } }
+        redirect: { status: 301, scheme: https, query: keep }
+upstreams:
+  orders: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9000"] } }
+  copies: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9001"] } }
+"#;
+        let mut config = shop_config(yaml);
+        let shop = [
+            crate::api_key::line("acme", "acme-key-0123456789"),
+            crate::api_key::line("acme", "acme-next-0123456789"),
+            crate::api_key::line("partner", "partner-key-0123456789"),
+        ]
+        .concat();
+        config.api_keys.insert("shop".to_owned(), shop);
+        let compiled = compile(&config).unwrap();
+        let (keys, _) = JwtKeys::of(compiled.issuers().iter().map(|issuer| &**issuer));
+        (compiled, keys)
+    }
+
+    /// The caller of the API key a request was forwarded with, by its rule's set.
+    fn caller_of<'a>(forward: &Forward<'a>) -> Option<&'a str> {
+        let Some(CompiledAuth::ApiKey { keys, .. }) = &forward.rule.auth else {
+            return None;
+        };
+        keys.name(forward.api_key?)
+    }
+
+    /// A key a caller holds lets its request through as that caller, by either of its keys,
+    /// and is taken off it, from the copy for its mirror too; a rule that forwards it keeps
+    /// it; a rule's own change may set the field afresh for its backend. It reads no time.
+    #[test]
+    fn a_key_a_caller_holds_passes_and_is_taken_off_unless_forwarded() {
+        let under = under_keys();
+        let (compiled, keys) = &under;
+        let web = compiled
+            .listeners()
+            .iter()
+            .find(|l| l.name == "web")
+            .unwrap();
+        let keyed = |path: &str, key: &str| {
+            head(
+                path,
+                &[
+                    ("host", "api.example.com"),
+                    ("x-api-key", key),
+                    ("x-other", "kept"),
+                ],
+            )
+        };
+        let mut head = keyed("/orders/7", "acme-key-0123456789");
+        let forward = forwarding(
+            super::decide(
+                compiled,
+                keys,
+                web,
+                &mut head,
+                &peer(),
+                &mut || 0,
+                &mut || panic!("the time asked of an API key"),
+                None,
+            )
+            .unwrap(),
+        );
+        assert_eq!(caller_of(&forward), Some("acme"));
+        assert!(forward.verified.is_none());
+        assert!(head.headers.get("x-api-key").is_none());
+        assert_eq!(head.headers["x-other"], "kept");
+        let copied = forward.mirrors[0]
+            .own
+            .as_ref()
+            .expect("a copy before the change");
+        assert!(copied.fields.get("x-api-key").is_none());
+
+        let mut next = keyed("/orders/7", "acme-next-0123456789");
+        let forward = forwarding(decided_under(&under, "web", &mut next).unwrap());
+        assert_eq!(caller_of(&forward), Some("acme"), "a caller's second key");
+
+        let mut kept = keyed("/keep", "partner-key-0123456789");
+        let forward = forwarding(decided_under(&under, "web", &mut kept).unwrap());
+        assert_eq!(caller_of(&forward), Some("partner"));
+        assert_eq!(kept.headers["x-api-key"], "partner-key-0123456789");
+
+        let mut own = keyed("/backend", "partner-key-0123456789");
+        assert!(decided_under(&under, "web", &mut own).is_ok());
+        assert_eq!(own.headers["x-api-key"], "for-the-backend");
+    }
+
+    /// Each fault of a key is a rejection of its own, 401, the request left as it came; a
+    /// key in `Authorization` is no key. A redirect to https asks none; one elsewhere does.
+    #[test]
+    fn a_key_refused_is_answered_by_its_reason() {
+        let under = under_keys();
+        let refused = |fields: &[(&str, &str)]| {
+            let fields: Vec<(&str, &str)> = [("host", "api.example.com")]
+                .into_iter()
+                .chain(fields.iter().copied())
+                .collect();
+            let mut head = head("/orders/7", &fields);
+            let decided = decided_under(&under, "web", &mut head).map(|_| ());
+            for (name, value) in &fields {
+                assert_eq!(head.headers[*name], *value, "the request as it came");
+            }
+            decided
+        };
+        let long = "k".repeat(crate::api_key::LONGEST_KEY + 1);
+        for (fields, refusal) in [
+            (vec![], ApiKeyRefusal::Missing),
+            (
+                vec![("authorization", "Bearer acme-key-0123456789")],
+                ApiKeyRefusal::Missing,
+            ),
+            (vec![("x-api-key", "")], ApiKeyRefusal::Missing),
+            (vec![("x-api-key", long.as_str())], ApiKeyRefusal::TooLong),
+            (
+                vec![("x-api-key", "acme-key-012345678")],
+                ApiKeyRefusal::Unknown,
+            ),
+        ] {
+            let rejection = refused(&fields).unwrap_err();
+            assert_eq!(rejection, Rejection::ApiKey(refusal), "{fields:?}");
+            assert_eq!(rejection.status(), StatusCode::UNAUTHORIZED);
+        }
+        let mut twice = head(
+            "/orders/7",
+            &[
+                ("host", "api.example.com"),
+                ("x-api-key", "acme-key-0123456789"),
+                ("x-api-key", "acme-key-0123456789"),
+            ],
+        );
+        assert_eq!(
+            decided_under(&under, "web", &mut twice).map(|_| ()),
+            Err(Rejection::ApiKey(ApiKeyRefusal::Repeated))
+        );
+        assert_eq!(
+            Rejection::ApiKey(ApiKeyRefusal::Unknown).reason(),
+            "auth_api_key_unknown"
+        );
+        let mut plain = head("/old", &[("host", "api.example.com")]);
+        assert!(matches!(
+            decided_under(&under, "web", &mut plain),
+            Ok(Decision::Redirect(_))
+        ));
     }
 }

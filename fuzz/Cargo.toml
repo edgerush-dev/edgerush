@@ -286,3 +286,10 @@ path = "fuzz_targets/jwt_key_set.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "api_keys"
+path = "fuzz_targets/api_keys.rs"
+test = false
+doc = false
+bench = false

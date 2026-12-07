@@ -668,3 +668,107 @@ async fn limits_keyed_by_a_tokens_principal_and_claims_count_each_caller() {
         })
         .await;
 }
+
+/// A data plane whose `/orders` takes keys of the set `shop` from `x-api-key` — two of
+/// `acme`'s and one of `partner`'s — and whose `/open` asks for none, both under the data
+/// plane's limit of two an hour for each key's caller, enforced in local mode.
+fn under_api_key_limits(upstream: SocketAddr) -> Config {
+    let yaml = format!(
+        r#"
+listeners:
+  web: {{ address: "127.0.0.1:0", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{{ name: "*", falls_through: true }}]
+    rules:
+      - matches: [{{ path: {{ prefix: /orders }} }}]
+        auth: {{ api_key: {{ keys: shop, header: x-api-key }} }}
+        forward: {{ backends: [{{ upstream: up, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /open }} }}]
+        forward: {{ backends: [{{ upstream: up, weight: 1 }}] }}
+upstreams:
+  up: {{ load_balancer: p2c, endpoints: {{ listed: ["{upstream}"] }} }}
+"#
+    );
+    let mut config: Config = serde_saphyr::from_str(&yaml).unwrap();
+    let shop = [
+        crate::api_key::line("acme", "acme-key-0123456789"),
+        crate::api_key::line("acme", "acme-next-0123456789"),
+        crate::api_key::line("partner", "partner-key-0123456789"),
+    ]
+    .concat();
+    config.api_keys.insert("shop".to_owned(), shop);
+    config.limits = Some(
+        serde_saphyr::from_str(
+            r#"global: { rate_limits: [per-caller] }
+limits:
+  - { name: per-caller, key: auth.api_key, model: { bucket: { rate: 2/h, burst: 2 } } }
+"#,
+        )
+        .unwrap(),
+    );
+    config.rate_limiting = local_mode();
+    config
+}
+
+/// A limit keyed by an API key's name counts each caller once, whichever of its keys it
+/// brings, after the key is taken off; another caller has a count of its own; a rule that
+/// asks for no key is not under it.
+#[tokio::test]
+async fn a_limit_keyed_by_an_api_keys_name_counts_each_caller() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (upstream, _) = counting_upstream().await;
+            let config = under_api_key_limits(upstream);
+            let proxy = Arc::new(started(&config, NonZeroUsize::MIN));
+            let limits = H1Limits {
+                sweep: Duration::from_millis(20),
+                ..H1Limits::default()
+            };
+            let worker = Worker::made(Arc::clone(&proxy), limits, SHORT, 0, None);
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = socket.local_addr().unwrap();
+            let _maintained = tokio::task::spawn_local(Rc::clone(&worker).maintain());
+            let _serving = tokio::task::spawn_local(Rc::clone(&worker).serve(0, socket));
+            let get = |path: &str, key: &str| {
+                let key = if key.is_empty() {
+                    String::new()
+                } else {
+                    format!("x-api-key: {key}\r\n")
+                };
+                format!(
+                    "GET {path} HTTP/1.1\r\nhost: api.example.com\r\nconnection: close\r\n{key}\r\n"
+                )
+                .into_bytes()
+            };
+            let status = |answer: &str| answer[9..12].to_owned();
+            // Acme's two, by each of its keys, then its bucket is empty, whichever it brings.
+            for key in ["acme-key-0123456789", "acme-next-0123456789"] {
+                let answer = h1_answer(front, &get("/orders", key)).await;
+                assert_eq!(status(&answer), "200", "{answer}");
+            }
+            let answer = h1_answer(front, &get("/orders", "acme-key-0123456789")).await;
+            assert!(
+                answer.starts_with("HTTP/1.1 429 ")
+                    && answer.contains("\r\nratelimit: \"per-caller\";r=0;"),
+                "{answer}"
+            );
+            // Partner is another caller.
+            let answer = h1_answer(front, &get("/orders", "partner-key-0123456789")).await;
+            assert_eq!(status(&answer), "200", "{answer}");
+            // A rule that asks for no key is not under the limit, key or none.
+            for key in ["", "acme-key-0123456789"] {
+                let answer = h1_answer(front, &get("/open", key)).await;
+                assert_eq!(status(&answer), "200", "{answer}");
+            }
+            let scrape = proxy.metrics();
+            for (outcome, count) in [("admitted", 3), ("refused", 1), ("unkeyed", 0)] {
+                let line = format!(
+                    "edgerush_rate_limit_decisions_total{{limit=\"per-caller\",outcome=\"{outcome}\"}} {count}\n"
+                );
+                assert!(scrape.contains(&line), "{line}{scrape}");
+            }
+        })
+        .await;
+}

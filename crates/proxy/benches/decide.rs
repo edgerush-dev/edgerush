@@ -90,6 +90,30 @@ fn shop() -> Compiled {
     compile(&config).expect("valid config")
 }
 
+/// The shop with a rule `/orders` taking API keys from `x-api-key`, of a set of 1,024, the
+/// most a set holds: `caller-<n>`'s key `key-<n>`, `n` in 16 digits.
+fn keyed() -> Compiled {
+    let rule = "    rules:
+      - matches:
+          - path: { prefix: /orders }
+        auth: { api_key: { keys: callers, header: x-api-key } }
+        forward:
+          backends:
+            - { upstream: pages, weight: 1 }
+";
+    let yaml = SHOP.replacen("    rules:\n", rule, 1);
+    let mut config: Config = serde_saphyr::from_str(&yaml).expect("valid YAML");
+    let set: String = (0..1024)
+        .map(|n| {
+            let digest = boring::sha::sha256(format!("key-{n:016}").as_bytes());
+            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("caller-{n}:{hex}\n")
+        })
+        .collect();
+    config.api_keys.insert("callers".to_owned(), set);
+    compile(&config).expect("valid config")
+}
+
 /// The same over TLS, on a port two listeners share: the shop's, and a catch-all.
 fn shared() -> Compiled {
     secured(r#"[{ hostnames: [{ name: shop.example.com }] }, { hostnames: [{ name: "*" }] }]"#)
@@ -235,6 +259,29 @@ fn draw() -> u64 {
     shop(),
     peer(),
     mapped(head("/old/orders/42?expand=items", Some("shop.example.com")))
+)]
+#[bench::keyed_shop_without_auth(
+    keyed(),
+    peer(),
+    mapped(head("/pages/about?lang=en", Some("shop.example.com")))
+)]
+#[bench::api_key_passes(
+    keyed(),
+    peer(),
+    mapped(head_with(
+        "/orders/42",
+        Some("shop.example.com"),
+        &[("x-api-key", "key-0000000000000512")]
+    ))
+)]
+#[bench::api_key_unknown(
+    keyed(),
+    peer(),
+    mapped(head_with(
+        "/orders/42",
+        Some("shop.example.com"),
+        &[("x-api-key", "key-9999999999999999")]
+    ))
 )]
 #[bench::tls_usual_form(
     alone(),

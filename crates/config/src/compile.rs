@@ -2,7 +2,7 @@
 //! names are resolved to positions, and every problem is reported with its place, not only
 //! the first.
 
-use crate::auth::{CompiledAuth, MOST_ISSUERS, compile_issuers, rule_auth};
+use crate::auth::{CompiledAuth, MOST_ISSUERS, compile_api_keys, compile_issuers, rule_auth};
 #[cfg(test)]
 use crate::backends::Destination;
 use crate::backends::{UpstreamId, WeightedBackends};
@@ -785,7 +785,7 @@ fn rule_limits(
             if keyed_by_it {
                 errors.push(place.problem(Problem::LimitKeyCredential {
                     limit: limit.name.clone(),
-                    header,
+                    header: header.to_owned(),
                     instead,
                 }));
             }
@@ -1938,6 +1938,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
         }
     }
     let issuers = compile_issuers(&config.issuers, &mut errors);
+    let api_keys = compile_api_keys(&config.api_keys, &mut errors);
     let mut rules = Vec::new();
     // The limits on some rule, by name.
     let mut placed: HashSet<String> = HashSet::new();
@@ -2018,7 +2019,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 steps,
                 mirrors,
             } = filters(rule, &upstream_ids, &place, &mut errors);
-            let mut auth = rule_auth(rule.auth.as_ref(), &issuers, &place, &mut errors);
+            let mut auth = rule_auth(rule.auth.as_ref(), &issuers, &api_keys, &place, &mut errors);
             let limits = rule_limits(&engine, route, rule, auth.as_ref(), &place, &mut errors);
             placed.extend(limits.iter().map(|limit| limit.name.clone()));
             if let Some(CompiledAuth::Jwt { claims, .. }) = &mut auth {
@@ -3174,6 +3175,8 @@ pub enum Object {
     Limits,
     /// The issuer of JSON Web Tokens of this name.
     Issuer(String),
+    /// The set of API keys of this name.
+    ApiKeys(String),
 }
 
 /// A place in a config: a listener, or a route, a rule in it, a match or a backend in the
@@ -3234,6 +3237,7 @@ impl fmt::Display for Place {
             Object::Limit(name) => write!(f, "limit `{name}`")?,
             Object::Limits => write!(f, "the rate limits")?,
             Object::Issuer(name) => write!(f, "issuer `{name}`")?,
+            Object::ApiKeys(name) => write!(f, "API keys `{name}`")?,
         }
         if let Some(rule) = self.rule {
             write!(f, ", rules[{rule}]")?;
@@ -3525,7 +3529,7 @@ pub enum Problem {
         /// The limit.
         limit: String,
         /// The header.
-        header: &'static str,
+        header: String,
         /// What to key it by instead.
         instead: &'static str,
     },
@@ -3835,6 +3839,20 @@ pub enum Problem {
     /// A rule names an issuer the config does not have.
     #[error("there is no issuer `{0}`")]
     UnknownIssuer(String),
+    /// A set of API keys that cannot be used.
+    #[error("{0}")]
+    ApiKeys(crate::ApiKeysError),
+    /// A rule names a set of API keys the config does not have.
+    #[error("there are no API keys `{0}`")]
+    UnknownApiKeys(String),
+    /// A rule's API key read from a header that cannot be one.
+    #[error("`auth.api_key.header`: `{0}` is not a header's name")]
+    AuthKeyHeader(String),
+    /// A rule's API key read from `Authorization`, which is a token's.
+    #[error(
+        "`auth.api_key.header` is `Authorization`, a token's: an API key comes in a header of its own"
+    )]
+    AuthKeyAuthorization,
 }
 
 #[cfg(test)]

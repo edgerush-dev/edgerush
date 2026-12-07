@@ -413,7 +413,7 @@ async fn each_translation_is_said_and_written_as_a_harness_file() {
     );
     let file: HarnessFile =
         serde_saphyr::from_str(&std::fs::read_to_string(&written).unwrap()).unwrap();
-    let config: Config = file.into_config(BTreeMap::new(), None, BTreeMap::new());
+    let config: Config = file.into_config(BTreeMap::new(), None, BTreeMap::new(), BTreeMap::new());
     let routes: Vec<&str> = config
         .routes
         .iter()
@@ -2376,7 +2376,7 @@ fn the_leaders_config_kept_is_said_and_written_as_a_translation_is() {
     let file: HarnessFile =
         serde_saphyr::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(
-        file.into_config(BTreeMap::new(), None, BTreeMap::new()),
+        file.into_config(BTreeMap::new(), None, BTreeMap::new(), BTreeMap::new()),
         config
     );
 }

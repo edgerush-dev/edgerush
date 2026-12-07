@@ -4,6 +4,13 @@
   "description": "A data plane's config file, as the development harness (`edgerush proxy --config`) reads\nit: the config's sections, and the files of the certificates they name. The file and\nthose certificate files are read again every second; a change takes over without\ndropping a request, and a file that is not valid leaves the config before it running.\nListeners are bound at the start: one that is new or has moved, or HTTP/3 turned on or\noff, takes a restart.",
   "type": "object",
   "properties": {
+    "api_keys": {
+      "description": "The sets of API keys that rules take, by name, each naming its file: read again\nwith the config file.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ApiKeysFile"
+      }
+    },
     "certificates": {
       "description": "The files of each certificate that listeners and upstreams name, by its name. A key\nis never written into the config file itself.",
       "type": "object",
@@ -122,6 +129,43 @@
             "file"
           ]
         }
+      ]
+    },
+    "ApiKeyAuth": {
+      "description": "A rule's API key: from which header, of which set, and whether the backend is sent it.",
+      "type": "object",
+      "properties": {
+        "forward_key": {
+          "description": "Whether a request that passed is sent on with its key. Left out, the header is\ntaken off before it goes to a backend or a mirror.",
+          "type": "boolean"
+        },
+        "header": {
+          "description": "The header a request brings its key in, the whole of its value the key: never\n`Authorization`, which is a token's (03 §5).",
+          "type": "string"
+        },
+        "keys": {
+          "description": "The set its keys are of, by its name among the config's `api_keys`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "keys",
+        "header"
+      ]
+    },
+    "ApiKeysFile": {
+      "description": "A set of API keys as the harness file states one: the file it is written in, a key a\nline as `name:<the key's SHA-256 in hex>`, never the key; `#` lines and blank lines\nskipped.",
+      "type": "object",
+      "properties": {
+        "file": {
+          "description": "The file, relative to the config file's directory unless it is absolute.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file"
       ]
     },
     "Backend": {
@@ -1828,6 +1872,19 @@
           "additionalProperties": false,
           "required": [
             "jwt"
+          ]
+        },
+        {
+          "description": "An API key of a set it names.",
+          "type": "object",
+          "properties": {
+            "api_key": {
+              "$ref": "#/$defs/ApiKeyAuth"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "api_key"
           ]
         },
         {
