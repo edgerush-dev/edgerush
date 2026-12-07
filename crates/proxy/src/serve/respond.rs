@@ -34,7 +34,7 @@ use crate::way_back;
 use crate::websocket::{self, Key};
 use arc_swap::Guard;
 use edgerush_config::{
-    CompiledAuth, CompiledRateLimiting, CompiledRule, RequestId, UpstreamProtocol,
+    Caller, CompiledAuth, CompiledRateLimiting, CompiledRule, RequestId, UpstreamProtocol,
 };
 use edgerush_filters::request_id;
 use edgerush_jwt::Verified;
@@ -565,7 +565,7 @@ impl Worker {
                 peer: client.peer().map(|peer| peer.ip()),
             };
             let slots = directed.limit_slots.as_deref().unwrap_or_default();
-            let established = established(rule, directed.verified.as_deref());
+            let established = established(rule, directed.verified.as_deref(), directed.api_key);
             let dry = directed.limited & dry_runs(rule);
             let enforced = directed.limited & !dry;
             if enforced != 0 {
@@ -1081,7 +1081,10 @@ impl Proxy {
                 if let Some(logging) = &logging {
                     let route = snapshot.config.route_name(redirected.id.route);
                     logging.routed(route.unwrap_or_default(), redirected.id.rule, None);
-                    logging.authenticated(redirected.verified.as_deref());
+                    logging.authenticated(
+                        redirected.verified.as_deref(),
+                        caller(redirected.rule, redirected.api_key),
+                    );
                 }
                 return Ok(Directing::Redirect(Redirect {
                     rule: redirected
@@ -1104,7 +1107,10 @@ impl Proxy {
                 forward.id.rule,
                 name.map(|upstream| upstream.name.as_str()),
             );
-            logging.authenticated(forward.verified.as_deref());
+            logging.authenticated(
+                forward.verified.as_deref(),
+                caller(forward.rule, forward.api_key),
+            );
         }
         let endpoints = snapshot.endpoints.get(upstream).ok_or(Answer::NoBackend)?;
         let destinations = snapshot.destinations.of(upstream);
@@ -1291,6 +1297,7 @@ impl Proxy {
             limited: forward.limited,
             client: (forward.limited != 0).then_some(forward.client),
             verified: forward.verified.filter(|_| forward.limited != 0),
+            api_key: forward.api_key.filter(|_| forward.limited != 0),
             limit_slots: (forward.limited != 0).then(|| Arc::clone(&snapshot.limit_slots)),
             upstream: balance,
             endpoint: Arc::clone(identity),
@@ -1525,17 +1532,29 @@ fn unix_millis() -> u64 {
         })
 }
 
-/// What a request's token established under `rule`, with the claims its check was asked
-/// for, for its limits' keys: none for a rule that asks for no token.
+/// What a request's authentication established under `rule`, for its limits' keys: its
+/// token's, with the claims its check was asked for, or its API key's caller; none for a
+/// rule that asks for neither.
 fn established<'r>(
     rule: &'r CompiledRule,
     verified: Option<&'r Verified>,
+    api_key: Option<Caller>,
 ) -> Option<Established<'r>> {
-    let Some(CompiledAuth::Jwt { claims, .. }) = &rule.auth else {
+    match &rule.auth {
+        Some(CompiledAuth::Jwt { claims, .. }) => Some(Established::Token {
+            verified: verified?,
+            claims,
+        }),
+        Some(CompiledAuth::ApiKey { .. }) => caller(rule, api_key).map(Established::Key),
+        Some(CompiledAuth::Invalid(_)) | None => None,
+    }
+}
+
+/// The name of the caller at `api_key` in `rule`'s set of API keys, under a rule that asks
+/// for a key.
+fn caller(rule: &CompiledRule, api_key: Option<Caller>) -> Option<&str> {
+    let Some(CompiledAuth::ApiKey { keys, .. }) = &rule.auth else {
         return None;
     };
-    Some(Established {
-        verified: verified?,
-        claims,
-    })
+    keys.name(api_key?)
 }

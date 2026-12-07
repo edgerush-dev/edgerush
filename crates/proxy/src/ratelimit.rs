@@ -112,14 +112,20 @@ struct ByKey<'f> {
     established: Option<Established<'f>>,
 }
 
-/// What a request's token established, with the claims its rule's check was asked for, in
-/// their order: a limit keyed by a claim finds it at the claim's place among them.
+/// What a request's authentication established, for its limits' keys.
 #[derive(Clone, Copy)]
-pub(crate) struct Established<'f> {
-    /// What the token established.
-    pub(crate) verified: &'f Verified,
-    /// The claims its check was asked for.
-    pub(crate) claims: &'f [Box<str>],
+pub(crate) enum Established<'f> {
+    /// A token's: what it established, with the claims its rule's check was asked for, in
+    /// their order, so that a limit keyed by a claim finds it at the claim's place among
+    /// them.
+    Token {
+        /// What the token established.
+        verified: &'f Verified,
+        /// The claims its check was asked for.
+        claims: &'f [Box<str>],
+    },
+    /// An API key's: the name of the caller it is of.
+    Key(&'f str),
 }
 
 /// What a request's keys are read from: its client, and, where a limit may be keyed by a
@@ -169,9 +175,12 @@ impl<F: edgerush_router::Fields + ?Sized> HeaderLookup for LookUp<'_, F> {
 }
 
 impl Context for ByKey<'_> {
-    // An API key's name and a user come with their authentication (#741).
-    fn text(&self, _: Text) -> Option<&str> {
-        None
+    fn text(&self, field: Text) -> Option<&str> {
+        match (field, self.established?) {
+            (Text::ApiKey, Established::Key(name)) => Some(name),
+            // A user comes with basic authentication.
+            _ => None,
+        }
     }
 
     fn address(&self, field: Address) -> Option<IpAddr> {
@@ -187,19 +196,21 @@ impl Context for ByKey<'_> {
             // Among the few its rule's limits read, found by name: a limit keyed by a claim
             // reads one.
             Named::Claim => {
-                let established = self.established?;
-                let at = established
-                    .claims
-                    .iter()
-                    .position(|claim| **claim == *name)?;
-                established.verified.claim(at)
+                let Established::Token { verified, claims } = self.established? else {
+                    return None;
+                };
+                let at = claims.iter().position(|claim| **claim == *name)?;
+                verified.claim(at)
             }
             Named::Query | Named::Cookie => None,
         }
     }
 
     fn principal(&self) -> Option<(&str, &str)> {
-        self.established?.verified.principal()
+        match self.established? {
+            Established::Token { verified, .. } => verified.principal(),
+            Established::Key(_) => None,
+        }
     }
 }
 

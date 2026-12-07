@@ -958,6 +958,10 @@ struct Directed {
     /// asks for one ([`crate::request::Forward::verified`]): what its limits' keys read too.
     /// Boxed, as it is made: a request without it holds nothing more than a pointer.
     verified: Option<Box<edgerush_jwt::Verified>>,
+    /// For a request under any rate limit, its API key's caller in its rule's set, under a
+    /// rule that asks for a key
+    /// ([`crate::request::Forward::api_key`]): what its limits' keys read too.
+    api_key: Option<edgerush_config::Caller>,
     /// The worker's state for its upstream: where it is counted, the places it holds, its
     /// retry budget and its balancer.
     upstream: Rc<balancing::Upstream>,

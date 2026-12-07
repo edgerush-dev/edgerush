@@ -58,6 +58,11 @@ pub struct Config {
     /// from can carry a key.
     #[serde(skip)]
     pub certificates: BTreeMap<String, Certificate>,
+    /// The sets of API keys rules take, by name ([03 §5](../../../docs/03-data-plane.md)),
+    /// each written as [`crate::CompiledApiKeys`] reads one, of keys' digests alone: a
+    /// resource of its own, as certificates are, never written with the config.
+    #[serde(skip)]
+    pub api_keys: BTreeMap<String, String>,
     /// The rate-limiting engine's configuration, if rate limiting is on: a resource of its
     /// own as certificates are ([07 §2](../../../docs/07-config-and-dsl.md)), whose limits
     /// routes and route rules name.

@@ -61,6 +61,8 @@ pub(super) struct Logging {
     rule: Cell<Option<usize>>,
     /// The principal of the token the request passed with: its issuer and its subject.
     principal: Cell<Option<(Span, Span)>>,
+    /// The name of the API key the request passed with.
+    api_key: Cell<Option<Span>>,
     upstream: Cell<Option<Span>>,
     endpoint: Cell<Option<SocketAddr>>,
     tries: Cell<u32>,
@@ -141,6 +143,7 @@ impl Logging {
             route: Cell::new(None),
             rule: Cell::new(None),
             principal: Cell::new(None),
+            api_key: Cell::new(None),
             upstream: Cell::new(None),
             endpoint: Cell::new(None),
             tries: Cell::new(0),
@@ -185,18 +188,28 @@ impl Logging {
         self.rule.set(Some(rule));
     }
 
-    /// Notes what the request's token established, if it passed with one: its principal,
-    /// copied while it is in hand.
-    pub(super) fn authenticated(&self, verified: Option<&edgerush_jwt::Verified>) {
-        let Some((issuer, subject)) = verified.and_then(edgerush_jwt::Verified::principal) else {
+    /// Notes what the request's authentication established, if it passed one: its token's
+    /// principal, or its API key's name, copied while it is in hand.
+    pub(super) fn authenticated(
+        &self,
+        verified: Option<&edgerush_jwt::Verified>,
+        api_key: Option<&str>,
+    ) {
+        let principal = verified.and_then(edgerush_jwt::Verified::principal);
+        if principal.is_none() && api_key.is_none() {
             return;
-        };
+        }
         let Ok(mut texts) = self.texts.try_borrow_mut() else {
             return;
         };
-        let issuer = keep(&mut texts, issuer);
-        self.principal
-            .set(Some((issuer, keep(&mut texts, subject))));
+        if let Some((issuer, subject)) = principal {
+            let issuer = keep(&mut texts, issuer);
+            self.principal
+                .set(Some((issuer, keep(&mut texts, subject))));
+        }
+        if let Some(name) = api_key {
+            self.api_key.set(Some(keep(&mut texts, name)));
+        }
     }
 
     /// Notes a try, to `endpoint`.
@@ -295,6 +308,7 @@ impl Logging {
                 .principal
                 .get()
                 .and_then(|(issuer, subject)| Some((text(issuer)?, text(subject)?))),
+            api_key: self.api_key.get().and_then(text),
             upstream: self.upstream.get().and_then(text),
             endpoint: self.endpoint.get(),
             tries: Some(self.tries.get()).filter(|tries| *tries > 0),

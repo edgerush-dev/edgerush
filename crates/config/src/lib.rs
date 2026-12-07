@@ -16,6 +16,7 @@
 //! from its file ([`ServiceFile`]); and how a data plane's memory limit is shared out
 //! ([`memory`]).
 
+mod api_keys;
 mod auth;
 mod backends;
 mod compile;
@@ -28,7 +29,8 @@ pub mod memory;
 mod route;
 mod service_file;
 
-pub use auth::{CompiledAuth, IssuerKeys, JwtAuth, JwtIssuer, MOST_ISSUERS, RuleAuth};
+pub use api_keys::{ApiKeysError, Caller, CompiledApiKeys, MOST_API_KEYS};
+pub use auth::{ApiKeyAuth, CompiledAuth, IssuerKeys, JwtAuth, JwtIssuer, MOST_ISSUERS, RuleAuth};
 pub use backends::{Destination, UpstreamId, WeightedBackends};
 pub use compile::{
     Compiled, CompiledDataPlane, CompiledForwarding, CompiledListener, CompiledMirror,
@@ -52,7 +54,7 @@ pub use config::{
 pub use dns::{DnsName, DnsNameError};
 /// The authentication that establishes what a limit's key reads (07 §2).
 pub use edgerush_rules::Method as AuthMethod;
-pub use harness_file::{CertificateFiles, HarnessFile, IssuerFile};
+pub use harness_file::{ApiKeysFile, CertificateFiles, HarnessFile, IssuerFile};
 pub use kubernetes::{KubernetesService, ServiceName, ServiceNameError, ServicePort};
 pub use limits::{
     Bucket, CompiledLimit, CompiledModel, Global, Limit, LimitMatch, Limits, Model, Rolling, Window,

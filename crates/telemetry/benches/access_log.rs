@@ -41,6 +41,7 @@ fn proxied() -> Record<'static> {
         route: Some("shop"),
         rule: Some(2),
         principal: None,
+        api_key: None,
         upstream: Some("orders"),
         endpoint: Some("10.1.2.3:8080".parse().expect("an address")),
         tries: Some(1),
@@ -73,6 +74,15 @@ fn escaped() -> Record<'static> {
 fn authenticated() -> Record<'static> {
     Record {
         principal: Some(("https://idp.example.com/", "auth0|65f1c3a9d2e4b7a8c9d0e1f2")),
+        ..proxied()
+    }
+}
+
+/// A request that passed with an API key, its caller's name logged.
+fn keyed() -> Record<'static> {
+    Record {
+        principal: None,
+        api_key: Some("partner-k3"),
         ..proxied()
     }
 }
@@ -112,6 +122,7 @@ fn connection() -> Record<'static> {
 #[bench::ipv6_request(from_ipv6(), batch())]
 #[bench::escaped_path(escaped(), batch())]
 #[bench::authenticated_request(authenticated(), batch())]
+#[bench::api_key_request(keyed(), batch())]
 #[bench::tcp_connection(connection(), batch())]
 fn write(record: Record<'static>, mut out: Vec<u8>) -> Vec<u8> {
     black_box(&record).write(&mut out);

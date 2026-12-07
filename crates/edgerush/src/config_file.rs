@@ -13,7 +13,8 @@
 //! along.
 
 use edgerush_config::{
-    Certificate, CertificateFiles, Compiled, ConfigError, HarnessFile, IssuerFile, Limits, compile,
+    ApiKeysFile, Certificate, CertificateFiles, Compiled, ConfigError, HarnessFile, IssuerFile,
+    Limits, compile,
 };
 use edgerush_explain::Snapshot;
 use std::collections::BTreeMap;
@@ -114,8 +115,9 @@ fn compiled(yaml: &[u8], directory: &Path) -> (Vec<Seen>, Result<Compiled, Rejec
     let (mut seen, certificates) = certificates(&file.certificates, directory);
     let limits = limits(file.limits_file.as_deref(), directory, &mut seen);
     let key_sets = key_sets(&file.issuers, directory, &mut seen);
+    let api_keys = api_keys(&file.api_keys, directory, &mut seen);
     let outcome = certificates.and_then(|certificates| {
-        let config = file.into_config(certificates, limits?, key_sets?);
+        let config = file.into_config(certificates, limits?, key_sets?, api_keys?);
         compile(&config).map_err(|problems| Rejected::Invalid(Problems(problems)))
     });
     (seen, outcome)
@@ -186,8 +188,48 @@ pub(crate) fn offline(path: &Path) -> Result<Snapshot, Rejected> {
         &mut Vec::new(),
     )?;
     let key_sets = key_sets(&file.issuers, directory(path), &mut Vec::new())?;
-    let config = file.into_config(named, limits, key_sets);
+    let api_keys = api_keys(&file.api_keys, directory(path), &mut Vec::new())?;
+    let config = file.into_config(named, limits, key_sets, api_keys);
     Snapshot::new(config).map_err(|problems| Rejected::Invalid(Problems(problems)))
+}
+
+/// Reads each set of API keys from the file `named` for it, relative to `directory`; what
+/// was read of each file pushed to `seen`. Whether it is a set is the compiler's to say.
+fn api_keys(
+    named: &BTreeMap<String, ApiKeysFile>,
+    directory: &Path,
+    seen: &mut Vec<Seen>,
+) -> Result<BTreeMap<String, String>, Rejected> {
+    let mut read = BTreeMap::new();
+    let mut unread = Vec::new();
+    for (name, set) in named {
+        let path = directory.join(&set.file);
+        let bytes = fs::read(&path);
+        seen.push(Seen {
+            path: path.clone(),
+            bytes: bytes.as_ref().map(Clone::clone).map_err(io::Error::kind),
+        });
+        let text = bytes.and_then(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "it is not UTF-8"))
+        });
+        match text {
+            Ok(text) => {
+                read.insert(name.clone(), text);
+            }
+            Err(error) => unread.push(Unread {
+                of: "API keys",
+                name: name.clone(),
+                path,
+                error,
+            }),
+        }
+    }
+    if unread.is_empty() {
+        Ok(read)
+    } else {
+        Err(Rejected::ApiKeys(Unreadable(unread)))
+    }
 }
 
 /// Reads each issuer's key set from the file `named` for it, relative to `directory`, for an
@@ -299,6 +341,9 @@ pub(crate) enum Rejected {
     /// Files of its issuers' key sets cannot be read.
     #[error("{0}")]
     KeySets(Unreadable),
+    /// Files of its sets of API keys cannot be read.
+    #[error("{0}")]
+    ApiKeys(Unreadable),
     /// An issuer that states both its keys and the file of its key set, or neither.
     #[error("issuer `{0}`: state its `keys` or its `jwks_file`, one of the two")]
     IssuerKeys(String),
@@ -330,7 +375,7 @@ pub(crate) struct Unreadable(Vec<Unread>);
 /// A certificate's or key set's file that cannot be read.
 #[derive(Debug)]
 struct Unread {
-    /// What it is a file of: `certificate` or `issuer`.
+    /// What it is a file of: `certificate`, `issuer` or `API keys`.
     of: &'static str,
     /// The certificate's or issuer's name.
     name: String,
@@ -806,6 +851,80 @@ limits_file: '{limits_file}'
                 "issuer `idp`: state its `keys` or its `jwks_file`, one of the two"
             );
         }
+    }
+
+    /// A config whose one rule takes the API keys of the set `shop`, read from `file`.
+    fn keyed(file: &str) -> String {
+        format!(
+            r#"
+listeners:
+  web: {{ address: "127.0.0.1:8080", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: shop
+    listeners: [web]
+    hostnames: [{{ name: "*", falls_through: true }}]
+    rules:
+      - matches: [{{ path: {{ prefix: / }} }}]
+        auth: {{ api_key: {{ keys: shop, header: x-api-key }} }}
+        forward: {{ backends: [{{ upstream: up, weight: 1 }}] }}
+upstreams: {{ up: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }} }}
+api_keys: {{ shop: {{ file: '{file}' }} }}
+"#
+        )
+    }
+
+    /// How many keys `compiled`'s one rule takes.
+    fn keys_taken(compiled: &Compiled) -> usize {
+        match &compiled.rules_of(0)[0].auth {
+            Some(edgerush_config::CompiledAuth::ApiKey { keys, .. }) => keys.len(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A set of API keys is read from the file the config names, relative to its directory,
+    /// and a change to that file alone is a change: that is how keys are added, changed and
+    /// taken back. `explain` and `test` read it too.
+    #[test]
+    fn a_set_of_api_keys_is_read_from_its_file_and_looked_at_again() {
+        let scratch = ScratchDir::new("api-keys-file");
+        let one = format!("acme:{}\n", "a".repeat(64));
+        scratch.write("shop.keys", &one);
+        let config = scratch.write("config.yaml", &keyed("shop.keys"));
+        let (mut file, compiled) = ConfigFile::open(config.clone()).unwrap();
+        assert_eq!(keys_taken(&compiled), 1);
+        assert!(file.changed().is_none());
+        scratch.write("shop.keys", &format!("{one}acme:{}\n", "b".repeat(64)));
+        let compiled = file.changed().expect("a change").unwrap();
+        assert_eq!(keys_taken(&compiled), 2);
+        assert!(file.changed().is_none());
+        assert_eq!(keys_taken(offline(&config).unwrap().compiled()), 2);
+    }
+
+    /// A set's file that cannot be read refuses the config, told by its path; one that is
+    /// no set is the compiler's to refuse, told by the set.
+    #[test]
+    fn a_set_of_api_keys_that_cannot_be_read_or_is_none_is_refused() {
+        let scratch = ScratchDir::new("api-keys-unread");
+        let config = scratch.write("config.yaml", &keyed("shop.keys"));
+        let rejected = ConfigFile::open(config.clone()).unwrap_err();
+        assert!(matches!(rejected, Rejected::ApiKeys(_)), "{rejected}");
+        let path = scratch.0.join("shop.keys");
+        let told = rejected.to_string();
+        assert!(
+            told.starts_with(&format!(
+                "API keys `shop`: {} cannot be read: ",
+                path.display()
+            )),
+            "{told}"
+        );
+        assert!(matches!(offline(&config), Err(Rejected::ApiKeys(_))));
+        scratch.write("shop.keys", "acme\n");
+        let rejected = ConfigFile::open(config).unwrap_err();
+        assert!(matches!(rejected, Rejected::Invalid(_)), "{rejected}");
+        assert_eq!(
+            rejected.to_string(),
+            "API keys `shop`: line 1 is not `name:digest`, the digest a key's SHA-256 in hex"
+        );
     }
 
     #[test]

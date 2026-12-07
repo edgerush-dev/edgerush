@@ -1628,3 +1628,51 @@ issuers:
         })
         .await;
 }
+
+/// A request that passed with an API key is logged with its caller's name, never the key,
+/// under the request context's name for it; one refused is logged without one, by its
+/// reason.
+#[tokio::test]
+async fn a_request_that_passed_with_an_api_key_is_logged_with_its_name() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _held) = scripted_upstream().await;
+            let yaml = format!(
+                r#"
+listeners:
+  web: {{ address: "127.0.0.1:0", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{{ name: "*", falls_through: true }}]
+    rules:
+      - matches: [{{ path: {{ prefix: / }} }}]
+        auth: {{ api_key: {{ keys: shop, header: x-api-key }} }}
+        forward: {{ backends: [{{ upstream: up, weight: 1 }}] }}
+upstreams:
+  up: {{ load_balancer: p2c, endpoints: {{ listed: ["{upstream}"] }} }}
+"#
+            );
+            let mut config: Config = serde_saphyr::from_str(&yaml).unwrap();
+            config.api_keys.insert(
+                "shop".to_owned(),
+                crate::api_key::line("partner-k3", "partner-key-0123456789"),
+            );
+            let logged = recording("api-key", config).await;
+            for (key, status) in [("partner-key-0123456789", "200"), ("not-a-key-of-anyone", "401")] {
+                let request = format!(
+                    "GET /a/ok HTTP/1.1\r\nhost: example.test\r\nconnection: close\r\nx-api-key: {key}\r\n\r\n"
+                );
+                let answer = h1_answer(logged.front, request.as_bytes()).await;
+                assert_eq!(&answer[9..12], status, "{answer}");
+            }
+            let records = logged.records(2).await;
+            assert_eq!(records[0]["auth.api_key"], "partner-k3", "{:?}", records[0]);
+            let written = records[0].to_string();
+            assert!(!written.contains("partner-key"), "the key logged: {written}");
+            assert!(records[1].get("auth.api_key").is_none(), "{:?}", records[1]);
+            assert_eq!(records[1]["reason"], "auth_api_key_unknown", "{:?}", records[1]);
+        })
+        .await;
+}

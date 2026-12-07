@@ -777,6 +777,7 @@ fn offered(yaml: &str, last: Option<&Offer>, versions: &mut Versions) -> Offer {
         std::collections::BTreeMap::new(),
         None,
         std::collections::BTreeMap::new(),
+        std::collections::BTreeMap::new(),
     );
     Offer::new(&config, last, versions).expect("an offer")
 }
@@ -994,6 +995,7 @@ fn proxy_serves_what_its_control_plane_sends_and_follows_it() -> io::Result<()> 
         let config = file.into_config(
             std::collections::BTreeMap::new(),
             Some(limits),
+            std::collections::BTreeMap::new(),
             std::collections::BTreeMap::new(),
         );
         Offer::new(&config, Some(last), versions).expect("an offer")

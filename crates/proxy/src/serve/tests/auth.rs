@@ -139,3 +139,82 @@ async fn a_grpc_call_refused_for_its_token_is_unauthenticated() {
         })
         .await;
 }
+
+/// A config whose one rule sends what the keys of the set `shop`, read from `x-api-key`,
+/// let through to `upstream`: `acme`'s key and `partner`'s.
+fn under_keys(upstream: SocketAddr) -> Config {
+    let yaml = format!(
+        r#"
+listeners:
+  web: {{ address: "127.0.0.1:0", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{{ name: "*", falls_through: true }}]
+    rules:
+      - matches: [{{ path: {{ prefix: / }} }}]
+        auth: {{ api_key: {{ keys: shop, header: x-api-key }} }}
+        forward: {{ backends: [{{ upstream: up, weight: 1 }}] }}
+upstreams:
+  up: {{ load_balancer: p2c, endpoints: {{ listed: ["{upstream}"] }} }}
+"#
+    );
+    let mut config: Config = serde_saphyr::from_str(&yaml).unwrap();
+    let shop = [
+        crate::api_key::line("acme", "acme-key-0123456789"),
+        crate::api_key::line("partner", "partner-key-0123456789"),
+    ]
+    .concat();
+    config.api_keys.insert("shop".to_owned(), shop);
+    config
+}
+
+/// An API key refused is answered 401 with the challenge `Key`, its reason counted, and
+/// nothing goes upstream; a key that passes goes no further than the gateway; a gRPC call
+/// with none is `UNAUTHENTICATED`.
+#[tokio::test]
+async fn an_api_key_refused_says_so_and_one_that_passes_is_taken_off() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, heads) = recording_upstream("200 OK");
+            let (front, worker) = serving_config(&under_keys(upstream)).await;
+
+            for fields in ["", "authorization: Bearer acme-key-0123456789\r\n", "x-api-key: not-a-key-of-anyone\r\n"] {
+                let refused = h1_answer(front, &get(fields)).await;
+                assert!(refused.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{refused}");
+                assert!(refused.contains("\r\nwww-authenticate: Key\r\n"), "{refused}");
+            }
+            assert!(heads.borrow().is_empty(), "a refused request went upstream");
+
+            let good = "x-api-key: partner-key-0123456789\r\nx-other: kept\r\n";
+            let passed = h1_answer(front, &get(good)).await;
+            assert!(passed.starts_with("HTTP/1.1 200 OK\r\n"), "{passed}");
+            assert!(!passed.contains("www-authenticate"), "{passed}");
+            let head = heads.borrow()[0].clone();
+            assert!(!head.contains("x-api-key"), "{head}");
+            assert!(head.contains("\r\nx-other: kept\r\n"), "{head}");
+
+            let mut send = h2_library_client(front, &::h2::client::Builder::new()).await;
+            let (answer, _) = send
+                .send_request(grpc_call("/shop.Orders/Get", None), true)
+                .unwrap();
+            assert_eq!(
+                grpc_outcome(answer).await,
+                (StatusCode::OK, "16".to_owned(), true)
+            );
+
+            let scrape = worker.proxy().metrics();
+            for (reason, count) in [
+                ("auth_api_key_missing", 3),
+                ("auth_api_key_unknown", 1),
+                ("auth_missing", 0),
+            ] {
+                let line = format!(
+                    "edgerush_listener_local_answers_total{{listener=\"web\",reason=\"{reason}\"}} {count}\n"
+                );
+                assert!(scrape.contains(&line), "{line}{scrape}");
+            }
+        })
+        .await;
+}

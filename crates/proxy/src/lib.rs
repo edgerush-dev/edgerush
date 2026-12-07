@@ -11,6 +11,7 @@
 //! own and never leaves the thread it was made on.
 
 mod access_log;
+mod api_key;
 // Private, save when the fuzz targets and benchmarks are being built.
 #[cfg(feature = "fuzzing")]
 pub mod balance;
@@ -149,6 +150,7 @@ pub mod websocket;
 #[cfg(not(feature = "fuzzing"))]
 mod websocket;
 
+pub use api_key::ApiKeyRefusal;
 pub use fields::OverlayFull;
 pub use forwarding::{Asked, Client};
 pub use hop_by_hop::ConnectionError;

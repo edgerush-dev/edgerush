@@ -246,7 +246,7 @@ pub struct HeaderExpected {
 }
 
 /// The reasons the request core answers a request itself for, as the metrics name them.
-const ANSWERS: [&str; 25] = [
+const ANSWERS: [&str; 29] = [
     "bad_host",
     "bad_path",
     "bad_connection",
@@ -272,6 +272,10 @@ const ANSWERS: [&str; 25] = [
     "auth_audience",
     "auth_unavailable",
     "auth_invalid",
+    "auth_api_key_missing",
+    "auth_api_key_repeated",
+    "auth_api_key_too_long",
+    "auth_api_key_unknown",
 ];
 
 /// The reasons a `tcp` or `tls` connection is refused for, as the metrics name them.
@@ -771,7 +775,7 @@ fn asked(request: &Request, snapshot: &Snapshot) -> Result<Asking, Problem> {
 mod tests {
     use super::*;
     use edgerush_jwt::Refusal;
-    use edgerush_proxy::{ConnectionError, HostError, Rejection};
+    use edgerush_proxy::{ApiKeyRefusal, ConnectionError, HostError, Rejection};
     use edgerush_router::NormaliseError;
     use http::{Method, Version};
 
@@ -925,6 +929,15 @@ tls_routes:
             ]
             .map(Rejection::Auth),
         );
+        every.extend(
+            [
+                ApiKeyRefusal::Missing,
+                ApiKeyRefusal::Repeated,
+                ApiKeyRefusal::TooLong,
+                ApiKeyRefusal::Unknown,
+            ]
+            .map(Rejection::ApiKey),
+        );
         // A rejection added fails to build here: list it above as well.
         for rejection in &every {
             match rejection {
@@ -940,6 +953,7 @@ tls_routes:
                 | Rejection::Protocol
                 | Rejection::Misdirected
                 | Rejection::Auth(_)
+                | Rejection::ApiKey(_)
                 | Rejection::InvalidAuth => {}
             }
         }
