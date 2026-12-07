@@ -1,0 +1,51 @@
+global:
+  rate_limits: []
+limits:
+- name: platform-per-caller
+  match: null
+  key: auth.principal
+  model:
+    bucket:
+      rate: 100/s
+      burst: 100
+  dry_run: false
+- name: platform-per-user
+  match: null
+  key: auth.user
+  model:
+    bucket:
+      rate: 100/s
+      burst: 100
+  dry_run: false
+- name: per-caller
+  match: null
+  key: auth.principal
+  model:
+    bucket:
+      rate: 10/s
+      burst: 10
+  dry_run: false
+- name: per-client
+  match: null
+  key: client
+  model:
+    bucket:
+      rate: 20/s
+      burst: 20
+  dry_run: false
+- name: per-key
+  match: null
+  key: auth.api_key
+  model:
+    bucket:
+      rate: 30/s
+      burst: 30
+  dry_run: false
+- name: other-per-caller
+  match: null
+  key: auth.principal
+  model:
+    bucket:
+      rate: 5/s
+      burst: 5
+  dry_run: false

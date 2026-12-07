@@ -1,0 +1,2 @@
+HTTPRoute shop/other: attached to http (other.example.com)
+HTTPRoute shop/web: attached to http (web.example.com)

@@ -93,7 +93,9 @@ use protection::Unprotected;
 pub use protection::{
     MAX_IN_FLIGHT_PER_POD_ANNOTATION, QUEUE_SIZE_ANNOTATION, QUEUE_TIMEOUT_ANNOTATION,
 };
-pub use rate_limits::{AFFECTED, AcceptedPolicy, data_plane_limit, policy_refused_alone};
+pub use rate_limits::{
+    AFFECTED, AcceptedPolicy, OnNoRoute, data_plane_limit, policy_refused_alone,
+};
 pub use status::{
     AuthPolicyStatus, Condition, GatewayStatus, LimitPolicyStatus, ListenerSetStatus,
     ListenerStatus, ParentStatus, PolicyStatus, RouteStatus,
@@ -515,6 +517,10 @@ pub struct Translation {
     /// that applies nothing. What [`translate_from`] is to be given next, once the config is
     /// served (04 §4).
     pub rate_limit_policies: Vec<AcceptedPolicy>,
+    /// The DataPlane's global limits keyed by what an authentication establishes that are
+    /// on no route, as no rule asks for that authentication: what its `Served` condition says
+    /// beside what is served (05 §1).
+    pub global_on_no_route: Vec<OnNoRoute>,
 }
 
 impl Problem {
@@ -523,7 +529,8 @@ impl Problem {
     /// plane's most are one, and a host an Ingress serves over plain HTTP alone served over
     /// HTTPS by a Gateway listener another; so is a rule past half the most limits, a
     /// RateLimitPolicy's target not there or forwarding nothing, which it applies to once
-    /// it is there and forwards, and an AuthPolicy's target not there (04 §4).
+    /// it is there and forwards, or a limit of it on no route, which counts once a rule it
+    /// would be on asks for what its key needs, and an AuthPolicy's target not there (04 §4).
     #[must_use]
     pub fn is_note(&self) -> bool {
         matches!(
@@ -535,6 +542,7 @@ impl Problem {
                 | Self::LimitsMany { .. }
                 | Self::LimitTargetNotFound { .. }
                 | Self::LimitNotForwarding(_)
+                | Self::LimitOnNoRoute(_)
                 | Self::AuthTargetNotFound { .. }
                 | Self::AuthKeysStale { .. }
         )
@@ -1099,6 +1107,11 @@ pub enum Problem {
         "applies nothing to {0}, which forwards nothing: a rule that redirects is under no limits"
     )]
     LimitNotForwarding(String),
+    /// A RateLimitPolicy's limit keyed by what an authentication establishes that is on no
+    /// route, as no rule it would be on asks for that authentication: kept, and said on the
+    /// policy's `Accepted`, as the authentication may come later (04 §6).
+    #[error("its limit {0}")]
+    LimitOnNoRoute(OnNoRoute),
     /// A RateLimitPolicy whose spec is refused applies its version last accepted, of this
     /// generation, instead; one with none applies nothing (04 §4). A note: the refusal is
     /// said apart.
@@ -1744,8 +1757,8 @@ fn translated(
         // Gateway is not an Ingress's parent (04 §4). Its auth is its own policy's, else the
         // Gateway's, which covers it, on every rule: a redirect to HTTPS is let by in the
         // data plane (03 §5).
-        let under = rate_limits.of_ingress(&object);
         let asks = auth.of_ingress(&object);
+        let under = rate_limits.of_ingress(&object, asks.as_ref());
         for rule in routes.iter_mut().flat_map(|route| &mut route.rules) {
             if rule.forward.is_some() {
                 rule.rate_limits.clone_from(&under);
@@ -2342,6 +2355,9 @@ fn translated(
     // Each RateLimitPolicy's targets not there, and rules it targets that redirect, once
     // every route is translated (04 §4).
     rate_limits.say_targets(cluster, &mut report);
+    // Each limit keyed by what an authentication establishes that is on no route, as no rule
+    // it would be on asks for that authentication (04 §6).
+    rate_limits.say_on_no_route(&mut report);
     // Each Service reached whose protection does not read, once every route is translated
     // (25 §2).
     for (object, why) in unprotected.said() {
@@ -2395,6 +2411,7 @@ fn translated(
         limit_policy_statuses,
         auth_policy_statuses,
         taken,
+        global_on_no_route: rate_limits.global_on_no_route(),
         rate_limit_policies: rate_limits.accepted,
     }
 }

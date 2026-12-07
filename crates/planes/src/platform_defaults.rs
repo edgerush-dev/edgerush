@@ -323,8 +323,14 @@ pub struct PlatformDefaultsGatewayClassesDataPlaneRateLimitingGlobal {
     ///
     /// * Client: the client's address, as the port's forwarding works it out, an IPv6 client by its /64.
     /// * None: every request it applies to, in one count, wherever it is named: a backend's requests-a-second ceiling, a contracted rate to a third party.
+    /// * APIKey: the name of the API key the request passed with.
+    /// * User: the user the request passed basic authentication as.
+    /// * Principal: the issuer and subject of the JSON Web Token the request passed with, together.
     ///
-    /// The schema's values: `Client`, `None`. Another is read as it is.
+    /// A limit keyed by what an AuthPolicy establishes is on the rules whose
+    /// AuthPolicy asks for it alone, and left off every other.
+    ///
+    /// The schema's values: `Client`, `None`, `APIKey`, `User`, `Principal`. Another is read as it is.
     #[serde(default)]
     pub key: String,
     /// Match is the requests it applies to; every request when left out.

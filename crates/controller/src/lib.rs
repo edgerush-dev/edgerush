@@ -44,8 +44,8 @@ use edgerush_planes::platform_defaults::PlatformDefaults;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use edgerush_translate::{
     AcceptedPolicy, AuthPolicyStatus, Cluster, GATEWAY_CONTROLLER, GatewayStatus,
-    LimitPolicyStatus, Object, Plane, PolicyStatus, Problem, RouteStatus, Told, Translation,
-    translate_from,
+    LimitPolicyStatus, Object, OnNoRoute, Plane, PolicyStatus, Problem, RouteStatus, Told,
+    Translation, translate_from,
 };
 use gateway_status::Programmed;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service};
@@ -576,6 +576,9 @@ struct Serving {
     /// What the config handed on says each AuthPolicy's status is to say of the ancestors
     /// it reaches here.
     handed_auth: Option<Vec<AuthPolicyStatus>>,
+    /// The DataPlane's global limits that the config handed on has on no route, which its
+    /// `Served` says.
+    handed_on_no_route: Vec<OnNoRoute>,
     /// The ports the config handed on binds.
     handed_ports: Option<BTreeMap<u16, Transports>>,
     /// The generation of the Gateway handed on, and when it was first.
@@ -644,6 +647,7 @@ impl Serving {
             handed_api: None,
             handed_limits: None,
             handed_auth: None,
+            handed_on_no_route: Vec::new(),
             handed_ports: None,
             handed_since: None,
             written: Written::default(),
@@ -1126,6 +1130,9 @@ async fn serve(
                     served.handed_api = Handed::of(translation);
                     served.handed_limits = Some(translation.limit_policy_statuses.clone());
                     served.handed_auth = Some(translation.auth_policy_statuses.clone());
+                    served
+                        .handed_on_no_route
+                        .clone_from(&translation.global_on_no_route);
                     if let Some(handed) = &served.handed_api {
                         let generation = handed.status.generation;
                         if served
@@ -1424,21 +1431,29 @@ async fn write_statuses(
 }
 
 /// Writes `served`'s DataPlane's `Served` where it says other than this replica last wrote
-/// (05 §1): true of the generation served where none is held back; false `HeldBack` of the
-/// one held back, once judged, saying why and which is served. Its own condition alone,
+/// (05 §1): true of the generation served where none is held back, naming each of its global
+/// limits on no route; false `HeldBack` of the one held back, once judged, saying why and
+/// which is served. Its own condition alone,
 /// applied under the control plane's field manager, the operator's left to the operator.
 /// Nothing for the development harness, which has no DataPlane.
 async fn write_served(api: &ApiServer, served: &mut Serving, said: &dyn Fn(Said<'_>)) {
     let Some(of) = &served.settings.data_plane else {
         return;
     };
+    // Served all the same, and said: the authentication their keys need may come later
+    // (04 §6).
+    let on_no_route: String = served
+        .handed_on_no_route
+        .iter()
+        .map(|on| format!("; its global limit {on}"))
+        .collect();
     let (generation, status, reason, message) = match (&served.wanted, &served.said_held) {
         (None, _) if served_as_local(&served.settings) => (
             of.generation,
             "True",
             SERVED_AS_LOCAL,
             format!(
-                "generation {} is what its data planes are given, as Local: its ControlPlane declares no rate-limiting service, so its limits are counted by each pod alone",
+                "generation {} is what its data planes are given, as Local: its ControlPlane declares no rate-limiting service, so its limits are counted by each pod alone{on_no_route}",
                 of.generation
             ),
         ),
@@ -1447,7 +1462,7 @@ async fn write_served(api: &ApiServer, served: &mut Serving, said: &dyn Fn(Said<
             "True",
             "Served",
             format!(
-                "generation {} is what its data planes are given",
+                "generation {} is what its data planes are given{on_no_route}",
                 of.generation
             ),
         ),

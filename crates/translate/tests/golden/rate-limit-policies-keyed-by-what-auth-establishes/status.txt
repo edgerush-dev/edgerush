@@ -1,0 +1,8 @@
+Gateway, generation 0: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/RateLimitPolicyAffected=True/Accepted (affected by RateLimitPolicy shop/callers)
+listener http: HTTPRoute, GRPCRoute, attached 2: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/other, generation 0, parent web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/web, generation 0, parent web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AuthPolicyAffected=True/Accepted (affected by AuthPolicy shop/route, AuthPolicy shop/health)
+RateLimitPolicy shop/callers, generation 1, of Gateway shop/web: Accepted=True/Accepted (its limit `per-key` is on no route: keyed by APIKey, it counts only requests that pass an API key's check, and none of the rules it would be on checks one)
+RateLimitPolicy shop/other, generation 2, of Gateway shop/web: Accepted=True/Accepted (its limit `other-per-caller` is on no route: keyed by Principal, it counts only requests that pass a JSON Web Token's check, and none of the rules it would be on checks one)
+AuthPolicy shop/route, generation 1, of Gateway shop/web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; Overridden=True/Overridden (replaced, whole, by AuthPolicy shop/health)
+AuthPolicy shop/health, generation 1, of Gateway shop/web: Accepted=True/Accepted

@@ -1620,6 +1620,105 @@ async fn a_data_planes_served_says_which_generation_is_served_and_why_one_is_hel
     );
 }
 
+/// A DataPlane's global limit keyed by what an authentication establishes, on no route as
+/// no rule asks for that authentication, is served all the same, and its `Served` says so
+/// beside the generation served (05 §1, 04 §6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_data_planes_served_names_a_global_limit_on_no_route() {
+    let fake = Fake::start(&["127.0.0.1"], move |path| {
+        if path == SERVED_APPLIED {
+            return answer(200, "{}");
+        }
+        if path.contains("watch=true") {
+            return open();
+        }
+        if path.starts_with("/apis/networking.k8s.io/v1/ingressclasses?") {
+            page(&[class()])
+        } else if path.starts_with("/apis/networking.k8s.io/v1/ingresses?") {
+            page(&[ingress("shop", "web", "shop.example")])
+        } else if path.starts_with("/api/v1/services?") {
+            page(&[service("shop")])
+        } else if path.starts_with("/api/v1/secrets?") {
+            page(&[secret("shop", &["shop.example"])])
+        } else {
+            otherwise(path)
+        }
+    })
+    .await;
+    let applied = || -> Vec<serde_json::Value> {
+        fake.seen()
+            .iter()
+            .filter(|seen| seen.path == SERVED_APPLIED)
+            .map(|seen| serde_json::from_str(&seen.body).unwrap())
+            .collect()
+    };
+    let plane = plane_with(
+        "rate_limiting:
+  mode: local
+  global:
+    - { name: per-client, key: client, model: { bucket: { rate: 100/s, burst: 100 } } }
+    - { name: per-caller, key: auth.principal, model: { bucket: { rate: 10/s, burst: 10 } } }",
+    );
+    let api = fake.client(&token("controller-unplaced", "secret"), Timing::default());
+    let heard: Rc<RefCell<Heard>> = Rc::default();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (_settings, planes) = watch::channel(only(of_generation(&plane, 1)));
+            let (_leads, leading) = watch::channel(true);
+            let controlling = tokio::task::spawn_local({
+                let said = hear(&heard);
+                async move {
+                    control(
+                        api,
+                        &WatchScope::Parts(vec![Scope::Cluster]),
+                        planes,
+                        None,
+                        Debounce::default(),
+                        Some(leading),
+                        acks(),
+                        None,
+                        None,
+                        "replica".to_owned(),
+                        said,
+                    )
+                    .await;
+                }
+            });
+            until("translated", || !heard.borrow().translations.is_empty()).await;
+            // Written as it leads, and again once the config handed on says the limit.
+            until("served written naming the limit", || {
+                applied().last().is_some_and(|body| {
+                    body["status"]["conditions"][0]["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("per-caller"))
+                })
+            })
+            .await;
+            controlling.abort();
+        })
+        .await;
+    let rules: Vec<Vec<String>> = heard.borrow().translations[0]
+        .config
+        .routes
+        .iter()
+        .flat_map(|route| &route.rules)
+        .map(|rule| rule.rate_limits.clone())
+        .collect();
+    assert_eq!(rules, [["per-client"]], "left off the Ingress's rule");
+    let applied = applied();
+    let served = &applied.last().unwrap()["status"]["conditions"][0];
+    assert_eq!(served["type"], "Served");
+    assert_eq!(served["status"], "True");
+    assert_eq!(served["reason"], "Served");
+    assert_eq!(
+        served["message"],
+        "generation 1 is what its data planes are given; its global limit `per-caller` is on \
+         no route: keyed by Principal, it counts only requests that pass a JSON Web Token's \
+         check, and none of the rules it would be on checks one"
+    );
+}
+
 /// The objects of `shop` with `policy` on the Ingress `shop/web`.
 fn with_policy(policy: RateLimitPolicy) -> Cluster {
     Cluster {

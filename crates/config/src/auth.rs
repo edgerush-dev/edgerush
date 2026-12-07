@@ -58,6 +58,19 @@ pub enum RuleAuth {
     Invalid(String),
 }
 
+impl RuleAuth {
+    /// The authentication its requests pass, which establishes the fields a limit's key may
+    /// read; none where nothing passes. As it compiles to ([`CompiledAuth::establishes`]),
+    /// for whoever names a rule's limits before it is compiled: the control plane.
+    #[must_use]
+    pub fn establishes(&self) -> Option<Method> {
+        match self {
+            Self::Jwt(_) => Some(Method::Jwt),
+            Self::Invalid(_) => None,
+        }
+    }
+}
+
 /// A rule's JSON Web Token: whose, and whether the backend is sent it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

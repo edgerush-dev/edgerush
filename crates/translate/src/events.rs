@@ -149,6 +149,7 @@ impl Problem {
             Self::LimitTargetNotFound { .. } => "LimitTargetNotFound",
             Self::LimitTargetsNoneThere => "LimitTargetsNoneThere",
             Self::LimitNotForwarding { .. } => "LimitNotForwarding",
+            Self::LimitOnNoRoute(_) => "LimitOnNoRoute",
             Self::LastAcceptedApplies { .. } => "LastAcceptedApplies",
             Self::LimitsTooMany { .. } => "LimitsTooMany",
             Self::LimitsMany { .. } => "LimitsMany",
