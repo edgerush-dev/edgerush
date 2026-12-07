@@ -259,6 +259,7 @@ impl Worker {
                     limited: 0,
                     limit_slots: None,
                     client: None,
+                    verified: None,
                     upstream: Rc::clone(&mirror.upstream),
                     alone,
                     endpoint: Arc::clone(&mirror.endpoint),

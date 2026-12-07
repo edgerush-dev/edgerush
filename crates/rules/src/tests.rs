@@ -17,6 +17,8 @@ struct Request {
     path: String,
     sni: Option<String>,
     api_key: Option<String>,
+    user: Option<String>,
+    principal: Option<(String, String)>,
     account: Option<String>,
     client: IpAddr,
     peer: IpAddr,
@@ -38,6 +40,8 @@ impl Default for Request {
             path: "/".into(),
             sni: None,
             api_key: None,
+            user: None,
+            principal: None,
             account: None,
             client: "192.0.2.10".parse().unwrap(),
             peer: "10.1.2.3".parse().unwrap(),
@@ -62,6 +66,7 @@ impl Context for Request {
             Text::TlsSni => self.sni.as_deref(),
             Text::TlsVersion | Text::TlsPeerSubject => None,
             Text::ApiKey => self.api_key.as_deref(),
+            Text::User => self.user.as_deref(),
             Text::Account => self.account.as_deref(),
         }
     }
@@ -84,6 +89,12 @@ impl Context for Request {
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.as_str())
+    }
+
+    fn principal(&self) -> Option<(&str, &str)> {
+        self.principal
+            .as_ref()
+            .map(|(issuer, subject)| (issuer.as_str(), subject.as_str()))
     }
 }
 
@@ -748,6 +759,7 @@ fn naive(node: &Node, r: &Request, data: &Data) -> Value {
                 "path" => Value::Text(r.path.clone()),
                 "tls.sni" => text(r.sni.as_ref()),
                 "auth.api_key" => text(r.api_key.as_ref()),
+                "auth.user" => text(r.user.as_ref()),
                 "auth.account" => text(r.account.as_ref()),
                 "client" => Value::Address(r.client),
                 "peer" => Value::Address(r.peer),
@@ -971,5 +983,174 @@ proptest! {
         if let Err(err) = Rule::compile("r", Some(&source), "client", "1", &schema()) {
             prop_assert!(err.error.at.end <= source.len().max(err.error.at.start), "{}", err);
         }
+    }
+}
+
+/// Each authentication result is a key of its own: the API key's name, the user, a claim
+/// as the token states it, and the principal, whose two parts stay apart.
+#[test]
+fn auth_results_are_keys() {
+    let none = Request::default();
+    let passed = Request {
+        api_key: Some("partner-k3".into()),
+        user: Some("ops".into()),
+        principal: Some(("https://idp.example/".into(), "248289761001".into())),
+        claims: vec![("tenant".into(), "acme".into())],
+        ..Request::default()
+    };
+    let key = |source: &str| rule(None, source, "10");
+    for (source, value) in [
+        ("auth.api_key", KeyValue::Text("partner-k3")),
+        ("auth.user", KeyValue::Text("ops")),
+        (r#"auth.claims["tenant"]"#, KeyValue::Text("acme")),
+        (
+            "auth.principal",
+            KeyValue::Principal {
+                issuer: "https://idp.example/",
+                subject: "248289761001",
+            },
+        ),
+    ] {
+        let rule = key(source);
+        assert_eq!(
+            rule.evaluate(&passed, &Data::default()),
+            applies(value, 10),
+            "{source}"
+        );
+        // Without it, the request goes through, counted as passing without a key (06 §2).
+        assert_eq!(
+            rule.evaluate(&none, &Data::default()),
+            Outcome::Unkeyed,
+            "{source}"
+        );
+    }
+    // A claim the token lacks is as missing as no token.
+    assert_eq!(
+        key(r#"auth.claims["plan"]"#).evaluate(&passed, &Data::default()),
+        Outcome::Unkeyed
+    );
+}
+
+/// A principal is a key and nothing else: compared, its two parts would have to be one text.
+#[test]
+fn a_principal_is_only_a_key() {
+    for when in [
+        r#"auth.principal == "https://idp.example//1""#,
+        "has(auth.principal)",
+        r#"auth.principal in ["a"]"#,
+    ] {
+        let error = refused(Some(when), "client", "1");
+        assert_eq!(error.part, Part::When, "{when}");
+        assert!(
+            error
+                .error
+                .message
+                .contains(r#"compare `auth.claims["iss"]` and `auth.claims["sub"]`"#),
+            "{when}: {}",
+            error.error.message
+        );
+    }
+    let error = refused(
+        None,
+        "client",
+        r#"table("accounts")[auth.principal].rps ?? 1"#,
+    );
+    assert_eq!(error.part, Part::Limit);
+    assert!(error.error.message.contains("only ever a key"));
+}
+
+/// A key needs the authentication that establishes it; one with nothing to fall back on is
+/// the only kind that does.
+#[test]
+fn a_key_says_which_authentication_it_needs() {
+    for (source, needs) in [
+        ("auth.principal", Some(Method::Jwt)),
+        (r#"auth.claims["tenant"]"#, Some(Method::Jwt)),
+        (
+            r#"auth.claims["tenant"] ?? auth.claims["sub"]"#,
+            Some(Method::Jwt),
+        ),
+        ("auth.api_key", Some(Method::ApiKey)),
+        ("auth.user", Some(Method::Basic)),
+        (r#"auth.api_key ?? auth.user"#, None),
+        (r#"auth.claims["tenant"] ?? "shared""#, None),
+        ("auth.account", None),
+        ("client", None),
+        (r#""orders-backend""#, None),
+    ] {
+        assert_eq!(rule(None, source, "1").established_by(), needs, "{source}");
+    }
+}
+
+/// A key says which values by name it reads, so that a claim can be kept for it, and a
+/// header it must not be keyed by refused.
+#[test]
+fn a_key_says_what_it_reads_by_name() {
+    let reads = |source: &str| {
+        rule(None, source, "1")
+            .key_reads()
+            .into_iter()
+            .map(|(field, name)| (field, name.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        reads(r#"auth.claims["tenant"]"#),
+        [(Named::Claim, "tenant".into())]
+    );
+    assert_eq!(
+        reads(r#"auth.claims["tenant"] ?? auth.claims["org"]"#),
+        [
+            (Named::Claim, "tenant".into()),
+            (Named::Claim, "org".into())
+        ]
+    );
+    for source in ["client", "auth.principal", "auth.api_key", r#""shared""#] {
+        assert_eq!(reads(source), [], "{source}");
+    }
+    let header = Rule::compile(
+        "r",
+        None,
+        r#"headers["Authorization"]"#,
+        "1",
+        &Schema {
+            said_keys: true,
+            ..schema()
+        },
+    )
+    .unwrap();
+    assert_eq!(header.key_reads(), [(Named::Header, "authorization")]);
+}
+
+/// A plain rule names a claim as the language does, a provider's namespaced name among
+/// them, and nothing the language would need escaped.
+#[test]
+fn plain_rules_take_claims_and_the_principal() {
+    let plain = |key: &str| PlainRule {
+        name: "r".into(),
+        methods: Vec::new(),
+        path_prefix: None,
+        key: plain::Key::Field(key.into()),
+        limit: plain::Limit::Count(5),
+    };
+    for key in [
+        r#"auth.claims["tenant"]"#,
+        r#"auth.claims["https://example.com/tenant"]"#,
+        "auth.principal",
+        "auth.user",
+        "auth.api_key",
+    ] {
+        assert!(plain(key).compile(&schema()).is_ok(), "{key}");
+    }
+    for key in [
+        r#"auth.claims[""]"#,
+        r#"auth.claims["a b"]"#,
+        r#"auth.claims["a\"b"]"#,
+        r#"auth.claims["a\b"]"#,
+        r#"auth.claims["a"b"]"#,
+        "auth.claims",
+        r#"auth.claims['tenant']"#,
+    ] {
+        let error = plain(key).compile(&schema()).unwrap_err();
+        assert_eq!(error.field, "key", "{key}");
     }
 }

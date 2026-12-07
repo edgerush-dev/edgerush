@@ -1062,12 +1062,14 @@ impl UpstreamCounters {
 
 /// What is counted per rate limit (06 §2): requests admitted under it, each counted under
 /// every limit it was under, and refused by it, each counted under every limit that was
-/// out of room; for a dry run, those it had no room for and let go on, and those it could
-/// not decide and let go on uncounted.
+/// out of room; those it had no key for, let through by it uncounted; for a dry run, those
+/// it had no room for and let go on, and those it could not decide and let go on
+/// uncounted.
 #[derive(Debug, Default)]
 pub(crate) struct LimitCounters {
     pub(crate) admitted: Counter,
     pub(crate) refused: Counter,
+    pub(crate) unkeyed: Counter,
     pub(crate) dry_run_refused: Counter,
     pub(crate) dry_run_uncounted: Counter,
 }
@@ -1307,6 +1309,21 @@ impl Metrics {
         self.limits.get(slot)?.get().map(Sharded::local)
     }
 
+    /// The requests the rate limit in `slot` let through without a key, every worker's.
+    pub(crate) fn unkeyed(&self, slot: usize) -> Option<u64> {
+        Some(
+            self.limits
+                .get(slot)?
+                .get()?
+                .sum(|shard| shard.unkeyed.get()),
+        )
+    }
+
+    /// Whether `slot` is shared by the limits past those whose counts are kept apart.
+    pub(crate) fn is_overflow(slot: usize) -> bool {
+        slot == OVERFLOW_SLOT
+    }
+
     /// The slot of the rate limit of that name, which it keeps for good. For reloads: it
     /// takes a lock and may allocate.
     pub(crate) fn limit_slot(&self, name: &str) -> usize {
@@ -1514,9 +1531,10 @@ impl Metrics {
         let name = "edgerush_rate_limit_decisions_total";
         let help = "Requests decided under the rate limit, by outcome: admitted, counted under \
                     every limit a request was under; refused, counted under every limit that \
-                    was out of room; dry_run_refused, those a dry run had no room for and let \
-                    go on; dry_run_uncounted, those a dry run could not decide in time and let \
-                    go on uncounted.";
+                    was out of room; unkeyed, those it had no key for, a claim the token does \
+                    not state, say, let through by it uncounted; dry_run_refused, those a dry \
+                    run had no room for and let go on; dry_run_uncounted, those a dry run \
+                    could not decide in time and let go on uncounted.";
         scrape.family(name, Kind::Counter, help);
         for (limit, slot, dry_run) in shown {
             let Some(series) = self.limits.get(slot).and_then(OnceLock::get) else {
@@ -1526,6 +1544,8 @@ impl Metrics {
             scrape.sample(name, &labels, series.sum(|shard| shard.admitted.get()));
             let labels = [("limit", limit), ("outcome", "refused")];
             scrape.sample(name, &labels, series.sum(|shard| shard.refused.get()));
+            let labels = [("limit", limit), ("outcome", "unkeyed")];
+            scrape.sample(name, &labels, series.sum(|shard| shard.unkeyed.get()));
             if dry_run {
                 let labels = [("limit", limit), ("outcome", "dry_run_refused")];
                 scrape.sample(
@@ -2122,6 +2142,7 @@ mod tests {
         assert_eq!(slots.last(), Some(&OVERFLOW_SLOT));
 
         metrics.limit(OVERFLOW_SLOT).unwrap().admitted.inc();
+        metrics.limit(writes).unwrap().unkeyed.inc();
         let scrape = metrics.render_limits(
             &[
                 ("writes", writes, false),
@@ -2133,6 +2154,7 @@ mod tests {
         for line in [
             "edgerush_rate_limit_decisions_total{limit=\"writes\",outcome=\"admitted\"} 1\n",
             "edgerush_rate_limit_decisions_total{limit=\"writes\",outcome=\"refused\"} 2\n",
+            "edgerush_rate_limit_decisions_total{limit=\"writes\",outcome=\"unkeyed\"} 1\n",
             "edgerush_rate_limit_decisions_total{limit=\"_overflow\",outcome=\"admitted\"} 1\n",
         ] {
             assert_eq!(scrape.matches(line).count(), 1, "{line}{scrape}");

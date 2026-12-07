@@ -334,6 +334,7 @@ name = "edgerush-explain"
 version = "0.0.0"
 dependencies = [
  "edgerush-config",
+ "edgerush-jwt",
  "edgerush-proxy",
  "edgerush-router",
  "http",

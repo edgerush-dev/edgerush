@@ -1562,3 +1562,69 @@ async fn a_datagram_dropped_without_a_session_is_not_logged() {
         })
         .await;
 }
+
+/// A request that passed with a token is logged with the principal it established, under
+/// the request context's name for it; one whose token has no subject, or that was refused,
+/// is logged without one.
+#[tokio::test]
+async fn a_request_that_passed_with_a_token_is_logged_with_its_principal() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let issuing = crate::jwt::testing::Issuing::new("k1");
+            let (upstream, _held) = scripted_upstream().await;
+            let yaml = format!(
+                r#"
+listeners:
+  web: {{ address: "127.0.0.1:0", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{{ name: "*", falls_through: true }}]
+    rules:
+      - matches: [{{ path: {{ prefix: / }} }}]
+        auth: {{ jwt: {{ issuers: [idp] }} }}
+        forward: {{ backends: [{{ upstream: up, weight: 1 }}] }}
+upstreams:
+  up: {{ load_balancer: p2c, endpoints: {{ listed: ["{upstream}"] }} }}
+issuers:
+  idp: {{ issuer: "https://idp.example.com/", keys: {{ jwks: '{}' }} }}
+"#,
+                issuing.jwks()
+            );
+            let config: Config = serde_saphyr::from_str(&yaml).unwrap();
+            let logged = recording("principal", config).await;
+            let exp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 600;
+            let token = |more: &str| {
+                issuing.token(&format!(
+                    r#"{{"iss":"https://idp.example.com/","exp":{exp}{more}}}"#
+                ))
+            };
+            for (bearer, status) in [
+                (token(r#","sub":"ann\"s""#), "200"),
+                (token(""), "200"),
+                ("not.a.token".to_owned(), "401"),
+            ] {
+                let request = format!(
+                    "GET /a/ok HTTP/1.1\r\nhost: example.test\r\nconnection: close\r\nauthorization: Bearer {bearer}\r\n\r\n"
+                );
+                let answer = h1_answer(logged.front, request.as_bytes()).await;
+                assert_eq!(&answer[9..12], status, "{answer}");
+            }
+            let records = logged.records(3).await;
+            assert_eq!(
+                records[0]["auth.principal"],
+                "https://idp.example.com//ann\"s",
+                "{:?}",
+                records[0]
+            );
+            assert!(records[1].get("auth.principal").is_none(), "{:?}", records[1]);
+            assert!(records[2].get("auth.principal").is_none(), "{:?}", records[2]);
+            assert_eq!(records[2]["reason"], "auth_malformed", "{:?}", records[2]);
+        })
+        .await;
+}

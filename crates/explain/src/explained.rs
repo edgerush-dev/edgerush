@@ -9,9 +9,9 @@
 
 use crate::asked::{Asked, Invalid};
 use edgerush_config::{
-    Compiled, CompiledLimit, CompiledListener, CompiledModel, Config, ConfigError, EncodedSlash,
-    Filter, HeaderChanges, MatchId, Matches, PathChange, Protocol, RequestId, Rule, RuleAuth,
-    Scheme, compile_with_matches,
+    Compiled, CompiledAuth, CompiledLimit, CompiledListener, CompiledModel, CompiledRule, Config,
+    ConfigError, EncodedSlash, Filter, HeaderChanges, MatchId, Matches, PathChange, Protocol,
+    RequestId, Rule, RuleAuth, Scheme, compile_with_matches,
 };
 use edgerush_proxy::Asked as Handshake;
 use edgerush_proxy::{Client, Decision, JwtKeys, KeyRefused, Rejection, decide_routed};
@@ -470,6 +470,10 @@ fn text(
                 };
                 field(&mut lines, "limits", vec![under]);
             }
+            // What the token established, as a limit keyed by it counts the request.
+            if let Some(verified) = &forward.verified {
+                field(&mut lines, "passed", passed(forward.rule, verified));
+            }
         }
         Ok(Decision::Redirect(redirected)) => {
             let location = String::from_utf8_lossy(redirected.location.as_bytes());
@@ -484,6 +488,24 @@ fn text(
     let mut text = lines.join("\n");
     text.push('\n');
     text
+}
+
+/// What a request's token established under `rule`, a line each: its principal, and each
+/// claim the rule's limits read, as a limit keyed by one counts the request.
+fn passed(rule: &CompiledRule, verified: &edgerush_jwt::Verified) -> Vec<String> {
+    let mut said = vec![match verified.principal() {
+        Some((issuer, subject)) => format!("principal {issuer}/{subject}"),
+        None => "no subject, so no principal".to_owned(),
+    }];
+    if let Some(CompiledAuth::Jwt { claims, .. }) = &rule.auth {
+        for (at, name) in claims.iter().enumerate() {
+            said.push(match verified.claim(at) {
+                Some(value) => format!("claims[{name:?}] {value:?}"),
+                None => format!("claims[{name:?}] not stated as a text"),
+            });
+        }
+    }
+    said
 }
 
 /// What a rule's auth asks of a request on `listener`, a line each: the issuers it trusts,
@@ -1472,7 +1494,78 @@ upstream  GET /git;v=2/a;b
         assert!(snapshot.listener("nowhere").is_none());
     }
 
-    use crate::fixtures::{FOR_MAIL, FOR_ORDERS, JWKS};
+    use crate::fixtures::{FOR_MAIL, FOR_ORDERS, JWKS, WITH_SUBJECT};
+
+    /// A request that passed with a token is shown with what the token established: its
+    /// principal, and the claims its rule's limits read, as they count it.
+    #[test]
+    fn a_request_that_passed_shows_what_its_token_established() {
+        let yaml = format!(
+            r#"
+listeners:
+  web: {{ address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{{ name: api.example.com, falls_through: false }}]
+    rules:
+      - matches: [{{ path: {{ prefix: /orders }} }}]
+        auth: {{ jwt: {{ issuers: [idp] }} }}
+        forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
+        rate_limits: [per-principal, per-tenant, per-plan]
+      - matches: [{{ path: {{ prefix: /open }} }}]
+        forward: {{ backends: [{{ upstream: orders, weight: 1 }}] }}
+        rate_limits: [per-principal]
+upstreams:
+  orders: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }}
+issuers:
+  idp: {{ issuer: "https://idp.example.com/", audiences: [orders], keys: {{ jwks: '{JWKS}' }} }}
+rate_limiting: {{ mode: local }}
+"#
+        );
+        let mut config: edgerush_config::Config = serde_saphyr::from_str(&yaml).unwrap();
+        config.limits = Some(
+            serde_saphyr::from_str(
+                r#"limits:
+  - { name: per-principal, key: auth.principal, model: { bucket: { rate: 10/s, burst: 1 } } }
+  - { name: per-tenant, key: 'auth.claims["tenant"]', model: { bucket: { rate: 10/s, burst: 2 } } }
+  - { name: per-plan, key: 'auth.claims["plan"]', model: { bucket: { rate: 10/s, burst: 3 } } }
+"#,
+            )
+            .unwrap(),
+        );
+        let snapshot = Snapshot::new(config).unwrap();
+        let web = snapshot.listener("web").unwrap();
+        let explained = |path: &str, token: &str| {
+            let bearer = format!("Authorization: Bearer {token}");
+            let asked = Asked {
+                at: Some(1_800_000_000),
+                ..asked(
+                    "1.1",
+                    "GET",
+                    &format!("http://api.example.com{path}"),
+                    &[&bearer],
+                )
+            };
+            snapshot.explain(web, &asked).unwrap().text()
+        };
+        let text = explained("/orders/7", WITH_SUBJECT);
+        assert!(
+            text.contains(
+                "\npassed    principal https://idp.example.com//248289761001\n          claims[\"tenant\"] \"acme\"\n          claims[\"plan\"] not stated as a text\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            explained("/orders/7", FOR_ORDERS)
+                .contains("\npassed    no subject, so no principal\n"),
+            "a token without `sub`"
+        );
+        // A rule asking for no token is under none of them, and says nothing of one.
+        let open = explained("/open", WITH_SUBJECT);
+        assert!(!open.contains("passed"), "{open}");
+        assert!(!open.contains("limits"), "{open}");
+    }
 
     /// A config whose `/orders` takes `idp`'s tokens for `orders`, and whose `/old` sends
     /// plain HTTP to https under the same auth.
@@ -1528,7 +1621,9 @@ auth      jwt idp: https://idp.example.com/, for orders, 1 key
         assert!(text.contains(auth), "{text}");
         assert!(text.contains("\n          - authorization: "), "{text}");
         assert!(
-            text.ends_with("backends  orders (weight 1)\nmirrors   none\n"),
+            text.ends_with(
+                "backends  orders (weight 1)\nmirrors   none\npassed    no subject, so no principal\n"
+            ),
             "{text}"
         );
         // Past its expiry, and a minute more.

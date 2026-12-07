@@ -27,9 +27,11 @@ pub enum Text {
     TlsVersion,
     /// The subject of the client's verified certificate.
     TlsPeerSubject,
-    /// The verified API key (stage 9).
+    /// The name of the API key a request passed with (stage 9): never the key itself.
     ApiKey,
-    /// The account behind it (stage 9).
+    /// The user a request passed basic authentication as (stage 9).
+    User,
+    /// The account behind it (stage 8).
     Account,
 }
 
@@ -51,8 +53,21 @@ pub enum Named {
     Query,
     /// Cookies.
     Cookie,
-    /// Verified token claims (stage 9).
+    /// A verified token's claims: those of its top level that are text, as the token
+    /// states them.
     Claim,
+}
+
+/// The authentication that establishes a field. A limit keyed by such a field counts only
+/// where a rule's requests pass that authentication, and is left off every other rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Method {
+    /// A JSON Web Token: its claims, and its principal.
+    Jwt,
+    /// An API key: its name.
+    ApiKey,
+    /// Basic authentication: its user.
+    Basic,
 }
 
 /// What a request holds, as expressions read it: every answer borrowed from the request.
@@ -65,6 +80,11 @@ pub trait Context {
 
     /// A value by name, if the request has one: for headers, the first of that name.
     fn named(&self, field: Named, name: &str) -> Option<&str>;
+
+    /// A verified token's principal, if the request has one: its issuer and its subject, the
+    /// token's `iss` and `sub`. Two parts, kept apart in a key, so that no two principals
+    /// meet however their parts are spelled.
+    fn principal(&self) -> Option<(&str, &str)>;
 }
 
 /// The tables an expression may look values up in, as the config declares them.

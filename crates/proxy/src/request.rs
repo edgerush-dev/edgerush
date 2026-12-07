@@ -28,7 +28,7 @@ use edgerush_config::{
     Step, UpstreamId,
 };
 use edgerush_filters::{Requested, Scheme, UrlRewrite};
-use edgerush_jwt::{Refusal, bearer, check};
+use edgerush_jwt::{Refusal, Verified, bearer, check};
 use edgerush_router::{
     EncodedSlash, Fields, NormaliseError, PathParameters, RequestParts, normalise_path,
     normalise_path_with, without_parameters,
@@ -61,6 +61,8 @@ pub struct Redirected<'a> {
     pub status: StatusCode,
     /// Where the client is sent.
     pub location: HeaderValue,
+    /// What its token established, under a rule that asks for one: for its record.
+    pub verified: Option<Box<Verified>>,
 }
 
 /// Where a request goes.
@@ -93,6 +95,10 @@ pub struct Forward<'a> {
     /// proxy names, or else the connection's client. A rate limit's key reads it
     /// ([03 §11](../../../docs/03-data-plane.md)).
     pub client: IpAddr,
+    /// What its token established, under a rule that asks for one: what its limits' keys
+    /// and its record read once the token has gone from its head
+    /// ([07 §2](../../../docs/07-config-and-dsl.md)).
+    pub verified: Option<Box<Verified>>,
 }
 
 /// What a limit's match reads of a request while it is routed (07 §2): no headers, which a
@@ -122,6 +128,10 @@ impl Context for Routed<'_> {
     }
 
     fn named(&self, _: Named, _: &str) -> Option<&str> {
+        None
+    }
+
+    fn principal(&self) -> Option<(&str, &str)> {
         None
     }
 }
@@ -549,13 +559,16 @@ fn decide_with<'a, H: Head>(
         return Err(NormaliseError::EncodedSlash.into());
     }
     // Who the request must be, before anything the rule does to it or answers it with
-    // (03 §5). A rule that asks nothing costs this one branch.
+    // (03 §5), and what that establishes. A rule that asks nothing costs this one branch.
+    let mut verified = None;
     if let Some(auth) = &rule.auth
         && !to_https(rule, listener)
     {
         match auth {
             CompiledAuth::Invalid(_) => return Err(Rejection::InvalidAuth),
-            CompiledAuth::Jwt { issuers, .. } => {
+            CompiledAuth::Jwt {
+                issuers, claims, ..
+            } => {
                 // A rule none of whose issuers can be served, BoringSSL taking none of their
                 // keys, serves nothing, whatever token comes; one issuer that cannot has its
                 // own tokens refused, 503, by the check.
@@ -564,8 +577,15 @@ fn decide_with<'a, H: Head>(
                 }
                 let fields = head.fields();
                 let token = bearer(fields.values(&AUTHORIZATION)).map_err(Rejection::Auth)?;
-                check(token, issuers.iter().map(|issuer| &**issuer), keys, clock())
-                    .map_err(Rejection::Auth)?;
+                let passed = check(
+                    token,
+                    issuers.iter().map(|issuer| &**issuer),
+                    keys,
+                    clock(),
+                    claims,
+                )
+                .map_err(Rejection::Auth)?;
+                verified = Some(Box::new(passed));
             }
         }
     }
@@ -590,6 +610,7 @@ fn decide_with<'a, H: Head>(
                 id,
                 status: redirect.status(),
                 location,
+                verified,
             }));
         }
     };
@@ -740,6 +761,7 @@ fn decide_with<'a, H: Head>(
         websocket,
         limited,
         client: address,
+        verified,
     }))
 }
 

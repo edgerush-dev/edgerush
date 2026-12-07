@@ -20,7 +20,9 @@ use crate::metrics::{Answer, LimitCounters};
 use crate::random::{random, unguessable};
 use crate::ratelimit::local::LocalLimiter;
 use crate::ratelimit::synchronous::SyncLimiter;
-use crate::ratelimit::{KeyedBy, Limited, Limiter, LookUp, RATELIMIT, Refused, Undecided};
+use crate::ratelimit::{
+    Established, KeyedBy, Limited, Limiter, LookUp, RATELIMIT, Refused, Undecided,
+};
 use crate::request::{Decision, Opening, Rejection, decide};
 use crate::request_body::{Counts, RequestBody};
 use crate::routed::Through;
@@ -31,8 +33,11 @@ use crate::upstream::h1::codec::Sending;
 use crate::way_back;
 use crate::websocket::{self, Key};
 use arc_swap::Guard;
-use edgerush_config::{CompiledRateLimiting, CompiledRule, RequestId, UpstreamProtocol};
+use edgerush_config::{
+    CompiledAuth, CompiledRateLimiting, CompiledRule, RequestId, UpstreamProtocol,
+};
 use edgerush_filters::request_id;
+use edgerush_jwt::Verified;
 use edgerush_router::Fields;
 use http::uri::Authority;
 use http::{HeaderName, HeaderValue, Method, Request, Response, Version};
@@ -229,6 +234,11 @@ impl Worker {
                     }
                 }
             };
+            let missing = Cell::new(0);
+            let client = KeyedBy {
+                missing: Some(&missing),
+                ..client
+            };
             let limited = match &limiting {
                 Some(Limiting::Asynchronous(limiter)) => {
                     limiter.decide_dry_run(&under.rule.limits, one, client)
@@ -243,6 +253,13 @@ impl Worker {
                 }
                 None => Limited::Undecided(Undecided::Unavailable),
             };
+            // No key: let through uncounted, as an enforced limit lets it through.
+            if missing.get() & one != 0 {
+                if let Some(counters) = slot.and_then(|slot| self.proxy.metrics.limit(slot)) {
+                    counters.unkeyed.inc();
+                }
+                continue;
+            }
             match limited {
                 Limited::Admit => count(&self.proxy, Some(true)),
                 Limited::Refuse(_) => count(&self.proxy, Some(false)),
@@ -548,18 +565,27 @@ impl Worker {
                 peer: client.peer().map(|peer| peer.ip()),
             };
             let slots = directed.limit_slots.as_deref().unwrap_or_default();
+            let established = established(rule, directed.verified.as_deref());
             let dry = directed.limited & dry_runs(rule);
             let enforced = directed.limited & !dry;
             if enforced != 0 {
                 // With the request's fields, for a limit keyed by a header (07 §2).
-                let (admitted, said, told) = match self.rate_limits(
+                let missing = Cell::new(0);
+                let limited = self.rate_limits(
                     rule,
                     enforced,
                     KeyedBy {
                         client: requester,
                         fields: Some(&LookUp(head.outgoing())),
+                        established,
+                        missing: Some(&missing),
                     },
-                ) {
+                );
+                // Each limit it has no key for let it through uncounted, whatever the others
+                // make of it (06 §2).
+                let unkeyed = missing.get();
+                self.count_limits(rule, unkeyed, slots, |counters| &counters.unkeyed);
+                let (admitted, said, told) = match limited {
                     Limited::Admit => (true, None, None),
                     Limited::Refuse(said) => (false, said, None),
                     Limited::Later(decided) => match decided.decided().await {
@@ -578,10 +604,14 @@ impl Worker {
                     let by = KeyedBy {
                         client: requester,
                         fields: Some(&LookUp(head.outgoing())),
+                        established,
+                        missing: None,
                     };
                     return self.refused(listener, under, by, call, said, told).into();
                 }
-                self.count_limits(rule, enforced, slots, |counters| &counters.admitted);
+                self.count_limits(rule, enforced & !unkeyed, slots, |counters| {
+                    &counters.admitted
+                });
             }
             if dry != 0 {
                 let under = Under {
@@ -592,6 +622,8 @@ impl Worker {
                 let by = KeyedBy {
                     client: requester,
                     fields: Some(&LookUp(head.outgoing())),
+                    established,
+                    missing: None,
                 };
                 self.dry_run(under, by);
             }
@@ -1049,6 +1081,7 @@ impl Proxy {
                 if let Some(logging) = &logging {
                     let route = snapshot.config.route_name(redirected.id.route);
                     logging.routed(route.unwrap_or_default(), redirected.id.rule, None);
+                    logging.authenticated(redirected.verified.as_deref());
                 }
                 return Ok(Directing::Redirect(Redirect {
                     rule: redirected
@@ -1071,6 +1104,7 @@ impl Proxy {
                 forward.id.rule,
                 name.map(|upstream| upstream.name.as_str()),
             );
+            logging.authenticated(forward.verified.as_deref());
         }
         let endpoints = snapshot.endpoints.get(upstream).ok_or(Answer::NoBackend)?;
         let destinations = snapshot.destinations.of(upstream);
@@ -1256,6 +1290,7 @@ impl Proxy {
             rule: kept.then(|| Arc::clone(forward.rule)),
             limited: forward.limited,
             client: (forward.limited != 0).then_some(forward.client),
+            verified: forward.verified.filter(|_| forward.limited != 0),
             limit_slots: (forward.limited != 0).then(|| Arc::clone(&snapshot.limit_slots)),
             upstream: balance,
             endpoint: Arc::clone(identity),
@@ -1488,4 +1523,19 @@ fn unix_millis() -> u64 {
         .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+/// What a request's token established under `rule`, with the claims its check was asked
+/// for, for its limits' keys: none for a rule that asks for no token.
+fn established<'r>(
+    rule: &'r CompiledRule,
+    verified: Option<&'r Verified>,
+) -> Option<Established<'r>> {
+    let Some(CompiledAuth::Jwt { claims, .. }) = &rule.auth else {
+        return None;
+    };
+    Some(Established {
+        verified: verified?,
+        claims,
+    })
 }

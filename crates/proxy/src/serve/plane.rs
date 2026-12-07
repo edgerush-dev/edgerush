@@ -88,6 +88,17 @@ pub(crate) struct Found<'a> {
     pub(crate) denied: &'a Denied,
 }
 
+/// How many requests a rate limit has let through without a key ([`Proxy::unkeyed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unkeyed {
+    /// The limit's name.
+    pub limit: String,
+    /// Its key as written.
+    pub key: String,
+    /// The requests it let through without one since the data plane started.
+    pub count: u64,
+}
+
 /// Who is told of an address as it comes to be refused: its upstream's name, the address
 /// and why.
 pub(crate) type Told = Arc<dyn Fn(&str, SocketAddr, Refusal) + Send + Sync>;
@@ -1120,6 +1131,28 @@ impl Proxy {
     #[must_use]
     pub fn finish_logs(&self, within: Duration) -> bool {
         self.logs.finish(within)
+    }
+
+    /// Each rate limit of the current config whose counts are kept apart, with its key as
+    /// written and the requests it has let through without a key since the data plane
+    /// started: what is said of them once a minute (06 §2). For the main loop: it allocates.
+    #[must_use]
+    pub fn unkeyed(&self) -> Vec<Unkeyed> {
+        let snapshot = self.current.load();
+        snapshot
+            .config
+            .limits()
+            .iter()
+            .zip(snapshot.limit_slots.iter())
+            .filter(|(_, slot)| !Metrics::is_overflow(**slot))
+            .filter_map(|(limit, slot)| {
+                Some(Unkeyed {
+                    limit: limit.name.clone(),
+                    key: limit.key.clone(),
+                    count: self.metrics.unkeyed(*slot)?,
+                })
+            })
+            .collect()
     }
 
     /// What has been counted, in the Prometheus text format: per listener and per upstream

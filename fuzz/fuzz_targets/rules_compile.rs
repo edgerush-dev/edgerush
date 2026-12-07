@@ -29,6 +29,10 @@ impl Context for Request {
     fn named(&self, _field: Named, name: &str) -> Option<&str> {
         (name == "x-env").then_some("prod")
     }
+
+    fn principal(&self) -> Option<(&str, &str)> {
+        Some(("https://idp.example.com/", "248289761001"))
+    }
 }
 
 struct Accounts;

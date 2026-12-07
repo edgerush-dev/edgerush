@@ -71,7 +71,7 @@
           "default": false
         },
         "key": {
-          "description": "Whose requests are counted together: `client`, the client's address as forwarding\nworks it out for each request — the peer, or the client a trusted PROXY protocol\nheader names, or the client a trusted proxy's `X-Forwarded-For` names — an IPv6\nclient by its /64, which one client holds whole. Never what an untrusted client says.\nOr `none`: one count for every request it applies to, wherever it is named — a\nbackend's requests-a-second ceiling, a contracted rate to a third party.",
+          "description": "Whose requests are counted together: `client`, the client's address as forwarding\nworks it out for each request — the peer, or the client a trusted PROXY protocol\nheader names, or the client a trusted proxy's `X-Forwarded-For` names — an IPv6\nclient by its /64, which one client holds whole. Never what an untrusted client says.\nOr what an authentication established for the request: `auth.principal`, a JSON\nWeb Token's issuer and subject together; a claim of its, as it states it,\n`auth.claims[\"tenant\"]`; `auth.api_key`, an API key's name, never the key; or\n`auth.user`, a basic authentication's user. Such a limit counts only on rules whose\nrequests pass that authentication, and is left off every other. Or `none`: one count\nfor every request it applies to, wherever it is named — a backend's\nrequests-a-second ceiling, a contracted rate to a third party.",
           "type": "string"
         },
         "match": {

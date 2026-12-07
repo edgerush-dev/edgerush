@@ -19,6 +19,8 @@ pub use algorithm::{Algorithm, Digest, Family};
 pub use keys::{
     Key, KeySet, KeySetError, Material, RSA_FEWEST_BITS, RSA_MOST_BITS, SetAside, Unusable,
 };
+use std::borrow::Cow;
+use std::ops::Range;
 
 /// How far a token's `exp` and `nbf` may be from the data plane's clock and still be
 /// taken, in seconds, either way: clocks of an issuer and of a data plane are never quite
@@ -202,6 +204,81 @@ pub fn bearer<'a>(mut values: impl Iterator<Item = &'a [u8]>) -> Result<&'a str,
     std::str::from_utf8(token).map_err(|_| Refusal::Malformed)
 }
 
+/// What a token that passed establishes (07 §2): its issuer and subject, which together are
+/// its principal, and the claims a limit reads, as the token states them. Kept with the
+/// request once the token itself has gone from its head: the token as the check decoded it,
+/// and where each of these lies in it, nothing copied but a text it had to unescape.
+#[derive(Debug, Clone)]
+pub struct Verified {
+    decoded: Vec<u8>,
+    unescaped: String,
+    issuer: Place,
+    subject: Option<Place>,
+    claims: Box<[Option<Place>]>,
+}
+
+/// Where a text of a [`Verified`] token lies.
+#[derive(Debug, Clone)]
+enum Place {
+    /// In the token as decoded: a text written without escapes.
+    Decoded(Range<usize>),
+    /// Among the texts unescaped.
+    Unescaped(Range<usize>),
+}
+
+impl Verified {
+    /// Its `iss`.
+    #[must_use]
+    pub fn issuer(&self) -> Option<&str> {
+        self.text(&self.issuer)
+    }
+
+    /// Its `sub`, if it states one as a text.
+    #[must_use]
+    pub fn subject(&self) -> Option<&str> {
+        self.text(self.subject.as_ref()?)
+    }
+
+    /// Its principal, if it has a subject: its issuer and its subject, two parts.
+    #[must_use]
+    pub fn principal(&self) -> Option<(&str, &str)> {
+        Some((self.issuer()?, self.subject()?))
+    }
+
+    /// The claim [`check`] was asked for at `at`, if the token states it as a text.
+    #[must_use]
+    pub fn claim(&self, at: usize) -> Option<&str> {
+        self.text(self.claims.get(at)?.as_ref()?)
+    }
+
+    fn text(&self, place: &Place) -> Option<&str> {
+        match place {
+            // Only ever a slice that was a text when it was read.
+            Place::Decoded(range) => std::str::from_utf8(self.decoded.get(range.clone())?).ok(),
+            Place::Unescaped(range) => self.unescaped.get(range.clone()),
+        }
+    }
+}
+
+/// Where `text`, read from `decoded`, lies: in it, if it is a slice of it, or else among the
+/// texts `unescaped`, to which it is added.
+fn place(decoded: &[u8], text: &token::Text<'_>, unescaped: &mut String) -> Place {
+    if let Cow::Borrowed(part) = &text.0 {
+        // A text read without escapes is a slice of the decoded token: where it lies is found
+        // from where it starts, and checked against what is there, so that nothing else is
+        // ever pointed at.
+        let start = part.as_ptr().addr().wrapping_sub(decoded.as_ptr().addr());
+        if let Some(end) = start.checked_add(part.len())
+            && decoded.get(start..end) == Some(part.as_bytes())
+        {
+            return Place::Decoded(start..end);
+        }
+    }
+    let start = unescaped.len();
+    unescaped.push_str(text);
+    Place::Unescaped(start..unescaped.len())
+}
+
 /// Checks `token`, in JWS compact form, against `issuers` at `now`, seconds since the epoch,
 /// asking `verify` about its signature. It passes when it is signed with an algorithm
 /// taken by a key of the issuer its `iss` names, states an expiry that is not past and any
@@ -212,6 +289,11 @@ pub fn bearer<'a>(mut values: impl Iterator<Item = &'a [u8]>) -> Result<&'a str,
 /// passes, as Envoy does: for a token with a `kid`, those of that `kid` and those of none;
 /// for one without, all of them.
 ///
+/// A token that passes is [`Verified`], with the `claims` asked for: a limit's key may read
+/// them. Which those are has no say in whether it passes: a claim asked for that the token
+/// states twice is read as its last, as RFC 7519 §4 allows, where a claim the check reads
+/// stated twice is refused.
+///
 /// # Errors
 ///
 /// The first [`Refusal`] it comes to, in the order they are listed.
@@ -220,12 +302,14 @@ pub fn check<'i, V: Verify + ?Sized>(
     issuers: impl IntoIterator<Item = &'i Issuer>,
     verify: &V,
     now: u64,
-) -> Result<(), Refusal> {
+    wanted: &[Box<str>],
+) -> Result<Verified, Refusal> {
     let mut buffer = Vec::new();
     let read = token::read(token, &mut buffer)?;
     let algorithm = Algorithm::from_name(&read.alg).ok_or(Refusal::Algorithm)?;
     let claims = &read.claims;
-    let iss = claims.iss.as_deref().ok_or(Refusal::Issuer)?;
+    let iss_read = claims.iss.as_ref().ok_or(Refusal::Issuer)?;
+    let iss: &str = iss_read;
     let issuer = issuers
         .into_iter()
         .find(|issuer| issuer.issuer == iss)
@@ -290,7 +374,37 @@ pub fn check<'i, V: Verify + ?Sized>(
     {
         return Err(Refusal::Audience);
     }
-    Ok(())
+    // Passed: what it establishes, read only now, and claims only if a limit reads one.
+    let found = if wanted.is_empty() {
+        Box::default()
+    } else {
+        token::wanted(read.claims_json, wanted)?
+    };
+    let mut unescaped = String::new();
+    let issuer = place(read.decoded, iss_read, &mut unescaped);
+    let subject = claims
+        .sub
+        .0
+        .as_ref()
+        .map(|sub| place(read.decoded, sub, &mut unescaped));
+    let claims = found
+        .iter()
+        .map(|claim| {
+            claim
+                .as_ref()
+                .map(|claim| place(read.decoded, claim, &mut unescaped))
+        })
+        .collect();
+    // What was read borrows the buffer, which the result takes.
+    drop(found);
+    drop(read);
+    Ok(Verified {
+        decoded: buffer,
+        unescaped,
+        issuer,
+        subject,
+        claims,
+    })
 }
 
 #[cfg(test)]

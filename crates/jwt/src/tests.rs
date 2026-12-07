@@ -82,6 +82,16 @@ fn claims(more: &str) -> String {
     format!(r#"{{"iss":"{ISS}","exp":{}{more}}}"#, NOW + 3_600)
 }
 
+/// Whether `token` passes, as the crate's [`check`](super::check) says, asked for no claim.
+fn check<'i, V: Verify + ?Sized>(
+    token: &str,
+    issuers: impl IntoIterator<Item = &'i Issuer>,
+    verify: &V,
+    now: u64,
+) -> Result<(), Refusal> {
+    super::check(token, issuers, verify, now, &[]).map(|_| ())
+}
+
 fn checked(token: &str) -> Result<(), Refusal> {
     check(token, [&issuer()], &Named::default(), NOW)
 }
@@ -825,5 +835,109 @@ proptest! {
             prop_assert!(!verify.asked.borrow().is_empty());
         }
         let _read = bearer(std::iter::once(text.as_bytes()));
+    }
+}
+
+/// The claims a test asks for, by name.
+fn names(names: &[&str]) -> Vec<Box<str>> {
+    names.iter().map(|name| (*name).into()).collect()
+}
+
+/// A token signed by key `a` with `claims`, checked asking for `wanted`.
+fn verified(claims: &str, wanted: &[&str]) -> Result<Verified, Refusal> {
+    let good = token(r#"{"alg":"RS256","kid":"a"}"#, claims, "7/0");
+    super::check(&good, [&issuer()], &Named::default(), NOW, &names(wanted))
+}
+
+/// A token that passes establishes its principal, its issuer and its subject, and the
+/// claims asked for that it states as texts, each in the place it was asked for.
+#[test]
+fn a_token_that_passes_establishes_its_principal_and_the_claims_asked_for() {
+    let passed = verified(
+        &claims(r#","sub":"248289761001","tenant":"acme","plan":3,"roles":["a"],"https://example.com/org":"o1""#),
+        &["plan", "tenant", "absent", "https://example.com/org", "roles", "sub", "iss"],
+    )
+    .unwrap();
+    assert_eq!(passed.issuer(), Some(ISS));
+    assert_eq!(passed.subject(), Some("248289761001"));
+    assert_eq!(passed.principal(), Some((ISS, "248289761001")));
+    let found: Vec<_> = (0..8).map(|at| passed.claim(at)).collect();
+    assert_eq!(
+        found,
+        [
+            None,
+            Some("acme"),
+            None,
+            Some("o1"),
+            None,
+            Some("248289761001"),
+            Some(ISS),
+            None
+        ]
+    );
+    // Without a subject, there is no principal; nothing asked for, no claim.
+    let anonymous = verified(&claims(r#","tenant":"acme""#), &[]).unwrap();
+    assert_eq!(anonymous.subject(), None);
+    assert_eq!(anonymous.principal(), None);
+    assert_eq!(anonymous.claim(0), None);
+}
+
+/// A text the token writes with escapes is read as what it says, the issuer among them,
+/// which is matched as it says too.
+#[test]
+fn texts_written_with_escapes_are_read_unescaped() {
+    let escaped_iss = ISS.replace('/', r"\/");
+    let written = format!(
+        r#"{{"iss":"{escaped_iss}","exp":{},"sub":"a\"b\u00e9","tenant":"x\\y","plain":"p"}}"#,
+        NOW + 3_600
+    );
+    let passed = verified(&written, &["tenant", "plain"]).unwrap();
+    assert_eq!(passed.principal(), Some((ISS, "a\"b\u{e9}")));
+    assert_eq!(passed.claim(0), Some(r"x\y"));
+    assert_eq!(passed.claim(1), Some("p"));
+}
+
+/// Which claims are asked for has no say in whether a token passes: one of another type,
+/// or stated twice, is read as none or as its last, where the claims the check reads, the
+/// subject among them, are refused stated twice.
+#[test]
+fn the_claims_asked_for_never_refuse_a_token() {
+    let twice = claims(r#","tenant":"first","tenant":"last","plan":{"a":[1,{"b":null}]}"#);
+    assert!(verified(&twice, &[]).is_ok());
+    let passed = verified(&twice, &["tenant", "plan"]).unwrap();
+    assert_eq!(passed.claim(0), Some("last"));
+    assert_eq!(passed.claim(1), None);
+    // A subject that is not a text is no subject, and no refusal: the check does not need
+    // one.
+    let numbered = verified(&claims(r#","sub":42"#), &["sub"]).unwrap();
+    assert_eq!(numbered.principal(), None);
+    assert_eq!(numbered.claim(0), None);
+    assert_eq!(
+        verified(&claims(r#","sub":"a","sub":"b""#), &[]).unwrap_err(),
+        Refusal::Malformed
+    );
+}
+
+proptest! {
+    /// Whatever texts a token's claims hold, escaped or not, each is read back as it was
+    /// written, wherever it lies.
+    #[test]
+    fn claims_are_read_back_as_written(
+        sub in r"\PC{0,40}",
+        tenant in r"\PC{0,40}",
+        other in "[a-z]{1,8}",
+    ) {
+        let json = |text: &str| serde_json::to_string(text).unwrap();
+        let written = format!(
+            r#"{{"iss":"{ISS}","exp":{},"sub":{},"{other}x":{},"tenant":{}}}"#,
+            NOW + 3_600,
+            json(&sub),
+            json(&other),
+            json(&tenant),
+        );
+        let passed = verified(&written, &["tenant", &format!("{other}x")]).unwrap();
+        prop_assert_eq!(passed.principal(), Some((ISS, sub.as_str())));
+        prop_assert_eq!(passed.claim(0), Some(tenant.as_str()));
+        prop_assert_eq!(passed.claim(1), Some(other.as_str()));
     }
 }

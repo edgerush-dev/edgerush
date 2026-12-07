@@ -58,8 +58,13 @@ pub struct Limit {
     /// works it out for each request — the peer, or the client a trusted PROXY protocol
     /// header names, or the client a trusted proxy's `X-Forwarded-For` names — an IPv6
     /// client by its /64, which one client holds whole. Never what an untrusted client says.
-    /// Or `none`: one count for every request it applies to, wherever it is named — a
-    /// backend's requests-a-second ceiling, a contracted rate to a third party.
+    /// Or what an authentication established for the request: `auth.principal`, a JSON
+    /// Web Token's issuer and subject together; a claim of its, as it states it,
+    /// `auth.claims["tenant"]`; `auth.api_key`, an API key's name, never the key; or
+    /// `auth.user`, a basic authentication's user. Such a limit counts only on rules whose
+    /// requests pass that authentication, and is left off every other. Or `none`: one count
+    /// for every request it applies to, wherever it is named — a backend's
+    /// requests-a-second ceiling, a contracted rate to a third party.
     pub key: String,
     /// How the requests are counted.
     pub model: Model,
@@ -198,6 +203,8 @@ pub struct CompiledLimit {
     pub definition: [u8; 8],
     /// When it applies, its key and its count: requests a window.
     pub rule: Rule,
+    /// Its key as written, `auth.claims["tenant"]`: what a person is told it reads.
+    pub key: String,
     /// Its count: the requests its window holds.
     pub count: NonZeroU64,
     /// The window its count is of, in nanoseconds: a bucket's rate's unit, or a window.
@@ -314,6 +321,10 @@ fn rate(text: &str) -> Option<(NonZeroU64, NonZeroU64)> {
     Some((count, NonZeroU64::new(window(unit)?)?))
 }
 
+/// The keys a limit may have that are what the gateway established, a claim apart: the
+/// client's address, and what an authentication establishes (07 §2).
+const ESTABLISHED_KEYS: [&str; 4] = ["client", "auth.principal", "auth.api_key", "auth.user"];
+
 /// Compiles the engine's limits, if there are any, the problems found pushed to `errors`.
 pub(crate) fn compile_limits(
     limits: Option<&Limits>,
@@ -335,9 +346,12 @@ pub(crate) fn compile_limits(
         }
         let header = limit.key.starts_with("headers[");
         let keyless = limit.key == "none";
+        // What the gateway established; a claim's spelling is the rule's to check.
+        let established =
+            ESTABLISHED_KEYS.contains(&limit.key.as_str()) || limit.key.starts_with("auth.claims[");
         let key_refused = if header && !header_keys {
             Some(Problem::LimitHeaderKeyOff(limit.key.clone()))
-        } else if !header && !keyless && limit.key != "client" {
+        } else if !header && !keyless && !established {
             Some(Problem::LimitKey(limit.key.clone()))
         } else {
             None
@@ -398,6 +412,7 @@ pub(crate) fn compile_limits(
                 position: by_name.len(),
                 definition: definition(limit),
                 rule,
+                key: limit.key.clone(),
                 count,
                 window,
                 model,
@@ -577,6 +592,11 @@ impl CompiledLimits {
     /// bucket's or a window's count, the limit most likely at its edge, ties going to the
     /// most specific (06 §4). Names with no
     /// limit are problems at `route_place` and `rule_place`.
+    /// The limit named `name`, if there is one.
+    pub(crate) fn get(&self, name: &str) -> Option<&Arc<CompiledLimit>> {
+        self.by_name.get(name)
+    }
+
     pub(crate) fn for_rule(
         &self,
         route: &[String],

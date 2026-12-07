@@ -5,7 +5,7 @@ use crate::Refusal;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
-use serde::de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
 use std::fmt;
 use std::marker::PhantomData;
@@ -26,6 +26,10 @@ pub(crate) struct Read<'t, 'b> {
     pub(crate) signed: &'t str,
     /// The signature.
     pub(crate) signature: &'b [u8],
+    /// The claims as decoded, JSON, for those a limit reads ([`wanted`]).
+    pub(crate) claims_json: &'b [u8],
+    /// Every part as decoded: what a text borrowed from them is a slice of.
+    pub(crate) decoded: &'b [u8],
 }
 
 /// The JOSE header (RFC 7515 §4): what is read of it. A member it holds twice is refused
@@ -57,6 +61,129 @@ pub(crate) struct Claims<'b> {
     /// `nbf`, as `exp`.
     #[serde(default)]
     pub(crate) nbf: Option<f64>,
+    /// `sub`, if it is a text: one of another type is no subject, and not a refusal, as a
+    /// claim the check does not need. Stated twice, refused as the others are.
+    #[serde(borrow, default)]
+    pub(crate) sub: MaybeText<'b>,
+}
+
+/// A JSON value read for its text: none if it is anything else, which is passed over
+/// whole.
+#[derive(Debug, Default)]
+pub(crate) struct MaybeText<'b>(pub(crate) Option<Text<'b>>);
+
+impl<'de: 'b, 'b> Deserialize<'de> for MaybeText<'b> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(MaybeTextVisitor(PhantomData))
+    }
+}
+
+struct MaybeTextVisitor<'b>(PhantomData<&'b ()>);
+
+impl<'de: 'b, 'b> Visitor<'de> for MaybeTextVisitor<'b> {
+    type Value = MaybeText<'b>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, text: &'de str) -> Result<Self::Value, E> {
+        Ok(MaybeText(Some(Text(Cow::Borrowed(text)))))
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(MaybeText(Some(Text(Cow::Owned(text.to_owned())))))
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(MaybeText(None))
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(MaybeText(None))
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(MaybeText(None))
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(MaybeText(None))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(MaybeText(None))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Self::Value, A::Error> {
+        while list.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(MaybeText(None))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(MaybeText(None))
+    }
+}
+
+/// The claims `names` asks for, each in its place: a claim of the token's top level that
+/// is a text, as the token states it; none where the token has no such claim, or one of
+/// another type. A claim stated twice is read as its last, as RFC 7519 §4 allows: the
+/// token was found good without reading it, and what a limit reads is not to decide whether
+/// it passes.
+pub(crate) fn wanted<'b>(
+    json: &'b [u8],
+    names: &[Box<str>],
+) -> Result<Box<[Option<Text<'b>>]>, Refusal> {
+    let mut found: Box<[Option<Text<'b>>]> = names.iter().map(|_| None).collect();
+    let seed = Wanted {
+        names,
+        found: &mut found,
+    };
+    let mut reader = serde_json::Deserializer::from_slice(json);
+    seed.deserialize(&mut reader)
+        .and_then(|()| reader.end())
+        .map_err(|_| Refusal::Malformed)?;
+    Ok(found)
+}
+
+/// Reads the claims [`wanted`] asks for into their places.
+struct Wanted<'n, 'f, 'b> {
+    names: &'n [Box<str>],
+    found: &'f mut [Option<Text<'b>>],
+}
+
+impl<'de: 'b, 'b> DeserializeSeed<'de> for Wanted<'_, '_, 'b> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de: 'b, 'b> Visitor<'de> for Wanted<'_, '_, 'b> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(name) = map.next_key::<Text<'b>>()? {
+            match self.names.iter().position(|wanted| **wanted == *name) {
+                Some(at) => {
+                    let value = map.next_value::<MaybeText<'b>>()?.0;
+                    if let Some(place) = self.found.get_mut(at) {
+                        *place = value;
+                    }
+                }
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A JSON string, borrowed from what it was read from unless it had escapes to undo.
@@ -166,9 +293,11 @@ pub(crate) fn read<'t, 'b>(
     Ok(Read {
         alg: header.alg,
         kid: header.kid,
-        claims: object(&buffer[claims])?,
+        claims: object(&buffer[claims.clone()])?,
         signed,
         signature: &buffer[signature],
+        claims_json: &buffer[claims],
+        decoded: buffer,
     })
 }
 

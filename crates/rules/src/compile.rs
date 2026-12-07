@@ -7,7 +7,7 @@
 //! gives `y` in its place. A limit may not be missing: it needs its default.
 
 use crate::Error;
-use crate::context::{Address, Context, Named, Schema, Tables, Text};
+use crate::context::{Address, Context, Method, Named, Schema, Tables, Text};
 use crate::syntax::{Expr, Node, Op};
 use std::net::IpAddr;
 use std::ops::Range;
@@ -147,7 +147,40 @@ pub(crate) enum BoolNode {
     HasAddress(AddressNode),
 }
 
+/// A verified token's principal, as expressions name it: a key alone, its two parts kept
+/// apart, never a text to compare.
+pub(crate) const PRINCIPAL: &str = "auth.principal";
+
 impl TextNode {
+    /// The authentication that must have passed for it to have a value: one that a missing
+    /// value can fall back from has none.
+    pub(crate) fn established_by(&self) -> Option<Method> {
+        match self {
+            Self::Field(Text::ApiKey) => Some(Method::ApiKey),
+            Self::Field(Text::User) => Some(Method::Basic),
+            Self::Named(Named::Claim, _) => Some(Method::Jwt),
+            Self::Default(value, default) => {
+                match (value.established_by(), default.established_by()) {
+                    (Some(one), Some(other)) if one == other => Some(one),
+                    _ => None,
+                }
+            }
+            Self::Literal(_) | Self::Field(_) | Self::Named(..) => None,
+        }
+    }
+
+    /// Every value by name it reads, in the order it reads them.
+    pub(crate) fn named_reads<'a>(&'a self, out: &mut Vec<(Named, &'a str)>) {
+        match self {
+            Self::Named(field, name) => out.push((*field, name)),
+            Self::Default(value, default) => {
+                value.named_reads(out);
+                default.named_reads(out);
+            }
+            Self::Literal(_) | Self::Field(_) => {}
+        }
+    }
+
     pub(crate) fn evaluate<'a, C: Context>(&'a self, context: &'a C) -> Option<&'a str> {
         match self {
             Self::Literal(text) => Some(text),
@@ -308,6 +341,7 @@ fn field(path: &str) -> Option<(Typed, Type)> {
         "tls.version" => text(Text::TlsVersion, true, false),
         "tls.peer.subject" => text(Text::TlsPeerSubject, true, false),
         "auth.api_key" => text(Text::ApiKey, true, false),
+        "auth.user" => text(Text::User, true, false),
         "auth.account" => text(Text::Account, true, false),
         "client" => address(Address::Client),
         "peer" => address(Address::Peer),
@@ -327,7 +361,7 @@ fn named(path: &str) -> Option<(Named, bool)> {
 }
 
 /// `a.b.c` as the dotted name it spells, if it is one.
-fn dotted(node: &Node) -> Option<String> {
+pub(crate) fn dotted(node: &Node) -> Option<String> {
     match &node.expr {
         Expr::Ident(name) => Some(name.clone()),
         Expr::Member(base, name) => Some(format!("{}.{name}", dotted(base)?)),
@@ -410,6 +444,13 @@ impl Checker<'_> {
         };
         if let Some(found) = field(&path) {
             return Ok(found);
+        }
+        if path == PRINCIPAL {
+            return Err(error(
+                at,
+                "`auth.principal` is only ever a key: compare `auth.claims[\"iss\"]` and \
+                 `auth.claims[\"sub\"]` instead",
+            ));
         }
         if named(&path).is_some() {
             return Err(error(

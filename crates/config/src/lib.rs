@@ -50,6 +50,8 @@ pub use config::{
     VerifiedName, WellKnownAuthorities, WhenUnreachable,
 };
 pub use dns::{DnsName, DnsNameError};
+/// The authentication that establishes what a limit's key reads (07 §2).
+pub use edgerush_rules::Method as AuthMethod;
 pub use harness_file::{CertificateFiles, HarnessFile, IssuerFile};
 pub use kubernetes::{KubernetesService, ServiceName, ServiceNameError, ServicePort};
 pub use limits::{
