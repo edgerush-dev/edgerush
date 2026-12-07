@@ -25,11 +25,15 @@ Every change is marked `EdgeRush:` in the source.
   It goes out at once after a second ack-eliciting packet, after one that came out of order
   or past a gap, or after an ACK was lost; otherwise it goes with the next frames sent, or
   at the latest 5 ms short of the advertised `max_ack_delay` after the first packet it
-  covers. `timeout_instant()` includes that time. This is RFC 9000 §13.2.1 and §13.2.2, as
+  covers. `timeout_instant()` includes that time while the ACK waits, and no longer: once
+  it is up, `on_timeout()` marks the ACK due at once, and an ACK due at once has no time.
+  Until something writes it (the socket may be full, or a path out of anti-amplification
+  budget), a time kept would be in the past, due again as soon as `on_timeout()` returned,
+  and a caller waiting on it would never wait. This is RFC 9000 §13.2.1 and §13.2.2, as
   HAProxy and NGINX do it. The state is three fields of `PktNumSpace` (`src/packet.rs`),
   counted in `recv_single`, cleared where the ACK frame is written in `send_single`. The
   decision is `ack_due`, which `write_pkt_type` asks before it starts a packet for an ACK
-  alone (`src/lib.rs`). Five tests at the end of `src/tests.rs` cover it.
+  alone (`src/lib.rs`). Six tests at the end of `src/tests.rs` cover it.
 - **Tests can hold a connection's clock still.** A connection reads the time itself in
   `recv()`, `send()`, `timeout()`, `on_timeout()` and `migrate()`, so a test that nothing
   goes out before a timer is due, as the delayed-ACK tests check, raced the real clock and

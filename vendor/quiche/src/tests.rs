@@ -15213,8 +15213,32 @@ fn delayed_ack_is_sent_when_its_delay_is_up() {
 }
 
 #[test]
+/// EdgeRush: an ACK whose delay is up is due at once, and timed no more once
+/// `on_timeout()` has seen it, though nothing has written it yet (a full
+/// socket, a path out of anti-amplification budget): a timer left in the
+/// past is due again at once, and a caller waiting on it never waits (#781).
+fn delayed_ack_overdue_is_no_longer_timed() {
+    let (mut pipe, clock) = delayed_ack_pipe(25);
+
+    one_packet_to_server(&mut pipe, b"a");
+    assert!(server_frames(&mut pipe).is_empty());
+
+    clock.advance(Duration::from_millis(20));
+    assert_eq!(pipe.server.timeout(), Some(Duration::ZERO));
+    pipe.server.on_timeout();
+
+    // Nothing sent since: the ACK is still owed.
+    assert_eq!(pipe.server.delayed_ack_timer(), None);
+    assert_ne!(pipe.server.timeout(), Some(Duration::ZERO));
+
+    let packets = server_frames(&mut pipe);
+    assert_eq!(packets.len(), 1);
+    assert!(only_acks(&packets[0]));
+}
+
+#[test]
 /// EdgeRush: a packet past a gap, or below the largest received, is
-/// acknowledged at once (RFC 9000 §13.2.1).
+/// acknowledged at once (RFC 9000 §13.2.1), with nothing to time.
 fn delayed_ack_does_not_wait_for_packets_out_of_order() {
     let (mut pipe, _clock) = delayed_ack_pipe(25);
 
@@ -15224,6 +15248,7 @@ fn delayed_ack_does_not_wait_for_packets_out_of_order() {
     let later = test_utils::emit_flight(&mut pipe.client).unwrap();
 
     test_utils::process_flight(&mut pipe.server, later).unwrap();
+    assert_eq!(pipe.server.delayed_ack_timer(), None);
     let packets = server_frames(&mut pipe);
     assert_eq!(packets.len(), 1);
     assert!(only_acks(&packets[0]));
