@@ -1,0 +1,2 @@
+RateLimitPolicy shop/callers: its limit `per-key` is on no route: keyed by APIKey, it counts only requests that pass an API key's check, and none of the rules it would be on checks one
+RateLimitPolicy shop/other: its limit `other-per-caller` is on no route: keyed by Principal, it counts only requests that pass a JSON Web Token's check, and none of the rules it would be on checks one

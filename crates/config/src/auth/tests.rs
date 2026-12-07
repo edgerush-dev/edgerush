@@ -288,6 +288,38 @@ fn names(compiled: &crate::Compiled, at: usize) -> Vec<String> {
         .collect()
 }
 
+/// What a rule's auth establishes is the same as written and as compiled, so that the
+/// control plane, naming a rule's limits before it is compiled, leaves off just what the
+/// data plane would: a token's check, the principal; nothing, or auth that cannot be
+/// served, nothing.
+#[test]
+fn a_rule_establishes_the_same_as_written_and_compiled() {
+    let compiled = limited("", "", "", AUTH_LIMITS).unwrap();
+    let written = [
+        Some(crate::RuleAuth::Jwt(crate::JwtAuth {
+            issuers: vec!["idp".to_owned()],
+            forward_token: false,
+        })),
+        None,
+        Some(crate::RuleAuth::Invalid(
+            "AuthPolicy shop/api: no key can be used".to_owned(),
+        )),
+    ];
+    let established: Vec<Option<Method>> = written
+        .iter()
+        .map(|auth| auth.as_ref().and_then(crate::RuleAuth::establishes))
+        .collect();
+    assert_eq!(established, [Some(Method::Jwt), None, None]);
+    for (at, written) in established.iter().enumerate() {
+        let rule = &compiled.rules_of(0)[at];
+        assert_eq!(
+            rule.auth.as_ref().and_then(CompiledAuth::establishes),
+            *written,
+            "rule {at}"
+        );
+    }
+}
+
 /// A limit keyed by what an authentication establishes counts only on rules whose requests
 /// pass it, and is left off every other, wherever it is named; one left off every rule is
 /// said, with the authentication it waits for (07 §2).

@@ -31,7 +31,8 @@ use crate::{
     namespace,
 };
 use edgerush_config::{
-    Bucket, Config, Global, Limit, LimitMatch, Limits, MOST_LIMITS, Model, Rolling, Window, compile,
+    AuthMethod, Bucket, Config, Global, Limit, LimitMatch, Limits, MOST_LIMITS, Model, Rolling,
+    RuleAuth, Window, compile,
 };
 use edgerush_planes::data_plane::DataPlaneRateLimitingGlobal;
 use edgerush_planes::rate_limit_policy::{
@@ -41,6 +42,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 /// The API group of the Gateway API's kinds.
 pub(crate) const GATEWAY_GROUP: &str = "gateway.networking.k8s.io";
@@ -52,18 +54,39 @@ pub(crate) const INGRESS_GROUP: &str = "networking.k8s.io";
 /// policy say so on its target, so that `kubectl describe` shows it (04 §6).
 pub const AFFECTED: &str = "gateway.edgerush.dev/RateLimitPolicyAffected";
 
+/// Each `key` a DataPlane's or a RateLimitPolicy's limit may have, the key the limits file
+/// writes for it, and the authentication that establishes it, where one does: a limit so
+/// keyed is on the rules whose requests pass that authentication alone (07 §2, 04 §4).
+const KEYS: [(&str, &str, Option<AuthMethod>); 5] = [
+    ("Client", "client", None),
+    ("None", "none", None),
+    ("APIKey", "auth.api_key", Some(AuthMethod::ApiKey)),
+    ("User", "auth.user", Some(AuthMethod::Basic)),
+    ("Principal", "auth.principal", Some(AuthMethod::Jwt)),
+];
+
+/// The authentication that establishes what a limit is keyed by, as the limits file writes
+/// its `key`, where one does.
+fn needs(key: &str) -> Option<AuthMethod> {
+    KEYS.iter()
+        .find(|(_, written, _)| *written == key)
+        .and_then(|(.., needs)| *needs)
+}
+
 /// A limit as a DataPlane or a RateLimitPolicy writes one, which are copies of one schema
 /// generated apart, as the limits file writes it; or the field, below the limit, and why it
 /// cannot be.
 macro_rules! limit_of {
     ($limit:expr) => {{
         let limit = $limit;
-        let key = match limit.key.as_str() {
-            "Client" => "client",
-            "None" => "none",
-            other => {
-                return Err(("key".to_owned(), format!("`{other}` is not Client or None")));
-            }
+        let Some(&(_, key, _)) = KEYS.iter().find(|(stated, ..)| *stated == limit.key) else {
+            return Err((
+                "key".to_owned(),
+                format!(
+                    "`{}` is not Client, None, APIKey, User or Principal",
+                    limit.key
+                ),
+            ));
         };
         let status = limit
             .status
@@ -121,8 +144,8 @@ macro_rules! limit_of {
 /// # Errors
 ///
 /// The field, and why, where the limit states what the limits file cannot: a key other than
-/// `Client` or `None`, a number below 1 or too large, a status out of range, or not exactly
-/// one model.
+/// `Client`, `None`, `APIKey`, `User` or `Principal`, a number below 1 or too large, a status
+/// out of range, or not exactly one model.
 pub fn data_plane_limit(limit: &DataPlaneRateLimitingGlobal) -> Result<Limit, (String, String)> {
     limit_of!(limit)
 }
@@ -683,6 +706,39 @@ pub(crate) struct RateLimits {
     /// rules forwards, says so.
     redirecting: RefCell<BTreeSet<(Object, Option<String>)>>,
     forwarding: RefCell<BTreeSet<Object>>,
+    /// The limits keyed by what an authentication establishes, by name, and that
+    /// authentication: each is on the rules whose requests pass it alone.
+    needs: BTreeMap<String, AuthMethod>,
+    /// Those of them a rule is under, and those left off a rule, as the routes are
+    /// translated: a limit left off one and under none is on no route, which is said.
+    placed: RefCell<BTreeSet<String>>,
+    left_off: RefCell<BTreeSet<String>>,
+}
+
+/// A limit keyed by what an authentication establishes that is on no route: every rule it
+/// would be on asks for none, or for another, so it counts nothing (07 §2, 04 §6). Said, not
+/// refused, as the authentication may come later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnNoRoute {
+    /// The limit's name.
+    pub limit: String,
+    /// The authentication that establishes what it is keyed by.
+    pub needs: AuthMethod,
+}
+
+impl fmt::Display for OnNoRoute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (key, check) = match self.needs {
+            AuthMethod::Jwt => ("Principal", "a JSON Web Token's check"),
+            AuthMethod::ApiKey => ("APIKey", "an API key's check"),
+            AuthMethod::Basic => ("User", "basic authentication's check"),
+        };
+        write!(
+            f,
+            "`{}` is on no route: keyed by {key}, it counts only requests that pass {check}, and none of the rules it would be on checks one",
+            self.limit
+        )
+    }
 }
 
 impl RateLimits {
@@ -820,6 +876,10 @@ impl RateLimits {
             });
             limits.extend(own.iter().cloned());
         }
+        let needs = limits
+            .iter()
+            .filter_map(|limit| Some((limit.name.clone(), needs(&limit.key)?)))
+            .collect();
         Self {
             global,
             gateway: gateway.map(|gateway| gateway.gateway.clone()),
@@ -830,15 +890,80 @@ impl RateLimits {
             stated,
             redirecting: RefCell::default(),
             forwarding: RefCell::default(),
+            needs,
+            placed: RefCell::default(),
+            left_off: RefCell::default(),
         }
+    }
+
+    /// Of `names`, the limits a rule asking `auth` of its requests is under: each keyed by
+    /// what an authentication establishes on it only where `auth` is that authentication,
+    /// and left off it otherwise (07 §2), so that the list the data plane is sent, and the
+    /// most limits a rule takes, count only what it serves.
+    fn established(&self, names: Vec<String>, auth: Option<&RuleAuth>) -> Vec<String> {
+        if self.needs.is_empty() {
+            return names;
+        }
+        let established = auth.and_then(RuleAuth::establishes);
+        names
+            .into_iter()
+            .filter(|name| match self.needs.get(name) {
+                None => true,
+                Some(needs) if Some(*needs) == established => {
+                    self.placed.borrow_mut().insert(name.clone());
+                    true
+                }
+                Some(_) => {
+                    self.left_off.borrow_mut().insert(name.clone());
+                    false
+                }
+            })
+            .collect()
+    }
+
+    /// Of `names`, the limits left off a rule and under none, in their order. Once every
+    /// route is translated.
+    fn on_no_route(&self, names: &[String]) -> Vec<OnNoRoute> {
+        let placed = self.placed.borrow();
+        let left_off = self.left_off.borrow();
+        names
+            .iter()
+            .filter(|name| left_off.contains(*name) && !placed.contains(*name))
+            .filter_map(|name| {
+                Some(OnNoRoute {
+                    limit: name.clone(),
+                    needs: *self.needs.get(name)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Says in `report`, of each policy that applies, each limit of it on no route (04 §6).
+    /// Once every route is translated.
+    pub(crate) fn say_on_no_route(&self, report: &mut Vec<Finding>) {
+        for taken in &self.taken {
+            for on in self.on_no_route(&taken.limits) {
+                report.push(Finding {
+                    object: taken.object.clone(),
+                    problem: Problem::LimitOnNoRoute(on),
+                });
+            }
+        }
+    }
+
+    /// The DataPlane's global limits on no route, which its `Served` condition says (05 §1).
+    /// Once every route is translated.
+    pub(crate) fn global_on_no_route(&self) -> Vec<OnNoRoute> {
+        self.on_no_route(&self.global)
     }
 
     /// Says on each object of the Gateway API a policy that applies targets, as GEP-713
     /// has it, that it does: `RateLimitPolicyAffected` on the Gateway and on its listeners,
     /// `gateway`, on each ListenerSet and its listeners, and on each parent of the data
     /// plane's of each route of `routes` a policy targets, or a rule of (04 §6): only
-    /// where it limits something, its rule there in `cluster` and forwarding, and its route
-    /// forwarding. The policies named, oldest first. Once every route is translated.
+    /// where it limits something, its rule there in `cluster` and forwarding, its route
+    /// forwarding, and not every limit of it on no route. The policies named, oldest first.
+    /// Once every route is translated.
     pub(crate) fn mark_affected(
         &self,
         cluster: &Cluster,
@@ -847,10 +972,15 @@ impl RateLimits {
     ) {
         let redirecting = self.redirecting.borrow();
         let forwarding = self.forwarding.borrow();
+        // A policy whose every limit is on no route limits nothing anywhere.
+        let limits = |taken: &&Taken| {
+            taken.limits.is_empty() || self.on_no_route(&taken.limits).len() < taken.limits.len()
+        };
         let by = |(group, kind): (&str, &str), object: &Object, section: Option<&str>| {
             let names: Vec<String> = self
                 .taken
                 .iter()
+                .filter(limits)
                 .filter(|taken| {
                     taken.targets((group, kind), &object.namespace, &object.name, section)
                 })
@@ -891,6 +1021,7 @@ impl RateLimits {
             let names: Vec<String> = self
                 .taken
                 .iter()
+                .filter(limits)
                 .filter(|taken| {
                     taken.namespace == route.route.namespace
                         && taken.targets.iter().any(|target| {
@@ -1061,7 +1192,8 @@ impl RateLimits {
     /// A policy's `Accepted`, as `said`, the report's findings of it, has it: false
     /// `NotLimiting` where the data plane does not limit, else `Invalid`, else `Conflicted`, naming each limit whose name another holds but never
     /// what holds it, else `TooManyLimits`, else `TargetNotFound`, else `NotForwarding`, the
-    /// refusals saying which generation applies in the spec's place; else true (04 §6).
+    /// refusals saying which generation applies in the spec's place; else true, naming each
+    /// limit of it on no route (04 §6).
     fn accepted(&self, said: &[&Problem]) -> Condition {
         if !self.limiting {
             return Condition::new(
@@ -1126,12 +1258,18 @@ impl RateLimits {
         if !redirects.is_empty() {
             return Condition::new("Accepted", false, "NotForwarding", redirects.join("; "));
         }
-        Condition::new("Accepted", true, "Accepted", String::new())
+        // Accepted all the same: the authentication its key needs may come later.
+        let on_no_route = of(|problem| match problem {
+            Problem::LimitOnNoRoute(_) => Some(problem.to_string()),
+            _ => None,
+        });
+        Condition::new("Accepted", true, "Accepted", on_no_route.join("; "))
     }
 
-    /// The limits a rule of an Ingress `ingress` is under: the DataPlane's and the
-    /// Ingress's own policies'.
-    pub(crate) fn of_ingress(&self, ingress: &Object) -> Vec<String> {
+    /// The limits a rule of an Ingress `ingress`, asking `auth` of its requests, is under:
+    /// the DataPlane's and the Ingress's own policies', those keyed by what an
+    /// authentication establishes only where `auth` is it.
+    pub(crate) fn of_ingress(&self, ingress: &Object, auth: Option<&RuleAuth>) -> Vec<String> {
         let own = self.on_level(|taken| {
             taken.targets(
                 (INGRESS_GROUP, "Ingress"),
@@ -1140,13 +1278,14 @@ impl RateLimits {
                 None,
             )
         });
-        self.under(vec![own])
+        self.established(self.under(vec![own]), auth)
     }
 
-    /// The limits a rule of a route of the Gateway API, served at `place`, is under: the
-    /// DataPlane's, then those of the policies on the Gateway, on the listener or the
-    /// ListenerSet and its listener, on the route and on the rule.
-    pub(crate) fn of_rule(&self, place: &Place<'_>) -> Vec<String> {
+    /// The limits a rule of a route of the Gateway API, served at `place` and asking `auth`
+    /// of its requests, is under: the DataPlane's, then those of the policies on the
+    /// Gateway, on the listener or the ListenerSet and its listener, on the route and on the
+    /// rule; those keyed by what an authentication establishes only where `auth` is it.
+    pub(crate) fn of_rule(&self, place: &Place<'_>, auth: Option<&RuleAuth>) -> Vec<String> {
         let mut levels = Vec::new();
         let listener = place.attachment.listener.as_str();
         if let Some(gateway) = &self.gateway {
@@ -1194,7 +1333,7 @@ impl RateLimits {
         if let Some(rule) = place.rule {
             levels.push(on_route(Some(rule)));
         }
-        self.under(levels)
+        self.established(self.under(levels), auth)
     }
 
     /// The policies taken that `on` says are on a level.
@@ -1683,7 +1822,8 @@ spec:
             [
                 "RateLimitPolicy shop/moved, generation 2, of Ingress shop/web: \
                  Accepted=False/Invalid (the data plane would refuse it: limits[moved-0].key: \
-                 `Header` is not Client or None; generation 1 applies instead)"
+                 `Header` is not Client, None, APIKey, User or Principal; generation 1 applies \
+                 instead)"
             ]
         );
     }
@@ -1814,7 +1954,8 @@ spec:
             ),
             (
                 "limits: [{ name: bad, key: Header, model: { bucket: { rate: 1/s, burst: 1 } } }]",
-                "the data plane would refuse it: limits[bad].key: `Header` is not Client or None",
+                "the data plane would refuse it: limits[bad].key: `Header` is not Client, None, \
+                 APIKey, User or Principal",
             ),
             // What the CRD's rule refuses, refused here as well.
             (
@@ -1856,5 +1997,115 @@ spec:
         let limit = data_plane_limit(&global).unwrap();
         assert_eq!((limit.key.as_str(), limit.status), ("none", None));
         assert!(policy_refused_alone(&alone("limits: [{ name: ceiling, key: None, status: 503, model: { bucket: { rate: 50/s, burst: 50 } } }]").spec).is_none());
+    }
+
+    /// Each key a DataPlane's or a RateLimitPolicy's limit may have is written as the limits
+    /// file's key, and needs the authentication the data plane finds that key needs: on a
+    /// rule asking for none, the control plane leaves off just the limits the data plane
+    /// would, and says each on no route with what it needs. A key of none of them is
+    /// refused, naming them.
+    #[test]
+    fn each_key_needs_what_the_data_plane_finds_it_needs() {
+        let limits: Vec<Limit> = KEYS
+            .iter()
+            .map(|(stated, ..)| {
+                let limit: DataPlaneRateLimitingGlobal = serde_saphyr::from_str(&format!(
+                    "{{ name: by-{stated}, key: {stated}, model: {{ bucket: {{ rate: 1/s, burst: 1 }} }} }}"
+                ))
+                .unwrap();
+                data_plane_limit(&limit).unwrap()
+            })
+            .collect();
+        let written: Vec<&str> = limits.iter().map(|limit| limit.key.as_str()).collect();
+        assert_eq!(
+            written,
+            [
+                "client",
+                "none",
+                "auth.api_key",
+                "auth.user",
+                "auth.principal"
+            ]
+        );
+        let mut plane: Plane =
+            serde_saphyr::from_str(&format!("ingress_class: edge\n{PLANE}")).unwrap();
+        plane.rate_limiting.as_mut().unwrap().global = limits;
+        let cluster = Cluster {
+            ingress_classes: vec![
+                serde_saphyr::from_str(
+                    "{ metadata: { name: edge }, spec: { controller: edgerush.dev/ingress-controller } }",
+                )
+                .unwrap(),
+            ],
+            ingresses: vec![
+                serde_saphyr::from_str(
+                    "metadata: { name: web, namespace: shop }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: shop.example
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }
+",
+                )
+                .unwrap(),
+            ],
+            services: vec![
+                serde_saphyr::from_str(
+                    "{ metadata: { name: web, namespace: shop }, spec: { ports: [{ name: http, port: 80 }] } }",
+                )
+                .unwrap(),
+            ],
+            ..Cluster::default()
+        };
+        let translation = crate::translate_from(&plane, &cluster, &[]);
+        let rules: Vec<&Vec<String>> = translation
+            .config
+            .routes
+            .iter()
+            .flat_map(|route| &route.rules)
+            .map(|rule| &rule.rate_limits)
+            .collect();
+        assert_eq!(rules, [&["by-Client", "by-None"]], "one rule, of no auth");
+        let needed: Vec<(String, AuthMethod)> = KEYS
+            .iter()
+            .filter_map(|(stated, _, needs)| Some((format!("by-{stated}"), (*needs)?)))
+            .collect();
+        let said: Vec<(String, AuthMethod)> = translation
+            .global_on_no_route
+            .iter()
+            .map(|on| (on.limit.clone(), on.needs))
+            .collect();
+        assert_eq!(said, needed);
+        // The data plane, every limit named on that rule, leaves the same off, and finds each
+        // needs the same authentication.
+        let mut named = translation.config.clone();
+        for rule in named.routes.iter_mut().flat_map(|route| &mut route.rules) {
+            rule.rate_limits = KEYS
+                .iter()
+                .map(|(stated, ..)| format!("by-{stated}"))
+                .collect();
+        }
+        let compiled = compile(&named).unwrap();
+        let mut on_it: Vec<&str> = compiled.rules_of(0)[0]
+            .limits
+            .iter()
+            .map(|limit| limit.name.as_str())
+            .collect();
+        on_it.sort_unstable();
+        assert_eq!(on_it, ["by-Client", "by-None"]);
+        assert_eq!(compiled.unplaced_limits(), needed);
+        let bogus: DataPlaneRateLimitingGlobal = serde_saphyr::from_str(
+            "{ name: by-caller, key: Caller, model: { bucket: { rate: 1/s, burst: 1 } } }",
+        )
+        .unwrap();
+        assert_eq!(
+            data_plane_limit(&bogus).unwrap_err(),
+            (
+                "key".to_owned(),
+                "`Caller` is not Client, None, APIKey, User or Principal".to_owned()
+            )
+        );
     }
 }

@@ -849,14 +849,15 @@ pub(crate) fn config_routes(
                         };
                         // A rule that redirects is under no limits (07 §2), and under auth
                         // as any other, but for a redirect to HTTPS, which the data plane
-                        // lets by (03 §5).
+                        // lets by (03 §5). Its auth first: a limit keyed by what one
+                        // establishes is on it only where it asks for that one.
+                        rule.auth = auth.of_rule(&place);
                         if rule.forward.is_some() {
                             rate_limits.forwards(&outcome.route);
-                            rule.rate_limits = rate_limits.of_rule(&place);
+                            rule.rate_limits = rate_limits.of_rule(&place, rule.auth.as_ref());
                         } else {
                             rate_limits.redirects(&outcome.route, *rule_name);
                         }
-                        rule.auth = auth.of_rule(&place);
                         rule
                     })
                     .collect(),

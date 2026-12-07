@@ -1,0 +1,13 @@
+# The data plane as the Gateway shop/web, limiting locally under a global limit per token's
+# principal, and one per basic user, which no rule asks for.
+ingress_class: edge
+gateway: shop/web
+cluster_domain: cluster.local
+ingress_hosts_fall_through: false
+ingress_https_redirect: false
+ingress_https_redirect_max_age: 30
+rate_limiting:
+  mode: local
+  global:
+    - { name: platform-per-caller, key: auth.principal, model: { bucket: { rate: 100/s, burst: 100 } } }
+    - { name: platform-per-user, key: auth.user, model: { bucket: { rate: 100/s, burst: 100 } } }

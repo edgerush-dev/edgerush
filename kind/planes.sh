@@ -311,6 +311,12 @@ admitted "a DataPlane limiting locally under a limit of each model" "$(limiting 
       - { name: hourly, key: Client, model: { rollingWindow: { limit: 100, window: 1h, slots: 60 } } }
       - { name: ceiling, key: None, status: 503, model: { bucket: { rate: 1000/s, burst: 1000 } } }
       - { name: provider, key: None, model: { bucket: { rate: 50/s, burst: 50 } } }')"
+admitted "a DataPlane limiting under limits keyed by what an AuthPolicy establishes" "$(limiting '
+    mode: Local
+    global:
+      - { name: per-key, key: APIKey, model: { bucket: { rate: 100/s, burst: 100 } } }
+      - { name: per-user, key: User, model: { bucket: { rate: 100/s, burst: 100 } } }
+      - { name: per-caller, key: Principal, model: { bucket: { rate: 100/s, burst: 100 } } }')"
 admitted "a DataPlane whose rate limiting is disabled" "$(limiting '{ mode: Disabled }')"
 waits='{ timeoutMs: 20, whenUnreachable: Local, healthCheck: { intervalMs: 100, timeoutMs: 1000, misses: 3 } }'
 admitted "a DataPlane limiting synchronously" "$(limiting "
@@ -364,6 +370,7 @@ refused "a limit of no model" "one of bucket, fixedWindow and rollingWindow" "$(
 refused "a limit of two models" "one of bucket, fixedWindow and rollingWindow" "$(limit 'key: Client, model: { bucket: { rate: 1/s, burst: 1 }, fixedWindow: { limit: 1, window: 1s } }')"
 refused "a limit keyed by what it does not know" "spec.rateLimiting.global[0].key" "$(limit 'key: Header, model: { bucket: { rate: 1/s, burst: 1 } }')"
 refused "a limit's status beside a key" "status is said only beside key None" "$(limit 'key: Client, status: 503, model: { bucket: { rate: 1/s, burst: 1 } }')"
+refused "a limit's status beside a caller's key" "status is said only beside key None" "$(limit 'key: Principal, status: 503, model: { bucket: { rate: 1/s, burst: 1 } }')"
 refused "a limit's status of neither 429 nor 503" "spec.rateLimiting.global[0].status" "$(limit 'key: None, status: 404, model: { bucket: { rate: 1/s, burst: 1 } }')"
 refused "a rate of no unit" "spec.rateLimiting.global[0].model.bucket.rate" "$(limit 'key: Client, model: { bucket: { rate: "100", burst: 1 } }')"
 refused "a window of no unit" "spec.rateLimiting.global[0].model.fixedWindow.window" "$(limit 'key: Client, model: { fixedWindow: { limit: 1, window: "60" } }')"
@@ -411,6 +418,11 @@ admitted "a RateLimitPolicy of no limit, of ignore" "$(policy "  targetRefs: [$(
   ignore: [platform-per-ip]")"
 admitted "a RateLimitPolicy ignoring every less specific limit" "$(policy "  targetRefs: [$(target HTTPRoute health)]
   ignore: [\"*\"]")"
+admitted "a RateLimitPolicy keyed by what an AuthPolicy establishes" "$(policy "  targetRefs: [$(target Gateway web)]
+  limits:
+    - { name: per-key, key: APIKey, model: { bucket: { rate: 10/s, burst: 10 } } }
+    - { name: per-user, key: User, model: { bucket: { rate: 10/s, burst: 10 } } }
+    - { name: per-caller, key: Principal, model: { bucket: { rate: 10/s, burst: 10 } } }")"
 # `routes <n>`: targets of `n` HTTPRoutes, each its own.
 routes() {
     local i targets

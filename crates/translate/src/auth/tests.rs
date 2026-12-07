@@ -836,3 +836,233 @@ fn a_policy_alone_is_refused_where_the_platform_does_not_permit_an_issuer() {
         None
     );
 }
+
+/// The data plane of [`PLANE`], limiting locally under the global limits `global`, written
+/// as the limits file writes them.
+fn limiting(global: &str) -> Plane {
+    serde_saphyr::from_str(&format!(
+        "{PLANE}rate_limiting: {{ mode: local, global: [{global}] }}\n"
+    ))
+    .unwrap()
+}
+
+/// The RateLimitPolicy `limits` of `shop`, made on day 1 of 2026, on the Gateway shop/web,
+/// with a limit named `per-<key>` keyed by each of `keys`, in order.
+fn limits_by(keys: &[&str]) -> edgerush_planes::rate_limit_policy::RateLimitPolicy {
+    let limits: Vec<String> = keys
+        .iter()
+        .map(|key| {
+            format!(
+                "{{ name: per-{}, key: {key}, model: {{ bucket: {{ rate: 10/s, burst: 10 }} }} }}",
+                key.to_lowercase()
+            )
+        })
+        .collect();
+    serde_saphyr::from_str(&format!(
+        "metadata:
+  name: limits
+  namespace: shop
+  uid: limits-uid
+  generation: 1
+  creationTimestamp: \"2026-01-01T00:00:00Z\"
+spec:
+  targetRefs: [{{ group: gateway.networking.k8s.io, kind: Gateway, name: web }}]
+  limits: [{}]
+",
+        limits.join(", ")
+    ))
+    .unwrap()
+}
+
+/// `policies` (AuthPolicies) and `limits` translated for `plane`, the data plane taking the
+/// config.
+fn translated_limiting(
+    plane: &Plane,
+    policies: &str,
+    limits: Vec<edgerush_planes::rate_limit_policy::RateLimitPolicy>,
+) -> Translation {
+    let cluster = Cluster {
+        rate_limit_policies: limits,
+        ..cluster(policies)
+    };
+    let translation = translate(plane, &cluster);
+    assert!(
+        edgerush_config::compile(&translation.config).is_ok(),
+        "the data plane takes the config: {:?}",
+        edgerush_config::compile(&translation.config).err()
+    );
+    translation
+}
+
+/// The limits each rule of the route whose name starts `route` is under, in order.
+fn limits_of(translation: &Translation, route: &str) -> Vec<Vec<String>> {
+    let routes: Vec<&Route> = translation
+        .config
+        .routes
+        .iter()
+        .filter(|config| config.name.starts_with(route))
+        .collect();
+    assert!(!routes.is_empty(), "no route {route}");
+    routes[0]
+        .rules
+        .iter()
+        .map(|rule| rule.rate_limits.clone())
+        .collect()
+}
+
+/// What a RateLimitPolicy's limit, or a DataPlane's, on no route is said to need.
+fn on_no_route(limit: &str, key: &str, check: &str) -> String {
+    format!(
+        "`{limit}` is on no route: keyed by {key}, it counts only requests that pass {check}, \
+         and none of the rules it would be on checks one"
+    )
+}
+
+/// A limit keyed by what an authentication establishes is on the rules whose AuthPolicy
+/// asks for it alone, wherever it is named, the DataPlane's global ones too, and left off
+/// every other: a rule opened by `anonymous`, a route of no policy, an Ingress. One on no
+/// rule at all is said on its policy's `Accepted`, still true, and noted (04 §6).
+#[test]
+fn a_limit_keyed_by_what_auth_establishes_is_on_the_rules_that_ask_for_it_alone() {
+    let keys = good();
+    let plane = limiting(
+        "{ name: platform-per-caller, key: auth.principal, model: { bucket: { rate: 100/s, burst: 100 } } }",
+    );
+    let policies = [
+        policy(
+            "route",
+            1,
+            &on("HTTPRoute", "web", None),
+            &jwt("https://route.example/", &keys),
+        ),
+        policy(
+            "health",
+            2,
+            &on("HTTPRoute", "web", Some("health")),
+            "anonymous: {}",
+        ),
+    ]
+    .concat();
+    let translation = translated_limiting(
+        &plane,
+        &policies,
+        vec![limits_by(&["Principal", "Client", "APIKey", "User"])],
+    );
+    assert_eq!(
+        limits_of(&translation, "httproute/shop/web/"),
+        [
+            vec!["per-client"],
+            vec!["platform-per-caller", "per-principal", "per-client"],
+        ],
+        "the rule opened by `anonymous`, then the one asking for a token"
+    );
+    assert_eq!(
+        limits_of(&translation, "httproute/shop/other/"),
+        [["per-client"]],
+        "a route of no policy"
+    );
+    assert_eq!(
+        limits_of(&translation, "ingress/shop/web/"),
+        [Vec::<String>::new()],
+        "an Ingress, of no policy"
+    );
+    let missing_key = on_no_route("per-apikey", "APIKey", "an API key's check");
+    let missing_user = on_no_route("per-user", "User", "basic authentication's check");
+    assert_eq!(
+        report(&translation),
+        [
+            format!("RateLimitPolicy shop/limits: its limit {missing_key}"),
+            format!("RateLimitPolicy shop/limits: its limit {missing_user}"),
+        ]
+    );
+    assert!(
+        translation
+            .report
+            .iter()
+            .all(|finding| finding.problem.is_note())
+    );
+    let said: Vec<String> = translation
+        .limit_policy_statuses
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        said,
+        [format!(
+            "RateLimitPolicy shop/limits, generation 1, of Gateway shop/web: \
+             Accepted=True/Accepted (its limit {missing_key}; its limit {missing_user})"
+        )]
+    );
+    assert_eq!(
+        translation.global_on_no_route,
+        [],
+        "on the rule asking for a token"
+    );
+}
+
+/// A rule whose AuthPolicy cannot be served, answered 500, establishes nothing: a limit
+/// keyed by a token's principal is left off it, and on no rule at all it is said, a
+/// policy's on its `Accepted` and the DataPlane's global one for its `Served`.
+#[test]
+fn a_rule_whose_auth_cannot_be_served_establishes_nothing() {
+    let plane = limiting(
+        "{ name: platform-per-caller, key: auth.principal, model: { bucket: { rate: 100/s, burst: 100 } } }",
+    );
+    let policies = policy(
+        "route",
+        1,
+        &on("HTTPRoute", "web", None),
+        &jwt("https://route.example/", &private()),
+    );
+    let translation =
+        translated_limiting(&plane, &policies, vec![limits_by(&["Principal", "Client"])]);
+    assert_eq!(
+        auth_of(&translation, "httproute/shop/web/")
+            .iter()
+            .map(|auth| matches!(auth, Some(RuleAuth::Invalid(_))))
+            .collect::<Vec<_>>(),
+        [true, true]
+    );
+    assert_eq!(
+        limits_of(&translation, "httproute/shop/web/"),
+        [["per-client"], ["per-client"]]
+    );
+    assert_eq!(
+        translation.global_on_no_route,
+        [crate::OnNoRoute {
+            limit: "platform-per-caller".to_owned(),
+            needs: edgerush_config::AuthMethod::Jwt,
+        }]
+    );
+    let missing = on_no_route("per-principal", "Principal", "a JSON Web Token's check");
+    assert!(
+        report(&translation).contains(&format!("RateLimitPolicy shop/limits: its limit {missing}")),
+        "{:?}",
+        report(&translation)
+    );
+}
+
+/// An Ingress under a token, the Gateway's AuthPolicy covering it, is under the DataPlane's
+/// limit keyed by a token's principal, as a route under one is.
+#[test]
+fn an_ingress_under_a_token_is_under_a_limit_keyed_by_its_principal() {
+    let plane = limiting(
+        "{ name: platform-per-caller, key: auth.principal, model: { bucket: { rate: 100/s, burst: 100 } } }",
+    );
+    let policies = policy(
+        "gateway",
+        1,
+        &on("Gateway", "web", None),
+        &jwt("https://gw.example/", &good()),
+    );
+    let translation = translated_limiting(&plane, &policies, Vec::new());
+    assert_eq!(
+        auth_of(&translation, "ingress/shop/web/"),
+        [trusting(&["shop/gateway/0"])]
+    );
+    assert_eq!(
+        limits_of(&translation, "ingress/shop/web/"),
+        [["platform-per-caller"]]
+    );
+    assert_eq!(translation.global_on_no_route, []);
+}
