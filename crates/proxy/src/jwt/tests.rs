@@ -28,7 +28,7 @@ fn issuer(iss: &str, keys: &str) -> Issuer {
 fn checked(token: &str, issuer: &Issuer, now: u64) -> Result<(), Refusal> {
     let (keys, refused) = JwtKeys::of([issuer]);
     assert_eq!(refused, []);
-    check(token, [issuer], &keys, now)
+    check(token, [issuer], &keys, now, &[]).map(|_| ())
 }
 
 /// The token with the first character of its signature changed.

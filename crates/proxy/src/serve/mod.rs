@@ -22,7 +22,7 @@ mod kubernetes;
 mod logged;
 mod passthrough;
 mod plane;
-pub use plane::{Changes, Opened, Slotted};
+pub use plane::{Changes, Opened, Slotted, Unkeyed};
 mod respond;
 mod tries;
 mod watched;
@@ -954,6 +954,10 @@ struct Directed {
     /// For a request under any rate limit, its client's address as forwarding worked it
     /// out ([`crate::request::Forward::client`]): what its limits' keys read.
     client: Option<IpAddr>,
+    /// For a request under any rate limit, what its token established, under a rule that
+    /// asks for one ([`crate::request::Forward::verified`]): what its limits' keys read too.
+    /// Boxed, as it is made: a request without it holds nothing more than a pointer.
+    verified: Option<Box<edgerush_jwt::Verified>>,
     /// The worker's state for its upstream: where it is counted, the places it holds, its
     /// retry budget and its balancer.
     upstream: Rc<balancing::Upstream>,

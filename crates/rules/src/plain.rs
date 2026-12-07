@@ -105,7 +105,7 @@ impl PlainRule {
                     && name
                         .bytes()
                         .all(|b| b.is_ascii_lowercase() || b == b'_' || b == b'.');
-                if !plain_name && !is_header(name) {
+                if !plain_name && !is_header(name) && !is_claim(name) {
                     return Err(fail("key", format!("`{name}` is not a field's name")));
                 }
                 name.clone()
@@ -139,6 +139,22 @@ impl PlainRule {
             },
         )
     }
+}
+
+/// Whether `field` is a verified token's claim written as the language writes one,
+/// `auth.claims["tenant"]`: a claim's name of visible ASCII, which may be a URI
+/// (`https://example.com/tenant`, as providers namespace their own), with no quote or
+/// backslash, which the language would need escaped.
+fn is_claim(field: &str) -> bool {
+    field
+        .strip_prefix("auth.claims[\"")
+        .and_then(|rest| rest.strip_suffix("\"]"))
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+        })
 }
 
 /// Whether `field` is a request header written as the language writes one,

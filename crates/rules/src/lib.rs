@@ -19,9 +19,9 @@ pub mod context;
 pub mod plain;
 mod syntax;
 
-pub use context::{Address, Context, Named, Schema, Tables, Text};
+pub use context::{Address, Context, Method, Named, Schema, Tables, Text};
 
-use compile::{AddressNode, BoolNode, Checker, IntNode, TextNode, Typed};
+use compile::{AddressNode, BoolNode, Checker, IntNode, PRINCIPAL, TextNode, Typed, dotted};
 use std::net::IpAddr;
 use std::ops::Range;
 
@@ -67,6 +67,8 @@ enum Key {
     Constant(Box<str>),
     Text(TextNode),
     Address(AddressNode),
+    /// A verified token's principal (07 §2).
+    Principal,
 }
 
 /// A request's key under a rule, borrowed from the rule or the request.
@@ -76,6 +78,13 @@ pub enum KeyValue<'a> {
     Text(&'a str),
     /// An address: the client's.
     Address(IpAddr),
+    /// A verified token's principal: its issuer and its subject, two parts.
+    Principal {
+        /// Its `iss`.
+        issuer: &'a str,
+        /// Its `sub`.
+        subject: &'a str,
+    },
 }
 
 /// What a rule makes of a request.
@@ -147,6 +156,28 @@ impl Rule {
         &self.name
     }
 
+    /// The authentication its key needs to have a value, if it needs one: a rule keyed so
+    /// counts only where requests pass it.
+    #[must_use]
+    pub fn established_by(&self) -> Option<Method> {
+        match &self.key {
+            Key::Principal => Some(Method::Jwt),
+            Key::Text(node) => node.established_by(),
+            Key::Constant(_) | Key::Address(_) => None,
+        }
+    }
+
+    /// The values by name its key reads — a header, a claim — in the order it reads them:
+    /// what the gateway must keep for it, and what it must not be keyed by.
+    #[must_use]
+    pub fn key_reads(&self) -> Vec<(Named, &str)> {
+        let mut reads = Vec::new();
+        if let Key::Text(node) = &self.key {
+            node.named_reads(&mut reads);
+        }
+        reads
+    }
+
     /// What it makes of a request: whether it applies, and if so its key and limit.
     pub fn evaluate<'a, C: Context, T: Tables>(
         &'a self,
@@ -174,6 +205,9 @@ impl Rule {
             Key::Constant(text) => Some(KeyValue::Text(text)),
             Key::Text(node) => node.evaluate(context).map(KeyValue::Text),
             Key::Address(node) => node.evaluate(context).map(KeyValue::Address),
+            Key::Principal => context
+                .principal()
+                .map(|(issuer, subject)| KeyValue::Principal { issuer, subject }),
         };
         let Some(key) = key else {
             return Outcome::Unkeyed;
@@ -189,6 +223,9 @@ impl Rule {
 
 fn compile_key(checker: &Checker<'_>, source: &str) -> Result<Key, Error> {
     let node = syntax::parse(source)?;
+    if dotted(&node).as_deref() == Some(PRINCIPAL) {
+        return Ok(Key::Principal);
+    }
     let (typed, ty) = checker.check(&node)?;
     if ty.said && !checker.schema.said_keys {
         return Err(Error {

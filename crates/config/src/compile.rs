@@ -125,6 +125,9 @@ pub struct Compiled {
     issuers: Vec<Arc<edgerush_jwt::Issuer>>,
     /// By id: the issuer's name.
     issuer_names: Vec<String>,
+    /// The limits keyed by what an authentication establishes that are named and on no
+    /// rule whose requests pass it, each with that authentication: they count nothing.
+    unplaced: Vec<(String, edgerush_rules::Method)>,
 }
 
 /// How a data plane enforces its rate limits, checked: its mode, with what the mode needs
@@ -316,6 +319,14 @@ impl Compiled {
     #[must_use]
     pub fn limits(&self) -> &[Arc<CompiledLimit>] {
         &self.limits
+    }
+
+    /// The limits keyed by what an authentication establishes that are named, and on no
+    /// rule whose requests pass it, each with that authentication: left off every rule, they
+    /// count nothing, which a person is told (07 §2).
+    #[must_use]
+    pub fn unplaced_limits(&self) -> &[(String, edgerush_rules::Method)] {
+        &self.unplaced
     }
 
     /// The issuers of JSON Web Tokens, each at its [id](edgerush_jwt::Issuer::id).
@@ -725,10 +736,15 @@ fn too_long(field: &'static str, seconds: u64) -> Option<Problem> {
 /// The limits a rule's requests are under ([`crate::limits`]): only a rule that forwards
 /// has any, a limit named on a rule that does not being a problem. Compiled and checked in
 /// every mode, `off` included, which marks no request as under them.
+///
+/// A limit keyed by what an authentication establishes counts only where requests pass
+/// it, and is left off every other rule, wherever it is named (07 §2); one keyed by the
+/// header the rule's authentication reads its credential from is a problem.
 fn rule_limits(
     engine: &crate::limits::CompiledLimits,
     route: &Route,
     rule: &Rule,
+    auth: Option<&CompiledAuth>,
     place: &Place,
     errors: &mut Vec<ConfigError>,
 ) -> Box<[Arc<CompiledLimit>]> {
@@ -739,17 +755,94 @@ fn rule_limits(
         }
         return Box::default();
     }
-    let limits = engine.for_rule(
-        &route.rate_limits,
-        &rule.rate_limits,
-        &route_place,
-        place,
-        errors,
-    );
+    let established = auth.and_then(CompiledAuth::establishes);
+    let limits: Box<[Arc<CompiledLimit>]> = engine
+        .for_rule(
+            &route.rate_limits,
+            &rule.rate_limits,
+            &route_place,
+            place,
+            errors,
+        )
+        .into_vec()
+        .into_iter()
+        .filter(|limit| {
+            limit
+                .rule
+                .established_by()
+                .is_none_or(|needs| Some(needs) == established)
+        })
+        .collect();
+    // Keyed by the credential's header, a limit would count by the credential itself, held
+    // on every pod its key reaches, or, the credential taken off before the limits read the
+    // request, by nothing (#741's row 25).
+    if let Some((header, instead)) = auth.and_then(CompiledAuth::credential) {
+        for limit in &limits {
+            let keyed_by_it =
+                limit.rule.key_reads().iter().any(|(field, name)| {
+                    *field == edgerush_rules::Named::Header && *name == header
+                });
+            if keyed_by_it {
+                errors.push(place.problem(Problem::LimitKeyCredential {
+                    limit: limit.name.clone(),
+                    header,
+                    instead,
+                }));
+            }
+        }
+    }
     if limits.len() > MOST_LIMITS {
         errors.push(place.problem(Problem::LimitsTooMany(limits.len())));
     }
     limits
+}
+
+/// The claims `limits`' keys read, each once, in the order they are first read: what a
+/// token's check is asked for, so that a limit keyed by one finds it at its place.
+fn claims_read(limits: &[Arc<CompiledLimit>]) -> Box<[Box<str>]> {
+    let mut claims: Vec<Box<str>> = Vec::new();
+    for limit in limits {
+        for (field, name) in limit.rule.key_reads() {
+            if field == edgerush_rules::Named::Claim && !claims.iter().any(|held| **held == *name) {
+                claims.push(name.into());
+            }
+        }
+    }
+    claims.into()
+}
+
+/// The limits keyed by what an authentication establishes that the config names, globally,
+/// on a route or on a rule, and that are on no rule, each with that authentication, in the
+/// order they are first named: left off every rule whose requests do not pass it, such a
+/// limit counts nothing.
+fn unplaced_limits(
+    config: &Config,
+    engine: &crate::limits::CompiledLimits,
+    placed: &HashSet<String>,
+) -> Vec<(String, edgerush_rules::Method)> {
+    let global = config
+        .limits
+        .iter()
+        .flat_map(|limits| limits.global.rate_limits.iter());
+    let routes = config.routes.iter().flat_map(|route| {
+        route
+            .rate_limits
+            .iter()
+            .chain(route.rules.iter().flat_map(|rule| rule.rate_limits.iter()))
+    });
+    let mut unplaced: Vec<(String, edgerush_rules::Method)> = Vec::new();
+    for name in global.chain(routes) {
+        if placed.contains(name) || unplaced.iter().any(|(held, _)| held == name) {
+            continue;
+        }
+        if let Some(needs) = engine
+            .get(name)
+            .and_then(|limit| limit.rule.established_by())
+        {
+            unplaced.push((name.clone(), needs));
+        }
+    }
+    unplaced
 }
 
 /// The mode, as a refusal says it, if `rate_limiting` cannot run `model`. Local mode and the
@@ -1846,6 +1939,8 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
     }
     let issuers = compile_issuers(&config.issuers, &mut errors);
     let mut rules = Vec::new();
+    // The limits on some rule, by name.
+    let mut placed: HashSet<String> = HashSet::new();
     let mut names = HashSet::new();
     // The routes of every listener, by the listener's name.
     let mut http_routes: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -1923,6 +2018,12 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 steps,
                 mirrors,
             } = filters(rule, &upstream_ids, &place, &mut errors);
+            let mut auth = rule_auth(rule.auth.as_ref(), &issuers, &place, &mut errors);
+            let limits = rule_limits(&engine, route, rule, auth.as_ref(), &place, &mut errors);
+            placed.extend(limits.iter().map(|limit| limit.name.clone()));
+            if let Some(CompiledAuth::Jwt { claims, .. }) = &mut auth {
+                *claims = claims_read(&limits);
+            }
             compiled_rules.push(Arc::new(CompiledRule {
                 request_headers,
                 response_headers,
@@ -1931,13 +2032,14 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 outcome: outcome(rule, &upstream_ids, &place, &mut errors),
                 mirrors,
                 keeps_encoded_slash: encoded_slash(rule) == edgerush_router::EncodedSlash::Keep,
-                limits: rule_limits(&engine, route, rule, &place, &mut errors),
-                auth: rule_auth(rule.auth.as_ref(), &issuers, &place, &mut errors),
+                limits,
+                auth,
             }));
         }
         rules.push(compiled_rules);
     }
 
+    let unplaced = unplaced_limits(config, &engine, &placed);
     let (mut l4, sni) = l4_routes(config, &upstream_ids, &mut names, &mut errors);
     let mut udp = udp_routes(config, &upstream_ids, &mut names, &mut errors);
     http_route_upstreams(config, &mut errors);
@@ -2039,6 +2141,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
             limits: engine.all(),
             issuers: issuers.all(),
             issuer_names: issuers.names(),
+            unplaced,
         };
         let sni = if keep {
             sni.into_iter()
@@ -3408,11 +3511,24 @@ pub enum Problem {
     /// A limit with the name of another.
     #[error("another limit has the same name")]
     LimitTwice,
-    /// A key other than the client's address, the only one before authentication, or none.
+    /// A key other than the client's address, what an authentication establishes, or none.
     #[error(
-        "`key`: `{0}` is not a key: `client`, or `none` for one count for every request, until authentication comes"
+        "`key`: `{0}` is not a key: `client`; `auth.principal`, a claim, `auth.claims[\"tenant\"]`, `auth.api_key` or `auth.user`; or `none` for one count for every request"
     )]
     LimitKey(String),
+    /// A limit keyed by the header its rule's authentication reads the credential from: it
+    /// would count by the credential itself, or, the credential taken off, by nothing.
+    #[error(
+        "rate limit `{limit}` is keyed by the header `{header}`, which this rule's authentication reads its credential from: it would count by the credential, or by nothing once that is taken off; key it by what the authentication establishes, {instead}"
+    )]
+    LimitKeyCredential {
+        /// The limit.
+        limit: String,
+        /// The header.
+        header: &'static str,
+        /// What to key it by instead.
+        instead: &'static str,
+    },
     /// A status a limit does not refuse with.
     #[error("`status`: {0} is not one a limit refuses with: `429` or `503`")]
     LimitStatus(u16),
@@ -8274,7 +8390,7 @@ rate_limiting: {{ mode: local{switch} }}
         assert_eq!(
             with(on, "path").unwrap_err(),
             [
-                "limit `k`: `key`: `path` is not a key: `client`, or `none` for one count for every request, until authentication comes"
+                r#"limit `k`: `key`: `path` is not a key: `client`; `auth.principal`, a claim, `auth.claims["tenant"]`, `auth.api_key` or `auth.user`; or `none` for one count for every request"#
             ]
         );
     }
@@ -8299,10 +8415,11 @@ rate_limiting: {{ mode: local{switch} }}
             limited("", "", "", &limits, true).is_ok(),
             "any printable ASCII, a quote and a backslash too"
         );
+        // An account comes with Tables (stage 8): not a key yet.
         assert_eq!(
-            refused(&format!("{{ name: k, key: auth.api_key, {bucket} }}")),
+            refused(&format!("{{ name: k, key: auth.account, {bucket} }}")),
             [
-                "limit `k`: `key`: `auth.api_key` is not a key: `client`, or `none` for one count for every request, until authentication comes"
+                r#"limit `k`: `key`: `auth.account` is not a key: `client`; `auth.principal`, a claim, `auth.claims["tenant"]`, `auth.api_key` or `auth.user`; or `none` for one count for every request"#
             ]
         );
         for rate in ["10/m", "0/s", "ten/s"] {

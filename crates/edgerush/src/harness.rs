@@ -34,6 +34,7 @@ use edgerush_control_service::Files;
 use edgerush_control_stream::{Listening as Served, Unserved};
 use edgerush_kubernetes::{ApiError, ApiServer};
 use edgerush_proxy::{Changes, H1Limits, Opened, Proxy, ProxyError};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
@@ -462,6 +463,7 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
     // Limits checked but enforced in none is said once, so that a mode left out is seen.
     let unenforced = (!config.rate_limiting().enforces()).then_some(config.limits().len());
     let unrestricted_from_start = unrestricted(&config);
+    let unplaced_from_start = unplaced(&config);
     let proxy = Proxy::with_key_cap(config, workers, keys.cap)
         .map(Arc::new)
         .map_err(|error| Failure::Proxy {
@@ -479,6 +481,9 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
         say(stderr, format_args!("{warning}"));
     }
     if let Some(warning) = unrestricted_from_start {
+        say(stderr, format_args!("warning: {warning}"));
+    }
+    for warning in unplaced_from_start {
         say(stderr, format_args!("warning: {warning}"));
     }
     proxy.deny(denied, |upstream, address, why| {
@@ -605,6 +610,7 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
         say(stderr, format_args!("config from the control plane runs"));
     }
 
+    let mut unkeyed = Unkeyed::from(Instant::now());
     // Until told to stop; `stopping` is still held here, so the channel cannot close.
     loop {
         match next(&stop, configs.poll()) {
@@ -614,6 +620,7 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
         }
         listening.tend(&mut listeners).say(stderr);
         report(reporting.as_ref(), &listeners);
+        unkeyed.say(&proxy.unkeyed(), Instant::now(), stderr);
         match &mut configs {
             Configs::File(file) => {
                 let Some(changed) = file.changed() else {
@@ -952,6 +959,7 @@ impl Listening<'_> {
             .map(ToOwned::to_owned)
             .into_iter()
             .collect();
+        warnings.extend(unplaced(&config));
         // Its memory was shared out beside the cap it started with (06 §8).
         if let Some((wanted, running)) = self.proxy.key_cap_held_back(&config) {
             warnings.push(format!(
@@ -1549,6 +1557,76 @@ fn unrestricted(config: &Compiled) -> Option<&'static str> {
     )
 }
 
+/// How often the requests a limit let through without a key are said, at most (06 §2).
+const UNKEYED_EVERY: Duration = Duration::from_secs(60);
+
+/// What was last said of the requests each limit let through without a key: when, and how
+/// many each had let through by then.
+struct Unkeyed {
+    said: Instant,
+    counts: HashMap<String, u64>,
+}
+
+impl From<Instant> for Unkeyed {
+    fn from(now: Instant) -> Self {
+        Self {
+            said: now,
+            counts: HashMap::new(),
+        }
+    }
+}
+
+impl Unkeyed {
+    /// Says, once [`UNKEYED_EVERY`] has gone by, each limit of `now_counts` that let
+    /// requests through without a key since: a line a limit, however many there were.
+    fn say(&mut self, now_counts: &[edgerush_proxy::Unkeyed], now: Instant, out: &mut impl Write) {
+        if now.duration_since(self.said) < UNKEYED_EVERY {
+            return;
+        }
+        let minutes = now.duration_since(self.said).as_secs() / 60;
+        self.said = now;
+        for limit in now_counts {
+            let before = self.counts.insert(limit.limit.clone(), limit.count);
+            let since = limit.count.saturating_sub(before.unwrap_or(0));
+            if since == 0 {
+                continue;
+            }
+            let plural = if since == 1 { "" } else { "s" };
+            let span = if minutes <= 1 {
+                "the last minute".to_owned()
+            } else {
+                format!("the last {minutes} minutes")
+            };
+            say(
+                out,
+                format_args!(
+                    "rate limit \"{}\": {since} request{plural} in {span} had no {}; let through uncounted",
+                    limit.limit, limit.key
+                ),
+            );
+        }
+    }
+}
+
+/// What is said of each limit keyed by what an authentication establishes that is on no
+/// rule whose requests pass it: left off every other rule, it counts nothing (07 §2).
+fn unplaced(config: &Compiled) -> Vec<String> {
+    config
+        .unplaced_limits()
+        .iter()
+        .map(|(limit, needs)| {
+            let what = match needs {
+                edgerush_config::AuthMethod::Jwt => "a JSON Web Token",
+                edgerush_config::AuthMethod::ApiKey => "an API key",
+                edgerush_config::AuthMethod::Basic => "basic authentication",
+            };
+            format!(
+                "rate limit \"{limit}\" is keyed by what {what} establishes, and no rule it is named for asks for one: it counts nothing"
+            )
+        })
+        .collect()
+}
+
 /// What is said of a data plane in a cluster that was not given its own addresses: that it
 /// sends to them until something else names them (03 §6). Nothing, outside a cluster, where
 /// there is no pod.
@@ -1813,6 +1891,85 @@ upstreams: {{}}
         );
         let on = config("data_plane: { experimental_unrestricted_egress: true }");
         assert!(unrestricted(&on).is_some_and(|said| said.contains("for development alone")));
+    }
+
+    /// The requests a limit let through without a key are said once a minute at most, a line
+    /// a limit that let any through since, and nothing for one that let none.
+    #[test]
+    fn requests_let_through_without_a_key_are_said_once_a_minute() {
+        let start = Instant::now();
+        let mut unkeyed = Unkeyed::from(start);
+        let counts = |tenant: u64, other: u64| {
+            vec![
+                edgerush_proxy::Unkeyed {
+                    limit: "per-tenant".to_owned(),
+                    key: r#"auth.claims["tenant"]"#.to_owned(),
+                    count: tenant,
+                },
+                edgerush_proxy::Unkeyed {
+                    limit: "per-client".to_owned(),
+                    key: "client".to_owned(),
+                    count: other,
+                },
+            ]
+        };
+        let said = |unkeyed: &mut Unkeyed, counts: &[edgerush_proxy::Unkeyed], at: u64| {
+            let mut out = Vec::new();
+            unkeyed.say(counts, start + Duration::from_secs(at), &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            said(&mut unkeyed, &counts(37, 0), 30),
+            "",
+            "not yet a minute"
+        );
+        assert_eq!(
+            said(&mut unkeyed, &counts(37, 0), 60),
+            "rate limit \"per-tenant\": 37 requests in the last minute had no auth.claims[\"tenant\"]; let through uncounted\n"
+        );
+        assert_eq!(said(&mut unkeyed, &counts(37, 0), 125), "", "none since");
+        assert_eq!(
+            said(&mut unkeyed, &counts(38, 0), 186),
+            "rate limit \"per-tenant\": 1 request in the last minute had no auth.claims[\"tenant\"]; let through uncounted\n"
+        );
+        assert_eq!(
+            said(&mut unkeyed, &counts(40, 0), 330),
+            "rate limit \"per-tenant\": 2 requests in the last 2 minutes had no auth.claims[\"tenant\"]; let through uncounted\n"
+        );
+    }
+
+    /// A limit keyed by what an authentication establishes, named only where none is asked
+    /// for, is said to count nothing, with the authentication it waits for.
+    #[test]
+    fn a_limit_left_off_every_rule_says_so() {
+        let yaml = r#"
+listeners: { web: { address: "[::]:80", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate } }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: "*", falls_through: true }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: u, weight: 1 }] }
+upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
+"#;
+        let mut config: Config = serde_saphyr::from_str(yaml).unwrap();
+        config.limits = Some(
+            serde_saphyr::from_str(
+                "global: { rate_limits: [per-client, per-key] }
+limits:
+  - { name: per-client, key: client, model: { bucket: { rate: 1/s, burst: 1 } } }
+  - { name: per-key, key: auth.api_key, model: { bucket: { rate: 1/s, burst: 1 } } }
+",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            unplaced(&compile(&config).unwrap()),
+            [
+                "rate limit \"per-key\" is keyed by what an API key establishes, and no rule it is named for asks for one: it counts nothing"
+            ]
+        );
     }
 
     #[test]

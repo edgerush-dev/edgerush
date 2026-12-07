@@ -96,6 +96,10 @@ pub struct Record<'a> {
     pub route: Option<&'a str>,
     /// The rule's position in its route.
     pub rule: Option<usize>,
+    /// The principal of the JSON Web Token the request passed with: its issuer and its
+    /// subject, written `iss/sub`, under the request context's name for it,
+    /// `auth.principal`.
+    pub principal: Option<(&'a str, &'a str)>,
     /// The upstream the request or connection went to.
     pub upstream: Option<&'a str>,
     /// The last try's endpoint.
@@ -163,6 +167,13 @@ impl Record<'_> {
             out.extend_from_slice(b",\"rule\":");
             decimal(out, u64::try_from(rule).unwrap_or(u64::MAX));
         }
+        if let Some((issuer, subject)) = self.principal {
+            out.extend_from_slice(b",\"auth.principal\":\"");
+            unquoted(out, issuer);
+            out.push(b'/');
+            unquoted(out, subject);
+            out.push(b'"');
+        }
         optional_string(out, b",\"upstream\":", self.upstream);
         if let Some(endpoint) = self.endpoint {
             out.extend_from_slice(b",\"endpoint\":\"");
@@ -202,15 +213,20 @@ fn optional_number(out: &mut Vec<u8>, key: &[u8], value: Option<u64>) {
 /// Appends `value` as a JSON string (RFC 8259 §7): quoted, with `"`, `\` and the control
 /// characters escaped, and everything else as it is.
 fn string(out: &mut Vec<u8>, value: &str) {
-    let bytes = value.as_bytes();
     out.push(b'"');
+    unquoted(out, value);
+    out.push(b'"');
+}
+
+/// Appends `value` as the inside of a JSON string, escaped as [`string`] has it.
+fn unquoted(out: &mut Vec<u8>, value: &str) {
+    let bytes = value.as_bytes();
     // Nearly every string needs nothing escaped, and is then copied in one go.
     if plain(bytes) {
         out.extend_from_slice(bytes);
     } else {
         escaped(out, bytes);
     }
-    out.push(b'"');
 }
 
 /// Whether none of `bytes` needs escaping: none is a control character, `"` or `\`. Looked
@@ -528,6 +544,7 @@ mod tests {
             reason: None,
             route: Some("api"),
             rule: Some(0),
+            principal: Some(("https://idp.example.com/", "248289761001")),
             upstream: Some("api"),
             endpoint: Some("10.1.2.3:8080".parse().unwrap()),
             tries: Some(1),
@@ -548,7 +565,9 @@ mod tests {
              \"id\":\"0199af5e-3a1b-7c2d-8e4f-5a6b7c8d9e0f\",\"listener\":\"web\",\
              \"client\":\"203.0.113.7\",\"peer\":\"10.0.0.5:51234\",\"protocol\":\"2\",\
              \"method\":\"GET\",\"host\":\"example.com\",\"path\":\"/v1/a?b=1\",\"status\":200,\
-             \"route\":\"api\",\"rule\":0,\"upstream\":\"api\",\"endpoint\":\"10.1.2.3:8080\",\
+             \"route\":\"api\",\"rule\":0,\
+             \"auth.principal\":\"https://idp.example.com//248289761001\",\
+             \"upstream\":\"api\",\"endpoint\":\"10.1.2.3:8080\",\
              \"tries\":1,\"bytes_in\":0,\"bytes_out\":512,\"duration_ms\":1.234,\
              \"upstream_ms\":0.087}\n"
         );
@@ -821,6 +840,7 @@ mod tests {
             path in proptest::option::of("\\PC*|.*"),
             status in proptest::option::of(any::<u16>()),
             rule in proptest::option::of(any::<usize>()),
+            principal in proptest::option::of((".*", ".*")),
             tries in proptest::option::of(any::<u32>()),
             bytes_out in proptest::option::of(any::<u64>()),
             duration_us in proptest::option::of(0u64..1 << 50),
@@ -835,6 +855,7 @@ mod tests {
                 path: path.as_deref(),
                 status,
                 rule,
+                principal: principal.as_ref().map(|(issuer, subject)| (issuer.as_str(), subject.as_str())),
                 tries,
                 bytes_out,
                 duration_us,
@@ -859,6 +880,11 @@ mod tests {
             prop_assert_eq!(read["status"].as_u64(), status.map(u64::from));
             prop_assert!(read.get("status").is_some());
             prop_assert_eq!(read.get("rule").and_then(Value::as_u64), rule.map(|r| r as u64));
+            let joined = principal.map(|(issuer, subject)| format!("{issuer}/{subject}"));
+            prop_assert_eq!(
+                read.get("auth.principal").and_then(Value::as_str),
+                joined.as_deref()
+            );
             prop_assert_eq!(read.get("tries").and_then(Value::as_u64), tries.map(u64::from));
             prop_assert_eq!(read.get("bytes_out").and_then(Value::as_u64), bytes_out);
             if let Some(us) = duration_us {

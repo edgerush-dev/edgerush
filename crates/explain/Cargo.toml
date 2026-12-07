@@ -9,16 +9,15 @@ publish.workspace = true
 
 [dependencies]
 edgerush-config.workspace = true
+# What a request's token established, which an explanation shows; and its refusals, each a
+# rejection a test may expect.
+edgerush-jwt.workspace = true
 edgerush-proxy.workspace = true
 edgerush-router.workspace = true
 http.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-# A token's refusals, each a rejection a test may expect.
-edgerush-jwt.workspace = true
 
 [lints]
 workspace = true

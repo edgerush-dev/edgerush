@@ -2,7 +2,9 @@
 //! `Authorization` field, the check never fails, says the same twice, and lets nothing
 //! through whose signature was not looked at and found good. Checked once with every
 //! signature taken, so that what comes after the signature is reached, and once with none
-//! taken, when nothing past the signature may be said.
+//! taken, when nothing past the signature may be said. A token that passes establishes the
+//! same whichever claims it is asked for, and which those are never decides whether it
+//! passes.
 //!
 //! Input: the `Authorization` field's value, which may be a whole `Bearer` token.
 
@@ -28,6 +30,28 @@ impl Verify for Signatures {
         self.asked.set(self.asked.get() + 1);
         self.take
     }
+}
+
+/// The claims a rule's limits might read: a registered one, the check's own, and two of an
+/// issuer's.
+static WANTED: LazyLock<[Box<str>; 4]> =
+    LazyLock::new(|| ["sub".into(), "iss".into(), "tenant".into(), "roles".into()]);
+
+/// What a check said, compared: its refusal, or the principal and the claims `WANTED`
+/// asked for of a token that passed.
+type Said = Result<(Option<(String, String)>, Vec<Option<String>>), Refusal>;
+
+/// `token` checked by `verify`, asked for `wanted`.
+fn said(token: &str, verify: &Signatures, wanted: &[Box<str>]) -> Said {
+    check(token, ISSUERS.iter(), verify, NOW, wanted).map(|passed| {
+        let principal = passed
+            .principal()
+            .map(|(issuer, subject)| (issuer.to_owned(), subject.to_owned()));
+        let claims = (0..wanted.len())
+            .map(|at| passed.claim(at).map(ToOwned::to_owned))
+            .collect();
+        (principal, claims)
+    })
 }
 
 /// Two issuers, one for an audience and with keys of three kinds, one whose keys are not
@@ -71,21 +95,35 @@ fuzz_target!(|value: &[u8]| {
         take: true,
         asked: Cell::new(0),
     };
-    let checked = check(token, ISSUERS.iter(), &taken, NOW);
+    let checked = said(token, &taken, &WANTED[..]);
+    assert_eq!(checked, said(token, &taken, &WANTED[..]), "{token}");
+    if let Ok((principal, claims)) = &checked {
+        assert!(taken.asked.get() > 0, "{token}");
+        // The subject and issuer asked for are the principal's parts.
+        assert_eq!(
+            principal.as_ref().map(|(_, subject)| subject),
+            claims[0].as_ref(),
+            "{token}"
+        );
+        assert_eq!(
+            principal.as_ref().map(|(issuer, _)| issuer),
+            claims[1].as_ref().filter(|_| principal.is_some()),
+            "{token}"
+        );
+    }
+    // Asked for no claim, it passes or is refused alike, and establishes the same principal.
+    let alone = said(token, &taken, &[]);
     assert_eq!(
-        checked,
-        check(token, ISSUERS.iter(), &taken, NOW),
+        alone.as_ref().map(|(principal, _)| principal),
+        checked.as_ref().map(|(principal, _)| principal),
         "{token}"
     );
-    if checked.is_ok() {
-        assert!(taken.asked.get() > 0, "{token}");
-    }
 
     let refused = Signatures {
         take: false,
         asked: Cell::new(0),
     };
-    let without = check(token, ISSUERS.iter(), &refused, NOW);
+    let without = said(token, &refused, &WANTED[..]);
     assert!(
         matches!(
             without,

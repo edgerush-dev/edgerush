@@ -2,6 +2,7 @@
 //! sees, no service; and with rate limiting off, none enforced.
 
 use super::*;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `config` with its first route's first rule under ten requests an hour for each client,
 /// a burst of ten, enforced as `section` says, or not at all if there is none.
@@ -510,6 +511,158 @@ async fn limits_by_client_and_by_header_decide_a_request_together() {
                     (200, None),
                     // The client's three spent: refused by it, though `b` has one left.
                     (429, quoted("per-client")),
+                ]
+            );
+        })
+        .await;
+}
+
+/// A data plane whose `/orders` takes `idp`'s tokens, its keys `issuing`'s, and whose
+/// `/open` asks for none, both under the data plane's limits of two an hour for each
+/// principal and three for each tenant, enforced in local mode, and a dry run by a claim
+/// no token states.
+fn under_principal_limits(upstream: SocketAddr, issuing: &crate::jwt::testing::Issuing) -> Config {
+    let yaml = format!(
+        r#"
+listeners:
+  web: {{ address: "127.0.0.1:0", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{{ name: "*", falls_through: true }}]
+    rules:
+      - matches: [{{ path: {{ prefix: /orders }} }}]
+        auth: {{ jwt: {{ issuers: [idp] }} }}
+        forward: {{ backends: [{{ upstream: up, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /open }} }}]
+        forward: {{ backends: [{{ upstream: up, weight: 1 }}] }}
+upstreams:
+  up: {{ load_balancer: p2c, endpoints: {{ listed: ["{upstream}"] }} }}
+issuers:
+  idp: {{ issuer: "https://idp.example.com/", keys: {{ jwks: '{}' }} }}
+"#,
+        issuing.jwks()
+    );
+    let mut config: Config = serde_saphyr::from_str(&yaml).unwrap();
+    config.limits = Some(
+        serde_saphyr::from_str(
+            r#"global: { rate_limits: [per-principal, per-tenant, per-plan] }
+limits:
+  - { name: per-principal, key: auth.principal, model: { bucket: { rate: 2/h, burst: 2 } } }
+  - { name: per-tenant, key: 'auth.claims["tenant"]', model: { bucket: { rate: 3/h, burst: 3 } } }
+  - { name: per-plan, key: 'auth.claims["plan"]', dry_run: true, model: { bucket: { rate: 1/h, burst: 1 } } }
+"#,
+        )
+        .unwrap(),
+    );
+    config.rate_limiting = local_mode();
+    config
+}
+
+/// Limits keyed by a token's principal and by a claim count each caller by what its token
+/// established, whatever comes after the token is taken off; a token without the claim a
+/// limit reads passes it uncounted; a rule that asks for no token is under neither.
+#[tokio::test]
+async fn limits_keyed_by_a_tokens_principal_and_claims_count_each_caller() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let issuing = crate::jwt::testing::Issuing::new("k1");
+            let (upstream, _) = counting_upstream().await;
+            let config = under_principal_limits(upstream, &issuing);
+            let proxy = Arc::new(started(&config, NonZeroUsize::MIN));
+            let limits = H1Limits {
+                sweep: Duration::from_millis(20),
+                ..H1Limits::default()
+            };
+            let worker = Worker::made(Arc::clone(&proxy), limits, SHORT, 0, None);
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = socket.local_addr().unwrap();
+            let _maintained = tokio::task::spawn_local(Rc::clone(&worker).maintain());
+            let _serving = tokio::task::spawn_local(Rc::clone(&worker).serve(0, socket));
+            let exp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 600;
+            let token = |more: &str| {
+                issuing.token(&format!(
+                    r#"{{"iss":"https://idp.example.com/","exp":{exp}{more}}}"#
+                ))
+            };
+            let ann = token(r#","sub":"ann","tenant":"acme""#);
+            let bob = token(r#","sub":"bob","tenant":"acme""#);
+            let nobody = token(r#","tenant":"solo""#);
+            let get = |path: &str, token: &str| {
+                let bearer = if token.is_empty() {
+                    String::new()
+                } else {
+                    format!("authorization: Bearer {token}\r\n")
+                };
+                format!(
+                    "GET {path} HTTP/1.1\r\nhost: api.example.com\r\nconnection: close\r\n{bearer}\r\n"
+                )
+                .into_bytes()
+            };
+            let status = |answer: &str| answer[9..12].to_owned();
+            let refused_by = |answer: &str, limit: &str| {
+                answer.starts_with("HTTP/1.1 429 ")
+                    && answer.contains(&format!("\r\nratelimit: \"{limit}\";r=0;"))
+            };
+            // Ann's two, then her own bucket is empty.
+            for _ in 0..2 {
+                let answer = h1_answer(front, &get("/orders", &ann)).await;
+                assert_eq!(status(&answer), "200", "{answer}");
+            }
+            let answer = h1_answer(front, &get("/orders", &ann)).await;
+            assert!(refused_by(&answer, "per-principal"), "{answer}");
+            // Bob is another principal, of the same tenant: the tenant's third, then none.
+            let answer = h1_answer(front, &get("/orders", &bob)).await;
+            assert_eq!(status(&answer), "200", "{answer}");
+            let answer = h1_answer(front, &get("/orders", &bob)).await;
+            assert!(refused_by(&answer, "per-tenant"), "{answer}");
+            // No subject: no principal to count, its tenant counted alone.
+            for _ in 0..3 {
+                let answer = h1_answer(front, &get("/orders", &nobody)).await;
+                assert_eq!(status(&answer), "200", "{answer}");
+            }
+            let answer = h1_answer(front, &get("/orders", &nobody)).await;
+            assert!(refused_by(&answer, "per-tenant"), "{answer}");
+            // A rule that asks for no token is under neither limit, token or none.
+            for token in ["", ann.as_str(), ann.as_str(), ann.as_str()] {
+                let answer = h1_answer(front, &get("/open", token)).await;
+                assert_eq!(status(&answer), "200", "{answer}");
+            }
+            // A limit counts what it admitted and refused by its key, and what it had no key
+            // for apart, whatever the other limit made of it (06 §2).
+            let scrape = proxy.metrics();
+            for (limit, outcome, count) in [
+                ("per-principal", "admitted", 3),
+                ("per-principal", "refused", 1),
+                ("per-principal", "unkeyed", 4),
+                ("per-tenant", "admitted", 6),
+                ("per-tenant", "refused", 2),
+                ("per-tenant", "unkeyed", 0),
+                // Decided for those the others admitted, none with a plan.
+                ("per-plan", "admitted", 0),
+                ("per-plan", "unkeyed", 6),
+            ] {
+                let line = format!(
+                    "edgerush_rate_limit_decisions_total{{limit=\"{limit}\",outcome=\"{outcome}\"}} {count}\n"
+                );
+                assert!(scrape.contains(&line), "{line}{scrape}");
+            }
+            // What is said of them once a minute: each limit, its key as written, its count.
+            let said: Vec<(String, String, u64)> = proxy
+                .unkeyed()
+                .into_iter()
+                .map(|limit| (limit.limit, limit.key, limit.count))
+                .collect();
+            assert_eq!(
+                said,
+                [
+                    ("per-principal".into(), "auth.principal".into(), 4),
+                    ("per-tenant".into(), r#"auth.claims["tenant"]"#.into(), 0),
+                    ("per-plan".into(), r#"auth.claims["plan"]"#.into(), 6),
                 ]
             );
         })

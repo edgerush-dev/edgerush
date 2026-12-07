@@ -24,6 +24,7 @@ use boring::ssl::SslConnector;
 use edgerush_config::{
     Compiled, CompiledLimit, CompiledModel, CompiledRateLimitService, CompiledRateLimiting,
 };
+use edgerush_jwt::Verified;
 use edgerush_ratelimit::local::{HANDLE_PARTS, Limit, Rolling, Window};
 use edgerush_ratelimit::service::pooled::{
     self, Entry, Handle, Local as PooledLocal, Outcome as Pooled, Registry,
@@ -104,10 +105,21 @@ impl Refused {
 pub(crate) const RATELIMIT: HeaderName = HeaderName::from_static("ratelimit");
 
 /// What a limit's key reads of a request: the client's address as forwarding worked it
-/// out, until authentication gives the rest (stage 9).
+/// out, what its authentication established, and, for the experiment, its fields.
 struct ByKey<'f> {
     client: Requester,
     fields: Option<&'f dyn HeaderLookup>,
+    established: Option<Established<'f>>,
+}
+
+/// What a request's token established, with the claims its rule's check was asked for, in
+/// their order: a limit keyed by a claim finds it at the claim's place among them.
+#[derive(Clone, Copy)]
+pub(crate) struct Established<'f> {
+    /// What the token established.
+    pub(crate) verified: &'f Verified,
+    /// The claims its check was asked for.
+    pub(crate) claims: &'f [Box<str>],
 }
 
 /// What a request's keys are read from: its client, and, where a limit may be keyed by a
@@ -118,6 +130,12 @@ pub(crate) struct KeyedBy<'f> {
     pub(crate) client: Requester,
     /// Its fields as they go upstream, if a key may read them.
     pub(crate) fields: Option<&'f dyn HeaderLookup>,
+    /// What its authentication established, if it passed one.
+    pub(crate) established: Option<Established<'f>>,
+    /// Where the limits it has no key for are marked, bit `n` for the `n`th of those it is
+    /// under, as its keys are made: each lets it through uncounted, and counts it so
+    /// (06 §2).
+    pub(crate) missing: Option<&'f Cell<u64>>,
 }
 
 impl From<Requester> for KeyedBy<'_> {
@@ -125,6 +143,8 @@ impl From<Requester> for KeyedBy<'_> {
         Self {
             client,
             fields: None,
+            established: None,
+            missing: None,
         }
     }
 }
@@ -149,6 +169,7 @@ impl<F: edgerush_router::Fields + ?Sized> HeaderLookup for LookUp<'_, F> {
 }
 
 impl Context for ByKey<'_> {
+    // An API key's name and a user come with their authentication (#741).
     fn text(&self, _: Text) -> Option<&str> {
         None
     }
@@ -163,8 +184,22 @@ impl Context for ByKey<'_> {
     fn named(&self, field: Named, name: &str) -> Option<&str> {
         match field {
             Named::Header => self.fields?.header(name),
-            Named::Query | Named::Cookie | Named::Claim => None,
+            // Among the few its rule's limits read, found by name: a limit keyed by a claim
+            // reads one.
+            Named::Claim => {
+                let established = self.established?;
+                let at = established
+                    .claims
+                    .iter()
+                    .position(|claim| **claim == *name)?;
+                established.verified.claim(at)
+            }
+            Named::Query | Named::Cookie => None,
         }
+    }
+
+    fn principal(&self) -> Option<(&str, &str)> {
+        self.established?.verified.principal()
     }
 }
 
@@ -178,9 +213,13 @@ const LONGEST_TEXT: usize = 128;
 /// defined as `definition` says: the name, a zero, the definition's digest, and the key's
 /// value — an IPv6 client by its /64, not its whole address, which one client holds 2^64
 /// of (06 §2), and a text longer than [`LONGEST_TEXT`] by its SHA-256, after a 0xFF, which
-/// begins no UTF-8 character, so that no text is taken for a digest. A limit applied
-/// otherwise — its condition, key or model changed — has keys of its own, which start
-/// afresh; one whose numbers changed keeps its keys, which carry their counts over (#690).
+/// begins no UTF-8 character, so that no text is taken for a digest. A principal is its
+/// issuer's length in four bytes, its issuer and its subject, so that no two principals
+/// meet however their parts are spelled, and by its SHA-256 the same where that is longer
+/// (its first byte is 0xFF only for an issuer of 4 GiB, which no head holds). A limit
+/// applied otherwise — its condition, key or model changed — has keys of its own, which
+/// start afresh; one whose numbers changed keeps its keys, which carry their counts over
+/// (#690).
 fn key_into(buffer: &mut Vec<u8>, name: &str, definition: [u8; 8], key: KeyValue<'_>) {
     buffer.clear();
     buffer.extend_from_slice(name.as_bytes());
@@ -194,6 +233,23 @@ fn key_into(buffer: &mut Vec<u8>, name: &str, definition: [u8; 8], key: KeyValue
         KeyValue::Text(text) => buffer.extend_from_slice(text.as_bytes()),
         KeyValue::Address(IpAddr::V4(v4)) => buffer.extend_from_slice(&v4.octets()),
         KeyValue::Address(IpAddr::V6(v6)) => buffer.extend_from_slice(&v6.octets()[..8]),
+        KeyValue::Principal { issuer, subject } => {
+            let length = u32::try_from(issuer.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes();
+            if length.len() + issuer.len() + subject.len() > LONGEST_TEXT {
+                let mut digest = boring::sha::Sha256::new();
+                digest.update(&length);
+                digest.update(issuer.as_bytes());
+                digest.update(subject.as_bytes());
+                buffer.push(0xFF);
+                buffer.extend_from_slice(&digest.finish());
+            } else {
+                buffer.extend_from_slice(&length);
+                buffer.extend_from_slice(issuer.as_bytes());
+                buffer.extend_from_slice(subject.as_bytes());
+            }
+        }
     }
 }
 
@@ -971,7 +1027,8 @@ impl Held for Limit {
 /// those of `limits` that `limited` marks, bit `n` for the `n`th: each the limit's name,
 /// a zero and the key's value, with what it is held to, put together in a worker's buffers,
 /// `keys` and `contracts`, whichever mode decides them. A limit the request has no key for
-/// is left out, as one whose number came out below one: it lets the request through.
+/// is left out, as one whose number came out below one: it lets the request through, and
+/// is marked in `client`'s `missing`.
 pub(crate) fn with_keys<R, H: Held>(
     keys: &RefCell<Vec<Vec<u8>>>,
     contracts: &RefCell<Vec<H>>,
@@ -986,6 +1043,7 @@ pub(crate) fn with_keys<R, H: Held>(
     let context = ByKey {
         client: client.client,
         fields: client.fields,
+        established: client.established,
     };
     let mut used = 0;
     // The keys of limits with no key, bit `n` for the `n`th: first, as the rule orders them.
@@ -995,8 +1053,15 @@ pub(crate) fn with_keys<R, H: Held>(
         if bit.is_none_or(|bit| limited & bit == 0) {
             continue;
         }
-        let Outcome::Applies { key, limit: count } = limit.rule.counted(&context, &NoTables) else {
-            continue;
+        let (key, count) = match limit.rule.counted(&context, &NoTables) {
+            Outcome::Applies { key, limit } => (key, limit),
+            Outcome::Unkeyed => {
+                if let (Some(missing), Some(bit)) = (client.missing, bit) {
+                    missing.set(missing.get() | bit);
+                }
+                continue;
+            }
+            Outcome::NotApplicable | Outcome::Malformed => continue,
         };
         let Some(held) = NonZeroU64::new(count).and_then(|count| H::of(limit, count)) else {
             continue;
@@ -1192,6 +1257,50 @@ upstreams: {}
         let mut other = Vec::new();
         key_into(&mut other, "a", [8; 8], address("192.0.2.10"));
         assert_ne!(key("a", address("192.0.2.10")), other);
+    }
+
+    /// A principal is its issuer's length, its issuer and its subject: two principals whose
+    /// parts join alike are two keys, and one too long to keep as it is is its digest, the
+    /// same each time.
+    #[test]
+    fn a_principal_is_a_key_of_two_parts_that_never_meet() {
+        let principal = |issuer, subject| KeyValue::Principal { issuer, subject };
+        let mut expected = b"per-caller\0".to_vec();
+        expected.extend_from_slice(&DEFINED);
+        expected.extend_from_slice(&[0, 0, 0, 5]);
+        expected.extend_from_slice(b"https42");
+        assert_eq!(key("per-caller", principal("https", "42")), expected);
+        assert_ne!(
+            key("per-caller", principal("https://a/b", "c")),
+            key("per-caller", principal("https://a/", "bc"))
+        );
+        assert_ne!(
+            key("per-caller", principal("https://idp/", "42")),
+            key("per-caller", KeyValue::Text("https://idp/42"))
+        );
+        let long = "s".repeat(200);
+        let digested = key("per-caller", principal("https://idp/", &long));
+        let prefix = b"per-caller\0".len() + DEFINED.len();
+        assert_eq!(digested.len(), prefix + 1 + 32);
+        assert_eq!(digested[prefix], 0xFF);
+        assert_eq!(
+            digested,
+            key("per-caller", principal("https://idp/", &long))
+        );
+        assert_ne!(
+            digested,
+            key("per-caller", principal("https://idp/s", &long[1..]))
+        );
+        // At the bound, kept as it is; one byte past it, digested.
+        let fits = "s".repeat(LONGEST_TEXT - 4 - 3);
+        assert_eq!(
+            key("per-caller", principal("abc", &fits)).len(),
+            prefix + LONGEST_TEXT
+        );
+        assert_eq!(
+            key("per-caller", principal("abcd", &fits)).len(),
+            prefix + 1 + 32
+        );
     }
 
     /// An IPv6 client is counted by its /64: addresses in it are one client, the next /64

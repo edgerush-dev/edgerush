@@ -59,6 +59,8 @@ pub(super) struct Logging {
     path: Option<Span>,
     route: Cell<Option<Span>>,
     rule: Cell<Option<usize>>,
+    /// The principal of the token the request passed with: its issuer and its subject.
+    principal: Cell<Option<(Span, Span)>>,
     upstream: Cell<Option<Span>>,
     endpoint: Cell<Option<SocketAddr>>,
     tries: Cell<u32>,
@@ -138,6 +140,7 @@ impl Logging {
             path,
             route: Cell::new(None),
             rule: Cell::new(None),
+            principal: Cell::new(None),
             upstream: Cell::new(None),
             endpoint: Cell::new(None),
             tries: Cell::new(0),
@@ -180,6 +183,20 @@ impl Logging {
         self.upstream
             .set(upstream.map(|upstream| keep(&mut texts, upstream)));
         self.rule.set(Some(rule));
+    }
+
+    /// Notes what the request's token established, if it passed with one: its principal,
+    /// copied while it is in hand.
+    pub(super) fn authenticated(&self, verified: Option<&edgerush_jwt::Verified>) {
+        let Some((issuer, subject)) = verified.and_then(edgerush_jwt::Verified::principal) else {
+            return;
+        };
+        let Ok(mut texts) = self.texts.try_borrow_mut() else {
+            return;
+        };
+        let issuer = keep(&mut texts, issuer);
+        self.principal
+            .set(Some((issuer, keep(&mut texts, subject))));
     }
 
     /// Notes a try, to `endpoint`.
@@ -274,6 +291,10 @@ impl Logging {
             reason,
             route: self.route.get().and_then(text),
             rule: self.rule.get(),
+            principal: self
+                .principal
+                .get()
+                .and_then(|(issuer, subject)| Some((text(issuer)?, text(subject)?))),
             upstream: self.upstream.get().and_then(text),
             endpoint: self.endpoint.get(),
             tries: Some(self.tries.get()).filter(|tries| *tries > 0),

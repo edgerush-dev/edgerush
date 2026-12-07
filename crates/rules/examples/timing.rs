@@ -52,6 +52,10 @@ impl Context for Request {
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.as_str())
     }
+
+    fn principal(&self) -> Option<(&str, &str)> {
+        None
+    }
 }
 
 struct Accounts(HashMap<String, i64>);
@@ -245,6 +249,12 @@ fn key_of(buffer: &mut Vec<u8>, name: &str, key: KeyValue<'_>) {
         KeyValue::Text(text) => buffer.extend_from_slice(text.as_bytes()),
         KeyValue::Address(IpAddr::V4(v4)) => buffer.extend_from_slice(&v4.octets()),
         KeyValue::Address(IpAddr::V6(v6)) => buffer.extend_from_slice(&v6.octets()),
+        KeyValue::Principal { issuer, subject } => {
+            let length = u32::try_from(issuer.len()).unwrap_or(u32::MAX);
+            buffer.extend_from_slice(&length.to_be_bytes());
+            buffer.extend_from_slice(issuer.as_bytes());
+            buffer.extend_from_slice(subject.as_bytes());
+        }
     }
 }
 

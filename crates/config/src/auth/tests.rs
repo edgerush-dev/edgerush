@@ -1,5 +1,6 @@
 use crate::{CompiledAuth, Config, ConfigError, Object, Problem, compile};
 use edgerush_jwt::KeySetError;
+use edgerush_rules::Method;
 use std::sync::Arc;
 
 /// A key set of one RSA key of 2048 bits, its numbers made up, as JSON.
@@ -70,11 +71,13 @@ fn a_rule_trusts_the_issuers_it_names() {
         let Some(CompiledAuth::Jwt {
             issuers: trusted,
             forward_token,
+            claims,
         }) = &rule.auth
         else {
             panic!("rule {at}: {:?}", rule.auth);
         };
         assert!(!forward_token, "left out, the token is taken off");
+        assert!(claims.is_empty(), "no limit reads a claim");
         assert_eq!(trusted.len(), 2);
         assert!(Arc::ptr_eq(&trusted[0], &issuers[1]));
         assert!(Arc::ptr_eq(&trusted[1], &issuers[0]));
@@ -220,4 +223,184 @@ fn auth_is_written_and_read_back() {
         !written.contains("issuers") && !written.contains("auth"),
         "{written}"
     );
+}
+
+/// A config of one route whose three forwarding rules are `/jwt`, under a JSON Web Token,
+/// `/open`, under nothing, and `/broken`, whose auth cannot be served; the route names
+/// `route` limits, `/jwt` `jwt`, `/open` `open`; the engine's limits are `limits`, with the
+/// header keys' switch on.
+fn limited(
+    route: &str,
+    jwt: &str,
+    open: &str,
+    limits: &str,
+) -> Result<crate::Compiled, Vec<String>> {
+    let yaml = format!(
+        r#"
+listeners:
+  web: {{ address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: shop
+    listeners: [web]
+    hostnames: [{{ name: shop.example.com, falls_through: false }}]
+    rate_limits: [{route}]
+    rules:
+      - matches: [{{ path: {{ prefix: /jwt }} }}]
+        auth: {{ jwt: {{ issuers: [idp] }} }}
+        forward: {{ backends: [{{ upstream: u, weight: 1 }}] }}
+        rate_limits: [{jwt}]
+      - matches: [{{ path: {{ prefix: /open }} }}]
+        forward: {{ backends: [{{ upstream: u, weight: 1 }}] }}
+        rate_limits: [{open}]
+      - matches: [{{ path: {{ prefix: /broken }} }}]
+        auth: {{ invalid: "AuthPolicy shop/api: no key can be used" }}
+        forward: {{ backends: [{{ upstream: u, weight: 1 }}] }}
+upstreams: {{ u: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }} }}
+issuers: {{ idp: {{ issuer: 'https://idp.example.com/', keys: {{ jwks: '{}' }} }} }}
+rate_limiting: {{ mode: local, experimental_header_keys: true }}
+"#,
+        jwks()
+    );
+    let mut config: Config =
+        serde_saphyr::from_str(&yaml).unwrap_or_else(|error| panic!("{error}\n{yaml}"));
+    config.limits = Some(serde_saphyr::from_str(limits).unwrap());
+    compile(&config).map_err(|errors| errors.iter().map(ToString::to_string).collect())
+}
+
+/// Each authentication result as a key, and the client's, each a bucket of its own size,
+/// so that the order a rule takes them in is theirs.
+const AUTH_LIMITS: &str = r#"
+global: { rate_limits: [per-client, per-principal, per-tenant, per-key, per-user] }
+limits:
+  - { name: per-client, key: client, model: { bucket: { rate: 100/s, burst: 1 } } }
+  - { name: per-principal, key: auth.principal, model: { bucket: { rate: 100/s, burst: 2 } } }
+  - { name: per-tenant, key: 'auth.claims["tenant"]', model: { bucket: { rate: 100/s, burst: 3 } } }
+  - { name: per-key, key: auth.api_key, model: { bucket: { rate: 100/s, burst: 4 } } }
+  - { name: per-user, key: auth.user, model: { bucket: { rate: 100/s, burst: 5 } } }
+  - { name: per-org, key: 'auth.claims["org"]', model: { bucket: { rate: 100/s, burst: 6 } } }
+"#;
+
+fn names(compiled: &crate::Compiled, at: usize) -> Vec<String> {
+    compiled.rules_of(0)[at]
+        .limits
+        .iter()
+        .map(|limit| limit.name.clone())
+        .collect()
+}
+
+/// A limit keyed by what an authentication establishes counts only on rules whose requests
+/// pass it, and is left off every other, wherever it is named; one left off every rule is
+/// said, with the authentication it waits for (07 §2).
+#[test]
+fn a_limit_keyed_by_an_auth_result_is_only_on_rules_under_that_auth() {
+    let compiled = limited("", "", "", AUTH_LIMITS).unwrap();
+    assert_eq!(
+        names(&compiled, 0),
+        ["per-client", "per-principal", "per-tenant"]
+    );
+    assert_eq!(names(&compiled, 1), ["per-client"], "no auth");
+    assert_eq!(
+        names(&compiled, 2),
+        ["per-client"],
+        "auth that cannot be served"
+    );
+    assert_eq!(
+        compiled.unplaced_limits(),
+        [
+            ("per-key".to_owned(), Method::ApiKey),
+            ("per-user".to_owned(), Method::Basic),
+        ]
+    );
+    // Named on a rule itself, or its route, it is left off a rule without that auth all the
+    // same: a limit named nowhere is not said, one named only where it cannot count is.
+    let named = limited("per-org", "", "per-principal", AUTH_LIMITS).unwrap();
+    assert_eq!(names(&named, 1), ["per-client"]);
+    assert_eq!(
+        names(&named, 0),
+        ["per-client", "per-principal", "per-tenant", "per-org"]
+    );
+    let nowhere = AUTH_LIMITS.replace(", per-key, per-user", "");
+    let only_open = limited("", "", "per-org", &nowhere).unwrap();
+    assert_eq!(
+        only_open.unplaced_limits(),
+        [("per-org".to_owned(), Method::Jwt)]
+    );
+    assert!(
+        limited("", "", "", &nowhere)
+            .unwrap()
+            .unplaced_limits()
+            .is_empty()
+    );
+}
+
+/// A rule under a JSON Web Token asks its check for the claims its limits read, each once,
+/// in the order its limits read them.
+#[test]
+fn a_rules_check_is_asked_for_the_claims_its_limits_read() {
+    let limits = AUTH_LIMITS.replace(
+        "per-org, key: 'auth.claims[\"org\"]'",
+        "per-org, key: 'auth.claims[\"tenant\"]'",
+    );
+    let compiled = limited("per-org", "", "", &limits).unwrap();
+    let Some(CompiledAuth::Jwt { claims, .. }) = &compiled.rules_of(0)[0].auth else {
+        panic!("{:?}", compiled.rules_of(0)[0].auth);
+    };
+    assert_eq!(&**claims, [Box::<str>::from("tenant")]);
+    let with_org = limited("per-org", "", "", AUTH_LIMITS).unwrap();
+    let Some(CompiledAuth::Jwt { claims, .. }) = &with_org.rules_of(0)[0].auth else {
+        panic!();
+    };
+    assert_eq!(&**claims, [Box::<str>::from("tenant"), "org".into()]);
+}
+
+/// The header a rule's token is read from is no key on that rule, forwarded or not: it would
+/// count by the token itself, or, the token taken off, by nothing (#741's row 25). On a rule
+/// without auth it is the experiment's header like any other.
+#[test]
+fn the_tokens_header_is_no_key_on_a_rule_under_it() {
+    let limits = r#"
+limits:
+  - { name: by-token, key: 'headers["authorization"]', model: { bucket: { rate: 10/s, burst: 10 } } }
+  - { name: by-other, key: 'headers["x-tenant"]', model: { bucket: { rate: 10/s, burst: 10 } } }
+"#;
+    assert_eq!(
+        limited("", "by-token", "", limits).unwrap_err(),
+        [
+            r#"route `shop`, rules[0]: rate limit `by-token` is keyed by the header `authorization`, which this rule's authentication reads its credential from: it would count by the credential, or by nothing once that is taken off; key it by what the authentication establishes, `auth.principal`, or a claim, `auth.claims["sub"]`"#
+        ]
+    );
+    assert!(limited("", "by-other", "by-token", limits).is_ok());
+    // Named on the route, it is refused for the one rule under a token.
+    assert_eq!(limited("by-token", "", "", limits).unwrap_err().len(), 1);
+}
+
+/// What an authentication establishes is a key a limit may have; anything else not the
+/// client's is refused, naming what may be.
+#[test]
+fn auth_results_are_keys_and_nothing_else_is() {
+    for key in [
+        "auth.principal",
+        "auth.api_key",
+        "auth.user",
+        r#"'auth.claims["tenant"]'"#,
+        r#"'auth.claims["https://example.com/org"]'"#,
+    ] {
+        let limits = format!(
+            "limits: [{{ name: k, key: {key}, model: {{ bucket: {{ rate: 1/s, burst: 1 }} }} }}]"
+        );
+        assert!(limited("", "", "", &limits).is_ok(), "{key}");
+    }
+    let refused = |key: &str| {
+        let limits = format!(
+            "limits: [{{ name: k, key: {key}, model: {{ bucket: {{ rate: 1/s, burst: 1 }} }} }}]"
+        );
+        limited("", "", "", &limits).unwrap_err()
+    };
+    assert_eq!(
+        refused("auth.account"),
+        [
+            r#"limit `k`: `key`: `auth.account` is not a key: `client`; `auth.principal`, a claim, `auth.claims["tenant"]`, `auth.api_key` or `auth.user`; or `none` for one count for every request"#
+        ]
+    );
+    assert_eq!(refused(r#"'auth.claims[tenant]'"#).len(), 1);
 }

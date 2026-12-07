@@ -40,6 +40,7 @@ fn proxied() -> Record<'static> {
         reason: None,
         route: Some("shop"),
         rule: Some(2),
+        principal: None,
         upstream: Some("orders"),
         endpoint: Some("10.1.2.3:8080".parse().expect("an address")),
         tries: Some(1),
@@ -64,6 +65,14 @@ fn from_ipv6() -> Record<'static> {
 fn escaped() -> Record<'static> {
     Record {
         path: Some("/search?q=\"quoted\"\tand\\slashed"),
+        ..proxied()
+    }
+}
+
+/// A request that passed with a JSON Web Token, its principal logged.
+fn authenticated() -> Record<'static> {
+    Record {
+        principal: Some(("https://idp.example.com/", "auth0|65f1c3a9d2e4b7a8c9d0e1f2")),
         ..proxied()
     }
 }
@@ -102,6 +111,7 @@ fn connection() -> Record<'static> {
 #[bench::ipv4_request(proxied(), batch())]
 #[bench::ipv6_request(from_ipv6(), batch())]
 #[bench::escaped_path(escaped(), batch())]
+#[bench::authenticated_request(authenticated(), batch())]
 #[bench::tcp_connection(connection(), batch())]
 fn write(record: Record<'static>, mut out: Vec<u8>) -> Vec<u8> {
     black_box(&record).write(&mut out);

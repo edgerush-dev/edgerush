@@ -59,6 +59,10 @@ impl Context for Request {
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.as_str())
     }
+
+    fn principal(&self) -> Option<(&str, &str)> {
+        None
+    }
 }
 
 /// A table of a thousand accounts, so that a lookup is not a map of one.

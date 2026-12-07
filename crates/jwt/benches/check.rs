@@ -22,7 +22,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use edgerush_bench_support::warmed;
-use edgerush_jwt::{Algorithm, Issuer, KeySet, Refusal, Verify, bearer, check};
+use edgerush_jwt::{Algorithm, Issuer, KeySet, Refusal, Verified, Verify, bearer, check};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use std::hint::black_box;
 
@@ -78,12 +78,14 @@ fn issuer() -> Issuer {
     )
 }
 
-// The token is read from its field, as a request's is, then checked.
+// The token is read from its field, as a request's is, then checked; what it establishes
+// is kept, as a request keeps it, and, for a rule whose limits read a claim, that claim too.
 #[library_benchmark]
-#[bench::idp_token(warmed((format!("Bearer {}", token()), issuer())))]
-fn checked((field, issuer): (String, Issuer)) -> Result<(), Refusal> {
+#[bench::idp_token(warmed((format!("Bearer {}", token()), issuer(), Vec::new())))]
+#[bench::idp_token_one_claim(warmed((format!("Bearer {}", token()), issuer(), vec!["email".into()])))]
+fn checked((field, issuer, wanted): (String, Issuer, Vec<Box<str>>)) -> Result<Verified, Refusal> {
     let token = bearer(std::iter::once(black_box(field.as_bytes())))?;
-    black_box(check(token, [&issuer], &Unchecked, black_box(NOW)))
+    black_box(check(token, [&issuer], &Unchecked, black_box(NOW), &wanted))
 }
 
 library_benchmark_group!(name = jwt; benchmarks = checked);

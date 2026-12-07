@@ -9,6 +9,7 @@
 use crate::ConfigError;
 use crate::compile::{Object, Place, Problem};
 use edgerush_jwt::{Issuer, KeySet};
+use edgerush_rules::Method;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -84,9 +85,37 @@ pub enum CompiledAuth {
         issuers: Box<[Arc<Issuer>]>,
         /// Whether a request that passed keeps its `Authorization` field.
         forward_token: bool,
+        /// The claims the rule's limits' keys read, each once: what a token's check is
+        /// asked for, a key finding its claim at the claim's place here.
+        claims: Box<[Box<str>]>,
     },
     /// Nothing passes: answered 500.
     Invalid(Arc<str>),
+}
+
+impl CompiledAuth {
+    /// The authentication a rule's requests pass, which establishes the fields a limit's
+    /// key may read; none where nothing passes.
+    #[must_use]
+    pub fn establishes(&self) -> Option<Method> {
+        match self {
+            Self::Jwt { .. } => Some(Method::Jwt),
+            Self::Invalid(_) => None,
+        }
+    }
+
+    /// The header its credential is read from, by its lower-case name, and what a limit is
+    /// keyed by instead of it.
+    #[must_use]
+    pub fn credential(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Jwt { .. } => Some((
+                "authorization",
+                "`auth.principal`, or a claim, `auth.claims[\"sub\"]`",
+            )),
+            Self::Invalid(_) => None,
+        }
+    }
 }
 
 /// The issuers of a config, compiled: by position among their names, which is each one's
@@ -180,6 +209,8 @@ pub(crate) fn rule_auth(
             Some(CompiledAuth::Jwt {
                 issuers: trusted.into(),
                 forward_token: jwt.forward_token,
+                // Its rule's limits are known only once they are gathered.
+                claims: Box::default(),
             })
         }
     }
