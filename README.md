@@ -106,8 +106,9 @@ change takes over without dropping a request.
     that asks for hints (`trafficDistribution`). Spread the data plane's pods evenly over
     the zones: a zone's backends take what that zone's data planes receive.
 - **Default-deny egress:** an address discovered or resolved is never sent to if it is
-  loopback, link-local, multicast, the pod's own, the API server's, or one of the gateway's
-  own pods, which the control plane names (`--own-name`).
+  unspecified, loopback, link-local, multicast, a cloud's metadata service, the pod's own,
+  the API server's, or one of the gateway's own pods, which the control plane names
+  (`--own-name`); an IPv4 address carried in IPv6 is read as the IPv4 it is.
 - **Gateway API conformance:** the upstream suite runs in kind (`kind/conformance.sh`).
   GATEWAY-HTTP, GATEWAY-GRPC, GATEWAY-TLS and GATEWAY-TCP pass their core tests, and the
   extended features that pass are listed in each GatewayClass's `supportedFeatures`: only

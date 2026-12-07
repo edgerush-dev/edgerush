@@ -1356,7 +1356,8 @@ impl Metrics {
         let mut scrape = Exposition::new();
         let name = "edgerush_upstream_refused_endpoints";
         let help = "Addresses discovered or resolved that are not sent to: unspecified, \
-                    loopback, link-local, multicast, the data plane's own or the API server's.";
+                    loopback, link-local, multicast, a cloud's metadata service, the data \
+                    plane's own, the API server's or the gateway's own pods'.";
         scrape.family(name, Kind::Gauge, help);
         for (upstream, reason, count) in refused {
             let labels = [("upstream", *upstream), ("reason", *reason)];
