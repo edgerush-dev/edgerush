@@ -7364,6 +7364,13 @@ impl<F: BufFactory> Connection<F> {
             }
         }
 
+        // EdgeRush: an ACK whose delay is up is due at once from now on, and
+        // timed no more, whether or not it can be written yet.
+        if self.delayed_ack_timer().is_some_and(|due| due <= now) {
+            self.pkt_num_spaces[packet::Epoch::Application].ack_immediately =
+                true;
+        }
+
         let handshake_status = self.handshake_status();
 
         for (_, p) in self.paths.iter_mut() {
@@ -8594,25 +8601,34 @@ impl<F: BufFactory> Connection<F> {
             return true;
         };
 
+        self.ack_due_at_once(epoch) ||
+            self.pkt_num_spaces[epoch]
+                .first_unacked_ack_eliciting
+                .is_none_or(|first| now >= first + delay)
+    }
+
+    /// EdgeRush: whether an ACK owed in `epoch` is due whatever the time, so
+    /// that there is no time to wait for.
+    fn ack_due_at_once(&self, epoch: packet::Epoch) -> bool {
         if epoch != packet::Epoch::Application || !self.handshake_confirmed {
             return true;
         }
 
         let space = &self.pkt_num_spaces[epoch];
 
-        space.ack_immediately ||
-            space.ack_eliciting_since_ack >= 2 ||
-            space
-                .first_unacked_ack_eliciting
-                .is_none_or(|first| now >= first + delay)
+        space.ack_immediately || space.ack_eliciting_since_ack >= 2
     }
 
-    /// EdgeRush: when an ACK that waits is due, if one does.
+    /// EdgeRush: when an ACK that waits is due, if one does. An ACK due at
+    /// once has no time: until something writes it, a time would be in the
+    /// past, due again as soon as `on_timeout()` returned, and a caller
+    /// waiting on it would never wait (#781).
     fn delayed_ack_timer(&self) -> Option<Instant> {
         let delay = self.ack_delay?;
-        let space = &self.pkt_num_spaces[packet::Epoch::Application];
+        let epoch = packet::Epoch::Application;
+        let space = &self.pkt_num_spaces[epoch];
 
-        if !space.ack_elicited {
+        if !space.ack_elicited || self.ack_due_at_once(epoch) {
             return None;
         }
 
