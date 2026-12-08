@@ -42,6 +42,7 @@ fn proxied() -> Record<'static> {
         rule: Some(2),
         principal: None,
         api_key: None,
+        user: None,
         upstream: Some("orders"),
         endpoint: Some("10.1.2.3:8080".parse().expect("an address")),
         tries: Some(1),

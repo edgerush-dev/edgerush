@@ -63,6 +63,12 @@ pub struct Config {
     /// resource of its own, as certificates are, never written with the config.
     #[serde(skip)]
     pub api_keys: BTreeMap<String, String>,
+    /// The sets of users rules take by basic authentication, by name
+    /// ([03 §5](../../../docs/03-data-plane.md)), each written as htpasswd writes one, of
+    /// SHA-crypt hashes: a resource of its own, as certificates are, never written with the
+    /// config.
+    #[serde(skip)]
+    pub users: BTreeMap<String, String>,
     /// The rate-limiting engine's configuration, if rate limiting is on: a resource of its
     /// own as certificates are ([07 §2](../../../docs/07-config-and-dsl.md)), whose limits
     /// routes and route rules name.

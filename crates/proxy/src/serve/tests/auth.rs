@@ -218,3 +218,92 @@ async fn an_api_key_refused_says_so_and_one_that_passes_is_taken_off() {
         })
         .await;
 }
+
+/// A config whose one rule sends what the users of the set `admins` let through to
+/// `upstream`, in the realm `shop admin`: `ann`, whose password is `Hello world!`.
+fn under_users(upstream: SocketAddr) -> Config {
+    let yaml = format!(
+        r#"
+listeners:
+  web: {{ address: "127.0.0.1:0", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{{ name: "*", falls_through: true }}]
+    rules:
+      - matches: [{{ path: {{ prefix: / }} }}]
+        auth: {{ basic: {{ users: admins, realm: shop admin }} }}
+        forward: {{ backends: [{{ upstream: up, weight: 1 }}] }}
+upstreams:
+  up: {{ load_balancer: p2c, endpoints: {{ listed: ["{upstream}"] }} }}
+"#
+    );
+    let mut config: Config = serde_saphyr::from_str(&yaml).unwrap();
+    config.users.insert(
+        "admins".to_owned(),
+        "ann:$5$saltstring$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5\n".to_owned(),
+    );
+    config
+}
+
+/// Basic credentials refused are answered 401 with a challenge naming the rule's realm,
+/// whatever was wrong, each counted by its reason, and nothing goes upstream; credentials
+/// that pass go no further than the gateway; a gRPC call with none is `UNAUTHENTICATED`.
+#[tokio::test]
+async fn basic_credentials_refused_name_the_realm_and_those_that_pass_are_taken_off() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, heads) = recording_upstream("200 OK");
+            let (front, worker) = serving_config(&under_users(upstream)).await;
+
+            let wrong = format!("authorization: {}\r\n", crate::basic::field("ann", "Hello"));
+            let unknown = format!(
+                "authorization: {}\r\n",
+                crate::basic::field("carol", "Hello world!")
+            );
+            for fields in ["", wrong.as_str(), unknown.as_str()] {
+                let refused = h1_answer(front, &get(fields)).await;
+                assert!(refused.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{refused}");
+                assert!(
+                    refused.contains(
+                        "\r\nwww-authenticate: Basic realm=\"shop admin\", charset=\"UTF-8\"\r\n"
+                    ),
+                    "{refused}"
+                );
+            }
+            assert!(heads.borrow().is_empty(), "a refused request went upstream");
+
+            let good = format!(
+                "authorization: {}\r\nx-other: kept\r\n",
+                crate::basic::field("ann", "Hello world!")
+            );
+            let passed = h1_answer(front, &get(&good)).await;
+            assert!(passed.starts_with("HTTP/1.1 200 OK\r\n"), "{passed}");
+            let head = heads.borrow()[0].clone();
+            assert!(!head.contains("authorization"), "{head}");
+            assert!(head.contains("\r\nx-other: kept\r\n"), "{head}");
+
+            let mut send = h2_library_client(front, &::h2::client::Builder::new()).await;
+            let (answer, _) = send
+                .send_request(grpc_call("/shop.Orders/Get", None), true)
+                .unwrap();
+            assert_eq!(
+                grpc_outcome(answer).await,
+                (StatusCode::OK, "16".to_owned(), true)
+            );
+
+            let scrape = worker.proxy().metrics();
+            for (reason, count) in [
+                ("auth_basic_missing", 2),
+                ("auth_basic_wrong_password", 1),
+                ("auth_basic_unknown_user", 1),
+            ] {
+                let line = format!(
+                    "edgerush_listener_local_answers_total{{listener=\"web\",reason=\"{reason}\"}} {count}\n"
+                );
+                assert!(scrape.contains(&line), "{line}{scrape}");
+            }
+        })
+        .await;
+}

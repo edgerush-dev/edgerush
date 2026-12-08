@@ -14,7 +14,7 @@
 
 use edgerush_config::{
     ApiKeysFile, Certificate, CertificateFiles, Compiled, ConfigError, HarnessFile, IssuerFile,
-    Limits, compile,
+    Limits, UsersFile, compile,
 };
 use edgerush_explain::Snapshot;
 use std::collections::BTreeMap;
@@ -116,8 +116,9 @@ fn compiled(yaml: &[u8], directory: &Path) -> (Vec<Seen>, Result<Compiled, Rejec
     let limits = limits(file.limits_file.as_deref(), directory, &mut seen);
     let key_sets = key_sets(&file.issuers, directory, &mut seen);
     let api_keys = api_keys(&file.api_keys, directory, &mut seen);
+    let users = users(&file.users, directory, &mut seen);
     let outcome = certificates.and_then(|certificates| {
-        let config = file.into_config(certificates, limits?, key_sets?, api_keys?);
+        let config = file.into_config(certificates, limits?, key_sets?, api_keys?, users?);
         compile(&config).map_err(|problems| Rejected::Invalid(Problems(problems)))
     });
     (seen, outcome)
@@ -189,7 +190,8 @@ pub(crate) fn offline(path: &Path) -> Result<Snapshot, Rejected> {
     )?;
     let key_sets = key_sets(&file.issuers, directory(path), &mut Vec::new())?;
     let api_keys = api_keys(&file.api_keys, directory(path), &mut Vec::new())?;
-    let config = file.into_config(named, limits, key_sets, api_keys);
+    let users = users(&file.users, directory(path), &mut Vec::new())?;
+    let config = file.into_config(named, limits, key_sets, api_keys, users);
     Snapshot::new(config).map_err(|problems| Rejected::Invalid(Problems(problems)))
 }
 
@@ -229,6 +231,45 @@ fn api_keys(
         Ok(read)
     } else {
         Err(Rejected::ApiKeys(Unreadable(unread)))
+    }
+}
+
+/// Reads each set of users from the file `named` for it, relative to `directory`; what was
+/// read of each file pushed to `seen`. Whether it is a set is the compiler's to say.
+fn users(
+    named: &BTreeMap<String, UsersFile>,
+    directory: &Path,
+    seen: &mut Vec<Seen>,
+) -> Result<BTreeMap<String, String>, Rejected> {
+    let mut read = BTreeMap::new();
+    let mut unread = Vec::new();
+    for (name, set) in named {
+        let path = directory.join(&set.file);
+        let bytes = fs::read(&path);
+        seen.push(Seen {
+            path: path.clone(),
+            bytes: bytes.as_ref().map(Clone::clone).map_err(io::Error::kind),
+        });
+        let text = bytes.and_then(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "it is not UTF-8"))
+        });
+        match text {
+            Ok(text) => {
+                read.insert(name.clone(), text);
+            }
+            Err(error) => unread.push(Unread {
+                of: "users",
+                name: name.clone(),
+                path,
+                error,
+            }),
+        }
+    }
+    if unread.is_empty() {
+        Ok(read)
+    } else {
+        Err(Rejected::Users(Unreadable(unread)))
     }
 }
 
@@ -344,6 +385,9 @@ pub(crate) enum Rejected {
     /// Files of its sets of API keys cannot be read.
     #[error("{0}")]
     ApiKeys(Unreadable),
+    /// Files of its sets of users cannot be read.
+    #[error("{0}")]
+    Users(Unreadable),
     /// An issuer that states both its keys and the file of its key set, or neither.
     #[error("issuer `{0}`: state its `keys` or its `jwks_file`, one of the two")]
     IssuerKeys(String),
@@ -375,7 +419,7 @@ pub(crate) struct Unreadable(Vec<Unread>);
 /// A certificate's or key set's file that cannot be read.
 #[derive(Debug)]
 struct Unread {
-    /// What it is a file of: `certificate`, `issuer` or `API keys`.
+    /// What it is a file of: `certificate`, `issuer`, `API keys` or `users`.
     of: &'static str,
     /// The certificate's or issuer's name.
     name: String,
@@ -898,6 +942,60 @@ api_keys: {{ shop: {{ file: '{file}' }} }}
         assert_eq!(keys_taken(&compiled), 2);
         assert!(file.changed().is_none());
         assert_eq!(keys_taken(offline(&config).unwrap().compiled()), 2);
+    }
+
+    /// A config whose one rule takes the users of the set `admins`, read from `file`.
+    fn with_users(file: &str) -> String {
+        keyed("unused")
+            .replace(
+                "auth: { api_key: { keys: shop, header: x-api-key } }",
+                "auth: { basic: { users: admins, realm: shop } }",
+            )
+            .replace(
+                "api_keys: { shop: { file: 'unused' } }",
+                &format!("users: {{ admins: {{ file: '{file}' }} }}"),
+            )
+    }
+
+    /// How many users `compiled`'s one rule takes.
+    fn users_taken(compiled: &Compiled) -> usize {
+        match &compiled.rules_of(0)[0].auth {
+            Some(edgerush_config::CompiledAuth::Basic { users, .. }) => users.len(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A set of users is read from the file the config names, and a change to that file
+    /// alone is a change; one that cannot be read refuses the config, told by its path, and
+    /// one that is no set is the compiler's to refuse, told by the set.
+    #[test]
+    fn a_set_of_users_is_read_from_its_file_and_refused_where_it_cannot_be() {
+        let scratch = ScratchDir::new("users-file");
+        let config = scratch.write("config.yaml", &with_users("admins.htpasswd"));
+        let rejected = ConfigFile::open(config.clone()).unwrap_err();
+        assert!(matches!(rejected, Rejected::Users(_)), "{rejected}");
+        let path = scratch.0.join("admins.htpasswd");
+        assert!(
+            rejected.to_string().starts_with(&format!(
+                "users `admins`: {} cannot be read: ",
+                path.display()
+            )),
+            "{rejected}"
+        );
+        let hash = "$5$saltstring$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5";
+        scratch.write("admins.htpasswd", &format!("ann:{hash}\n"));
+        let (mut file, compiled) = ConfigFile::open(config.clone()).unwrap();
+        assert_eq!(users_taken(&compiled), 1);
+        scratch.write("admins.htpasswd", &format!("ann:{hash}\nbob:{hash}\n"));
+        let compiled = file.changed().expect("a change").unwrap();
+        assert_eq!(users_taken(&compiled), 2);
+        assert_eq!(users_taken(offline(&config).unwrap().compiled()), 2);
+        scratch.write("admins.htpasswd", "ann:$apr1$x$y\n");
+        let rejected = ConfigFile::open(config).unwrap_err();
+        assert_eq!(
+            rejected.to_string(),
+            "users `admins`: line 1: the user `ann`: its hash is not SHA-crypt, `$5$` or `$6$`: no other format is taken"
+        );
     }
 
     /// A set's file that cannot be read refuses the config, told by its path; one that is

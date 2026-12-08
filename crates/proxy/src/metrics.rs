@@ -11,6 +11,7 @@
 //! [`LIMIT_SLOTS`].
 
 use crate::api_key::ApiKeyRefusal;
+use crate::basic::BasicRefusal;
 use crate::downstream::h1::codec::RequestError;
 use crate::forwarding::Cut;
 use crate::grpc::status::{Code, NAMES};
@@ -537,10 +538,24 @@ pub(crate) enum Answer {
     AuthApiKeyTooLong,
     /// A key no caller of the rule's set holds.
     AuthApiKeyUnknown,
+    /// Under a rule asking for basic credentials, it carried none. This and the five after
+    /// it are basic credentials refused, 401, the challenge naming the rule's realm, which
+    /// the serving path adds.
+    AuthBasicMissing,
+    /// More than one `Authorization` field.
+    AuthBasicRepeated,
+    /// Credentials that cannot be read.
+    AuthBasicMalformed,
+    /// Credentials, or a password, longer than any checked.
+    AuthBasicTooLong,
+    /// A user the rule's set does not hold.
+    AuthBasicUnknownUser,
+    /// A password that is not the user's.
+    AuthBasicWrongPassword,
 }
 
 impl Answer {
-    const ALL: [Self; 52] = [
+    const ALL: [Self; 58] = [
         Self::BadHost,
         Self::BadPath,
         Self::BadConnection,
@@ -593,6 +608,12 @@ impl Answer {
         Self::AuthApiKeyRepeated,
         Self::AuthApiKeyTooLong,
         Self::AuthApiKeyUnknown,
+        Self::AuthBasicMissing,
+        Self::AuthBasicRepeated,
+        Self::AuthBasicMalformed,
+        Self::AuthBasicTooLong,
+        Self::AuthBasicUnknownUser,
+        Self::AuthBasicWrongPassword,
     ];
 
     /// The status that is answered with.
@@ -645,7 +666,13 @@ impl Answer {
             | Self::AuthApiKeyMissing
             | Self::AuthApiKeyRepeated
             | Self::AuthApiKeyTooLong
-            | Self::AuthApiKeyUnknown => StatusCode::UNAUTHORIZED,
+            | Self::AuthApiKeyUnknown
+            | Self::AuthBasicMissing
+            | Self::AuthBasicRepeated
+            | Self::AuthBasicMalformed
+            | Self::AuthBasicTooLong
+            | Self::AuthBasicUnknownUser
+            | Self::AuthBasicWrongPassword => StatusCode::UNAUTHORIZED,
             Self::AuthAudience => StatusCode::FORBIDDEN,
             Self::AuthInvalid => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -729,6 +756,12 @@ impl Answer {
             Self::AuthApiKeyRepeated => "auth_api_key_repeated",
             Self::AuthApiKeyTooLong => "auth_api_key_too_long",
             Self::AuthApiKeyUnknown => "auth_api_key_unknown",
+            Self::AuthBasicMissing => "auth_basic_missing",
+            Self::AuthBasicRepeated => "auth_basic_repeated",
+            Self::AuthBasicMalformed => "auth_basic_malformed",
+            Self::AuthBasicTooLong => "auth_basic_too_long",
+            Self::AuthBasicUnknownUser => "auth_basic_unknown_user",
+            Self::AuthBasicWrongPassword => "auth_basic_wrong_password",
         }
     }
 
@@ -831,6 +864,19 @@ impl Answer {
             Self::AuthApiKeyRepeated | Self::AuthApiKeyTooLong | Self::AuthApiKeyUnknown => {
                 (Code::Unauthenticated, "the call's API key is not taken")
             }
+            Self::AuthBasicMissing => (
+                Code::Unauthenticated,
+                "the call carries no basic credentials",
+            ),
+            // Told apart in the gateway's own records alone.
+            Self::AuthBasicRepeated
+            | Self::AuthBasicMalformed
+            | Self::AuthBasicTooLong
+            | Self::AuthBasicUnknownUser
+            | Self::AuthBasicWrongPassword => (
+                Code::Unauthenticated,
+                "the call's basic credentials are not taken",
+            ),
         }
     }
 }
@@ -870,6 +916,14 @@ impl From<Rejection> for Answer {
                 ApiKeyRefusal::Repeated => Self::AuthApiKeyRepeated,
                 ApiKeyRefusal::TooLong => Self::AuthApiKeyTooLong,
                 ApiKeyRefusal::Unknown => Self::AuthApiKeyUnknown,
+            },
+            Rejection::Basic(refusal) => match refusal {
+                BasicRefusal::Missing => Self::AuthBasicMissing,
+                BasicRefusal::Repeated => Self::AuthBasicRepeated,
+                BasicRefusal::Malformed => Self::AuthBasicMalformed,
+                BasicRefusal::TooLong => Self::AuthBasicTooLong,
+                BasicRefusal::UnknownUser => Self::AuthBasicUnknownUser,
+                BasicRefusal::WrongPassword => Self::AuthBasicWrongPassword,
             },
         }
     }

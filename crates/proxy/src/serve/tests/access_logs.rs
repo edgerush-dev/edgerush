@@ -1676,3 +1676,51 @@ upstreams:
         })
         .await;
 }
+
+/// A request that passed basic authentication is logged with its user, never the
+/// password, under the request context's name for it; one refused is logged without one,
+/// by its reason.
+#[tokio::test]
+async fn a_request_that_passed_basic_authentication_is_logged_with_its_user() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _held) = scripted_upstream().await;
+            let yaml = format!(
+                r#"
+listeners:
+  web: {{ address: "127.0.0.1:0", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{{ name: "*", falls_through: true }}]
+    rules:
+      - matches: [{{ path: {{ prefix: / }} }}]
+        auth: {{ basic: {{ users: admins, realm: shop }} }}
+        forward: {{ backends: [{{ upstream: up, weight: 1 }}] }}
+upstreams:
+  up: {{ load_balancer: p2c, endpoints: {{ listed: ["{upstream}"] }} }}
+"#
+            );
+            let mut config: Config = serde_saphyr::from_str(&yaml).unwrap();
+            config.users.insert(
+                "admins".to_owned(),
+                "ann:$5$saltstring$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5\n".to_owned(),
+            );
+            let logged = recording("basic", config).await;
+            for (password, status) in [("Hello world!", "200"), ("Hello", "401")] {
+                let request = format!(
+                    "GET /a/ok HTTP/1.1\r\nhost: example.test\r\nconnection: close\r\nauthorization: {}\r\n\r\n",
+                    crate::basic::field("ann", password)
+                );
+                let answer = h1_answer(logged.front, request.as_bytes()).await;
+                assert_eq!(&answer[9..12], status, "{answer}");
+            }
+            let records = logged.records(2).await;
+            assert_eq!(records[0]["auth.user"], "ann", "{:?}", records[0]);
+            assert!(!records[0].to_string().contains("Hello"), "the password logged");
+            assert!(records[1].get("auth.user").is_none(), "{:?}", records[1]);
+            assert_eq!(records[1]["reason"], "auth_basic_wrong_password", "{:?}", records[1]);
+        })
+        .await;
+}

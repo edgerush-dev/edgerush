@@ -23,7 +23,7 @@ use crate::ratelimit::synchronous::SyncLimiter;
 use crate::ratelimit::{
     Established, KeyedBy, Limited, Limiter, LookUp, RATELIMIT, Refused, Undecided,
 };
-use crate::request::{Decision, Opening, Rejection, decide};
+use crate::request::{Decision, Opening, Rejection, decide_noting};
 use crate::request_body::{Counts, RequestBody};
 use crate::routed::Through;
 use crate::timers::{Alarm, Timers};
@@ -545,6 +545,17 @@ impl Worker {
             Ok(Directing::Redirect(redirect)) => {
                 return self.proxy.redirect(listener, redirect, call).into();
             }
+            Ok(Directing::Challenged { answer, challenge }) => {
+                let mut response = self.proxy.answer_to(listener, answer, call);
+                if call.is_none()
+                    && let Some(challenge) = challenge
+                {
+                    response
+                        .headers_mut()
+                        .insert(http::header::WWW_AUTHENTICATE, challenge);
+                }
+                return response.into();
+            }
             Ok(Directing::FinalRecipient { options }) => {
                 let mut response = self.proxy.answer(listener, Answer::MaxForwards);
                 // A map takes every field it is given: nothing here fails.
@@ -565,7 +576,7 @@ impl Worker {
                 peer: client.peer().map(|peer| peer.ip()),
             };
             let slots = directed.limit_slots.as_deref().unwrap_or_default();
-            let established = established(rule, directed.verified.as_deref(), directed.api_key);
+            let established = established(rule, directed.verified.as_deref(), directed.caller);
             let dry = directed.limited & dry_runs(rule);
             let enforced = directed.limited & !dry;
             if enforced != 0 {
@@ -1060,7 +1071,9 @@ impl Proxy {
             .flatten()
             .and_then(|position| snapshot.config.listeners().get(position))
             .ok_or(Answer::NoRoute)?;
-        let decided = match decide(
+        // The rule routed to, for the realm of basic credentials it refuses.
+        let routed = Cell::new(None);
+        let decided = match decide_noting(
             &snapshot.config,
             &snapshot.jwt_keys,
             listener,
@@ -1069,9 +1082,22 @@ impl Proxy {
             &mut random,
             &mut unix_seconds,
             id,
+            &routed,
         ) {
             Err(Rejection::MaxForwards { options }) => {
                 return Ok(Directing::FinalRecipient { options });
+            }
+            // Its rule's realm goes with the answer (RFC 7617), which the reason alone does
+            // not say.
+            Err(rejection @ Rejection::Basic(_)) => {
+                let challenge = routed
+                    .get()
+                    .and_then(|rule| snapshot.config.rule(rule))
+                    .and_then(|rule| challenge_of(rule));
+                return Ok(Directing::Challenged {
+                    answer: Answer::from(rejection),
+                    challenge,
+                });
             }
             decided => decided?,
         };
@@ -1081,10 +1107,11 @@ impl Proxy {
                 if let Some(logging) = &logging {
                     let route = snapshot.config.route_name(redirected.id.route);
                     logging.routed(route.unwrap_or_default(), redirected.id.rule, None);
-                    logging.authenticated(
+                    logging.authenticated(established(
+                        redirected.rule,
                         redirected.verified.as_deref(),
-                        caller(redirected.rule, redirected.api_key),
-                    );
+                        redirected.caller,
+                    ));
                 }
                 return Ok(Directing::Redirect(Redirect {
                     rule: redirected
@@ -1107,10 +1134,11 @@ impl Proxy {
                 forward.id.rule,
                 name.map(|upstream| upstream.name.as_str()),
             );
-            logging.authenticated(
+            logging.authenticated(established(
+                forward.rule,
                 forward.verified.as_deref(),
-                caller(forward.rule, forward.api_key),
-            );
+                forward.caller,
+            ));
         }
         let endpoints = snapshot.endpoints.get(upstream).ok_or(Answer::NoBackend)?;
         let destinations = snapshot.destinations.of(upstream);
@@ -1297,7 +1325,7 @@ impl Proxy {
             limited: forward.limited,
             client: (forward.limited != 0).then_some(forward.client),
             verified: forward.verified.filter(|_| forward.limited != 0),
-            api_key: forward.api_key.filter(|_| forward.limited != 0),
+            caller: forward.caller.filter(|_| forward.limited != 0),
             limit_slots: (forward.limited != 0).then(|| Arc::clone(&snapshot.limit_slots)),
             upstream: balance,
             endpoint: Arc::clone(identity),
@@ -1538,23 +1566,24 @@ fn unix_millis() -> u64 {
 fn established<'r>(
     rule: &'r CompiledRule,
     verified: Option<&'r Verified>,
-    api_key: Option<Caller>,
+    caller: Option<Caller>,
 ) -> Option<Established<'r>> {
     match &rule.auth {
         Some(CompiledAuth::Jwt { claims, .. }) => Some(Established::Token {
             verified: verified?,
             claims,
         }),
-        Some(CompiledAuth::ApiKey { .. }) => caller(rule, api_key).map(Established::Key),
+        Some(CompiledAuth::ApiKey { keys, .. }) => keys.name(caller?).map(Established::Key),
+        Some(CompiledAuth::Basic { users, .. }) => users.name(caller?).map(Established::User),
         Some(CompiledAuth::Invalid(_)) | None => None,
     }
 }
 
-/// The name of the caller at `api_key` in `rule`'s set of API keys, under a rule that asks
-/// for a key.
-fn caller(rule: &CompiledRule, api_key: Option<Caller>) -> Option<&str> {
-    let Some(CompiledAuth::ApiKey { keys, .. }) = &rule.auth else {
-        return None;
-    };
-    keys.name(api_key?)
+/// The realm `rule` says a request without basic credentials it takes is to give, as its
+/// 401's `WWW-Authenticate`.
+fn challenge_of(rule: &CompiledRule) -> Option<HeaderValue> {
+    match &rule.auth {
+        Some(CompiledAuth::Basic { challenge, .. }) => Some(challenge.clone()),
+        _ => None,
+    }
 }

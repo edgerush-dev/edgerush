@@ -126,6 +126,8 @@ pub(crate) enum Established<'f> {
     },
     /// An API key's: the name of the caller it is of.
     Key(&'f str),
+    /// Basic credentials': the user.
+    User(&'f str),
 }
 
 /// What a request's keys are read from: its client, and, where a limit may be keyed by a
@@ -177,8 +179,9 @@ impl<F: edgerush_router::Fields + ?Sized> HeaderLookup for LookUp<'_, F> {
 impl Context for ByKey<'_> {
     fn text(&self, field: Text) -> Option<&str> {
         match (field, self.established?) {
-            (Text::ApiKey, Established::Key(name)) => Some(name),
-            // A user comes with basic authentication.
+            (Text::ApiKey, Established::Key(name)) | (Text::User, Established::User(name)) => {
+                Some(name)
+            }
             _ => None,
         }
     }
@@ -209,7 +212,7 @@ impl Context for ByKey<'_> {
     fn principal(&self) -> Option<(&str, &str)> {
         match self.established? {
             Established::Token { verified, .. } => verified.principal(),
-            Established::Key(_) => None,
+            Established::Key(_) | Established::User(_) => None,
         }
     }
 }

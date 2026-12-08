@@ -28,9 +28,12 @@ mod limits;
 pub mod memory;
 mod route;
 mod service_file;
+mod users;
 
 pub use api_keys::{ApiKeysError, Caller, CompiledApiKeys, MOST_API_KEYS};
-pub use auth::{ApiKeyAuth, CompiledAuth, IssuerKeys, JwtAuth, JwtIssuer, MOST_ISSUERS, RuleAuth};
+pub use auth::{
+    ApiKeyAuth, BasicAuth, CompiledAuth, IssuerKeys, JwtAuth, JwtIssuer, MOST_ISSUERS, RuleAuth,
+};
 pub use backends::{Destination, UpstreamId, WeightedBackends};
 pub use compile::{
     Compiled, CompiledDataPlane, CompiledForwarding, CompiledListener, CompiledMirror,
@@ -54,7 +57,7 @@ pub use config::{
 pub use dns::{DnsName, DnsNameError};
 /// The authentication that establishes what a limit's key reads (07 §2).
 pub use edgerush_rules::Method as AuthMethod;
-pub use harness_file::{ApiKeysFile, CertificateFiles, HarnessFile, IssuerFile};
+pub use harness_file::{ApiKeysFile, CertificateFiles, HarnessFile, IssuerFile, UsersFile};
 pub use kubernetes::{KubernetesService, ServiceName, ServiceNameError, ServicePort};
 pub use limits::{
     Bucket, CompiledLimit, CompiledModel, Global, Limit, LimitMatch, Limits, Model, Rolling, Window,
@@ -66,4 +69,8 @@ pub use route::{
 };
 pub use service_file::{
     STORE_MOST_MS, ServiceFile, ServiceKeys, ServicePod, ServicePodTls, ServiceStore,
+};
+pub use users::{
+    CompiledUsers, Digest, FEWEST_ROUNDS, HashError, MOST_ROUNDS, MOST_USERS, PasswordHash,
+    UsersError,
 };

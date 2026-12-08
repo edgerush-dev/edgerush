@@ -356,6 +356,7 @@ dependencies = [
 name = "edgerush-fuzz"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "boring",
  "bytes",
  "edgerush-cluster",
@@ -460,6 +461,7 @@ name = "edgerush-proxy"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
+ "base64",
  "boring",
  "bytes",
  "edgerush-certificates",
