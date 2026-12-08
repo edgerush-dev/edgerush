@@ -728,6 +728,86 @@ async fn a_charge_admitted_by_one_owner_is_given_back_when_another_refuses() {
         .await;
 }
 
+/// A request whose stream is reset while its owners decide counts as refused (06 §2, #799):
+/// the charge of the owner that admitted it is given back, and that of the owner whose answer
+/// was held, once it comes. In both orders of its keys: the admission in already read, or
+/// still to be read, when the request goes.
+#[tokio::test]
+async fn a_request_reset_while_its_owners_decide_has_their_charges_given_back() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for held_first in [false, true] {
+                let held_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let held_direct = held_listener.local_addr().unwrap();
+                let relay = GatedRelay::to(held_direct).await;
+                let other_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let other_direct = other_listener.local_addr().unwrap().to_string();
+                let store = Store::formed(
+                    vec![
+                        (held_listener, relay.address.clone()),
+                        (other_listener, other_direct.clone()),
+                    ],
+                    &store_config(),
+                    None,
+                )
+                .await;
+                let (upstream, _) = counting_upstream().await;
+                let seeds = store.addresses();
+                let (config, keys) = two_owners(&store, upstream, &seeds, 1_000, "deny").await;
+                let held = |key: Vec<u8>| {
+                    let store = &store;
+                    let relay = relay.address.clone();
+                    async move { store.pods[store.owner_of(&key).await].address == relay }
+                };
+                // Its keys in the order wanted: the held owner's first, or second.
+                let config = if held(keys[0].1.clone()).await == held_first {
+                    config
+                } else {
+                    let names = [(keys[1].0.as_str(), 5), (keys[0].0.as_str(), 5)];
+                    synchronous_in(everything_config(upstream), &names, &seeds, 1_000, "deny")
+                };
+                let keys = keys_of(&config);
+                assert_eq!(held(keys[0].1.clone()).await, held_first);
+                let (held_key, other_key) = if held_first {
+                    (&keys[0].1, &keys[1].1)
+                } else {
+                    (&keys[1].1, &keys[0].1)
+                };
+                let (_proxy, mut sends) = serving(&config, 1).await;
+                // One admitted, a stream to each owner open.
+                assert_eq!(statuses(&send_round(&mut sends, 1).await), [200]);
+                relay.shut_all();
+                let mut send = within(sends.remove(0).ready()).await.unwrap();
+                let request = Request::get("http://example.test/")
+                    .version(Version::HTTP_2)
+                    .body(())
+                    .unwrap();
+                let (answer, mut stream) = send.send_request(request, true).unwrap();
+                // The other owner's admission in, the held one's held; then the client goes.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                stream.send_reset(::h2::Reason::CANCEL);
+                drop(answer);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                relay.open_all();
+                // The held admission in, and both given back: the first request's charge
+                // alone stands.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert_eq!(
+                    ask_directly(&other_direct, other_key, 5).await,
+                    4,
+                    "the owner that answered, held first: {held_first}"
+                );
+                assert_eq!(
+                    ask_directly(&held_direct.to_string(), held_key, 5).await,
+                    4,
+                    "the owner held, held first: {held_first}"
+                );
+            }
+        })
+        .await;
+}
+
 /// A seed out of reach — its port closed, or silent past the wait — leaves each request to
 /// `when_unreachable`: `allow` lets it on, `deny` answers 503 with `Retry-After: 1`, never
 /// 429; a silent seed after the wait, a closed one at once.

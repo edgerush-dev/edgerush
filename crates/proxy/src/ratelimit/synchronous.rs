@@ -1275,6 +1275,8 @@ impl SyncLimiter {
             limiter: Rc::clone(self),
             parts,
             until,
+            admitted: Vec::new(),
+            given_up: Vec::new(),
         }
     }
 
@@ -1515,11 +1517,17 @@ struct Sent {
     answer: oneshot::Receiver<Answered>,
 }
 
-/// A request asked of its owners, waiting on their answers.
+/// A request asked of its owners, waiting on their answers: its keys still out, and what its
+/// owners admitted and the asks given up on so far, kept here rather than while it waits, so
+/// that a request dropped undecided finds them (#799).
 pub(crate) struct Asked {
     limiter: Rc<SyncLimiter>,
     parts: VecDeque<Part>,
     until: tokio::time::Instant,
+    /// Each key its owner admitted, with its rule and receipt.
+    admitted: Vec<(Key, Rule, u64)>,
+    /// The asks given up on: their answers may come yet.
+    given_up: Vec<(Sent, Key, Rule)>,
 }
 
 impl Asked {
@@ -1527,30 +1535,37 @@ impl Asked {
     /// admitted if all admitted; otherwise, some owner out of reach, as `when_unreachable`
     /// says.
     pub(crate) async fn decided(mut self) -> Result<Decided, Undecided> {
-        let mut admitted: Vec<(Key, Rule, u64)> = Vec::new();
         let mut refused_by = Vec::new();
         let mut unreached = None;
         // The keys out of reach, with their places among the request's.
         let mut out_of_reach: Vec<Part> = Vec::new();
-        // The asks given up on: their answers may come yet.
-        let mut given_up: Vec<(Sent, Key, Rule)> = Vec::new();
-        while let Some(mut part) = self.parts.pop_front() {
-            let Some(mut sent) = part.sent.take() else {
+        let until = self.until;
+        loop {
+            // The key waited on stays among the parts while it is, for a drop to find.
+            let answered = match self.parts.front_mut().map(|part| part.sent.as_mut()) {
+                None => break,
+                Some(Some(sent)) => Some(tokio::time::timeout_at(until, &mut sent.answer).await),
+                Some(None) => None,
+            };
+            let Some(mut part) = self.parts.pop_front() else {
+                break;
+            };
+            let (Some(sent), Some(answered)) = (part.sent.take(), answered) else {
                 unreached = Some(Undecided::Unavailable);
                 out_of_reach.push(part);
                 continue;
             };
-            match tokio::time::timeout_at(self.until, &mut sent.answer).await {
+            match answered {
                 Ok(Ok(Ok(answer))) => {
                     self.limiter.asked(sent.to, ended_by(&answer));
                     match answer {
                         Answer::Admitted(receipt) => {
-                            admitted.push((part.key, part.held.rule, receipt));
+                            self.admitted.push((part.key, part.held.rule, receipt));
                         }
                         // Asked under a rule, an owner charges or refuses; a plain count is
                         // not asked by data planes, and is taken as charged, nothing to give
                         // back by.
-                        Answer::Counted(_) => admitted.push((part.key, part.held.rule, 0)),
+                        Answer::Counted(_) => self.admitted.push((part.key, part.held.rule, 0)),
                         Answer::Limited { wait } => refused_by.push((part.position, wait)),
                         // Its table taken in as it was told: asked of the owner it names.
                         Answer::Elsewhere(_) => self.again(part, &mut unreached, &mut out_of_reach),
@@ -1593,34 +1608,16 @@ impl Asked {
                         self.limiter.reconnected(sent.to);
                     }
                     unreached = Some(Undecided::Timeout);
-                    given_up.push((sent, part.key, part.held.rule));
+                    self.given_up.push((sent, part.key, part.held.rule));
                     out_of_reach.push(part);
                 }
             }
         }
+        let admitted = std::mem::take(&mut self.admitted);
         let decision = self.decide(admitted, refused_by, unreached, out_of_reach);
-        // What its owners admit too late is given back if the request was refused; if it
-        // went on, the owner's charge counts it. Nothing else runs on the worker between
-        // the last of them giving up and this, so an answer already in is found here and
-        // any later one by the stream.
         let refused = !matches!(&decision, Ok(decided) if decided.admitted);
-        for (mut sent, key, rule) in given_up {
-            match sent.answer.try_recv() {
-                Ok(Ok(Answer::Admitted(receipt))) => {
-                    if refused {
-                        self.limiter.give_back(key, rule, receipt);
-                    }
-                }
-                Ok(_) | Err(oneshot::error::TryRecvError::Closed) => {}
-                Err(oneshot::error::TryRecvError::Empty) => {
-                    let mut waiting = sent.stream.waiting.borrow_mut();
-                    if refused {
-                        waiting.insert(sent.id, (sent.generation, Waiter::GivenUp(key, rule)));
-                    } else {
-                        waiting.remove(&sent.id);
-                    }
-                }
-            }
+        for (sent, key, rule) in std::mem::take(&mut self.given_up) {
+            let_go(&self.limiter, sent, key, rule, refused);
         }
         decision
     }
@@ -1709,6 +1706,50 @@ impl Asked {
                 process.unreachable.local()[1].inc();
                 give_back(admitted);
                 Err(why)
+            }
+        }
+    }
+}
+
+impl Drop for Asked {
+    /// A request dropped before its owners decided — its client gone, or its worker
+    /// stopping — counts as refused (06 §2, #799): what they admitted is given back, and what
+    /// they admit yet when it comes. Decided, it holds nothing by now.
+    fn drop(&mut self) {
+        for (key, rule, receipt) in self.admitted.drain(..) {
+            self.limiter.give_back(key, rule, receipt);
+        }
+        for part in self.parts.drain(..) {
+            if let Some(sent) = part.sent {
+                let_go(&self.limiter, sent, part.key, part.held.rule, true);
+            }
+        }
+        for (sent, key, rule) in self.given_up.drain(..) {
+            let_go(&self.limiter, sent, key, rule, true);
+        }
+    }
+}
+
+/// Lets go of an ask under `key` and `rule` whose request is decided, `refused` or not, or
+/// dropped undecided: an admission come already is given back if it was refused, and one to
+/// come is left on its stream to be given back when it comes; if it went on, the owner's
+/// charge counts it and nothing waits on its answer. Nothing else runs on the worker between
+/// the decision and this, so an answer already in is found here and any later one by the
+/// stream.
+fn let_go(limiter: &Rc<SyncLimiter>, mut sent: Sent, key: Key, rule: Rule, refused: bool) {
+    match sent.answer.try_recv() {
+        Ok(Ok(Answer::Admitted(receipt))) => {
+            if refused {
+                limiter.give_back(key, rule, receipt);
+            }
+        }
+        Ok(_) | Err(oneshot::error::TryRecvError::Closed) => {}
+        Err(oneshot::error::TryRecvError::Empty) => {
+            let mut waiting = sent.stream.waiting.borrow_mut();
+            if refused {
+                waiting.insert(sent.id, (sent.generation, Waiter::GivenUp(key, rule)));
+            } else {
+                waiting.remove(&sent.id);
             }
         }
     }
