@@ -565,15 +565,16 @@ pub fn plane(data_plane: &DataPlane, own: &Own) -> Result<Plane, Unusable> {
         .map(rate_limiting)
         .transpose()
         .map_err(|(field, why)| unusable(format!("rateLimiting.{field}"), why))?;
-    // Always stated where keys are kept, so that the proxy's own default, which knows only
-    // the limit its cgroup has, never decides it (06 §8).
+    // Stated where keys are kept and the DataPlane declares its pods' memory limit, so that a
+    // proxy which cannot read its cgroup still sizes by that limit; left to the proxies where
+    // it declares none, as only their cgroups then know the limit, a LimitRange's if one gave
+    // it (06 §8, #796).
     if let Some(limiting) = rate_limiting.as_mut()
         && limiting.mode != PlaneRateLimitMode::Off
         && limiting.max_key_bytes.is_none()
     {
-        let cap = default_max_key_bytes(spec.resources.as_ref())
+        limiting.max_key_bytes = default_max_key_bytes(spec.resources.as_ref())
             .map_err(|(field, why)| unusable(format!("resources.{field}"), why))?;
-        limiting.max_key_bytes = Some(cap);
     }
     let ingress = spec.ingress.as_ref();
     let (http_port, https_port) = match ingress {
@@ -870,9 +871,11 @@ pub fn share(plane: &mut Plane, data_plane: &DataPlane, own: &Own) -> Result<(),
 
 /// The key cap of a DataPlane whose `rateLimiting` leaves it out: worked out from its pods'
 /// memory limit and workers as its proxies would from their cgroup
-/// ([`edgerush_config::memory`]), 256 MiB with no limit; or the field, below `resources`,
-/// and why it cannot be.
-fn default_max_key_bytes(resources: Option<&DataPlaneResources>) -> Result<u64, (String, String)> {
+/// ([`edgerush_config::memory`]); none where it declares no limit, for each proxy to work
+/// out from its own; or the field, below `resources`, and why it cannot be.
+fn default_max_key_bytes(
+    resources: Option<&DataPlaneResources>,
+) -> Result<Option<u64>, (String, String)> {
     let limits = resources.and_then(|r| r.limits.as_ref());
     let workers = edgerush_planes::workers(resources.and_then(|r| r.requests.as_ref()), limits)
         .map_err(|cpu| ("cpu".to_owned(), format!("{cpu} is not a number of CPUs")))?;
@@ -883,9 +886,7 @@ fn default_max_key_bytes(resources: Option<&DataPlaneResources>) -> Result<u64, 
         )
     })?;
     let workers = std::num::NonZeroU64::new(workers).unwrap_or(std::num::NonZeroU64::MIN);
-    Ok(edgerush_config::memory::default_max_key_bytes(
-        limit, workers,
-    ))
+    Ok(limit.map(|limit| edgerush_config::memory::default_max_key_bytes(Some(limit), workers)))
 }
 
 /// `value` as a number of `T`, if it is one and no less than `least`.
