@@ -10,7 +10,8 @@
 //! decoding would.
 //!
 //! Neither side may fail. A config given to run is the latest sent, whole, with every
-//! certificate and the limits it names at the versions it names, as they last arrived; a
+//! certificate and set and the limits it names at the versions it names, as they last
+//! arrived; a
 //! config that cannot be read is refused; each refusal is told, of the latest config; a
 //! message the protocol does not allow changes nothing, and the data plane opens a stream
 //! again with what it holds. What a session hears comes back the same through an encoding
@@ -22,7 +23,7 @@
 
 use edgerush_config::{Certificate, Config, Limits};
 use edgerush_control_stream::wire::{self, FromDataPlane, Resource, ToDataPlane};
-use edgerush_control_stream::{Held, Report, Session, Staging, Taken};
+use edgerush_control_stream::{Held, Report, Session, SetKind, Staging, Taken};
 use libfuzzer_sys::fuzz_target;
 use prost::Message;
 use std::collections::BTreeMap;
@@ -43,6 +44,10 @@ fuzz_target!(|bytes: &[u8]| {
 struct Arrived {
     /// Each certificate, by name, at its version.
     certificates: BTreeMap<String, (String, Certificate)>,
+    /// Each set of API keys, by name, at its version.
+    api_keys: BTreeMap<String, (String, String)>,
+    /// Each set of users, by name, at its version.
+    users: BTreeMap<String, (String, String)>,
     /// The limits last sent, at their version.
     limits: Option<(String, Vec<u8>)>,
     /// The latest config.
@@ -63,6 +68,18 @@ impl Arrived {
                 .certificates
                 .insert(name.clone(), certificate.clone());
         }
+        for (sets, needed, held) in [
+            (&self.api_keys, &sent.api_keys, &mut config.api_keys),
+            (&self.users, &sent.users, &mut config.users),
+        ] {
+            for (name, version) in needed {
+                let (arrived, text) = sets.get(name)?;
+                if arrived != version {
+                    return None;
+                }
+                held.insert(name.clone(), text.clone());
+            }
+        }
         if !sent.limits.is_empty() {
             let (arrived, json) = self.limits.as_ref()?;
             if *arrived != sent.limits {
@@ -76,9 +93,18 @@ impl Arrived {
     /// What a data plane running the latest config runs.
     fn running(&self) -> Option<Held> {
         let sent = self.config.as_ref()?;
+        let api_keys = sent
+            .api_keys
+            .iter()
+            .map(|(name, version)| ((SetKind::ApiKeys, name.clone()), version.clone()));
+        let users = sent
+            .users
+            .iter()
+            .map(|(name, version)| ((SetKind::Users, name.clone()), version.clone()));
         Some(Held {
             config: Some(sent.version.clone()),
             certificates: sent.requires.clone(),
+            sets: api_keys.chain(users).collect(),
             limits: Some(sent.limits.clone()).filter(|version| !version.is_empty()),
         })
     }
@@ -101,6 +127,14 @@ impl Arrived {
                     ),
                 );
             }
+            Some(Resource::ApiKeys(set)) => {
+                let arrived = (set.version.clone(), set.text.clone());
+                self.api_keys.insert(set.name.clone(), arrived);
+            }
+            Some(Resource::Users(set)) => {
+                let arrived = (set.version.clone(), set.text.clone());
+                self.users.insert(set.name.clone(), arrived);
+            }
             Some(Resource::Limits(limits)) => {
                 self.limits = Some((limits.version.clone(), limits.json.clone()));
             }
@@ -108,6 +142,12 @@ impl Arrived {
             Some(Resource::Removed(removed)) => {
                 for name in &removed.names {
                     self.certificates.remove(name);
+                }
+                for name in &removed.api_keys {
+                    self.api_keys.remove(name);
+                }
+                for name in &removed.users {
+                    self.users.remove(name);
                 }
             }
             Some(Resource::Gateway(_)) | None => {}

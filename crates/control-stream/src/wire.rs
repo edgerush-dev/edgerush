@@ -12,7 +12,7 @@ use std::fmt;
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ToDataPlane {
     /// The resource; none is one of a kind this data plane does not know.
-    #[prost(oneof = "Resource", tags = "1, 2, 3, 4, 5")]
+    #[prost(oneof = "Resource", tags = "1, 2, 3, 4, 5, 6, 7")]
     pub resource: Option<Resource>,
 }
 
@@ -25,7 +25,7 @@ pub enum Resource {
     /// The latest config.
     #[prost(message, tag = "2")]
     Config(Config),
-    /// Certificates no longer offered.
+    /// Certificates and sets no longer offered.
     #[prost(message, tag = "3")]
     Removed(Removed),
     /// The addresses of the gateway's own pods, which no route may send to.
@@ -34,6 +34,12 @@ pub enum Resource {
     /// The rate-limiting engine's limits, at a version the data plane does not hold.
     #[prost(message, tag = "5")]
     Limits(Limits),
+    /// A set of API keys, at a version the data plane does not hold.
+    #[prost(message, tag = "6")]
+    ApiKeys(Set),
+    /// A set of users, at a version the data plane does not hold.
+    #[prost(message, tag = "7")]
+    Users(Set),
 }
 
 /// The addresses of the gateway's own pods: the data planes', the control plane's and the
@@ -75,6 +81,33 @@ impl fmt::Debug for Certificate {
     }
 }
 
+/// A set of credentials rules take, by the name configs give it (03 §5): a set of API keys,
+/// each a key's digest under its caller's name, or of users, each a user's password hash,
+/// written as a config file's set is. Never printed: a hash can be attacked offline.
+#[derive(Clone, PartialEq, prost::Message)]
+#[prost(skip_debug)]
+pub struct Set {
+    /// The name configs give it.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// Its version.
+    #[prost(string, tag = "2")]
+    pub version: String,
+    /// The set, a line an entry.
+    #[prost(string, tag = "3")]
+    pub text: String,
+}
+
+impl fmt::Debug for Set {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Set")
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .field("text", &"(not shown)")
+            .finish()
+    }
+}
+
 /// The rate-limiting engine's limits: a resource of their own, which a config names, as it
 /// names certificates (07 §2).
 #[derive(Clone, PartialEq, prost::Message)]
@@ -87,8 +120,8 @@ pub struct Limits {
     pub json: Vec<u8>,
 }
 
-/// A config, and the certificates and limits it names, which a data plane must hold to run
-/// it.
+/// A config, and the certificates, sets and limits it names, which a data plane must hold
+/// to run it.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Config {
     /// Its version.
@@ -103,14 +136,26 @@ pub struct Config {
     /// The version of the limits it needs; empty for none.
     #[prost(string, tag = "4")]
     pub limits: String,
+    /// The sets of API keys it needs, each at the version it needs, by name.
+    #[prost(btree_map = "string, string", tag = "5")]
+    pub api_keys: BTreeMap<String, String>,
+    /// The sets of users it needs, each at the version it needs, by name.
+    #[prost(btree_map = "string, string", tag = "6")]
+    pub users: BTreeMap<String, String>,
 }
 
-/// Certificates no longer offered, by name.
+/// Certificates and sets no longer offered, by name.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Removed {
-    /// Their names.
+    /// The certificates'.
     #[prost(string, repeated, tag = "1")]
     pub names: Vec<String>,
+    /// The sets of API keys'.
+    #[prost(string, repeated, tag = "2")]
+    pub api_keys: Vec<String>,
+    /// The sets of users'.
+    #[prost(string, repeated, tag = "3")]
+    pub users: Vec<String>,
 }
 
 /// What a data plane sends.
@@ -147,7 +192,7 @@ pub struct Hello {
     pub oldest_config_version: u32,
 }
 
-/// Resources' versions: a config's, certificates' and limits'.
+/// Resources' versions: a config's, certificates', sets' and limits'.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Held {
     /// The config's; empty is none.
@@ -159,6 +204,12 @@ pub struct Held {
     /// The limits'; empty is none.
     #[prost(string, tag = "3")]
     pub limits: String,
+    /// Each set of API keys', by name.
+    #[prost(btree_map = "string, string", tag = "4")]
+    pub api_keys: BTreeMap<String, String>,
+    /// Each set of users', by name.
+    #[prost(btree_map = "string, string", tag = "5")]
+    pub users: BTreeMap<String, String>,
 }
 
 /// What a data plane runs, the config it refused, if it refused the latest, and what of the
@@ -166,7 +217,7 @@ pub struct Held {
 /// last two skips them, as protobuf skips a field it has no tag for.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Report {
-    /// The config it runs and the certificates and limits that config uses.
+    /// The config it runs and the certificates, sets and limits that config uses.
     #[prost(message, optional, tag = "1")]
     pub running: Option<Held>,
     /// The config refused.

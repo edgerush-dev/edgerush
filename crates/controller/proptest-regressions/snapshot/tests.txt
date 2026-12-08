@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f90b4b4435462be3aa2371203de75aea01d344fa53f0bee59077b9c23e8cc961 # shrinks to snapshot = Snapshot { count: 0, planes: {"a": Record { policies: [], accepted: None, served: None, config: Some(Config { listeners: {"http": Listener { address: [::]:1, protocol: Http, tls: None, http3: None, tunnel_idle_seconds: None, session_idle_seconds: None, session_answers: None, forwarding: Some(Forwarding { trusted_proxies: [], trusted_only_headers: ["Forwarded"] }), request_id: Some(Generate), forward_client_certificate: false, path_parameters: Match, proxy_protocol: Some(Off), access_log: None }}, routes: [], tcp_routes: [], tls_routes: [], udp_routes: [], upstreams: {}, data_plane: DataPlane { set_aside_ms: None, experimental_unrestricted_egress: None, own_service: None }, rate_limiting: None, system_authorities: [], issuers: {}, certificates: {}, api_keys: [], users: ["a"], limits: None }) }}, keys: {} }

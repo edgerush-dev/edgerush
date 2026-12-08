@@ -150,16 +150,23 @@ fn data_planes() -> impl Strategy<Value = Option<DataPlane>> {
     )
 }
 
-/// Configs whose certificates hold anything at all, escapes and control characters among
-/// it.
+/// Configs whose certificates and sets hold anything at all, escapes and control
+/// characters among it.
 fn configs() -> impl Strategy<Value = Option<Config>> {
     proptest::option::of(
         (
             1u16..,
             proptest::collection::vec((names(), any::<String>(), any::<String>()), 0..3),
             proptest::option::of(1u64..1_000),
+            proptest::collection::btree_map(names(), any::<String>(), 0..2),
+            proptest::collection::btree_map(names(), any::<String>(), 0..2),
         )
-            .prop_map(|(port, certificates, burst)| config(port, &certificates, burst)),
+            .prop_map(|(port, certificates, burst, api_keys, users)| {
+                let mut config = config(port, &certificates, burst);
+                config.api_keys = api_keys;
+                config.users = users;
+                config
+            }),
     )
 }
 
@@ -376,7 +383,7 @@ fn the_fuzz_seed_is_a_snapshot() {
 /// The config a snapshot carries is the whole model, every feature of it, and its
 /// certificates, keys included, and its limits, which the config's own JSON leaves out.
 #[test]
-fn a_config_is_carried_whole_with_its_certificates_and_limits() {
+fn a_config_is_carried_whole_with_its_certificates_sets_and_limits() {
     // Read as the development harness reads it, its certificates' files left out.
     let file: HarnessFile = serde_saphyr::from_str(
         &include_str!("../../../../examples/all-features.yaml").replace(
@@ -400,6 +407,20 @@ fn a_config_is_carried_whole_with_its_certificates_and_limits() {
     )
     .certificates;
     whole.limits = config(80, &[], Some(5)).limits;
+    whole.api_keys.insert(
+        "shop".to_owned(),
+        format!(
+            "acme:{:064x}
+",
+            1
+        ),
+    );
+    whole.users.insert(
+        "staff".to_owned(),
+        "ann:$6$salt$hash
+"
+        .to_owned(),
+    );
     let snapshot = Snapshot {
         count: 1,
         planes: BTreeMap::from([(
@@ -418,6 +439,28 @@ fn a_config_is_carried_whole_with_its_certificates_and_limits() {
         json!({ "chain": "chain", "key": "key" })
     );
     assert_eq!(carried["config"].get("certificates"), None);
+    assert_eq!(
+        carried["api_keys"]["shop"],
+        json!(format!(
+            "acme:{:064x}
+",
+            1
+        ))
+    );
+    assert_eq!(
+        carried["users"]["staff"],
+        json!(
+            "ann:$6$salt$hash
+"
+        )
+    );
+    assert_eq!(carried["config"].get("api_keys"), None);
+    assert_eq!(carried["config"].get("users"), None);
+    // Printed, it shows neither.
+    let printed = format!("{snapshot:?}");
+    assert!(printed.contains("staff"), "{printed}");
+    assert!(!printed.contains("$6$salt$hash"), "{printed}");
+    assert!(!printed.contains(&format!("{:064x}", 1)), "{printed}");
     let read = Snapshot::decode(&snapshot.encode(this()).unwrap()).unwrap();
     assert_eq!(read.planes["shop/web"].config, Some(whole));
 }
