@@ -1136,13 +1136,15 @@ pub struct DataPlaneIngress {
     pub host_fall_through: bool,
     /// HTTPPort is where an Ingress's hosts are served over plain HTTP, where no
     /// listener of the Gateway names them. Bound only while one is, and always on
-    /// the data plane's Service.
+    /// the data plane's Service. Not 19081, where the data plane's pods answer
+    /// their readiness probe.
     #[serde(rename = "httpPort")]
     #[serde(default)]
     pub http_port: i32,
     /// HTTPSPort is where an Ingress's TLS hosts are served, where no listener of
     /// the Gateway names them. Bound only while one is, and always on the data
-    /// plane's Service.
+    /// plane's Service. Not 19081, where the data plane's pods answer their
+    /// readiness probe.
     #[serde(rename = "httpsPort")]
     #[serde(default)]
     pub https_port: i32,

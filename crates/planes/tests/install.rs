@@ -1,5 +1,6 @@
 //! What `install/` ships: the CRDs' bound on a name, as the code names Services by it; the
-//! five ClusterRoles the operator binds, the control plane's rights on RateLimitPolicies
+//! DataPlane's rule keeping its Ingress ports off its pods' health port, as the code has
+//! the port; the five ClusterRoles the operator binds, the control plane's rights on RateLimitPolicies
 //! among them, the admission policies on a control plane's
 //! Services, as the code names them, on generated DataPlanes, as `operator.yaml` names
 //! the operator's ServiceAccount, and on a DataPlane's key cap; and the operator itself,
@@ -14,8 +15,8 @@
 use edgerush_planes::objects::ratelimit::{ratelimit_name, ratelimit_peers};
 use edgerush_planes::objects::{
     CONTROL_PLANE_GENERATED_ROLE, CONTROL_PLANE_LABEL, CONTROL_PLANE_NAMESPACE_LABEL,
-    DATA_PLANE_LABEL, GATEWAY_CONTROLLER, INGRESS_CONTROLLER, NAMESPACE_LABEL, ROLES,
-    controller_name, identity_secret, key_secret_secret, proxy_name,
+    DATA_PLANE_LABEL, GATEWAY_CONTROLLER, INGRESS_CONTROLLER, NAMESPACE_LABEL, PROXY_HEALTH_PORT,
+    ROLES, controller_name, identity_secret, key_secret_secret, proxy_name,
 };
 use k8s_openapi::api::admissionregistration::v1::{
     ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
@@ -64,6 +65,28 @@ fn the_longest_names_admitted_name_services_of_63_characters() {
         proxy_name(&"a".repeat(data_plane)).len(),
         63,
         "a DataPlane's Service"
+    );
+}
+
+/// A DataPlane's Ingress ports are bound in its pods, beside the port they answer their
+/// readiness probe on: the CRD refuses either there, by its number written out, which must
+/// be the port's, and says so.
+#[test]
+fn the_data_plane_crd_keeps_its_ingress_ports_off_the_health_port() {
+    let crd = read("gateway.edgerush.dev_dataplanes.yaml");
+    let lines: Vec<&str> = crd.lines().map(str::trim).collect();
+    let rule = format!(
+        "rule: self.httpPort != {PROXY_HEALTH_PORT} && self.httpsPort != {PROXY_HEALTH_PORT}"
+    );
+    let at = lines
+        .iter()
+        .position(|line| *line == rule)
+        .unwrap_or_else(|| panic!("the CRD has `{rule}`"));
+    assert!(
+        lines[at - 1].starts_with("- message: ")
+            && lines[at - 1].contains(&format!(" {PROXY_HEALTH_PORT},")),
+        "its message names the port: {}",
+        lines[at - 1]
     );
 }
 

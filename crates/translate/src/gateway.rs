@@ -15,6 +15,7 @@ use edgerush_gateway_api::gateway::{
     GatewayListenersAllowedRoutesNamespacesSelector,
 };
 use edgerush_gateway_api::listener_set::ListenerSet;
+use edgerush_planes::objects::PROXY_HEALTH_PORT;
 use k8s_openapi::serde_json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -373,6 +374,13 @@ pub enum ListenerProblem {
          HTTPS listener there"
     )]
     Http3 {
+        /// The port.
+        port: u16,
+    },
+    /// A listener over TCP on the port the data plane's pods answer their readiness probe
+    /// on, theirs alone (`PortUnavailable`).
+    #[error("port {port} is the data plane's own, where its readiness probe is answered")]
+    HealthPort {
         /// The port.
         port: u16,
     },
@@ -1071,7 +1079,9 @@ pub(crate) struct Written {
 /// Each listener's outcome, in the order listeners merge (04 §2): the Gateway's own, then
 /// each attached ListenerSet's. A protocol not taken is refused first, and plays no part in
 /// what conflicts (the spec: a listener of a protocol not supported is not accepted, and
-/// the rules of distinctness are for those that are); then the first listener on a port
+/// the rules of distinctness are for those that are); then one over TCP on the port the
+/// data plane's pods answer their readiness probe on, [`PROXY_HEALTH_PORT`], likewise, as
+/// no listener could ever bind it; then the first listener on a port
 /// takes it for its protocol, HTTPS and TLS together, which share a port told apart by
 /// hostname, and a later one stating it for another, or in a place an earlier one has
 /// (port, protocol and hostname, HTTPS and TLS as one), is refused, as the spec has a
@@ -1139,10 +1149,14 @@ fn judged(
     yielded: &BTreeSet<usize>,
 ) -> Vec<ListenerOutcome> {
     // The ports each resource (the Gateway's own listeners, `None`, or a ListenerSet's)
-    // states for TCP and for HTTP, HTTPS or TLS.
+    // states for TCP and for HTTP, HTTPS or TLS: never the health port, where each of those
+    // is refused first and clashes with nothing.
     let not_distinct: BTreeSet<(Option<&Object>, i32)> = {
         let mut stated: BTreeMap<(Option<&Object>, i32), (bool, bool)> = BTreeMap::new();
-        for listener in written {
+        for listener in written
+            .iter()
+            .filter(|listener| listener.listener.port != i32::from(PROXY_HEALTH_PORT))
+        {
             let (tcp, other) = stated
                 .entry((listener.set.as_ref(), listener.listener.port))
                 .or_default();
@@ -1182,6 +1196,10 @@ fn judged(
             let port = u16::try_from(listener.port).unwrap_or_default();
             let set = stated.set.as_ref();
             let served = protocol(listener).and_then(|protocol| {
+                // Before any other judgement: no listener could ever have it.
+                if port == PROXY_HEALTH_PORT && protocol != Protocol::Udp {
+                    return Err(ListenerProblem::HealthPort { port });
+                }
                 // A port an earlier resource has is its, each listener here judged against
                 // it; the resource's own listeners there are all refused, so none of them
                 // has it.
@@ -2096,6 +2114,77 @@ spec:
         unsupported.push(listener("fits", 3000));
         let outcomes = listeners(&unsupported);
         assert!(outcomes.last().unwrap().served.is_ok());
+    }
+
+    /// The port the data plane's pods answer their readiness probe on is no listener's over
+    /// TCP: each there is refused before anything it would clash with, a Gateway's or a
+    /// ListenerSet's, and takes no slot; a UDP listener there is served, its socket apart.
+    #[test]
+    fn no_listener_over_tcp_takes_the_health_port() {
+        let gateway = Object {
+            kind: "Gateway",
+            namespace: "edge".to_owned(),
+            name: "web".to_owned(),
+        };
+        let set = Object {
+            kind: "ListenerSet",
+            namespace: "shop".to_owned(),
+            name: "team".to_owned(),
+        };
+        let stated = |set: Option<&Object>, yaml: &str| Written {
+            listener: serde_saphyr::from_str(yaml).unwrap(),
+            set: set.cloned(),
+            namespace: "edge".to_owned(),
+        };
+        // The Gateway states the port for TCP and for HTTP, which on another port refuses
+        // each of its listeners there as not distinct, the UDP one's too.
+        let mut written = vec![
+            stated(None, "{ name: plain, port: 19081, protocol: HTTP }"),
+            stated(
+                None,
+                "{ name: secure, port: 19081, protocol: HTTPS, hostname: a.example.com }",
+            ),
+            stated(
+                None,
+                "{ name: passed, port: 19081, protocol: TLS, hostname: b.example.com, \
+                 tls: { mode: Passthrough } }",
+            ),
+            stated(None, "{ name: tcp, port: 19081, protocol: TCP }"),
+            stated(None, "{ name: udp, port: 19081, protocol: UDP }"),
+            stated(Some(&set), "{ name: team, port: 19081, protocol: HTTP }"),
+        ];
+        // Every slot but the UDP listener's, filled after them.
+        for at in 1..MOST_GATEWAY_PORTS {
+            written.push(stated(
+                Some(&set),
+                &format!("{{ name: l{at}, port: {}, protocol: HTTP }}", 2000 + at),
+            ));
+        }
+        let outcomes = super::listeners(&written, &gateway, &BTreeSet::new());
+        let said: Vec<String> = outcomes
+            .iter()
+            .take(6)
+            .map(|o| match &o.served {
+                Ok(on) => format!("{}: {}", o.name, on.join(", ")),
+                Err(why) => format!("{}: {why}", o.name),
+            })
+            .collect();
+        let why = "port 19081 is the data plane's own, where its readiness probe is answered";
+        assert_eq!(
+            said,
+            [
+                format!("plain: {why}"),
+                format!("secure: {why}"),
+                format!("passed: {why}"),
+                format!("tcp: {why}"),
+                "udp: port-19081-udp".to_owned(),
+                format!("team: {why}"),
+            ]
+        );
+        assert!(
+            outcomes[6..].iter().all(|o| o.served.is_ok()),
+            "a listener refused there took a slot"
+        );
     }
 
     #[test]

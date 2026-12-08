@@ -115,6 +115,11 @@ pub const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
 /// Its value.
 pub const MANAGED_BY: &str = "edgerush-operator";
 
+/// The port a data plane's pods answer their readiness probe on, `/ready`: theirs alone, so
+/// translation refuses a Gateway's listener over TCP there, and the DataPlane's CRD an
+/// Ingress port there (05 §1). Far from the ports listeners commonly state.
+pub const PROXY_HEALTH_PORT: u16 = 19081;
+
 /// The port the control plane serves its data planes' streams on.
 const STREAM_PORT: i32 = 9443;
 /// The port its pods answer their readiness probe on, `/ready`, apart from anything else.

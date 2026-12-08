@@ -1,0 +1,3 @@
+Gateway edge/web: listener health: not accepted: port 19081 is the data plane's own, where its readiness probe is answered
+Gateway edge/web: listener health-tcp: not accepted: port 19081 is the data plane's own, where its readiness probe is answered
+ListenerSet shop/team: listener health: not accepted: port 19081 is the data plane's own, where its readiness probe is answered
