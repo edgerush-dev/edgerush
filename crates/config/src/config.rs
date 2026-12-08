@@ -9,7 +9,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 
 /// A data plane's configuration. Filters are to come.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -655,6 +655,47 @@ pub enum ClientValidationMode {
     /// Asked for a certificate, and let through whether it shows one or not, and whether
     /// the authorities vouch for it or not: authorizing clients is left to the backends.
     AllowInsecureFallback,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Taken apart, so that a field added is printed, or left out, as said here.
+        let Self {
+            listeners,
+            routes,
+            tcp_routes,
+            tls_routes,
+            udp_routes,
+            upstreams,
+            data_plane,
+            rate_limiting,
+            system_authorities,
+            issuers,
+            certificates,
+            api_keys,
+            users,
+            limits,
+        } = self;
+        // Whatever prints a config — an error, a log — must not print a secret: of a set
+        // of API keys or of users, its name alone, as a hash can be attacked offline.
+        let names = |sets: &BTreeMap<String, String>| sets.keys().cloned().collect::<Vec<_>>();
+        f.debug_struct("Config")
+            .field("listeners", listeners)
+            .field("routes", routes)
+            .field("tcp_routes", tcp_routes)
+            .field("tls_routes", tls_routes)
+            .field("udp_routes", udp_routes)
+            .field("upstreams", upstreams)
+            .field("data_plane", data_plane)
+            .field("rate_limiting", rate_limiting)
+            .field("system_authorities", system_authorities)
+            .field("issuers", issuers)
+            .field("certificates", certificates)
+            .field("api_keys", &names(api_keys))
+            .field("users", &names(users))
+            .field("limits", limits)
+            .finish()
+    }
 }
 
 /// A certificate and its private key, in PEM, as they came: reading them is the data

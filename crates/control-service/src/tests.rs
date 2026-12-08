@@ -13,7 +13,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-/// A config told apart by its port, with a certificate.
+/// A config told apart by its port, with a certificate, a set of API keys and a set of
+/// users, each of the port too.
 fn config(port: u16) -> Config {
     let mut config: Config = serde_saphyr::from_str(&format!(
         "listeners:
@@ -34,6 +35,22 @@ upstreams: {{}}
             chain: format!("chain {port}"),
             key: format!("key {port}"),
         },
+    )]
+    .into();
+    config.api_keys = [(
+        "shop".to_owned(),
+        format!(
+            "acme:{port:064x}
+"
+        ),
+    )]
+    .into();
+    config.users = [(
+        "staff".to_owned(),
+        format!(
+            "ann:hash {port}
+"
+        ),
     )]
     .into();
     config

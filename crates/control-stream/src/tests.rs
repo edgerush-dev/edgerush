@@ -45,6 +45,19 @@ limits:
     .unwrap()
 }
 
+/// `config` with these sets of API keys and of users, each told apart by its content.
+fn with_sets(mut config: Config, api_keys: &[(&str, &str)], users: &[(&str, &str)]) -> Config {
+    config.api_keys = api_keys
+        .iter()
+        .map(|(name, content)| ((*name).to_owned(), format!("{name}:digest {content}\n")))
+        .collect();
+    config.users = users
+        .iter()
+        .map(|(name, content)| ((*name).to_owned(), format!("ann:hash {content}\n")))
+        .collect();
+    config
+}
+
 /// [`config`], with the limits of `burst`.
 fn limited(port: u16, certificates: &[(&str, &str)], burst: u64) -> Config {
     let mut config = config(port, certificates);
@@ -146,6 +159,10 @@ fn running(offer: &Offer) -> Held {
             .certificates()
             .map(|(name, version)| (name.to_owned(), version.to_owned()))
             .collect(),
+        sets: offer
+            .sets()
+            .map(|(name, version)| (name.clone(), version.to_owned()))
+            .collect(),
         limits: offer.limits().map(str::to_owned),
     }
 }
@@ -171,8 +188,17 @@ fn sent(messages: &[wire::ToDataPlane]) -> Vec<String> {
             }
             Some(wire::Resource::Config(_)) => "config".to_owned(),
             Some(wire::Resource::Limits(_)) => "limits".to_owned(),
+            Some(wire::Resource::ApiKeys(set)) => format!("api keys {}", set.name),
+            Some(wire::Resource::Users(set)) => format!("users {}", set.name),
             Some(wire::Resource::Removed(removed)) => {
-                format!("removed {}", removed.names.join(" "))
+                let names = removed.names.iter().cloned();
+                let api_keys = removed
+                    .api_keys
+                    .iter()
+                    .map(|name| format!("api keys {name}"));
+                let users = removed.users.iter().map(|name| format!("users {name}"));
+                let all: Vec<String> = names.chain(api_keys).chain(users).collect();
+                format!("removed {}", all.join(" "))
             }
             Some(wire::Resource::Gateway(gateway)) => {
                 format!("gateway {}", gateway.addresses.join(" "))
@@ -377,6 +403,8 @@ fn a_config_that_cannot_be_read_is_refused_and_the_last_runs_on() {
             json: br#"{"listeners": {}, "routes": [], "upstreams": {}, "tomorrow": 1}"#.to_vec(),
             requires: BTreeMap::new(),
             limits: String::new(),
+            api_keys: BTreeMap::new(),
+            users: BTreeMap::new(),
         })),
     };
     let Taken::Say(report) = staging.take(unread).unwrap() else {
@@ -464,9 +492,19 @@ fn a_message_the_protocol_does_not_allow_ends_the_stream() {
         certificates: [(String::new(), "1".to_owned())].into(),
         ..Default::default()
     };
+    let set_unversioned = wire::Held {
+        api_keys: [("shop".to_owned(), String::new())].into(),
+        ..Default::default()
+    };
+    let set_unnamed = wire::Held {
+        users: [(String::new(), "1".to_owned())].into(),
+        ..Default::default()
+    };
     for (held, expected) in [
         (unversioned, Malformed::Unversioned),
         (unnamed, Malformed::Unnamed),
+        (set_unversioned, Malformed::Unversioned),
+        (set_unnamed, Malformed::Unnamed),
     ] {
         assert_eq!(
             Session::open(opening(Some(held), CONFIG_VERSION, OLDEST_CONFIG_VERSION)).unwrap_err(),
@@ -497,6 +535,30 @@ fn a_message_the_protocol_does_not_allow_ends_the_stream() {
         staging.take(certificate("a", "")).unwrap_err(),
         Malformed::Unversioned
     );
+    let set = |users: bool, name: &str, version: &str| {
+        let set = wire::Set {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            text: String::new(),
+        };
+        wire::ToDataPlane {
+            resource: Some(if users {
+                wire::Resource::Users(set)
+            } else {
+                wire::Resource::ApiKeys(set)
+            }),
+        }
+    };
+    for users in [false, true] {
+        assert_eq!(
+            staging.take(set(users, "", "1")).unwrap_err(),
+            Malformed::Unnamed
+        );
+        assert_eq!(
+            staging.take(set(users, "a", "")).unwrap_err(),
+            Malformed::Unversioned
+        );
+    }
     let config = wire::ToDataPlane {
         resource: Some(wire::Resource::Config(wire::Config::default())),
     };
@@ -656,6 +718,8 @@ fn a_config_whose_limits_cannot_be_read_is_refused_and_the_last_runs_on() {
             json: serde_json::to_vec(&config(81, &[])).unwrap(),
             requires: BTreeMap::new(),
             limits: "9.1".to_owned(),
+            api_keys: BTreeMap::new(),
+            users: BTreeMap::new(),
         })),
     };
     let mut taken = take(&mut staging, vec![unread.clone(), naming]);
@@ -736,18 +800,23 @@ fn a_resource_longer_than_a_message_is_not_offered() {
 
 #[test]
 fn two_runs_of_a_control_plane_never_name_two_resources_alike() {
-    let whole = config(80, &[("a", "1"), ("b", "2")]);
+    let whole = with_sets(
+        config(80, &[("a", "1"), ("b", "2")]),
+        &[("shop", "1")],
+        &[("shop", "1")],
+    );
     let names = |start| {
         let offer = Offer::new(&whole, None, &mut Versions::new(start)).unwrap();
         let mut names: BTreeSet<String> = offer
             .certificates()
             .map(|(_, version)| version.to_owned())
+            .chain(offer.sets().map(|(_, version)| version.to_owned()))
             .collect();
         names.insert(offer.version().to_owned());
         names
     };
     let (first, second) = (names(7), names(8));
-    assert_eq!(first.len(), 3);
+    assert_eq!(first.len(), 5);
     assert!(first.is_disjoint(&second));
 }
 
@@ -758,6 +827,174 @@ fn a_certificate_key_is_never_printed() {
     let printed = format!("{messages:?}{offer:?}");
     assert!(!printed.contains("key secret"), "{printed}");
     assert!(printed.contains("chain secret"), "{printed}");
+}
+
+/// A set's text, keys' digests or passwords' hashes, is printed by nothing the stream holds,
+/// at either end.
+#[test]
+fn a_set_is_never_printed() {
+    let whole = with_sets(
+        config(80, &[]),
+        &[("shop", "secret")],
+        &[("staff", "secret")],
+    );
+    let offer = Offer::new(&whole, None, &mut Versions::new(7)).unwrap();
+    let mut staging = Staging::new();
+    let messages = hello(&staging).send(&offer);
+    take(&mut staging, messages.clone());
+    staging.ran().unwrap();
+    let printed = format!("{messages:?}{offer:?}{staging:?}");
+    assert!(!printed.contains("secret"), "{printed}");
+    assert!(printed.contains("shop"), "{printed}");
+    assert!(printed.contains("staff"), "{printed}");
+}
+
+/// Each set goes after the certificates and before the config that names it, which runs
+/// once they are all there, with them in it. A set of API keys and a set of users may bear
+/// one name: they are two sets.
+#[test]
+fn a_config_runs_once_its_sets_are_there() {
+    let mut versions = Versions::new(7);
+    let whole = with_sets(
+        config(80, &[("a", "1")]),
+        &[("shop", "1")],
+        &[("shop", "1")],
+    );
+    let offer = Offer::new(&whole, None, &mut versions).unwrap();
+    let mut staging = Staging::new();
+    let mut session = hello(&staging);
+    let messages = session.send(&offer);
+    assert_eq!(
+        sent(&messages),
+        ["certificate a", "api keys shop", "users shop", "config"]
+    );
+    let mut taken = take(&mut staging, messages);
+    assert_eq!(kinds(&taken), ["nothing", "nothing", "nothing", "run"]);
+    let Some(Taken::Run(run)) = taken.pop() else {
+        unreachable!()
+    };
+    assert_eq!(*run, whole);
+    let report = staging.ran().unwrap();
+    assert_eq!(report.running, running(&offer));
+    assert_eq!(report.running.sets.len(), 2);
+    assert_eq!(session.heard((&report).into()).unwrap(), Some(report));
+    assert_eq!(session.held(), &running(&offer));
+    // Held, they are not sent again, on this stream or on one dialled again.
+    assert!(session.send(&offer).is_empty());
+    assert!(hello(&staging).send(&offer).is_empty());
+}
+
+#[test]
+fn a_config_waits_for_each_set_at_the_version_it_names() {
+    let mut versions = Versions::new(7);
+    let first = Offer::new(
+        &with_sets(config(80, &[]), &[], &[("staff", "1")]),
+        None,
+        &mut versions,
+    )
+    .unwrap();
+    let second = Offer::new(
+        &with_sets(config(80, &[]), &[], &[("staff", "2")]),
+        Some(&first),
+        &mut versions,
+    )
+    .unwrap();
+    let mut messages = hello(&Staging::new()).send(&second);
+    assert_eq!(sent(&messages), ["users staff", "config"]);
+    let mut staging = Staging::new();
+    // The config first, and an older version of its set.
+    let config = messages.pop().unwrap();
+    let older = hello(&Staging::new()).send(&first).remove(0);
+    let taken = take(&mut staging, vec![config, older]);
+    assert_eq!(kinds(&taken), ["nothing", "nothing"]);
+    let taken = take(&mut staging, messages);
+    assert_eq!(kinds(&taken), ["run"]);
+}
+
+/// A key added to a set is that set alone sent again, with a config naming its new
+/// version.
+#[test]
+fn a_set_changed_alone_is_sent_with_a_new_config_version() {
+    let mut versions = Versions::new(7);
+    let first = Offer::new(
+        &with_sets(config(80, &[]), &[("shop", "1"), ("partner", "1")], &[]),
+        None,
+        &mut versions,
+    )
+    .unwrap();
+    let rotated = with_sets(config(80, &[]), &[("shop", "2"), ("partner", "1")], &[]);
+    let second = Offer::new(&rotated, Some(&first), &mut versions).unwrap();
+    assert_ne!(second.version(), first.version());
+    let partner = |offer: &Offer| offer.sets().next().unwrap().1.to_owned();
+    assert_eq!(partner(&second), partner(&first));
+    let mut staging = Staging::new();
+    let mut session = hello(&staging);
+    take(&mut staging, session.send(&first));
+    staging.ran().unwrap();
+    let messages = session.send(&second);
+    assert_eq!(sent(&messages), ["api keys shop", "config"]);
+    let mut taken = take(&mut staging, messages);
+    assert_eq!(kinds(&taken), ["nothing", "run"]);
+    let Some(Taken::Run(run)) = taken.pop() else {
+        unreachable!()
+    };
+    assert_eq!(*run, rotated);
+}
+
+#[test]
+fn a_set_no_longer_offered_goes_last_and_stays_with_the_config_running() {
+    let mut versions = Versions::new(7);
+    let first = Offer::new(
+        &with_sets(
+            config(80, &[("a", "1")]),
+            &[("shop", "1")],
+            &[("staff", "1")],
+        ),
+        None,
+        &mut versions,
+    )
+    .unwrap();
+    let second = Offer::new(&config(81, &[]), Some(&first), &mut versions).unwrap();
+    let mut staging = Staging::new();
+    let mut session = hello(&staging);
+    take(&mut staging, session.send(&first));
+    staging.ran().unwrap();
+    let mut messages = session.send(&second);
+    assert_eq!(
+        sent(&messages),
+        ["config", "removed a api keys shop users staff"]
+    );
+    // The new config fails to run, and the one running keeps its sets.
+    let removed = messages.pop().unwrap();
+    assert_eq!(kinds(&take(&mut staging, messages)), ["run"]);
+    staging.failed("no".to_owned()).unwrap();
+    assert_eq!(kinds(&take(&mut staging, vec![removed])), ["nothing"]);
+    assert_eq!(staging.report().running, running(&first));
+    let mut fresh = hello(&staging);
+    assert!(fresh.held().sets.is_empty());
+    assert!(fresh.send(&second).is_empty());
+}
+
+#[test]
+fn a_set_longer_than_a_message_is_not_offered() {
+    let whole = with_sets(config(80, &[]), &[], &[("staff", &"x".repeat(4096))]);
+    let mut versions = Versions::new(7);
+    let lengths: Vec<usize> = Session::holding_nothing(served())
+        .send(&Offer::new(&whole, None, &mut versions).unwrap())
+        .iter()
+        .map(Message::encoded_len)
+        .collect();
+    let [set, config] = lengths[..] else {
+        panic!("{lengths:?}")
+    };
+    assert!(set > config, "{lengths:?}");
+    assert!(Offer::within(&whole, None, &mut versions, set).is_ok());
+    match Offer::within(&whole, None, &mut versions, set - 1) {
+        Err(OfferError::TooLarge { what, bytes, .. }) => {
+            assert_eq!((what.as_str(), bytes), ("the set of users staff", set));
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// Takes `messages`, and runs each config given to run, unless `fail` says it fails: checks
@@ -798,9 +1035,9 @@ fn deliver(
 /// What a step of the property test does.
 #[derive(Debug, Clone)]
 enum Step {
-    /// The control plane offers this: a port, each certificate's content, and its limits'
-    /// burst, if it has limits.
-    Offer(u16, Vec<(u8, u8)>, Option<u8>),
+    /// The control plane offers this: a port, each certificate's content, each set's kind
+    /// (users or not), name and content, and its limits' burst, if it has limits.
+    Offer(u16, Vec<(u8, u8)>, Vec<(bool, u8, u8)>, Option<u8>),
     /// The data plane takes every message sent.
     Deliver,
     /// The stream breaks after this many messages of those not yet taken, and is dialled
@@ -815,9 +1052,10 @@ fn step() -> impl Strategy<Value = Step> {
         3 => (
             80u16..83,
             proptest::collection::vec((0u8..3, 0u8..3), 0..3),
+            proptest::collection::vec((any::<bool>(), 0u8..2, 0u8..3), 0..3),
             proptest::option::of(0u8..2),
         )
-            .prop_map(|(port, certificates, limits)| Step::Offer(port, certificates, limits)),
+            .prop_map(|(port, certificates, sets, limits)| Step::Offer(port, certificates, sets, limits)),
         2 => Just(Step::Deliver),
         1 => (0usize..4).prop_map(Step::Break),
         1 => Just(Step::Restart),
@@ -842,7 +1080,7 @@ proptest! {
         let mut failures = failures.into_iter().cycle();
         for step in steps {
             match step {
-                Step::Offer(port, certificates, burst) => {
+                Step::Offer(port, certificates, sets, burst) => {
                     let names = ["a", "b", "c"];
                     let contents = ["0", "1", "2"];
                     let certificates: Vec<(&str, &str)> = certificates
@@ -850,6 +1088,15 @@ proptest! {
                         .map(|&(name, content)| (names[name as usize], contents[content as usize]))
                         .collect();
                     let mut whole = config(port, &certificates);
+                    for (users, name, content) in sets {
+                        let text = format!("{}\n", contents[content as usize]);
+                        let name = names[name as usize].to_owned();
+                        if users {
+                            whole.users.insert(name, text);
+                        } else {
+                            whole.api_keys.insert(name, text);
+                        }
+                    }
                     whole.limits = burst.map(|burst| limits(20 + u64::from(burst)));
                     let offer = Offer::new(&whole, offers.last().map(|(offer, _)| offer), &mut versions).unwrap();
                     queue.extend(session.send(&offer));

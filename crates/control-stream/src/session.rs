@@ -1,7 +1,7 @@
 //! The control plane's side of one data plane's stream.
 
 use crate::encode::{CONFIG_VERSION, ConfigVersion, OLDEST_CONFIG_VERSION};
-use crate::{Held, Malformed, Offer, Report, wire};
+use crate::{Held, Malformed, Offer, Report, SetKind, split, wire};
 
 /// One data plane's stream, at the control plane: what the data plane is taken to hold,
 /// and so what it is to be sent.
@@ -101,9 +101,10 @@ impl Session {
     }
 
     /// What to send for `offer`, in order: each certificate the data plane does not hold
-    /// at its version, then the limits, if the config has them and the data plane does not
-    /// hold them at their version, then the config, if it does not hold it, then the names
-    /// of the certificates no longer offered. Once sent, it is taken as held.
+    /// at its version, then each set likewise, then the limits, if the config has them and
+    /// the data plane does not hold them at their version, then the config, if it does not
+    /// hold it, then the names of the certificates and sets no longer offered. Once sent, it
+    /// is taken as held.
     pub fn send(&mut self, offer: &Offer) -> Vec<wire::ToDataPlane> {
         let mut messages = Vec::new();
         for (name, certificate) in &offer.certificates {
@@ -122,6 +123,24 @@ impl Session {
                 .certificates
                 .insert(name.clone(), certificate.version.clone());
         }
+        for (key, set) in &offer.sets {
+            if self.held.sets.get(key) == Some(&set.version) {
+                continue;
+            }
+            let (kind, name) = key;
+            let sent = wire::Set {
+                name: name.clone(),
+                version: set.version.clone(),
+                text: set.value.0.clone(),
+            };
+            messages.push(wire::ToDataPlane {
+                resource: Some(match kind {
+                    SetKind::ApiKeys => wire::Resource::ApiKeys(sent),
+                    SetKind::Users => wire::Resource::Users(sent),
+                }),
+            });
+            self.held.sets.insert(key.clone(), set.version.clone());
+        }
         if let Some((limits, json)) = &offer.limits
             && self.held.limits.as_ref() != Some(&limits.version)
         {
@@ -134,6 +153,12 @@ impl Session {
             self.held.limits = Some(limits.version.clone());
         }
         if self.held.config.as_ref() != Some(&offer.config.version) {
+            let versions = offer
+                .sets
+                .iter()
+                .map(|(key, set)| (key.clone(), set.version.clone()))
+                .collect();
+            let (api_keys, users) = split(&versions);
             messages.push(wire::ToDataPlane {
                 resource: Some(wire::Resource::Config(wire::Config {
                     version: offer.config.version.clone(),
@@ -145,6 +170,8 @@ impl Session {
                         .map(|(name, certificate)| (name.clone(), certificate.version.clone()))
                         .collect(),
                     limits: offer.limits().unwrap_or_default().to_owned(),
+                    api_keys,
+                    users,
                 })),
             });
             self.held.config = Some(offer.config.version.clone());
@@ -156,12 +183,33 @@ impl Session {
             .filter(|name| !offer.certificates.contains_key(*name))
             .cloned()
             .collect();
-        if !removed.is_empty() {
+        let sets_removed: Vec<_> = self
+            .held
+            .sets
+            .keys()
+            .filter(|key| !offer.sets.contains_key(*key))
+            .cloned()
+            .collect();
+        if !removed.is_empty() || !sets_removed.is_empty() {
             for name in &removed {
                 self.held.certificates.remove(name);
             }
+            for key in &sets_removed {
+                self.held.sets.remove(key);
+            }
+            let named = |kind: SetKind| {
+                sets_removed
+                    .iter()
+                    .filter(|(each, _)| *each == kind)
+                    .map(|(_, name)| name.clone())
+                    .collect()
+            };
             messages.push(wire::ToDataPlane {
-                resource: Some(wire::Resource::Removed(wire::Removed { names: removed })),
+                resource: Some(wire::Resource::Removed(wire::Removed {
+                    names: removed,
+                    api_keys: named(SetKind::ApiKeys),
+                    users: named(SetKind::Users),
+                })),
             });
         }
         messages

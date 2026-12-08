@@ -4,9 +4,9 @@
 //! was taken at; this knows nothing of the listener it crosses.
 //!
 //! A config it carries is written as the stream writes one, and its certificates, keys
-//! included, and its limits beside it, as the stream sends them: in fields of the
-//! snapshot's own, never through the config's, which no file a config is read from may
-//! carry a key through.
+//! included, its sets of API keys and of users, and its limits beside it, as the stream
+//! sends them: in fields of the snapshot's own, never through the config's, which no file a
+//! config is read from may carry a key through.
 //!
 //! The one config version ([`CONFIG_VERSION`]) is the snapshot's as well as the config's,
 //! and it crosses versions as a config does (02 §4): a change to the shape of either raises
@@ -54,7 +54,7 @@ pub struct Record {
     /// Its DataPlane of the generation served, where a later one is held back whole (04
     /// §4); none where none is.
     pub served: Option<DataPlane>,
-    /// The config last handed on, with its certificates and limits, where the one now
+    /// The config last handed on, with its certificates, sets and limits, where the one now
     /// translated is refused whole or its Gateway is held (04 §2); none where the config
     /// handed on is the one translated.
     pub config: Option<Config>,
@@ -170,6 +170,10 @@ struct WrittenDataPlane {
 struct WrittenConfig {
     config: Config,
     certificates: BTreeMap<String, WrittenCertificate>,
+    #[serde(default)]
+    api_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    users: BTreeMap<String, String>,
     limits: Option<Limits>,
 }
 
@@ -196,6 +200,8 @@ impl WrittenConfig {
                     (name.clone(), written)
                 })
                 .collect(),
+            api_keys: config.api_keys.clone(),
+            users: config.users.clone(),
             limits: config.limits.clone(),
         }
     }
@@ -213,6 +219,8 @@ impl WrittenConfig {
                 (name, certificate)
             })
             .collect();
+        config.api_keys = self.api_keys;
+        config.users = self.users;
         config.limits = self.limits;
         config
     }

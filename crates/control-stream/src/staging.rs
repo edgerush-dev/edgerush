@@ -1,7 +1,9 @@
 //! The data plane's side of the stream: what it was sent, held until it can run.
 
 use crate::encode::{CONFIG_VERSION, OLDEST_CONFIG_VERSION};
-use crate::{Held, Listening, Malformed, Refusal, Report, Versioned, wire};
+use crate::{
+    Held, Hidden, Listening, Malformed, Refusal, Report, SetKind, SetName, Versioned, joined, wire,
+};
 use edgerush_config::{Certificate, Config, Limits};
 use std::collections::BTreeMap;
 
@@ -10,11 +12,13 @@ use std::collections::BTreeMap;
 pub struct Staging {
     /// The certificates offered, by name.
     certificates: BTreeMap<String, Versioned<Certificate>>,
+    /// The sets offered, by kind and name.
+    sets: BTreeMap<SetName, Versioned<Hidden>>,
     /// The limits last sent, or why they cannot be read.
     limits: Option<Versioned<Result<Limits, String>>>,
     /// The latest config sent.
     latest: Option<Latest>,
-    /// What runs, with its own certificates: one no longer offered stays with it.
+    /// What runs, with its own certificates and sets: one no longer offered stays with it.
     running: Option<Run>,
     /// What was last given to run, until it is said to run or to have failed.
     given: Option<Run>,
@@ -36,16 +40,20 @@ struct Latest {
     config: Option<Config>,
     /// The certificates it needs, at the versions it needs.
     requires: BTreeMap<String, String>,
+    /// The sets it needs, at the versions it needs.
+    sets: BTreeMap<SetName, String>,
     /// The version of the limits it needs, if it needs any.
     limits: Option<String>,
 }
 
-/// A config, without its certificates or limits, and the certificates and limits it names.
+/// A config, without its certificates, sets or limits, and the certificates, sets and limits
+/// it names.
 #[derive(Debug, Clone)]
 struct Run {
     version: String,
     config: Config,
     certificates: BTreeMap<String, Versioned<Certificate>>,
+    sets: BTreeMap<SetName, Versioned<Hidden>>,
     limits: Option<Versioned<Limits>>,
 }
 
@@ -58,16 +66,29 @@ impl Run {
                 .iter()
                 .map(|(name, certificate)| (name.clone(), certificate.version.clone()))
                 .collect(),
+            sets: self
+                .sets
+                .iter()
+                .map(|(name, set)| (name.clone(), set.version.clone()))
+                .collect(),
             limits: self.limits.as_ref().map(|limits| limits.version.clone()),
         }
     }
 
-    /// Whether `other` is the same config with the same certificates and limits, whatever
-    /// their versions.
+    /// Whether `other` is the same config with the same certificates, sets and limits,
+    /// whatever their versions.
     fn same(&self, other: &Run) -> bool {
         self.config == other.config
             && self.limits.as_ref().map(|limits| &limits.value)
                 == other.limits.as_ref().map(|limits| &limits.value)
+            && self.sets.len() == other.sets.len()
+            && self
+                .sets
+                .iter()
+                .zip(&other.sets)
+                .all(|((name, mine), (other_name, theirs))| {
+                    name == other_name && mine.value == theirs.value
+                })
             && self.certificates.len() == other.certificates.len()
             && self.certificates.iter().zip(&other.certificates).all(
                 |((name, mine), (other_name, theirs))| {
@@ -82,7 +103,7 @@ impl Run {
 pub enum Taken {
     /// Nothing: no config can run yet, or none is new.
     Nothing,
-    /// This config, its certificates in it, to run. The caller says how that went with
+    /// This config, its certificates and sets in it, to run. The caller says how that went with
     /// [`Staging::ran`] or [`Staging::failed`], before the next message is taken.
     Run(Box<Config>),
     /// This, to be said: the latest config equals the one running and is kept, or it
@@ -100,8 +121,8 @@ impl Staging {
     }
 
     /// What it holds, to open a stream with: the version of the latest config sent, of
-    /// each certificate offered and of the limits last sent; and the config versions this
-    /// build reads.
+    /// each certificate and set offered and of the limits last sent; and the config versions
+    /// this build reads.
     pub fn hello(&self) -> wire::FromDataPlane {
         let held = Held {
             config: self.latest.as_ref().map(|latest| latest.version.clone()),
@@ -109,6 +130,11 @@ impl Staging {
                 .certificates
                 .iter()
                 .map(|(name, certificate)| (name.clone(), certificate.version.clone()))
+                .collect(),
+            sets: self
+                .sets
+                .iter()
+                .map(|(name, set)| (name.clone(), set.version.clone()))
                 .collect(),
             limits: self.limits.as_ref().map(|limits| limits.version.clone()),
         };
@@ -170,6 +196,8 @@ impl Staging {
                 );
                 Ok(self.next())
             }
+            Some(wire::Resource::ApiKeys(set)) => self.set(SetKind::ApiKeys, set),
+            Some(wire::Resource::Users(set)) => self.set(SetKind::Users, set),
             Some(wire::Resource::Limits(limits)) => {
                 if limits.version.is_empty() {
                     return Err(Malformed::Unversioned);
@@ -196,6 +224,7 @@ impl Staging {
                     version: config.version,
                     config: read.ok(),
                     requires: config.requires,
+                    sets: joined(config.api_keys, config.users),
                     limits: Some(config.limits).filter(|version| !version.is_empty()),
                 });
                 if let Some(refusal) = refused {
@@ -208,9 +237,39 @@ impl Staging {
                 for name in &removed.names {
                     self.certificates.remove(name);
                 }
+                for key in joined(
+                    removed
+                        .api_keys
+                        .into_iter()
+                        .map(|name| (name, ()))
+                        .collect(),
+                    removed.users.into_iter().map(|name| (name, ())).collect(),
+                )
+                .into_keys()
+                {
+                    self.sets.remove(&key);
+                }
                 Ok(Taken::Nothing)
             }
         }
+    }
+
+    /// Takes a set of `kind` sent.
+    fn set(&mut self, kind: SetKind, set: wire::Set) -> Result<Taken, Malformed> {
+        if set.name.is_empty() {
+            return Err(Malformed::Unnamed);
+        }
+        if set.version.is_empty() {
+            return Err(Malformed::Unversioned);
+        }
+        self.sets.insert(
+            (kind, set.name),
+            Versioned {
+                version: set.version,
+                value: Hidden(set.text),
+            },
+        );
+        Ok(self.next())
     }
 
     /// What the latest config leaves to do now.
@@ -219,6 +278,7 @@ impl Staging {
             version,
             config: Some(config),
             requires,
+            sets: needed,
             limits: needs,
         }) = &self.latest
         else {
@@ -231,6 +291,16 @@ impl Staging {
                     certificates.insert(name.clone(), certificate.clone());
                 }
                 // Held until every certificate it names is here, at the version it names.
+                _ => return Taken::Nothing,
+            }
+        }
+        let mut sets = BTreeMap::new();
+        for (name, version) in needed {
+            match self.sets.get(name) {
+                Some(set) if &set.version == version => {
+                    sets.insert(name.clone(), set.clone());
+                }
+                // Held until every set it names is here, at the version it names.
                 _ => return Taken::Nothing,
             }
         }
@@ -261,6 +331,7 @@ impl Staging {
             version: version.clone(),
             config: config.clone(),
             certificates,
+            sets,
             limits,
         };
         if let Some(running) = &mut self.running
@@ -282,6 +353,10 @@ impl Staging {
             .iter()
             .map(|(name, certificate)| (name.clone(), certificate.value.clone()))
             .collect();
+        for ((kind, name), set) in &run.sets {
+            kind.of_mut(&mut whole)
+                .insert(name.clone(), set.value.0.clone());
+        }
         whole.limits = run.limits.as_ref().map(|limits| limits.value.clone());
         self.given = Some(run);
         Taken::Run(Box::new(whole))

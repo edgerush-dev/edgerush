@@ -608,6 +608,19 @@ fn with_users(realm: &str) -> Config {
     config
 }
 
+/// A config printed, as an error or a log prints one, names its sets of API keys and of
+/// users, and never their digests or hashes.
+#[test]
+fn a_config_printed_names_its_sets_and_never_their_text() {
+    let mut config = with_users("shop");
+    config.api_keys.insert("shop".to_owned(), api_keys(2));
+    let printed = format!("{config:?}");
+    assert!(printed.contains("\"admins\""), "{printed}");
+    assert!(printed.contains("\"shop\""), "{printed}");
+    assert!(!printed.contains(HELLO), "{printed}");
+    assert!(!printed.contains(&format!("{:064x}", 1)), "{printed}");
+}
+
 /// A rule takes the users of a set the config holds, its 401 challenging in the realm it
 /// says; it establishes the user, read from `Authorization`, taken off unless it says to
 /// forward it.

@@ -1,7 +1,7 @@
 //! What the control plane offers, and the versions it names it by.
 
 use crate::encode::{ConfigVersion, encode};
-use crate::wire;
+use crate::{Hidden, SetKind, SetName, wire};
 use edgerush_config::{Certificate, Config, Limits};
 use prost::Message;
 use std::collections::BTreeMap;
@@ -41,15 +41,17 @@ pub struct Versioned<T> {
 }
 
 /// What the control plane offers its data planes: the latest config, and each certificate
-/// it names, and its limits.
+/// and set it names, and its limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
-    /// The config, without its certificates or limits.
+    /// The config, without its certificates, sets or limits.
     pub(crate) config: Versioned<Config>,
     /// The config as sent to each config version served, oldest first.
     pub(crate) json: Vec<Vec<u8>>,
     /// Its certificates, by name.
     pub(crate) certificates: BTreeMap<String, Versioned<Certificate>>,
+    /// Its sets, by kind and name.
+    pub(crate) sets: BTreeMap<SetName, Versioned<Hidden>>,
     /// Its limits, if it has them, and their JSON.
     pub(crate) limits: Option<(Versioned<Limits>, Vec<u8>)>,
 }
@@ -63,7 +65,7 @@ pub enum OfferError {
     /// A resource, written, is longer than a message may be.
     #[error("{what} is {bytes} bytes written, more than the {limit} a message may hold")]
     TooLarge {
-        /// What: the config, its limits, or a certificate by name.
+        /// What: the config, its limits, or a certificate or a set by name.
         what: String,
         /// How long its message is.
         bytes: usize,
@@ -102,6 +104,20 @@ impl Offer {
             };
             certificates.insert(name, versioned);
         }
+        let mut sets = BTreeMap::new();
+        for kind in SetKind::ALL {
+            for (name, text) in std::mem::take(kind.of_mut(&mut bare)) {
+                let key = (kind, name);
+                let versioned = match last.and_then(|last| last.sets.get(&key)) {
+                    Some(kept) if kept.value.0 == text => kept.clone(),
+                    _ => Versioned {
+                        version: versions.next(),
+                        value: Hidden(text),
+                    },
+                };
+                sets.insert(key, versioned);
+            }
+        }
         let limits = match bare.limits.take() {
             None => None,
             Some(limits) => match last.and_then(|last| last.limits.as_ref()) {
@@ -116,12 +132,13 @@ impl Offer {
                 }
             },
         };
-        // A config names the versions of its certificates and limits, so one changed is a
-        // new config.
+        // A config names the versions of its certificates, sets and limits, so one changed
+        // is a new config.
         let (config, json) = match last {
             Some(last)
                 if last.config.value == bare
                     && last.certificates == certificates
+                    && last.sets == sets
                     && last.limits == limits =>
             {
                 (last.config.clone(), last.json.clone())
@@ -141,6 +158,7 @@ impl Offer {
             config,
             json,
             certificates,
+            sets,
             limits,
         };
         // Refused here, where it can be said, rather than by the stream as it is sent.
@@ -155,6 +173,12 @@ impl Offer {
                         }
                         Some(wire::Resource::Limits(_)) => {
                             too_large("the limits".to_owned(), bytes)
+                        }
+                        Some(wire::Resource::ApiKeys(set)) => {
+                            too_large(format!("{} {}", SetKind::ApiKeys.said(), set.name), bytes)
+                        }
+                        Some(wire::Resource::Users(set)) => {
+                            too_large(format!("{} {}", SetKind::Users.said(), set.name), bytes)
                         }
                         _ => too_large("the config".to_owned(), bytes),
                     });
@@ -181,5 +205,12 @@ impl Offer {
         self.certificates
             .iter()
             .map(|(name, certificate)| (name.as_str(), certificate.version.as_str()))
+    }
+
+    /// Each set's version, by kind and name.
+    pub fn sets(&self) -> impl Iterator<Item = (&SetName, &str)> {
+        self.sets
+            .iter()
+            .map(|(name, set)| (name, set.version.as_str()))
     }
 }
