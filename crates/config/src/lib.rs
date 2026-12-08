@@ -32,7 +32,8 @@ mod users;
 
 pub use api_keys::{ApiKeysError, Caller, CompiledApiKeys, MOST_API_KEYS};
 pub use auth::{
-    ApiKeyAuth, BasicAuth, CompiledAuth, IssuerKeys, JwtAuth, JwtIssuer, MOST_ISSUERS, RuleAuth,
+    ApiKeyAuth, BasicAuth, Clash, CompiledAuth, IssuerKeys, JwtAuth, JwtIssuer, MOST_ISSUERS,
+    RuleAuth,
 };
 pub use backends::{Destination, UpstreamId, WeightedBackends};
 pub use compile::{

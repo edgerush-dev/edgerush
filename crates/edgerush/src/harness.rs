@@ -496,8 +496,7 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
     let wanted: Vec<Bound> = config.listeners().iter().map(Bound::from).collect();
     // Limits checked but enforced in none is said once, so that a mode left out is seen.
     let unenforced = (!config.rate_limiting().enforces()).then_some(config.limits().len());
-    let unrestricted_from_start = unrestricted(&config);
-    let unplaced_from_start = unplaced(&config);
+    let warned_from_start = warnings_of(&config);
     let proxy = Proxy::with_key_cap(config, workers, keys.cap)
         .map(Arc::new)
         .map_err(|error| Failure::Proxy {
@@ -514,10 +513,7 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
     if let Some(warning) = own_unknown(&denied, cluster.is_ok()) {
         say(stderr, format_args!("{warning}"));
     }
-    if let Some(warning) = unrestricted_from_start {
-        say(stderr, format_args!("warning: {warning}"));
-    }
-    for warning in unplaced_from_start {
+    for warning in warned_from_start {
         say(stderr, format_args!("warning: {warning}"));
     }
     proxy.deny(denied, |upstream, address, why| {
@@ -1008,11 +1004,7 @@ impl Listening<'_> {
     /// connections have drained, `Alt-Svc` saying so at once. What it did, or why the config
     /// was refused.
     fn reloaded(&self, listeners: &mut Listeners, config: Compiled) -> Result<Reloaded, String> {
-        let mut warnings: Vec<String> = unrestricted(&config)
-            .map(ToOwned::to_owned)
-            .into_iter()
-            .collect();
-        warnings.extend(unplaced(&config));
+        let mut warnings = warnings_of(&config);
         // Its memory was shared out beside the cap it started with (06 §8).
         if let Some((wanted, running)) = self.proxy.key_cap_held_back(&config) {
             warnings.push(format!(
@@ -1691,6 +1683,19 @@ impl Unkeyed {
     }
 }
 
+/// What a config is warned of whenever it runs, at the start or a reload: egress left
+/// unrestricted, each limit that counts nothing, and what two of its sets both hold, set
+/// aside in each (03 §5).
+fn warnings_of(config: &Compiled) -> Vec<String> {
+    let mut warnings: Vec<String> = unrestricted(config)
+        .map(ToOwned::to_owned)
+        .into_iter()
+        .collect();
+    warnings.extend(unplaced(config));
+    warnings.extend(config.clashes().iter().map(ToString::to_string));
+    warnings
+}
+
 /// What is said of each limit keyed by what an authentication establishes that is on no
 /// rule whose requests pass it: left off every other rule, it counts nothing (07 §2).
 fn unplaced(config: &Compiled) -> Vec<String> {
@@ -2051,6 +2056,35 @@ limits:
             unplaced(&compile(&config).unwrap()),
             [
                 "rate limit \"per-key\" is keyed by what an API key establishes, and no rule it is named for asks for one: it counts nothing"
+            ]
+        );
+    }
+
+    /// What two of a config's sets both hold is warned of, at the start and at each
+    /// reload: those requests are refused, the rest served (03 §5).
+    #[test]
+    fn what_two_sets_hold_is_warned_of() {
+        let yaml = r#"
+listeners: { web: { address: "[::]:80", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate } }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: "*", falls_through: true }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: u, weight: 1 }] }
+upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
+"#;
+        let mut config: Config = serde_saphyr::from_str(yaml).unwrap();
+        for set in ["blog", "shop"] {
+            config
+                .api_keys
+                .insert(set.to_owned(), format!("acme:{:064x}\n", set.len()));
+        }
+        assert_eq!(
+            warnings_of(&compile(&config).unwrap()),
+            [
+                "the caller `acme` is in the sets of API keys `blog` and `shop`: set aside in both, its keys refused"
             ]
         );
     }

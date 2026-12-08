@@ -3,7 +3,7 @@
 //! the first.
 
 use crate::auth::{
-    CompiledAuth, MOST_ISSUERS, compile_api_keys, compile_issuers, compile_users, rule_auth,
+    Clash, CompiledAuth, MOST_ISSUERS, compile_api_keys, compile_issuers, compile_users, rule_auth,
 };
 #[cfg(test)]
 use crate::backends::Destination;
@@ -130,6 +130,8 @@ pub struct Compiled {
     /// The limits keyed by what an authentication establishes that are named and on no
     /// rule whose requests pass it, each with that authentication: they count nothing.
     unplaced: Vec<(String, edgerush_rules::Method)>,
+    /// What two of its sets both hold, set aside in each.
+    clashes: Vec<Clash>,
 }
 
 /// How a data plane enforces its rate limits, checked: its mode, with what the mode needs
@@ -329,6 +331,14 @@ impl Compiled {
     #[must_use]
     pub fn unplaced_limits(&self) -> &[(String, edgerush_rules::Method)] {
         &self.unplaced
+    }
+
+    /// What two of its sets of API keys or of users both hold, set aside in each, the rest
+    /// served: not refused, but said, so that a person sees why those requests are 401
+    /// (03 §5).
+    #[must_use]
+    pub fn clashes(&self) -> &[Clash] {
+        &self.clashes
     }
 
     /// The issuers of JSON Web Tokens, each at its [id](edgerush_jwt::Issuer::id).
@@ -1940,8 +1950,9 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
         }
     }
     let issuers = compile_issuers(&config.issuers, &mut errors);
-    let api_keys = compile_api_keys(&config.api_keys, &mut errors);
-    let users = compile_users(&config.users, &mut errors);
+    let mut clashes = Vec::new();
+    let api_keys = compile_api_keys(&config.api_keys, &mut errors, &mut clashes);
+    let users = compile_users(&config.users, &mut errors, &mut clashes);
     let mut rules = Vec::new();
     // The limits on some rule, by name.
     let mut placed: HashSet<String> = HashSet::new();
@@ -2153,6 +2164,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
             issuers: issuers.all(),
             issuer_names: issuers.names(),
             unplaced,
+            clashes,
         };
         let sni = if keep {
             sni.into_iter()

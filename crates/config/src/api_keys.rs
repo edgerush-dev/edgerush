@@ -148,6 +148,30 @@ impl CompiledApiKeys {
         self.names.get(position).map(|name| &**name)
     }
 
+    /// Each key's SHA-256, and the name of its caller.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = (&[u8; 32], &str)> {
+        self.by_digest
+            .iter()
+            .filter_map(|(digest, caller)| Some((digest, self.name(*caller)?)))
+    }
+
+    /// Each caller's name.
+    pub(crate) fn callers(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().map(|name| &**name)
+    }
+
+    /// Sets aside each key `aside` says of, by its SHA-256 and its caller's name: it passes
+    /// no longer, as a key the set does not hold.
+    pub(crate) fn set_aside(&mut self, aside: impl Fn(&[u8; 32], &str) -> bool) {
+        let names = &self.names;
+        self.by_digest.retain(|digest, caller| {
+            let name = usize::try_from(caller.0.get() - 1)
+                .ok()
+                .and_then(|position| names.get(position));
+            !name.is_some_and(|name| aside(digest, name))
+        });
+    }
+
     /// How many keys it holds.
     #[must_use]
     pub fn len(&self) -> usize {
