@@ -1,15 +1,16 @@
 //! The gateway's own pods, which no data plane may send to
-//! ([03 §6](../../../docs/03-data-plane.md)): the control plane's replicas and the pods of
-//! every data plane it serves, read from the EndpointSlices of their Services, in the
-//! control plane's own namespace and in that of each DataPlane generated elsewhere
-//! ([05 §3](../../../docs/05-operator.md)), every endpoint, ready or not. The addresses are
-//! found without I/O by [`addresses`]; [`follow_own_pods`] is the follow that hands them
-//! on. The same slices say the control plane's [`replicas`], which a follower finds the
-//! leader among and the replica taking the lease asks for their snapshots
-//! ([04 §2](../../../docs/04-control-plane.md)).
+//! ([03 §6](../../../docs/03-data-plane.md)): the control plane's replicas, its rate-limiting
+//! service's pods and the pods of every data plane it serves, read from the EndpointSlices of
+//! their Services, in the control plane's own namespace and in that of each DataPlane
+//! generated elsewhere ([05 §3](../../../docs/05-operator.md)), every endpoint, ready or
+//! not. The addresses are found without I/O by [`addresses`]; [`follow_own_pods`] is the
+//! follow that hands them on. The same slices say the control plane's [`replicas`], which a
+//! follower finds the leader among and the replica taking the lease asks for their
+//! snapshots ([04 §2](../../../docs/04-control-plane.md)).
 
 use edgerush_kubernetes::{ApiServer, Scope};
 use edgerush_planes::objects::controller_name;
+use edgerush_planes::objects::ratelimit::{ratelimit_name, ratelimit_peers};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 
 use crate::Planes;
@@ -100,13 +101,22 @@ fn of(slice: &EndpointSlice, services: &BTreeSet<Named>) -> bool {
         .is_some_and(|service| services.contains(&(namespace, service.clone())))
 }
 
-/// The Services whose pods are the gateway's own: the control plane's, of the name the
-/// operator gives it for `control_plane`, in its own namespace `namespace`, and that of
-/// every data plane `planes` has with one, of its DataPlane's namespace, each refused by
-/// every other as by itself (03 §6).
+/// The Services whose pods are the gateway's own: the control plane's and its rate-limiting
+/// service's two, of the names the operator gives them for `control_plane`, in its own
+/// namespace `namespace`, and that of every data plane `planes` has with one, of its
+/// DataPlane's namespace, each refused by every other as by itself (03 §6). The
+/// rate-limiting service's are named whether the ControlPlane declares it or not: where it
+/// does not, they have no EndpointSlices.
 #[must_use]
 pub fn services(namespace: &str, control_plane: &str, planes: &Planes) -> BTreeSet<Named> {
-    let mut services = BTreeSet::from([(namespace.to_owned(), controller_name(control_plane))]);
+    let mut services: BTreeSet<Named> = [
+        controller_name(control_plane),
+        ratelimit_name(control_plane),
+        ratelimit_peers(control_plane),
+    ]
+    .into_iter()
+    .map(|name| (namespace.to_owned(), name))
+    .collect();
     for service in planes
         .values()
         .filter_map(|settings| settings.service.as_ref())
@@ -126,12 +136,12 @@ fn parts(services: &BTreeSet<Named>) -> BTreeSet<Scope> {
 
 /// Follows on `api` the EndpointSlices of `namespace`, the control plane's own, and of the
 /// namespace of each data plane's Service `planes` says, and publishes on `out` the
-/// addresses of [`services`]' endpoints, for `control_plane` and those data planes, each
-/// time they change, until no one holds a receiver of `out`. Nothing is published until the
-/// namespaces first followed have been listed whole; one added after is taken in once it
-/// is; while a follow fails, the last addresses of its namespace are kept. With `replicas`,
-/// the control plane's [`replicas`] are published on it likewise. Each failure is said to
-/// `say`. For a `LocalSet`.
+/// addresses of [`services`]' endpoints, for `control_plane`, its rate-limiting service and
+/// those data planes, each time they change, until no one holds a receiver of `out`.
+/// Nothing is published until the namespaces first followed have been listed whole; one
+/// added after is taken in once it is; while a follow fails, the last addresses of its
+/// namespace are kept. With `replicas`, the control plane's [`replicas`] are published on
+/// it likewise. Each failure is said to `say`. For a `LocalSet`.
 pub async fn follow_own_pods(
     api: ApiServer,
     namespace: String,
