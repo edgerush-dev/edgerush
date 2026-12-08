@@ -8,6 +8,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# An API key an AuthPolicy's Secret holds is sent as its SHA-256, digested as the data plane
+# digests a key a request brings, by the same code.
+boring.workspace = true
 # A Secret's certificate is read as the data plane will read it, by the same code.
 edgerush-certificates.workspace = true
 edgerush-config.workspace = true

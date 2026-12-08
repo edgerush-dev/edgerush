@@ -28,11 +28,13 @@ spec:
       openAPIV3Schema:
         description: |-
           AuthPolicy says who the requests its targets serve must be: a JSON Web Token of an
-          issuer it trusts, or, under a less specific policy, anyone (`anonymous`). The most
-          specific policy applies, whole: a rule's, then its route's or Ingress's, then its
-          Gateway's; nothing is merged between them. A Gateway's covers the Ingresses its
-          data plane serves too, as their least specific. A policy that cannot be served
-          answers 500 on what it applies to, never letting a request through unasked.
+          issuer it trusts, an API key of a caller its Secret holds, or a user its Secret
+          holds, by basic authentication; or, under a less specific policy, anyone
+          (`anonymous`). The most specific policy applies, whole: a rule's, then its route's
+          or Ingress's, then its Gateway's; nothing is merged between them. A Gateway's
+          covers the Ingresses its data plane serves too, as their least specific. A policy
+          that cannot be served answers 500 on what it applies to, never letting a request
+          through unasked.
         properties:
           apiVersion:
             description: |-
@@ -53,13 +55,101 @@ spec:
             type: object
           spec:
             description: |-
-              Spec is where the policy applies and what it asks there: `jwt` or
-              `anonymous`, exactly one of the two.
+              Spec is where the policy applies and what it asks there: `jwt`, `apiKey`,
+              `basic` or `anonymous`, exactly one of them.
             properties:
               anonymous:
                 description: |-
                   Anonymous asks nothing: every request goes on, as it came, under a less
-                  specific policy that would ask a token. An empty object.
+                  specific policy that would ask a credential. An empty object.
+                type: object
+              apiKey:
+                description: |-
+                  APIKey asks a key of one of the callers its Secret holds, in the request's
+                  one field of the header it names, the whole of its value the key. None, a
+                  key no caller holds, or one longer than 256 bytes is answered 401.
+                properties:
+                  forwardKey:
+                    description: |-
+                      ForwardKey keeps the key's header on a request that passed. Left out,
+                      it is taken off before the request goes to a backend or a mirror.
+                    type: boolean
+                  header:
+                    description: |-
+                      Header is the field the key is read from: a field name, in any case,
+                      and never Authorization, which is a token's.
+                    maxLength: 256
+                    minLength: 1
+                    pattern: ^[A-Za-z0-9!#$%&'*+\-.^_\x60|~]+$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: a key's header is never Authorization
+                      rule: self.lowerAscii() != 'authorization'
+                  secretRef:
+                    description: |-
+                      SecretRef names a Secret in the policy's namespace holding the callers'
+                      keys, labelled gateway.edgerush.dev/credentials: api-keys: each data
+                      key a caller's name, its value the caller's keys, one a line, each 16
+                      to 256 characters of visible ASCII; at most 1,024 keys. Data planes are
+                      sent each key's SHA-256 alone. A Secret that cannot be used answers 500
+                      on what the policy applies to; one of no keys refuses every request.
+                    properties:
+                      name:
+                        description: Name is the Secret's name.
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                    required:
+                    - name
+                    type: object
+                required:
+                - header
+                - secretRef
+                type: object
+              basic:
+                description: |-
+                  Basic asks a user its Secret holds, and their password, by basic
+                  authentication (RFC 7617) in the request's one Authorization field. None,
+                  a user not held, or a wrong password is answered 401, challenging in its
+                  realm.
+                properties:
+                  forwardCredentials:
+                    description: |-
+                      ForwardCredentials keeps the Authorization field on a request that
+                      passed. Left out, it is taken off before the request goes to a backend
+                      or a mirror.
+                    type: boolean
+                  realm:
+                    description: |-
+                      Realm is what a 401's challenge names the policy's place: visible ASCII
+                      and spaces, but neither a double quote nor a backslash.
+                    maxLength: 128
+                    minLength: 1
+                    pattern: '^[ !#-\[\]-~]+$'
+                    type: string
+                  secretRef:
+                    description: |-
+                      SecretRef names a Secret in the policy's namespace holding its users,
+                      labelled gateway.edgerush.dev/credentials: users: under the data key
+                      auth, a line a user, user:hash, each hash SHA-crypt's, $5$ or $6$, of at
+                      most 5,000 rounds, as htpasswd -5 and mkpasswd write it; at most 1,024
+                      users. Its other data keys are not read. A Secret that cannot be used
+                      answers 500 on what the policy applies to; one of no users refuses every
+                      request.
+                    properties:
+                      name:
+                        description: Name is the Secret's name.
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                    required:
+                    - name
+                    type: object
+                required:
+                - realm
+                - secretRef
                 type: object
               jwt:
                 description: |-
@@ -222,8 +312,8 @@ spec:
             - targetRefs
             type: object
             x-kubernetes-validations:
-            - message: a policy says `jwt` or `anonymous`, exactly one of the two
-              rule: has(self.jwt) != has(self.anonymous)
+            - message: a policy says `jwt`, `apiKey`, `basic` or `anonymous`, exactly one of them
+              rule: '[has(self.jwt), has(self.apiKey), has(self.basic), has(self.anonymous)].filter(says, says).size() == 1'
           status:
             description: |-
               Status is what each controller reports of the policy, by ancestor, as Gateway

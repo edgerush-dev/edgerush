@@ -7,8 +7,10 @@
 //! carries, written as the limits file is (none otherwise); `report.txt`, the report expected, a finding a line, what was left out
 //! first, then the paths whose backend is not there, then what of a `tls` is not served as
 //! it lists it, then the paths shadowed; where the case says, `certificates.txt`, the names of the
-//! certificates the config carries, a line each (none otherwise); and, where the case says,
-//! `passed-over.txt`, how many Ingresses were another data plane's; and, where the case
+//! certificates the config carries, a line each (none otherwise); where the case says,
+//! `sets.txt`, the sets of API keys and of users the config carries, which a config file
+//! does not hold either, each its kind and name on a line, then its lines, indented (none
+//! otherwise); and, where the case says, `passed-over.txt`, how many Ingresses were another data plane's; and, where the case
 //! says, `gateway.txt`, what was made of the data plane's Gateway's listeners, a line each
 //! (none otherwise: the data plane is no Gateway, or names one not there or not ours); and,
 //! where the case says, `routes.txt`, what became of each HTTPRoute's parents of that
@@ -190,6 +192,17 @@ fn every_case_translates_to_its_config_and_report() {
         let certificates: Vec<String> = std::mem::take(&mut config.certificates)
             .into_keys()
             .collect();
+        let mut sets = Vec::new();
+        let held = [
+            ("api keys", std::mem::take(&mut config.api_keys)),
+            ("users", std::mem::take(&mut config.users)),
+        ];
+        for (kind, held) in held {
+            for (set, text) in held {
+                sets.push(format!("{kind} {set}"));
+                sets.extend(text.lines().map(|line| format!("  {line}")));
+            }
+        }
         assert_eq!(config, expected, "{name}: config");
         let written = serde_saphyr::to_string(&config).unwrap();
         let read_back: Config = serde_saphyr::from_str(&written)
@@ -210,6 +223,13 @@ fn every_case_translates_to_its_config_and_report() {
             Vec::new()
         };
         assert_eq!(certificates, expected, "{name}: certificates");
+        let listed = case.join("sets.txt");
+        let expected: Vec<String> = if listed.exists() {
+            read(&listed).lines().map(str::to_owned).collect()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(sets, expected, "{name}: sets");
         let report: Vec<String> = translation
             .report
             .iter()

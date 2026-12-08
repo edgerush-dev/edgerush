@@ -20,6 +20,7 @@ use edgerush_gateway_api::tls_route::TLSRoute;
 use edgerush_gateway_api::udp_route::UDPRoute;
 use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::control_plane::ControlPlane;
+use edgerush_planes::credentials;
 use edgerush_planes::data_plane::DataPlane;
 use edgerush_planes::platform_defaults::PlatformDefaults;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
@@ -117,16 +118,30 @@ impl Kind for Secret {
         Some("type!=helm.sh/release.v1,type!=kubernetes.io/service-account-token");
 
     /// Only a certificate, its key and its authorities are kept, and a DataPlane's key
-    /// secret, its 32 hex digits; and of the metadata only what names the Secret: its annotations are dropped with the rest, kubectl's record of
-    /// what it applied among them, which holds the whole Secret again.
+    /// secret, its 32 hex digits; and of a Secret labelled as an AuthPolicy's credentials
+    /// (04 §1), its API keys, every data key, or its users, `auth`, beside those. Of the
+    /// metadata only what names the Secret and that label: its annotations are dropped with
+    /// the rest, kubectl's record of what it applied among them, which holds the whole
+    /// Secret again.
     fn trim(&mut self) {
         let metadata = self.metadata_mut();
         metadata.managed_fields = None;
         metadata.annotations = None;
-        metadata.labels = None;
+        let kind = metadata
+            .labels
+            .take()
+            .and_then(|mut labels| labels.remove(credentials::LABEL));
+        metadata.labels = kind
+            .clone()
+            .map(|kind| BTreeMap::from([(credentials::LABEL.to_owned(), kind)]));
         self.string_data = None;
+        let credential = |key: &str| match kind.as_deref() {
+            Some(credentials::API_KEYS) => true,
+            Some(credentials::USERS) => key == credentials::USERS_KEY,
+            _ => false,
+        };
         if let Some(data) = self.data.as_mut() {
-            data.retain(|key, _| KEPT_KEYS.contains(&key.as_str()));
+            data.retain(|key, _| KEPT_KEYS.contains(&key.as_str()) || credential(key));
         }
     }
 }

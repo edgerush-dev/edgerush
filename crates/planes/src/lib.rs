@@ -23,12 +23,14 @@
 //!
 //! [`objects`] is what the operator makes for each resource, and [`gateway_first`] the
 //! DataPlane it generates for a Gateway written alone: pure functions, no I/O.
+//! [`credentials`] is how a Secret an AuthPolicy names is labelled and laid out.
 
 // The CRDs' own prose continues list items without indenting them.
 #[allow(clippy::doc_lazy_continuation)]
 pub mod auth_policy;
 #[allow(clippy::doc_lazy_continuation)]
 pub mod control_plane;
+pub mod credentials;
 #[allow(clippy::doc_lazy_continuation)]
 pub mod data_plane;
 pub mod gateway_first;

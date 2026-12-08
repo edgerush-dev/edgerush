@@ -356,22 +356,7 @@ pub(crate) fn compile_users(
             }
         }
     }
-    // Each user, and the sets that hold it.
-    let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (set, held) in &read {
-        for user in held.names() {
-            users.entry(user.to_owned()).or_default().push(set.clone());
-        }
-    }
-    users.retain(|_, holding| holding.len() > 1);
-    for held in read.values_mut() {
-        held.set_aside(|user| users.contains_key(user));
-    }
-    clashes.extend(
-        users
-            .into_iter()
-            .map(|(name, sets)| Clash::User { name, sets }),
-    );
+    set_aside_users(&mut read, clashes);
     CompiledUserSets {
         by_name: read
             .into_iter()
@@ -379,6 +364,77 @@ pub(crate) fn compile_users(
             .collect(),
         refused,
     }
+}
+
+/// Sets aside, in each set, a user that two sets hold (03 §5), each pushed to `clashes`, as
+/// the sets' names and the user's.
+fn set_aside_users(sets: &mut BTreeMap<String, CompiledUsers>, clashes: &mut Vec<Clash>) {
+    // Each user, and the sets that hold it.
+    let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (set, held) in &*sets {
+        for user in held.names() {
+            users.entry(user.to_owned()).or_default().push(set.clone());
+        }
+    }
+    users.retain(|_, holding| holding.len() > 1);
+    for held in sets.values_mut() {
+        held.set_aside(|user| users.contains_key(user));
+    }
+    clashes.extend(
+        users
+            .into_iter()
+            .map(|(name, sets)| Clash::User { name, sets }),
+    );
+}
+
+/// Sets aside what two of the sets of API keys `api_keys`, or two of the sets of users
+/// `users`, both hold, as a config's compiling does (03 §5), and writes each set again
+/// without it: what the control plane does to the sets it sends, so that what two of its
+/// policies' Secrets both hold is set aside before a data plane sees it, as their status
+/// says (04 §4). Each set is written again as the data plane reads it, its comments and
+/// blank lines dropped; one that cannot be read is left as it is, and sets nothing aside
+/// in the others. What was set aside is returned, as compiling says it.
+pub fn set_aside_shared(
+    api_keys: &mut BTreeMap<String, String>,
+    users: &mut BTreeMap<String, String>,
+) -> Vec<Clash> {
+    let mut clashes = Vec::new();
+    let mut read: BTreeMap<String, CompiledApiKeys> = api_keys
+        .iter()
+        .filter_map(|(name, text)| Some((name.clone(), CompiledApiKeys::parse(text).ok()?)))
+        .collect();
+    set_aside_api_keys(&mut read, &mut clashes);
+    for (name, keys) in read {
+        api_keys.insert(name, keys.written());
+    }
+    let mut read: BTreeMap<String, CompiledUsers> = users
+        .iter()
+        .filter_map(|(name, text)| Some((name.clone(), CompiledUsers::parse(text).ok()?)))
+        .collect();
+    set_aside_users(&mut read, &mut clashes);
+    for (name, held) in read {
+        users.insert(name, held.written());
+    }
+    clashes
+}
+
+/// Whether `header` can be the header a rule's API key is read from: a field name, in any
+/// case, and never `Authorization`, which is a token's (03 §5).
+#[must_use]
+pub fn is_key_header(header: &str) -> bool {
+    HeaderName::from_bytes(header.as_bytes())
+        .is_ok_and(|header| header != http::header::AUTHORIZATION)
+}
+
+/// Whether `realm` can be the realm a rule's basic authentication says in its challenge
+/// (RFC 7617): 1 to 128 bytes of visible ASCII and spaces, neither `"` nor `\`.
+#[must_use]
+pub fn is_realm(realm: &str) -> bool {
+    !realm.is_empty()
+        && realm.len() <= LONGEST_REALM
+        && realm
+            .bytes()
+            .all(|byte| (byte == b' ' || byte.is_ascii_graphic()) && byte != b'"' && byte != b'\\')
 }
 
 /// What two of a config's sets both hold, and so is set aside in each, the rest of them
@@ -484,15 +540,12 @@ pub(crate) fn rule_auth(
         RuleAuth::Invalid(why) => Some(CompiledAuth::Invalid(why.as_str().into())),
         RuleAuth::Basic(basic) => {
             let realm = &basic.realm;
-            let challenge = (!realm.is_empty()
-                && realm.len() <= LONGEST_REALM
-                && realm.bytes().all(|byte| {
-                    (byte == b' ' || byte.is_ascii_graphic()) && byte != b'"' && byte != b'\\'
-                }))
-            .then(|| {
-                HeaderValue::try_from(format!("Basic realm=\"{realm}\", charset=\"UTF-8\"")).ok()
-            })
-            .flatten();
+            let challenge = is_realm(realm)
+                .then(|| {
+                    HeaderValue::try_from(format!("Basic realm=\"{realm}\", charset=\"UTF-8\""))
+                        .ok()
+                })
+                .flatten();
             let Some(challenge) = challenge else {
                 errors.push(place.problem(Problem::AuthRealm));
                 return Some(CompiledAuth::Invalid("no realm".into()));

@@ -5,18 +5,20 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, ObjectMeta};
 use serde::{Deserialize, Serialize};
 
 /// AuthPolicy says who the requests its targets serve must be: a JSON Web Token of an
-/// issuer it trusts, or, under a less specific policy, anyone (`anonymous`). The most
-/// specific policy applies, whole: a rule's, then its route's or Ingress's, then its
-/// Gateway's; nothing is merged between them. A Gateway's covers the Ingresses its
-/// data plane serves too, as their least specific. A policy that cannot be served
-/// answers 500 on what it applies to, never letting a request through unasked.
+/// issuer it trusts, an API key of a caller its Secret holds, or a user its Secret
+/// holds, by basic authentication; or, under a less specific policy, anyone
+/// (`anonymous`). The most specific policy applies, whole: a rule's, then its route's
+/// or Ingress's, then its Gateway's; nothing is merged between them. A Gateway's
+/// covers the Ingresses its data plane serves too, as their least specific. A policy
+/// that cannot be served answers 500 on what it applies to, never letting a request
+/// through unasked.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct AuthPolicy {
     /// The object's metadata.
     #[serde(default)]
     pub metadata: ObjectMeta,
-    /// Spec is where the policy applies and what it asks there: `jwt` or
-    /// `anonymous`, exactly one of the two.
+    /// Spec is where the policy applies and what it asks there: `jwt`, `apiKey`,
+    /// `basic` or `anonymous`, exactly one of them.
     #[serde(default)]
     pub spec: AuthPolicySpec,
     /// Status is what each controller reports of the policy, by ancestor, as Gateway
@@ -26,14 +28,26 @@ pub struct AuthPolicy {
     pub status: Option<AuthPolicyStatus>,
 }
 
-/// Spec is where the policy applies and what it asks there: `jwt` or
-/// `anonymous`, exactly one of the two.
+/// Spec is where the policy applies and what it asks there: `jwt`, `apiKey`,
+/// `basic` or `anonymous`, exactly one of them.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct AuthPolicySpec {
     /// Anonymous asks nothing: every request goes on, as it came, under a less
-    /// specific policy that would ask a token. An empty object.
+    /// specific policy that would ask a credential. An empty object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anonymous: Option<AuthPolicyAnonymous>,
+    /// APIKey asks a key of one of the callers its Secret holds, in the request's
+    /// one field of the header it names, the whole of its value the key. None, a
+    /// key no caller holds, or one longer than 256 bytes is answered 401.
+    #[serde(rename = "apiKey")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<AuthPolicyApiKey>,
+    /// Basic asks a user its Secret holds, and their password, by basic
+    /// authentication (RFC 7617) in the request's one Authorization field. None,
+    /// a user not held, or a wrong password is answered 401, challenging in its
+    /// realm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basic: Option<AuthPolicyBasic>,
     /// JWT asks a bearer token of one of the issuers it trusts, in the request's
     /// one Authorization field: signed with a key pair by a key of its issuer, of
     /// RS256/384/512, PS256/384/512, ES256/384 or EdDSA; stating an expiry not
@@ -53,9 +67,89 @@ pub struct AuthPolicySpec {
 }
 
 /// Anonymous asks nothing: every request goes on, as it came, under a less
-/// specific policy that would ask a token. An empty object.
+/// specific policy that would ask a credential. An empty object.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct AuthPolicyAnonymous {}
+
+/// APIKey asks a key of one of the callers its Secret holds, in the request's
+/// one field of the header it names, the whole of its value the key. None, a
+/// key no caller holds, or one longer than 256 bytes is answered 401.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct AuthPolicyApiKey {
+    /// ForwardKey keeps the key's header on a request that passed. Left out,
+    /// it is taken off before the request goes to a backend or a mirror.
+    #[serde(rename = "forwardKey")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_key: Option<bool>,
+    /// Header is the field the key is read from: a field name, in any case,
+    /// and never Authorization, which is a token's.
+    #[serde(default)]
+    pub header: String,
+    /// SecretRef names a Secret in the policy's namespace holding the callers'
+    /// keys, labelled gateway.edgerush.dev/credentials: api-keys: each data
+    /// key a caller's name, its value the caller's keys, one a line, each 16
+    /// to 256 characters of visible ASCII; at most 1,024 keys. Data planes are
+    /// sent each key's SHA-256 alone. A Secret that cannot be used answers 500
+    /// on what the policy applies to; one of no keys refuses every request.
+    #[serde(rename = "secretRef")]
+    #[serde(default)]
+    pub secret_ref: AuthPolicyApiKeySecretRef,
+}
+
+/// SecretRef names a Secret in the policy's namespace holding the callers'
+/// keys, labelled gateway.edgerush.dev/credentials: api-keys: each data
+/// key a caller's name, its value the caller's keys, one a line, each 16
+/// to 256 characters of visible ASCII; at most 1,024 keys. Data planes are
+/// sent each key's SHA-256 alone. A Secret that cannot be used answers 500
+/// on what the policy applies to; one of no keys refuses every request.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct AuthPolicyApiKeySecretRef {
+    /// Name is the Secret's name.
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Basic asks a user its Secret holds, and their password, by basic
+/// authentication (RFC 7617) in the request's one Authorization field. None,
+/// a user not held, or a wrong password is answered 401, challenging in its
+/// realm.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct AuthPolicyBasic {
+    /// ForwardCredentials keeps the Authorization field on a request that
+    /// passed. Left out, it is taken off before the request goes to a backend
+    /// or a mirror.
+    #[serde(rename = "forwardCredentials")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_credentials: Option<bool>,
+    /// Realm is what a 401's challenge names the policy's place: visible ASCII
+    /// and spaces, but neither a double quote nor a backslash.
+    #[serde(default)]
+    pub realm: String,
+    /// SecretRef names a Secret in the policy's namespace holding its users,
+    /// labelled gateway.edgerush.dev/credentials: users: under the data key
+    /// auth, a line a user, user:hash, each hash SHA-crypt's, $5$ or $6$, of at
+    /// most 5,000 rounds, as htpasswd -5 and mkpasswd write it; at most 1,024
+    /// users. Its other data keys are not read. A Secret that cannot be used
+    /// answers 500 on what the policy applies to; one of no users refuses every
+    /// request.
+    #[serde(rename = "secretRef")]
+    #[serde(default)]
+    pub secret_ref: AuthPolicyBasicSecretRef,
+}
+
+/// SecretRef names a Secret in the policy's namespace holding its users,
+/// labelled gateway.edgerush.dev/credentials: users: under the data key
+/// auth, a line a user, user:hash, each hash SHA-crypt's, $5$ or $6$, of at
+/// most 5,000 rounds, as htpasswd -5 and mkpasswd write it; at most 1,024
+/// users. Its other data keys are not read. A Secret that cannot be used
+/// answers 500 on what the policy applies to; one of no users refuses every
+/// request.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct AuthPolicyBasicSecretRef {
+    /// Name is the Secret's name.
+    #[serde(default)]
+    pub name: String,
+}
 
 /// JWT asks a bearer token of one of the issuers it trusts, in the request's
 /// one Authorization field: signed with a key pair by a key of its issuer, of
