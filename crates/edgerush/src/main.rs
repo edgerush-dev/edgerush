@@ -13,6 +13,7 @@ mod controller;
 mod essential;
 mod explain;
 mod harness;
+mod hash_password;
 mod limits;
 mod operator;
 mod per_core;
@@ -36,6 +37,8 @@ Commands:
   controller  Run a control plane for one data plane, in a cluster
   explain     Say where a request to a listener goes, and why no other match took it
   test        Check where requests go against a file of tests, without running a data plane
+  hash-password
+              Write a password's hash, as a set of users for basic authentication takes it
 
 Options:
   -V, --version  Print version
@@ -93,6 +96,9 @@ fn run(
         Some("controller") => return controller::command(args, stdout, stderr),
         Some("explain") => return explain::command(args, stdout, stderr),
         Some("test") => return testing::command(args, stdout, stderr),
+        Some("hash-password") => {
+            return hash_password::command(args, &mut io::stdin().lock(), stdout, stderr);
+        }
         Some(other) => {
             write!(stderr, "error: unexpected argument '{other}'\n\n{USAGE}").map(|()| EXIT_USAGE)
         }

@@ -44,6 +44,7 @@ fuzz_target!(|data: &[u8]| {
         None,
         std::collections::BTreeMap::new(),
         std::collections::BTreeMap::new(),
+        std::collections::BTreeMap::new(),
     );
     match compile(&config) {
         Ok(compiled) => {

@@ -18,6 +18,7 @@ use crate::downstream::h1::connection::{self as h1, Answered};
 use crate::forwarding::{Client, Cut, FORWARDED_FOR};
 use crate::head::Forwarded;
 use crate::metrics::{SessionEnd, Tunnel};
+use crate::ratelimit::Established;
 use crate::request_body::Counts;
 use crate::tunnel::Tunneled;
 use edgerush_filters::forwarding::client_address;
@@ -63,6 +64,8 @@ pub(super) struct Logging {
     principal: Cell<Option<(Span, Span)>>,
     /// The name of the API key the request passed with.
     api_key: Cell<Option<Span>>,
+    /// The user the request passed basic authentication as.
+    user: Cell<Option<Span>>,
     upstream: Cell<Option<Span>>,
     endpoint: Cell<Option<SocketAddr>>,
     tries: Cell<u32>,
@@ -144,6 +147,7 @@ impl Logging {
             rule: Cell::new(None),
             principal: Cell::new(None),
             api_key: Cell::new(None),
+            user: Cell::new(None),
             upstream: Cell::new(None),
             endpoint: Cell::new(None),
             tries: Cell::new(0),
@@ -189,26 +193,24 @@ impl Logging {
     }
 
     /// Notes what the request's authentication established, if it passed one: its token's
-    /// principal, or its API key's name, copied while it is in hand.
-    pub(super) fn authenticated(
-        &self,
-        verified: Option<&edgerush_jwt::Verified>,
-        api_key: Option<&str>,
-    ) {
-        let principal = verified.and_then(edgerush_jwt::Verified::principal);
-        if principal.is_none() && api_key.is_none() {
+    /// principal, its API key's name or its user, copied while it is in hand.
+    pub(super) fn authenticated(&self, established: Option<Established<'_>>) {
+        let Some(established) = established else {
             return;
-        }
+        };
         let Ok(mut texts) = self.texts.try_borrow_mut() else {
             return;
         };
-        if let Some((issuer, subject)) = principal {
-            let issuer = keep(&mut texts, issuer);
-            self.principal
-                .set(Some((issuer, keep(&mut texts, subject))));
-        }
-        if let Some(name) = api_key {
-            self.api_key.set(Some(keep(&mut texts, name)));
+        match established {
+            Established::Token { verified, .. } => {
+                if let Some((issuer, subject)) = verified.principal() {
+                    let issuer = keep(&mut texts, issuer);
+                    self.principal
+                        .set(Some((issuer, keep(&mut texts, subject))));
+                }
+            }
+            Established::Key(name) => self.api_key.set(Some(keep(&mut texts, name))),
+            Established::User(name) => self.user.set(Some(keep(&mut texts, name))),
         }
     }
 
@@ -309,6 +311,7 @@ impl Logging {
                 .get()
                 .and_then(|(issuer, subject)| Some((text(issuer)?, text(subject)?))),
             api_key: self.api_key.get().and_then(text),
+            user: self.user.get().and_then(text),
             upstream: self.upstream.get().and_then(text),
             endpoint: self.endpoint.get(),
             tries: Some(self.tries.get()).filter(|tries| *tries > 0),

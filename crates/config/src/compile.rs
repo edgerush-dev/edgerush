@@ -2,7 +2,9 @@
 //! names are resolved to positions, and every problem is reported with its place, not only
 //! the first.
 
-use crate::auth::{CompiledAuth, MOST_ISSUERS, compile_api_keys, compile_issuers, rule_auth};
+use crate::auth::{
+    CompiledAuth, MOST_ISSUERS, compile_api_keys, compile_issuers, compile_users, rule_auth,
+};
 #[cfg(test)]
 use crate::backends::Destination;
 use crate::backends::{UpstreamId, WeightedBackends};
@@ -1939,6 +1941,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
     }
     let issuers = compile_issuers(&config.issuers, &mut errors);
     let api_keys = compile_api_keys(&config.api_keys, &mut errors);
+    let users = compile_users(&config.users, &mut errors);
     let mut rules = Vec::new();
     // The limits on some rule, by name.
     let mut placed: HashSet<String> = HashSet::new();
@@ -2019,7 +2022,14 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 steps,
                 mirrors,
             } = filters(rule, &upstream_ids, &place, &mut errors);
-            let mut auth = rule_auth(rule.auth.as_ref(), &issuers, &api_keys, &place, &mut errors);
+            let mut auth = rule_auth(
+                rule.auth.as_ref(),
+                &issuers,
+                &api_keys,
+                &users,
+                &place,
+                &mut errors,
+            );
             let limits = rule_limits(&engine, route, rule, auth.as_ref(), &place, &mut errors);
             placed.extend(limits.iter().map(|limit| limit.name.clone()));
             if let Some(CompiledAuth::Jwt { claims, .. }) = &mut auth {
@@ -3177,6 +3187,8 @@ pub enum Object {
     Issuer(String),
     /// The set of API keys of this name.
     ApiKeys(String),
+    /// The set of users of this name.
+    Users(String),
 }
 
 /// A place in a config: a listener, or a route, a rule in it, a match or a backend in the
@@ -3238,6 +3250,7 @@ impl fmt::Display for Place {
             Object::Limits => write!(f, "the rate limits")?,
             Object::Issuer(name) => write!(f, "issuer `{name}`")?,
             Object::ApiKeys(name) => write!(f, "API keys `{name}`")?,
+            Object::Users(name) => write!(f, "users `{name}`")?,
         }
         if let Some(rule) = self.rule {
             write!(f, ", rules[{rule}]")?;
@@ -3848,6 +3861,17 @@ pub enum Problem {
     /// A rule's API key read from a header that cannot be one.
     #[error("`auth.api_key.header`: `{0}` is not a header's name")]
     AuthKeyHeader(String),
+    /// A set of users that cannot be used.
+    #[error("{0}")]
+    Users(crate::UsersError),
+    /// A rule names a set of users the config does not have.
+    #[error("there are no users `{0}`")]
+    UnknownUsers(String),
+    /// A rule's basic authentication says no realm, or one its challenge cannot say.
+    #[error(
+        "`auth.basic.realm` is not 1 to 128 bytes of visible ASCII and spaces, neither `\"` nor `\\`"
+    )]
+    AuthRealm,
     /// A rule's API key read from `Authorization`, which is a token's.
     #[error(
         "`auth.api_key.header` is `Authorization`, a token's: an API key comes in a header of its own"

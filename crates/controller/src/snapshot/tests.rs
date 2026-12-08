@@ -386,7 +386,13 @@ fn a_config_is_carried_whole_with_its_certificates_and_limits() {
         ),
     )
     .unwrap();
-    let mut whole = file.into_config(BTreeMap::new(), None, BTreeMap::new(), BTreeMap::new());
+    let mut whole = file.into_config(
+        BTreeMap::new(),
+        None,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+    );
     whole.certificates = config(
         80,
         &[("shop".to_owned(), "chain".to_owned(), "key".to_owned())],

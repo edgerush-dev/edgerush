@@ -12,6 +12,12 @@
 
 mod access_log;
 mod api_key;
+// Private, save when the fuzz targets are being built.
+#[cfg(feature = "fuzzing")]
+pub mod basic;
+#[cfg(not(feature = "fuzzing"))]
+mod basic;
+pub mod sha_crypt;
 // Private, save when the fuzz targets and benchmarks are being built.
 #[cfg(feature = "fuzzing")]
 pub mod balance;
@@ -151,6 +157,7 @@ pub mod websocket;
 mod websocket;
 
 pub use api_key::ApiKeyRefusal;
+pub use basic::BasicRefusal;
 pub use fields::OverlayFull;
 pub use forwarding::{Asked, Client};
 pub use hop_by_hop::ConnectionError;

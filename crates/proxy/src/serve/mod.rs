@@ -934,6 +934,12 @@ enum Directing {
     /// A TRACE or OPTIONS that may be forwarded no further, answered here (03 §11): an
     /// OPTIONS if `options`.
     FinalRecipient { options: bool },
+    /// Its basic credentials are refused: answered for `answer`, with its rule's realm as
+    /// the challenge, which the reason alone does not say (RFC 7617).
+    Challenged {
+        answer: Answer,
+        challenge: Option<http::HeaderValue>,
+    },
 }
 
 /// What a redirected request keeps of the snapshot it was decided on.
@@ -958,10 +964,10 @@ struct Directed {
     /// asks for one ([`crate::request::Forward::verified`]): what its limits' keys read too.
     /// Boxed, as it is made: a request without it holds nothing more than a pointer.
     verified: Option<Box<edgerush_jwt::Verified>>,
-    /// For a request under any rate limit, its API key's caller in its rule's set, under a
-    /// rule that asks for a key
-    /// ([`crate::request::Forward::api_key`]): what its limits' keys read too.
-    api_key: Option<edgerush_config::Caller>,
+    /// For a request under any rate limit, who it passed as, by their place in its rule's
+    /// set, under a rule that asks for an API key or basic credentials
+    /// ([`crate::request::Forward::caller`]): what its limits' keys read too.
+    caller: Option<edgerush_config::Caller>,
     /// The worker's state for its upstream: where it is counted, the places it holds, its
     /// retry budget and its balancer.
     upstream: Rc<balancing::Upstream>,

@@ -103,6 +103,9 @@ pub struct Record<'a> {
     /// The name of the API key the request passed with, under the request context's name
     /// for it, `auth.api_key`: never the key.
     pub api_key: Option<&'a str>,
+    /// The user the request passed basic authentication as, under the request context's
+    /// name for it, `auth.user`.
+    pub user: Option<&'a str>,
     /// The upstream the request or connection went to.
     pub upstream: Option<&'a str>,
     /// The last try's endpoint.
@@ -178,6 +181,7 @@ impl Record<'_> {
             out.push(b'"');
         }
         optional_string(out, b",\"auth.api_key\":", self.api_key);
+        optional_string(out, b",\"auth.user\":", self.user);
         optional_string(out, b",\"upstream\":", self.upstream);
         if let Some(endpoint) = self.endpoint {
             out.extend_from_slice(b",\"endpoint\":\"");
@@ -550,6 +554,7 @@ mod tests {
             rule: Some(0),
             principal: Some(("https://idp.example.com/", "248289761001")),
             api_key: None,
+            user: None,
             upstream: Some("api"),
             endpoint: Some("10.1.2.3:8080".parse().unwrap()),
             tries: Some(1),
@@ -574,6 +579,22 @@ mod tests {
             line(&record).contains(
                 "\"route\":\"api\",\"rule\":0,\"auth.api_key\":\"partner-k3\",\"upstream\""
             ),
+            "{}",
+            line(&record)
+        );
+    }
+
+    /// A request that passed basic authentication is said with its user, where an API
+    /// key's name would be.
+    #[test]
+    fn a_request_that_passed_basic_authentication_says_its_user() {
+        let record = Record {
+            principal: None,
+            user: Some("ann"),
+            ..proxied()
+        };
+        assert!(
+            line(&record).contains("\"rule\":0,\"auth.user\":\"ann\",\"upstream\""),
             "{}",
             line(&record)
         );
@@ -865,6 +886,7 @@ mod tests {
             rule in proptest::option::of(any::<usize>()),
             principal in proptest::option::of((".*", ".*")),
             api_key in proptest::option::of(".*"),
+            user in proptest::option::of(".*"),
             tries in proptest::option::of(any::<u32>()),
             bytes_out in proptest::option::of(any::<u64>()),
             duration_us in proptest::option::of(0u64..1 << 50),
@@ -881,6 +903,7 @@ mod tests {
                 rule,
                 principal: principal.as_ref().map(|(issuer, subject)| (issuer.as_str(), subject.as_str())),
                 api_key: api_key.as_deref(),
+                user: user.as_deref(),
                 tries,
                 bytes_out,
                 duration_us,
@@ -911,6 +934,7 @@ mod tests {
                 joined.as_deref()
             );
             prop_assert_eq!(read.get("auth.api_key").and_then(Value::as_str), api_key.as_deref());
+            prop_assert_eq!(read.get("auth.user").and_then(Value::as_str), user.as_deref());
             prop_assert_eq!(read.get("tries").and_then(Value::as_u64), tries.map(u64::from));
             prop_assert_eq!(read.get("bytes_out").and_then(Value::as_u64), bytes_out);
             if let Some(us) = duration_us {

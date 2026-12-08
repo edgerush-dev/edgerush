@@ -23,7 +23,13 @@ fn every_config_sent_arrives_the_same() {
         let file: HarnessFile = serde_saphyr::from_str(&read(&root.join(path))).unwrap();
         configs.push((
             path.to_owned(),
-            file.into_config(BTreeMap::new(), None, BTreeMap::new(), BTreeMap::new()),
+            file.into_config(
+                BTreeMap::new(),
+                None,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            ),
         ));
     }
     let golden = root.join("crates/translate/tests/golden");
@@ -90,6 +96,7 @@ limits:
     let config = file.into_config(
         BTreeMap::new(),
         Some(limits),
+        BTreeMap::new(),
         BTreeMap::new(),
         BTreeMap::new(),
     );

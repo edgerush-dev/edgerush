@@ -19,6 +19,7 @@
 //! rule does ([03 §5](../../docs/03-data-plane.md)), and taken off unless the rule forwards it.
 
 use crate::api_key::{self, ApiKeyRefusal};
+use crate::basic::{self, BasicRefusal};
 use crate::forwarding::{Client, Requester, forward};
 use crate::head::Head;
 use crate::hop_by_hop::ConnectionError;
@@ -39,6 +40,7 @@ use http::header::{AUTHORIZATION, HeaderMap, HeaderName};
 use http::uri::PathAndQuery;
 use http::{HeaderValue, Method, StatusCode, Uri, Version};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -64,9 +66,9 @@ pub struct Redirected<'a> {
     pub location: HeaderValue,
     /// What its token established, under a rule that asks for one: for its record.
     pub verified: Option<Box<Verified>>,
-    /// Its API key's caller in its rule's set, under a rule that asks for a key: for its
-    /// record.
-    pub api_key: Option<Caller>,
+    /// Who it passed as, its API key's caller or its user, by their place in its rule's set,
+    /// under a rule that asks for one: for its record.
+    pub caller: Option<Caller>,
 }
 
 /// Where a request goes.
@@ -103,10 +105,10 @@ pub struct Forward<'a> {
     /// and its record read once the token has gone from its head
     /// ([07 §2](../../../docs/07-config-and-dsl.md)).
     pub verified: Option<Box<Verified>>,
-    /// Its API key's caller in its rule's set, under a rule that asks for a key: what its
-    /// limits' keys and its record read as `auth.api_key`, the caller's name, once the key
-    /// has gone from its head.
-    pub api_key: Option<Caller>,
+    /// Who it passed as, its API key's caller or its user, by their place in its rule's set,
+    /// under a rule that asks for one: what its limits' keys and its record read as
+    /// `auth.api_key` or `auth.user`, a name, once the credential has gone from its head.
+    pub caller: Option<Caller>,
 }
 
 /// What a limit's match reads of a request while it is routed (07 §2): no headers, which a
@@ -248,6 +250,12 @@ pub enum Rejection {
     /// Its API key does not let it through its rule ([03 §5](../../docs/03-data-plane.md)).
     #[error("auth: {0}")]
     ApiKey(ApiKeyRefusal),
+    /// Its basic credentials do not let it through its rule, whose realm its answer names
+    /// ([03 §5](../../docs/03-data-plane.md)): the serving path finds the rule as it notes
+    /// it while deciding, so that a rejection, and every result that may be one, stays as
+    /// small as it was, returned in one register.
+    #[error("auth: {0}")]
+    Basic(BasicRefusal),
     /// Its rule's auth cannot be served: the control plane could not make the policy that
     /// would say it (07 §1), or BoringSSL takes none of any of its issuers' keys, and nothing
     /// passes.
@@ -266,8 +274,8 @@ impl Rejection {
     /// The status to answer with: 400 for a request that cannot be read in one way only,
     /// 404 for one that no rule is for, and 500 for a rule with nowhere to send it, as
     /// Gateway API asks. A token refused is 401, or 403 for a wrong audience alone, and 503
-    /// where its issuer's keys are not known; an API key refused is 401; auth that cannot be
-    /// served is 500.
+    /// where its issuer's keys are not known; an API key or basic credentials refused is 401;
+    /// auth that cannot be served is 500.
     #[must_use]
     pub fn status(&self) -> StatusCode {
         match self {
@@ -280,7 +288,7 @@ impl Rejection {
             }
             Self::Auth(Refusal::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Auth(refusal) if refusal.is_forbidden() => StatusCode::FORBIDDEN,
-            Self::Auth(_) | Self::ApiKey(_) => StatusCode::UNAUTHORIZED,
+            Self::Auth(_) | Self::ApiKey(_) | Self::Basic(_) => StatusCode::UNAUTHORIZED,
             Self::Protocol => StatusCode::NOT_IMPLEMENTED,
             Self::Misdirected => StatusCode::MISDIRECTED_REQUEST,
             Self::MaxForwards { options: true } => StatusCode::OK,
@@ -367,6 +375,46 @@ pub fn decide<'a, H: Head>(
         clock,
         id,
         |request| listener.router.route(request).copied(),
+        Marking::Enforced,
+    )
+}
+
+/// [`decide`], noting in `routed` the rule the request was routed to, if it was routed: what
+/// the serving path answers basic credentials refused by, the realm of that rule
+/// (RFC 7617), which the rejection does not carry.
+///
+/// # Errors
+///
+/// As [`decide`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decide's arguments, and where the rule is noted"
+)]
+pub(crate) fn decide_noting<'a, H: Head>(
+    snapshot: &'a Compiled,
+    keys: &JwtKeys,
+    listener: &CompiledListener,
+    head: &mut H,
+    client: &Client,
+    random: &mut impl FnMut() -> u64,
+    clock: &mut impl FnMut() -> u64,
+    id: Option<&HeaderValue>,
+    routed: &Cell<Option<RuleId>>,
+) -> Result<Decision<'a>, Rejection> {
+    decide_with(
+        snapshot,
+        keys,
+        listener,
+        head,
+        client,
+        random,
+        clock,
+        id,
+        |request| {
+            let rule = listener.router.route(request).copied();
+            routed.set(rule);
+            rule
+        },
         Marking::Enforced,
     )
 }
@@ -573,7 +621,7 @@ fn decide_with<'a, H: Head>(
     // Who the request must be, before anything the rule does to it or answers it with
     // (03 §5), and what that establishes. A rule that asks nothing costs this one branch.
     let mut verified = None;
-    let mut api_key = None;
+    let mut caller = None;
     if let Some(auth) = &rule.auth
         && !to_https(rule, listener)
     {
@@ -601,9 +649,14 @@ fn decide_with<'a, H: Head>(
                 verified = Some(Box::new(passed));
             }
             CompiledAuth::ApiKey { keys, header, .. } => {
-                let caller = api_key::check(head.fields().values(header), keys)
+                let passed = api_key::check(head.fields().values(header), keys)
                     .map_err(Rejection::ApiKey)?;
-                api_key = Some(caller);
+                caller = Some(passed);
+            }
+            CompiledAuth::Basic { users, .. } => {
+                let passed = basic::check(head.fields().values(&AUTHORIZATION), users)
+                    .map_err(Rejection::Basic)?;
+                caller = Some(passed);
             }
         }
     }
@@ -629,7 +682,7 @@ fn decide_with<'a, H: Head>(
                 status: redirect.status(),
                 location,
                 verified,
-                api_key,
+                caller,
             }));
         }
     };
@@ -734,7 +787,7 @@ fn decide_with<'a, H: Head>(
     if found.trailer {
         head.remove_where(|name| name.eq_ignore_ascii_case(b"trailer"))?;
     }
-    // A token or a key that passed goes no further than the gateway unless the rule
+    // A token, a key or credentials that passed go no further than the gateway unless the rule
     // forwards it: neither to the backend nor to a mirror. A rule's own header changes,
     // after, may set the field for the backend afresh.
     match &rule.auth {
@@ -747,6 +800,10 @@ fn decide_with<'a, H: Head>(
             forward_key: false,
             ..
         }) => head.remove_where(|name| name.eq_ignore_ascii_case(header.as_str().as_bytes()))?,
+        Some(CompiledAuth::Basic {
+            forward_credentials: false,
+            ..
+        }) => head.remove_where(|name| name.eq_ignore_ascii_case(b"authorization"))?,
         _ => {}
     }
     // Then the rule's changes, in its order, and the copies made between them.
@@ -786,7 +843,7 @@ fn decide_with<'a, H: Head>(
         limited,
         client: address,
         verified,
-        api_key,
+        caller,
     }))
 }
 
@@ -3886,7 +3943,7 @@ upstreams:
         let Some(CompiledAuth::ApiKey { keys, .. }) = &forward.rule.auth else {
             return None;
         };
-        keys.name(forward.api_key?)
+        keys.name(forward.caller?)
     }
 
     /// A key a caller holds lets its request through as that caller, by either of its keys,
@@ -4005,5 +4062,66 @@ upstreams:
             decided_under(&under, "web", &mut plain),
             Ok(Decision::Redirect(_))
         ));
+    }
+
+    /// A config of rules taking the users of the set `admins` by basic authentication:
+    /// `/orders`, the credentials taken off; `/keep` forwarding them.
+    fn under_users() -> (Compiled, JwtKeys) {
+        let yaml = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: api.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /orders } }]
+        auth: { basic: { users: admins, realm: shop } }
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+      - matches: [{ path: { prefix: /keep } }]
+        auth: { basic: { users: admins, realm: shop, forward_credentials: true } }
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+upstreams:
+  orders: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9000"] } }
+"#;
+        let mut config = shop_config(yaml);
+        // `Hello world!` under the salt `saltstring`, by `openssl passwd -5`.
+        config.users.insert(
+            "admins".to_owned(),
+            "ann:$5$saltstring$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5\n".to_owned(),
+        );
+        let compiled = compile(&config).unwrap();
+        let (keys, _) = JwtKeys::of(compiled.issuers().iter().map(|issuer| &**issuer));
+        (compiled, keys)
+    }
+
+    /// A user's password lets their request through as them, and the credentials are
+    /// taken off it unless its rule forwards them; a wrong one is refused by its reason,
+    /// with the rule it was refused by, whose realm its answer names.
+    #[test]
+    fn a_users_password_passes_and_is_taken_off_unless_forwarded() {
+        let under = under_users();
+        let good = crate::basic::field("ann", "Hello world!");
+        let mut head = head_with("/orders/7", &good);
+        let forward = forwarding(decided_under(&under, "web", &mut head).unwrap());
+        let Some(CompiledAuth::Basic { users, .. }) = &forward.rule.auth else {
+            panic!("{:?}", forward.rule.auth);
+        };
+        assert_eq!(forward.caller.and_then(|at| users.name(at)), Some("ann"));
+        assert!(head.headers.get(AUTHORIZATION).is_none());
+        let mut kept = head_with("/keep", &good);
+        assert!(decided_under(&under, "web", &mut kept).is_ok());
+        assert_eq!(kept.headers[AUTHORIZATION], good.as_str());
+        let mut wrong = head_with("/orders/7", &crate::basic::field("ann", "Hello"));
+        assert_eq!(
+            decided_under(&under, "web", &mut wrong).map(|_| ()),
+            Err(Rejection::Basic(BasicRefusal::WrongPassword))
+        );
+        let mut unknown = head_with("/keep", &crate::basic::field("carol", "Hello world!"));
+        let refused = decided_under(&under, "web", &mut unknown).map(|_| ());
+        assert_eq!(refused, Err(Rejection::Basic(BasicRefusal::UnknownUser)));
+        let rejection = refused.unwrap_err();
+        assert_eq!(rejection.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(rejection.reason(), "auth_basic_unknown_user");
     }
 }

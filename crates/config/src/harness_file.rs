@@ -72,6 +72,21 @@ pub struct HarnessFile {
     /// with the config file.
     #[serde(default)]
     pub api_keys: BTreeMap<String, ApiKeysFile>,
+    /// The sets of users that rules take by basic authentication, by name, each naming its
+    /// file: read again with the config file.
+    #[serde(default)]
+    pub users: BTreeMap<String, UsersFile>,
+}
+
+/// A set of users as the harness file states one: the file it is written in, as htpasswd
+/// writes one, a user a line as `user:hash`, each hash SHA-crypt's (`$5$` or `$6$`); `#`
+/// lines and blank lines skipped.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UsersFile {
+    /// The file, relative to the config file's directory unless it is absolute.
+    pub file: PathBuf,
 }
 
 /// A set of API keys as the harness file states one: the file it is written in, a key a
@@ -125,8 +140,8 @@ impl HarnessFile {
     /// The config the file states, with the certificates `read` from their files, the
     /// engine's `limits` read from theirs, and the key set of each issuer that names a file,
     /// in `key_sets` by the issuer's name, and each set of API keys read from its file, in
-    /// `api_keys` by its name. An issuer that states neither its keys nor a key set there has
-    /// no keys known.
+    /// `api_keys` by its name, and each set of users read from its file, in `users` by its
+    /// name. An issuer that states neither its keys nor a key set there has no keys known.
     #[must_use]
     pub fn into_config(
         self,
@@ -134,6 +149,7 @@ impl HarnessFile {
         limits: Option<Limits>,
         mut key_sets: BTreeMap<String, String>,
         api_keys: BTreeMap<String, String>,
+        users: BTreeMap<String, String>,
     ) -> Config {
         // Every section by name, so that one the model gains cannot be left out here.
         Config {
@@ -149,6 +165,7 @@ impl HarnessFile {
             system_authorities: Vec::new(),
             certificates: read,
             api_keys,
+            users,
             limits,
             issuers: self
                 .issuers
@@ -207,6 +224,7 @@ data_plane: { set_aside_ms: 7 }
             None,
             BTreeMap::new(),
             BTreeMap::new(),
+            BTreeMap::new(),
         );
         let mut stated: Config = serde_saphyr::from_str(SECTIONS).unwrap();
         stated.certificates.insert("shop".to_owned(), shop);
@@ -230,6 +248,7 @@ data_plane: { set_aside_ms: 7 }
             None,
             BTreeMap::from([("idp".to_owned(), r#"{"keys":[]}"#.to_owned())]),
             BTreeMap::new(),
+            BTreeMap::new(),
         );
         assert_eq!(
             config.issuers["idp"],
@@ -244,7 +263,13 @@ data_plane: { set_aside_ms: 7 }
             "{SECTIONS}issuers: {{ idp: {{ issuer: i, keys: {{ jwks: '{{\"keys\":[]}}' }} }} }}\n"
         );
         let file: HarnessFile = serde_saphyr::from_str(&inline).unwrap();
-        let config = file.into_config(BTreeMap::new(), None, BTreeMap::new(), BTreeMap::new());
+        let config = file.into_config(
+            BTreeMap::new(),
+            None,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         assert_eq!(
             config.issuers["idp"].keys,
             IssuerKeys::Jwks(r#"{"keys":[]}"#.to_owned())
@@ -258,8 +283,31 @@ data_plane: { set_aside_ms: 7 }
         let file: HarnessFile = serde_saphyr::from_str(&yaml).unwrap();
         assert_eq!(file.api_keys["shop"].file, PathBuf::from("keys/shop.keys"));
         let read = BTreeMap::from([("shop".to_owned(), "acme:ab\n".to_owned())]);
-        let config = file.into_config(BTreeMap::new(), None, BTreeMap::new(), read.clone());
+        let config = file.into_config(
+            BTreeMap::new(),
+            None,
+            BTreeMap::new(),
+            read.clone(),
+            BTreeMap::new(),
+        );
         assert_eq!(config.api_keys, read);
+    }
+
+    /// A set of users names its file, and the config it makes holds the set as read.
+    #[test]
+    fn a_harness_file_names_each_sets_users_file() {
+        let yaml = format!("{SECTIONS}users: {{ admins: {{ file: admins.htpasswd }} }}\n");
+        let file: HarnessFile = serde_saphyr::from_str(&yaml).unwrap();
+        assert_eq!(file.users["admins"].file, PathBuf::from("admins.htpasswd"));
+        let read = BTreeMap::from([("admins".to_owned(), "ann:$5$x$y\n".to_owned())]);
+        let config = file.into_config(
+            BTreeMap::new(),
+            None,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            read.clone(),
+        );
+        assert_eq!(config.users, read);
     }
 
     /// A certificate is its two files, both named; a key written into the file is refused.

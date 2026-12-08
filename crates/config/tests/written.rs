@@ -12,7 +12,13 @@ fn every_example_config_written_reads_back_the_same() {
     // The config a harness file states, without certificates or limits.
     let read = |yaml: &str| -> Config {
         let file: HarnessFile = serde_saphyr::from_str(yaml).unwrap();
-        file.into_config(BTreeMap::new(), None, BTreeMap::new(), BTreeMap::new())
+        file.into_config(
+            BTreeMap::new(),
+            None,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for path in [

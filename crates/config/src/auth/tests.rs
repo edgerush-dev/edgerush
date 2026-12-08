@@ -591,3 +591,144 @@ fn a_limit_keyed_by_an_api_keys_name_is_on_the_rule_that_takes_keys() {
         )]
     );
 }
+
+/// `Hello world!` under the salt `saltstring`, by `openssl passwd -5`.
+const HELLO: &str = "$5$saltstring$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5";
+
+/// A config whose rule `/api` takes the users of the set `admins`, by basic authentication
+/// in `realm`.
+fn with_users(realm: &str) -> Config {
+    let mut config = config(
+        "",
+        &format!("auth: {{ basic: {{ users: admins, realm: '{realm}' }} }}"),
+    );
+    config
+        .users
+        .insert("admins".to_owned(), format!("ann:{HELLO}\nbob:{HELLO}\n"));
+    config
+}
+
+/// A rule takes the users of a set the config holds, its 401 challenging in the realm it
+/// says; it establishes the user, read from `Authorization`, taken off unless it says to
+/// forward it.
+#[test]
+fn a_rule_takes_basic_users_of_a_set_the_config_holds() {
+    let compiled = compile(&with_users("shop admin")).unwrap();
+    let rule = compiled.rules_of(0)[0].clone();
+    let Some(
+        auth @ CompiledAuth::Basic {
+            users,
+            challenge,
+            forward_credentials,
+        },
+    ) = &rule.auth
+    else {
+        panic!("{:?}", rule.auth);
+    };
+    assert_eq!(users.len(), 2);
+    assert_eq!(challenge, "Basic realm=\"shop admin\", charset=\"UTF-8\"");
+    assert!(
+        !forward_credentials,
+        "left out, the credentials are taken off"
+    );
+    assert_eq!(auth.establishes(), Some(Method::Basic));
+    assert_eq!(auth.credential(), Some(("authorization", "`auth.user`")));
+}
+
+/// A realm its challenge cannot say, a set the config does not hold, and a set that cannot
+/// be read are refused; the last said once, of the set.
+#[test]
+fn basic_auth_that_cannot_be_served_is_refused() {
+    let rule = |problem: Problem| (Object::Route("shop".to_owned()), Some(0), problem);
+    let redirect = |problem: Problem| (Object::Route("shop".to_owned()), Some(1), problem);
+    for realm in ["", "say \"hi\"", "back\\slash", &"r".repeat(129)] {
+        assert_eq!(
+            problems(&with_users(realm)),
+            [rule(Problem::AuthRealm), redirect(Problem::AuthRealm)],
+            "{realm}"
+        );
+    }
+    assert!(compile(&with_users(&"r".repeat(128))).is_ok());
+    let mut other = with_users("shop");
+    other.users.clear();
+    assert_eq!(
+        problems(&other),
+        [
+            rule(Problem::UnknownUsers("admins".to_owned())),
+            redirect(Problem::UnknownUsers("admins".to_owned()))
+        ]
+    );
+    let mut unread = with_users("shop");
+    unread
+        .users
+        .insert("admins".to_owned(), "ann:$apr1$x$y\n".to_owned());
+    let said: Vec<String> = compile(&unread)
+        .unwrap_err()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "users `admins`: line 1: the user `ann`: its hash is not SHA-crypt, `$5$` or `$6$`: no other format is taken"
+        ],
+        "said once, of the set"
+    );
+}
+
+/// A limit keyed by the user is on the rule that takes basic credentials, and left off one
+/// that asks for a key; a header key on `Authorization` is refused there, naming
+/// `auth.user` instead.
+#[test]
+fn a_limit_keyed_by_the_user_is_on_the_rule_that_takes_basic_credentials() {
+    let limits = |config: &mut Config, keyed_by: &[(&str, &str)]| {
+        let limits: Vec<String> = keyed_by
+            .iter()
+            .map(|(name, key)| {
+                format!("{{ name: {name}, key: '{key}', model: {{ bucket: {{ rate: 10/s, burst: 10 }} }} }}")
+            })
+            .collect();
+        config.limits =
+            Some(serde_saphyr::from_str(&format!("limits: [{}]", limits.join(", "))).unwrap());
+        config.rate_limiting = Some(
+            serde_saphyr::from_str("{ mode: local, experimental_header_keys: true }").unwrap(),
+        );
+        config.routes[0].rules[0].rate_limits = keyed_by
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+    };
+    let mut config = with_users("shop");
+    limits(
+        &mut config,
+        &[("per-user", "auth.user"), ("per-key", "auth.api_key")],
+    );
+    let compiled = compile(&config).unwrap();
+    let names: Vec<&str> = compiled.rules_of(0)[0]
+        .limits
+        .iter()
+        .map(|limit| limit.name.as_str())
+        .collect();
+    assert_eq!(names, ["per-user"]);
+    assert_eq!(
+        compiled.unplaced_limits(),
+        [("per-key".to_owned(), Method::ApiKey)]
+    );
+    let mut config = with_users("shop");
+    limits(
+        &mut config,
+        &[("per-header", r#"headers["authorization"]"#)],
+    );
+    assert_eq!(
+        problems(&config),
+        [(
+            Object::Route("shop".to_owned()),
+            Some(0),
+            Problem::LimitKeyCredential {
+                limit: "per-header".to_owned(),
+                header: "authorization".to_owned(),
+                instead: "`auth.user`",
+            }
+        )]
+    );
+}

@@ -2978,8 +2978,9 @@ fn config_of(
         limits: None,
         // No AuthPolicy is translated yet.
         issuers: BTreeMap::new(),
-        // Nor an API key's, which AuthPolicy does not take yet.
+        // Nor an API key's or a user's, which AuthPolicy does not take yet.
         api_keys: BTreeMap::new(),
+        users: BTreeMap::new(),
     }
 }
 

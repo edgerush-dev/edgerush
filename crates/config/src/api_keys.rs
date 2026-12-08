@@ -19,11 +19,12 @@ pub const MOST_API_KEYS: usize = 1024;
 /// The longest a caller's name may be, a Secret's data key's.
 const MOST_NAME: usize = 253;
 
-/// A caller of a set, as [`CompiledApiKeys::find`] gives it: what a request keeps of the
-/// key it passed with. Four bytes, an `Option` of it no larger, so that a request's state
-/// holds it without growing.
+/// A caller of a set, an API key's or a user's, as [`CompiledApiKeys::find`] and
+/// [`crate::CompiledUsers::find`] give it, by its place in the set: what a request keeps of
+/// who it passed as. Four bytes, an `Option` of it no larger, so that a request's state
+/// holds it without growing; a rule takes one method, so one is enough.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Caller(NonZeroU32);
+pub struct Caller(pub(crate) NonZeroU32);
 
 /// A set of API keys, read: each key's digest, and the caller it is of.
 #[derive(Debug, Default)]

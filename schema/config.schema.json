@@ -99,6 +99,13 @@
       "additionalProperties": {
         "$ref": "#/$defs/Upstream"
       }
+    },
+    "users": {
+      "description": "The sets of users that rules take by basic authentication, by name, each naming its\nfile: read again with the config file.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/UsersFile"
+      }
     }
   },
   "additionalProperties": false,
@@ -199,6 +206,29 @@
       "additionalProperties": false,
       "required": [
         "weight"
+      ]
+    },
+    "BasicAuth": {
+      "description": "A rule's basic authentication: of which set of users, the realm it says it is, and\nwhether the backend is sent the credentials.",
+      "type": "object",
+      "properties": {
+        "forward_credentials": {
+          "description": "Whether a request that passed is sent on with its `Authorization` field. Left out,\nthe field is taken off before it goes to a backend or a mirror.",
+          "type": "boolean"
+        },
+        "realm": {
+          "description": "The realm a 401 names in its challenge (RFC 7617): visible ASCII and spaces but\nneither `\"` nor `\\`, at most 128 bytes.",
+          "type": "string"
+        },
+        "users": {
+          "description": "The set its users are of, by its name among the config's `users`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "users",
+        "realm"
       ]
     },
     "CertificateFiles": {
@@ -1888,6 +1918,19 @@
           ]
         },
         {
+          "description": "A user of a set it names, by basic authentication.",
+          "type": "object",
+          "properties": {
+            "basic": {
+              "$ref": "#/$defs/BasicAuth"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "basic"
+          ]
+        },
+        {
           "description": "Nothing can pass: the policy that would say what cannot be served, and every request\nis answered 500 (a gRPC call `UNAVAILABLE`), as a backend the control plane could not\nfollow is. Why, for `explain` and `test` to show; nothing acts on it.",
           "type": "object",
           "properties": {
@@ -2390,6 +2433,20 @@
       "additionalProperties": false,
       "required": [
         "server_name"
+      ]
+    },
+    "UsersFile": {
+      "description": "A set of users as the harness file states one: the file it is written in, as htpasswd\nwrites one, a user a line as `user:hash`, each hash SHA-crypt's (`$5$` or `$6$`); `#`\nlines and blank lines skipped.",
+      "type": "object",
+      "properties": {
+        "file": {
+          "description": "The file, relative to the config file's directory unless it is absolute.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file"
       ]
     },
     "ValueMatch": {

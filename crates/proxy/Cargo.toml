@@ -21,6 +21,8 @@ interop = []
 
 [dependencies]
 arc-swap.workspace = true
+# Basic authentication's credentials, decoded on the stack; already built for edgerush-jwt.
+base64.workspace = true
 boring.workspace = true
 bytes.workspace = true
 edgerush-certificates.workspace = true
@@ -102,8 +104,6 @@ tower-service = "0.3"
 serde-saphyr.workspace = true
 # Access-log records read back as what they are, JSON.
 serde_json.workspace = true
-# Keys and tokens made by the JWT tests, written as an issuer writes them.
-base64.workspace = true
 # "test-util" is what lets a test move the clock itself, so a test of a minute-long
 # deadline takes no time at all.
 tokio = { workspace = true, features = [

@@ -7,10 +7,10 @@
 //! is a new config.
 
 use crate::compile::{Object, Place, Problem};
-use crate::{CompiledApiKeys, ConfigError};
+use crate::{CompiledApiKeys, CompiledUsers, ConfigError};
 use edgerush_jwt::{Issuer, KeySet};
 use edgerush_rules::Method;
-use http::HeaderName;
+use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -55,6 +55,8 @@ pub enum RuleAuth {
     Jwt(JwtAuth),
     /// An API key of a set it names.
     ApiKey(ApiKeyAuth),
+    /// A user of a set it names, by basic authentication.
+    Basic(BasicAuth),
     /// Nothing can pass: the policy that would say what cannot be served, and every request
     /// is answered 500 (a gRPC call `UNAVAILABLE`), as a backend the control plane could not
     /// follow is. Why, for `explain` and `test` to show; nothing acts on it.
@@ -70,9 +72,27 @@ impl RuleAuth {
         match self {
             Self::Jwt(_) => Some(Method::Jwt),
             Self::ApiKey(_) => Some(Method::ApiKey),
+            Self::Basic(_) => Some(Method::Basic),
             Self::Invalid(_) => None,
         }
     }
+}
+
+/// A rule's basic authentication: of which set of users, the realm it says it is, and
+/// whether the backend is sent the credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BasicAuth {
+    /// The set its users are of, by its name among the config's `users`.
+    pub users: String,
+    /// The realm a 401 names in its challenge (RFC 7617): visible ASCII and spaces but
+    /// neither `"` nor `\`, at most 128 bytes.
+    pub realm: String,
+    /// Whether a request that passed is sent on with its `Authorization` field. Left out,
+    /// the field is taken off before it goes to a backend or a mirror.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_credentials: bool,
 }
 
 /// A rule's API key: from which header, of which set, and whether the backend is sent it.
@@ -131,6 +151,15 @@ pub enum CompiledAuth {
         /// Whether a request that passed keeps that header.
         forward_key: bool,
     },
+    /// A user of this set, by basic authentication.
+    Basic {
+        /// The set: each user's name and password hash.
+        users: Arc<CompiledUsers>,
+        /// What a 401 says in `WWW-Authenticate`: `Basic realm="…", charset="UTF-8"`.
+        challenge: HeaderValue,
+        /// Whether a request that passed keeps its `Authorization` field.
+        forward_credentials: bool,
+    },
     /// Nothing passes: answered 500.
     Invalid(Arc<str>),
 }
@@ -143,6 +172,7 @@ impl CompiledAuth {
         match self {
             Self::Jwt { .. } => Some(Method::Jwt),
             Self::ApiKey { .. } => Some(Method::ApiKey),
+            Self::Basic { .. } => Some(Method::Basic),
             Self::Invalid(_) => None,
         }
     }
@@ -157,6 +187,7 @@ impl CompiledAuth {
                 "`auth.principal`, or a claim, `auth.claims[\"sub\"]`",
             )),
             Self::ApiKey { header, .. } => Some((header.as_str(), "`auth.api_key`")),
+            Self::Basic { .. } => Some(("authorization", "`auth.user`")),
             Self::Invalid(_) => None,
         }
     }
@@ -246,17 +277,78 @@ pub(crate) fn compile_api_keys(
     CompiledApiKeySets { by_name, refused }
 }
 
-/// What `auth` asks of a rule's requests, checked against `issuers` and `api_keys`; every
-/// problem pushed to `errors` at `place`, the rule's.
+/// The sets of users of a config, read, by name; and the names of those refused, which a
+/// rule naming one says nothing more of.
+#[derive(Debug, Default)]
+pub(crate) struct CompiledUserSets {
+    by_name: BTreeMap<String, Arc<CompiledUsers>>,
+    refused: BTreeSet<String>,
+}
+
+/// The sets of users `sets` writes, by name; every problem pushed to `errors`.
+pub(crate) fn compile_users(
+    sets: &BTreeMap<String, String>,
+    errors: &mut Vec<ConfigError>,
+) -> CompiledUserSets {
+    let mut by_name = BTreeMap::new();
+    let mut refused = BTreeSet::new();
+    for (name, text) in sets {
+        match CompiledUsers::parse(text) {
+            Ok(users) => {
+                by_name.insert(name.clone(), Arc::new(users));
+            }
+            Err(error) => {
+                errors.push(Place::of(Object::Users(name.clone())).problem(Problem::Users(error)));
+                refused.insert(name.clone());
+            }
+        }
+    }
+    CompiledUserSets { by_name, refused }
+}
+
+/// The longest realm a rule may say.
+const LONGEST_REALM: usize = 128;
+
+/// What `auth` asks of a rule's requests, checked against `issuers`, `api_keys` and
+/// `users`; every problem pushed to `errors` at `place`, the rule's.
 pub(crate) fn rule_auth(
     auth: Option<&RuleAuth>,
     issuers: &CompiledIssuers,
     api_keys: &CompiledApiKeySets,
+    users: &CompiledUserSets,
     place: &Place,
     errors: &mut Vec<ConfigError>,
 ) -> Option<CompiledAuth> {
     match auth? {
         RuleAuth::Invalid(why) => Some(CompiledAuth::Invalid(why.as_str().into())),
+        RuleAuth::Basic(basic) => {
+            let realm = &basic.realm;
+            let challenge = (!realm.is_empty()
+                && realm.len() <= LONGEST_REALM
+                && realm.bytes().all(|byte| {
+                    (byte == b' ' || byte.is_ascii_graphic()) && byte != b'"' && byte != b'\\'
+                }))
+            .then(|| {
+                HeaderValue::try_from(format!("Basic realm=\"{realm}\", charset=\"UTF-8\"")).ok()
+            })
+            .flatten();
+            let Some(challenge) = challenge else {
+                errors.push(place.problem(Problem::AuthRealm));
+                return Some(CompiledAuth::Invalid("no realm".into()));
+            };
+            let Some(set) = users.by_name.get(&basic.users) else {
+                // A set refused is said once, of the set.
+                if !users.refused.contains(&basic.users) {
+                    errors.push(place.problem(Problem::UnknownUsers(basic.users.clone())));
+                }
+                return Some(CompiledAuth::Invalid("no users".into()));
+            };
+            Some(CompiledAuth::Basic {
+                users: Arc::clone(set),
+                challenge,
+                forward_credentials: basic.forward_credentials,
+            })
+        }
         RuleAuth::ApiKey(api_key) => {
             let header = HeaderName::from_bytes(api_key.header.as_bytes());
             let Ok(header) = header else {

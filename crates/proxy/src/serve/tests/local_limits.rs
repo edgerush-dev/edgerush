@@ -772,3 +772,103 @@ async fn a_limit_keyed_by_an_api_keys_name_counts_each_caller() {
         })
         .await;
 }
+
+/// A data plane whose `/orders` takes the users of the set `admins` — `ann` and `bob`, each
+/// of password `Hello world!` — and whose `/open` asks for none, both under the data plane's
+/// limit of two an hour for each user, enforced in local mode.
+fn under_user_limits(upstream: SocketAddr) -> Config {
+    let yaml = format!(
+        r#"
+listeners:
+  web: {{ address: "127.0.0.1:0", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{{ name: "*", falls_through: true }}]
+    rules:
+      - matches: [{{ path: {{ prefix: /orders }} }}]
+        auth: {{ basic: {{ users: admins, realm: shop }} }}
+        forward: {{ backends: [{{ upstream: up, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /open }} }}]
+        forward: {{ backends: [{{ upstream: up, weight: 1 }}] }}
+upstreams:
+  up: {{ load_balancer: p2c, endpoints: {{ listed: ["{upstream}"] }} }}
+"#
+    );
+    let mut config: Config = serde_saphyr::from_str(&yaml).unwrap();
+    let hash = "$5$saltstring$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5";
+    config
+        .users
+        .insert("admins".to_owned(), format!("ann:{hash}\nbob:{hash}\n"));
+    config.limits = Some(
+        serde_saphyr::from_str(
+            r#"global: { rate_limits: [per-user] }
+limits:
+  - { name: per-user, key: auth.user, model: { bucket: { rate: 2/h, burst: 2 } } }
+"#,
+        )
+        .unwrap(),
+    );
+    config.rate_limiting = local_mode();
+    config
+}
+
+/// A limit keyed by the user counts each user apart, after the credentials are taken off;
+/// a rule that asks for none is not under it.
+#[tokio::test]
+async fn a_limit_keyed_by_the_user_counts_each_user() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (upstream, _) = counting_upstream().await;
+            let config = under_user_limits(upstream);
+            let proxy = Arc::new(started(&config, NonZeroUsize::MIN));
+            let limits = H1Limits {
+                sweep: Duration::from_millis(20),
+                ..H1Limits::default()
+            };
+            let worker = Worker::made(Arc::clone(&proxy), limits, SHORT, 0, None);
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = socket.local_addr().unwrap();
+            let _maintained = tokio::task::spawn_local(Rc::clone(&worker).maintain());
+            let _serving = tokio::task::spawn_local(Rc::clone(&worker).serve(0, socket));
+            let get = |path: &str, user: &str| {
+                let field = if user.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "authorization: {}\r\n",
+                        crate::basic::field(user, "Hello world!")
+                    )
+                };
+                format!(
+                    "GET {path} HTTP/1.1\r\nhost: api.example.com\r\nconnection: close\r\n{field}\r\n"
+                )
+                .into_bytes()
+            };
+            let status = |answer: &str| answer[9..12].to_owned();
+            for _ in 0..2 {
+                let answer = h1_answer(front, &get("/orders", "ann")).await;
+                assert_eq!(status(&answer), "200", "{answer}");
+            }
+            let answer = h1_answer(front, &get("/orders", "ann")).await;
+            assert!(
+                answer.starts_with("HTTP/1.1 429 ")
+                    && answer.contains("\r\nratelimit: \"per-user\";r=0;"),
+                "{answer}"
+            );
+            let answer = h1_answer(front, &get("/orders", "bob")).await;
+            assert_eq!(status(&answer), "200", "{answer}");
+            for user in ["", "ann"] {
+                let answer = h1_answer(front, &get("/open", user)).await;
+                assert_eq!(status(&answer), "200", "{answer}");
+            }
+            let scrape = proxy.metrics();
+            for (outcome, count) in [("admitted", 3), ("refused", 1), ("unkeyed", 0)] {
+                let line = format!(
+                    "edgerush_rate_limit_decisions_total{{limit=\"per-user\",outcome=\"{outcome}\"}} {count}\n"
+                );
+                assert!(scrape.contains(&line), "{line}{scrape}");
+            }
+        })
+        .await;
+}

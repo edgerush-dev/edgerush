@@ -10,8 +10,8 @@
 use crate::asked::{Asked, Invalid};
 use edgerush_config::{
     Compiled, CompiledApiKeys, CompiledAuth, CompiledLimit, CompiledListener, CompiledModel,
-    CompiledRule, Config, ConfigError, EncodedSlash, Filter, HeaderChanges, MatchId, Matches,
-    PathChange, Protocol, RequestId, Rule, RuleAuth, Scheme, compile_with_matches,
+    CompiledRule, CompiledUsers, Config, ConfigError, EncodedSlash, Filter, HeaderChanges, MatchId,
+    Matches, PathChange, Protocol, RequestId, Rule, RuleAuth, Scheme, compile_with_matches,
 };
 use edgerush_proxy::Asked as Handshake;
 use edgerush_proxy::{Client, Decision, JwtKeys, KeyRefused, Rejection, decide_routed};
@@ -474,11 +474,20 @@ fn text(
             if let Some(verified) = &forward.verified {
                 field(&mut lines, "passed", passed(forward.rule, verified));
             }
-            // And the API key: its caller's name, never the key.
-            if let Some(CompiledAuth::ApiKey { keys, .. }) = &forward.rule.auth
-                && let Some(name) = forward.api_key.and_then(|at| keys.name(at))
-            {
-                field(&mut lines, "passed", vec![format!("api key of {name}")]);
+            // And the API key's caller or the user, by name, never the credential.
+            let passed = match &forward.rule.auth {
+                Some(CompiledAuth::ApiKey { keys, .. }) => forward
+                    .caller
+                    .and_then(|at| keys.name(at))
+                    .map(|name| format!("api key of {name}")),
+                Some(CompiledAuth::Basic { users, .. }) => forward
+                    .caller
+                    .and_then(|at| users.name(at))
+                    .map(|name| format!("user {name}")),
+                _ => None,
+            };
+            if let Some(passed) = passed {
+                field(&mut lines, "passed", vec![passed]);
             }
         }
         Ok(Decision::Redirect(redirected)) => {
@@ -559,6 +568,32 @@ fn auth_said(
                     "the key goes on to the backend"
                 } else {
                     "the key is taken off"
+                }
+                .to_owned(),
+            );
+            return said;
+        }
+        RuleAuth::Basic(basic) => {
+            let held = snapshot
+                .config
+                .users
+                .get(&basic.users)
+                .and_then(|text| CompiledUsers::parse(text).ok())
+                .map_or(0, |users| users.len());
+            let users = match held {
+                0 => "no users, so every request answers 401".to_owned(),
+                1 => "1 user".to_owned(),
+                many => format!("{many} users"),
+            };
+            said.push(format!(
+                "basic, of {}: {users}, realm {:?}",
+                basic.users, basic.realm
+            ));
+            said.push(
+                if basic.forward_credentials {
+                    "the credentials go on to the backend"
+                } else {
+                    "the credentials are taken off"
                 }
                 .to_owned(),
             );
@@ -1602,6 +1637,54 @@ rate_limiting: {{ mode: local }}
         let open = explained("/open", WITH_SUBJECT);
         assert!(!open.contains("passed"), "{open}");
         assert!(!open.contains("limits"), "{open}");
+    }
+
+    /// A rule taking basic credentials is shown with its set of users, how many it holds,
+    /// its realm and whether the credentials go on; a request that passed, with its user;
+    /// one refused, by its reason.
+    #[test]
+    fn a_rule_taking_basic_credentials_shows_its_users_and_the_user_that_passed() {
+        let yaml = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: api.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /orders } }]
+        auth: { basic: { users: admins, realm: shop admin } }
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+upstreams:
+  orders: { load_balancer: p2c, endpoints: { listed: [] } }
+"#;
+        let mut config: edgerush_config::Config = serde_saphyr::from_str(yaml).unwrap();
+        // `Hello world!` under the salt `saltstring`, by `openssl passwd -5`.
+        config.users.insert(
+            "admins".to_owned(),
+            "ann:$5$saltstring$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5\n".to_owned(),
+        );
+        let snapshot = Snapshot::new(config).unwrap();
+        let web = snapshot.listener("web").unwrap();
+        let explained = |fields: &[&str]| {
+            let asked = asked("1.1", "GET", "http://api.example.com/orders/7", fields);
+            snapshot.explain(web, &asked).unwrap().text()
+        };
+        // `ann:Hello world!`, in base64.
+        let passed = explained(&["Authorization: Basic YW5uOkhlbGxvIHdvcmxkIQ=="]);
+        assert!(
+            passed.contains(
+                "\nauth      basic, of admins: 1 user, realm \"shop admin\"\n          the credentials are taken off\n"
+            ),
+            "{passed}"
+        );
+        assert!(passed.contains("\npassed    user ann\n"), "{passed}");
+        // `ann:Hello`.
+        let refused = explained(&["Authorization: Basic YW5uOkhlbGxv"]);
+        assert!(
+            refused.ends_with("answer    401 auth_basic_wrong_password\n"),
+            "{refused}"
+        );
     }
 
     /// A rule taking API keys is shown with the header and the set it reads, how many keys

@@ -38,6 +38,8 @@ edgerush-jwt = { path = "../crates/jwt" }
 edgerush-explain = { path = "../crates/explain" }
 edgerush-filters = { path = "../crates/filters", features = ["reference"] }
 edgerush-proxy = { path = "../crates/proxy", features = ["fuzzing"] }
+# Basic credentials, written as a client writes them; already built for the proxy.
+base64 = "0.22"
 # The rate-limiting service's messages, decoded as the service decodes them, and its pod's
 # config file, read and checked as the pod reads it.
 edgerush-ratelimit = { path = "../crates/ratelimit" }
@@ -290,6 +292,20 @@ bench = false
 [[bin]]
 name = "api_keys"
 path = "fuzz_targets/api_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "users"
+path = "fuzz_targets/users.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "basic_credentials"
+path = "fuzz_targets/basic_credentials.rs"
 test = false
 doc = false
 bench = false

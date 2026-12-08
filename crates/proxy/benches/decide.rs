@@ -114,6 +114,30 @@ fn keyed() -> Compiled {
     compile(&config).expect("valid config")
 }
 
+/// The shop with a rule `/admin` taking basic credentials of a set of two: `ann`, hashed as
+/// `$6$` of 5,000 rounds, the most taken, and `bob`, as `$5$` of 1,000, the fewest; each's
+/// password `Hello world!`.
+fn with_users() -> Compiled {
+    let rule = "    rules:
+      - matches:
+          - path: { prefix: /admin }
+        auth: { basic: { users: admins, realm: shop } }
+        forward:
+          backends:
+            - { upstream: pages, weight: 1 }
+";
+    let yaml = SHOP.replacen("    rules:\n", rule, 1);
+    let mut config: Config = serde_saphyr::from_str(&yaml).expect("valid YAML");
+    config.users.insert(
+        "admins".to_owned(),
+        "ann:$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1
+bob:$5$rounds=1000$saltstring$z/y8l95GSjij6uHx2xAJer7YCODLtrhIxItWC13D4g5
+"
+        .to_owned(),
+    );
+    compile(&config).expect("valid config")
+}
+
 /// The same over TLS, on a port two listeners share: the shop's, and a catch-all.
 fn shared() -> Compiled {
     secured(r#"[{ hostnames: [{ name: shop.example.com }] }, { hostnames: [{ name: "*" }] }]"#)
@@ -281,6 +305,33 @@ fn draw() -> u64 {
         "/orders/42",
         Some("shop.example.com"),
         &[("x-api-key", "key-9999999999999999")]
+    ))
+)]
+#[bench::basic_passes_5000_rounds(
+    with_users(),
+    peer(),
+    mapped(head_with(
+        "/admin/orders",
+        Some("shop.example.com"),
+        &[("authorization", "Basic YW5uOkhlbGxvIHdvcmxkIQ==")]
+    ))
+)]
+#[bench::basic_passes_1000_rounds(
+    with_users(),
+    peer(),
+    mapped(head_with(
+        "/admin/orders",
+        Some("shop.example.com"),
+        &[("authorization", "Basic Ym9iOkhlbGxvIHdvcmxkIQ==")]
+    ))
+)]
+#[bench::basic_unknown_user(
+    with_users(),
+    peer(),
+    mapped(head_with(
+        "/admin/orders",
+        Some("shop.example.com"),
+        &[("authorization", "Basic Y2Fyb2w6SGVsbG8gd29ybGQh")]
     ))
 )]
 #[bench::tls_usual_form(
