@@ -51,7 +51,8 @@ struct Plane {
     address: String,
     heard: mpsc::UnboundedReceiver<Heard>,
     offers: watch::Sender<Served>,
-    gateway: watch::Sender<Arc<[IpAddr]>>,
+    /// The gateway's addresses: none known until they are, known to be none at the start.
+    gateway: watch::Sender<Option<Arc<[IpAddr]>>>,
     tls: watch::Sender<Arc<SslAcceptor>>,
     stop: Option<oneshot::Sender<()>>,
     served: JoinHandle<Result<(), ServeError>>,
@@ -88,7 +89,7 @@ impl Plane {
         let address = listener.local_addr().unwrap().to_string();
         let (tls, accepting) = watch::channel(Arc::new(acceptor(credentials).unwrap()));
         let (offers, offered) = watch::channel(served);
-        let (gateway, addresses) = watch::channel::<Arc<[IpAddr]>>(Arc::from([]));
+        let (gateway, addresses) = watch::channel::<Option<Arc<[IpAddr]>>>(Some(Arc::from([])));
         let (said, heard) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel::<()>();
         let served = tokio::spawn(serve(
@@ -1026,7 +1027,7 @@ async fn a_stream_goes_on_once_the_gateways_addresses_can_no_longer_change() {
     let mut plane = Plane::start(&credentials(&authority, &["control.test"]), Some(offer)).await;
     drop(std::mem::replace(
         &mut plane.gateway,
-        watch::channel::<Arc<[IpAddr]>>(Arc::from([])).0,
+        watch::channel::<Option<Arc<[IpAddr]>>>(Some(Arc::from([]))).0,
     ));
     let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
     let (mut running, following) = follower(&plane.address, "control.test", tls, |_| false);
@@ -1048,17 +1049,14 @@ enum Handed {
     Gateway(Vec<IpAddr>),
 }
 
-/// The gateway's addresses reach a data plane before the config it runs, and again each
-/// time they change, while the config is not sent again.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_gateways_addresses_come_before_the_config_and_again_as_they_change() {
-    let authority = Authority::new("stream");
-    let offer = Offer::new(&config(80), None, &mut Versions::new(7)).unwrap();
-    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), Some(offer)).await;
-    let first: Vec<IpAddr> = vec!["10.244.0.5".parse().unwrap()];
-    plane.gateway.send_replace(Arc::from(first.clone()));
-    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
-    let (handed, mut handing) = mpsc::unbounded_channel();
+/// A data plane following `plane`, as one trusting `authority` dials it, and what it is
+/// handed, in order.
+fn handed_over(
+    plane: &Plane,
+    authority: &Authority,
+) -> (JoinHandle<Ended>, mpsc::UnboundedReceiver<Handed>) {
+    let tls = connector(&credentials(authority, &["data-plane"])).unwrap();
+    let (handed, handing) = mpsc::unbounded_channel();
     let address = plane.address.clone();
     let following = tokio::spawn(async move {
         let mut staging = Staging::new();
@@ -1079,6 +1077,70 @@ async fn the_gateways_addresses_come_before_the_config_and_again_as_they_change(
         )
         .await
     });
+    (following, handing)
+}
+
+/// A control plane that has not listed the gateway's own pods yet sends a data plane that
+/// dials it nothing, neither addresses nor config, so that one reconnecting keeps the
+/// addresses it holds; once they are known, they come first and the config after (03 §6).
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_sent_until_the_gateways_addresses_are_known() {
+    let authority = Authority::new("stream");
+    let offer = Offer::new(&config(80), None, &mut Versions::new(7)).unwrap();
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), Some(offer)).await;
+    plane.gateway.send_replace(None);
+    let (following, mut handing) = handed_over(&plane, &authority);
+    assert!(matches!(plane.next().await, Heard::Opened { .. }));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        handing.try_recv().is_err(),
+        "sent before the gateway's addresses were known"
+    );
+    let first: Vec<IpAddr> = vec!["10.244.0.5".parse().unwrap()];
+    plane.gateway.send_replace(Some(Arc::from(first.clone())));
+    assert_eq!(
+        within(&mut handing, "the first addresses").await,
+        Handed::Gateway(first)
+    );
+    assert_eq!(within(&mut handing, "the config").await, Handed::Config);
+    plane.signal();
+    ended(following, "the stream stopped").await;
+    plane.join().await;
+}
+
+/// A control plane whose gateway's addresses can no longer become known, whoever says them
+/// gone first, sends nothing at all, however long the stream lasts, and keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_ever_sent_where_the_gateways_addresses_can_never_be_known() {
+    let authority = Authority::new("stream");
+    let offer = Offer::new(&config(80), None, &mut Versions::new(7)).unwrap();
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), Some(offer)).await;
+    plane.gateway.send_replace(None);
+    drop(std::mem::replace(
+        &mut plane.gateway,
+        watch::channel::<Option<Arc<[IpAddr]>>>(None).0,
+    ));
+    let (following, mut handing) = handed_over(&plane, &authority);
+    assert!(matches!(plane.next().await, Heard::Opened { .. }));
+    plane.offer(Offer::new(&config(81), None, &mut Versions::new(8)).unwrap());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(handing.try_recv().is_err(), "sent with no addresses known");
+    assert!(!following.is_finished(), "the stream ended");
+    plane.signal();
+    ended(following, "the stream stopped").await;
+    plane.join().await;
+}
+
+/// The gateway's addresses reach a data plane before the config it runs, and again each
+/// time they change, while the config is not sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gateways_addresses_come_before_the_config_and_again_as_they_change() {
+    let authority = Authority::new("stream");
+    let offer = Offer::new(&config(80), None, &mut Versions::new(7)).unwrap();
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), Some(offer)).await;
+    let first: Vec<IpAddr> = vec!["10.244.0.5".parse().unwrap()];
+    plane.gateway.send_replace(Some(Arc::from(first.clone())));
+    let (following, mut handing) = handed_over(&plane, &authority);
     assert_eq!(
         within(&mut handing, "the first addresses").await,
         Handed::Gateway(first)
@@ -1088,7 +1150,7 @@ async fn the_gateways_addresses_come_before_the_config_and_again_as_they_change(
     assert!(matches!(plane.next().await, Heard::Opened { .. }));
     assert!(matches!(plane.next().await, Heard::Reported(_)));
     let more: Vec<IpAddr> = vec!["10.244.0.5".parse().unwrap(), "fd00::6".parse().unwrap()];
-    plane.gateway.send_replace(Arc::from(more.clone()));
+    plane.gateway.send_replace(Some(Arc::from(more.clone())));
     assert_eq!(
         within(&mut handing, "the addresses changed").await,
         Handed::Gateway(more)

@@ -853,7 +853,7 @@ fn proxy_serves_what_its_control_plane_sends_and_follows_it() -> io::Result<()> 
             }
         };
         let (_kept, addresses) =
-            tokio::sync::watch::channel::<Arc<[std::net::IpAddr]>>(Arc::from([]));
+            tokio::sync::watch::channel::<Option<Arc<[std::net::IpAddr]>>>(Some(Arc::from([])));
         serve(
             listener,
             accepting,
@@ -1106,7 +1106,7 @@ fn readiness_waits_for_the_first_config_that_runs_and_holds_after() -> io::Resul
     let _serving = runtime.spawn(async move {
         let listener = tokio::net::TcpListener::from_std(listener).expect("a listener");
         let (_kept, addresses) =
-            tokio::sync::watch::channel::<Arc<[std::net::IpAddr]>>(Arc::from([]));
+            tokio::sync::watch::channel::<Option<Arc<[std::net::IpAddr]>>>(Some(Arc::from([])));
         serve(
             listener,
             accepting,

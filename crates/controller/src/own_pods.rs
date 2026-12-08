@@ -138,16 +138,26 @@ fn parts(services: &BTreeSet<Named>) -> BTreeSet<Scope> {
 /// namespace of each data plane's Service `planes` says, and publishes on `out` the
 /// addresses of [`services`]' endpoints, for `control_plane`, its rate-limiting service and
 /// those data planes, each time they change, until no one holds a receiver of `out`.
-/// Nothing is published until the namespaces first followed have been listed whole; one
-/// added after is taken in once it is; while a follow fails, the last addresses of its
-/// namespace are kept. With `replicas`, the control plane's [`replicas`] are published on
-/// it likewise. Each failure is said to `say`. For a `LocalSet`.
+/// Nothing is published until whom the control plane serves is known, once `served` holds
+/// something (without it, `planes` are fixed and known from the start), and every
+/// namespace of the data planes it then serves, while still followed, has been listed
+/// whole: `out` is left as it was, none known, however long that takes, as a data plane may
+/// already hold any of their pods (03 §6). A namespace followed after that, of a DataPlane
+/// added, is not waited on, and is taken in once it is listed: no data plane holds its pods
+/// yet. While a follow fails, the last addresses of its namespace are kept. With `replicas`,
+/// the control plane's [`replicas`] are published on it once the namespaces first followed
+/// have been listed, and as they change. Each failure is said to `say`. For a `LocalSet`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each a follow it takes or hands on"
+)]
 pub async fn follow_own_pods(
     api: ApiServer,
     namespace: String,
     control_plane: String,
     mut planes: watch::Receiver<Planes>,
-    out: watch::Sender<Arc<[IpAddr]>>,
+    mut served: Option<watch::Receiver<Option<BTreeSet<String>>>>,
+    out: watch::Sender<Option<Arc<[IpAddr]>>>,
     replicas_out: Option<watch::Sender<Arc<[Replica]>>>,
     say: impl Fn(&str) + 'static,
 ) {
@@ -165,35 +175,56 @@ pub async fn follow_own_pods(
             ));
         },
     ));
+    // The namespaces the first addresses wait on, once whom the control plane serves is
+    // known; and whether they have been published.
+    let mut awaited: Option<BTreeSet<Scope>> = None;
+    let mut published = false;
+    // Whether `served` can still change.
+    let mut serving = true;
     loop {
         tokio::select! {
             changed = listed.changed() => if changed.is_err() { return },
-            changed = planes.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                wanted = services(&namespace, &control_plane, &planes.borrow_and_update());
-                parting.send_if_modified(|held| {
-                    let now = Some(parts(&wanted));
-                    let changed = *held != now;
-                    *held = now;
-                    changed
-                });
-            }
+            changed = planes.changed() => if changed.is_err() { return },
+            changed = told(&mut served), if serving => serving = changed,
             () = out.closed() => return,
         }
-        let now = Arc::clone(&listed.borrow_and_update());
-        if !now.listed {
-            continue;
-        }
-        let objects = now.objects();
-        let found = addresses(&objects, &wanted);
-        out.send_if_modified(|sent| {
-            let changed = *sent != found;
-            *sent = Arc::clone(&found);
+        // Whatever woke it, the settings are read: `served` is said beside them, in either
+        // order.
+        wanted = services(&namespace, &control_plane, &planes.borrow_and_update());
+        let following = parts(&wanted);
+        parting.send_if_modified(|held| {
+            let changed = held.as_ref() != Some(&following);
+            if changed {
+                *held = Some(following.clone());
+            }
             changed
         });
-        if let Some(replicas_out) = &replicas_out {
+        if awaited.is_none()
+            && served
+                .as_ref()
+                .is_none_or(|served| served.borrow().is_some())
+        {
+            awaited = Some(following.clone());
+        }
+        let now = Arc::clone(&listed.borrow_and_update());
+        published = published
+            || awaited.as_ref().is_some_and(|awaited| {
+                awaited
+                    .intersection(&following)
+                    .all(|part| now.listed_in(part))
+            });
+        let objects = now.objects();
+        if published {
+            let found = Some(addresses(&objects, &wanted));
+            out.send_if_modified(|sent| {
+                let changed = *sent != found;
+                sent.clone_from(&found);
+                changed
+            });
+        }
+        if now.listed
+            && let Some(replicas_out) = &replicas_out
+        {
             let found: Arc<[Replica]> = replicas(&objects, &namespace, &control_plane).into();
             replicas_out.send_if_modified(|sent| {
                 let changed = *sent != found;
@@ -201,6 +232,14 @@ pub async fn follow_own_pods(
                 changed
             });
         }
+    }
+}
+
+/// Whether `served` changed, once it does: false once nobody says it, and never without it.
+async fn told(served: &mut Option<watch::Receiver<Option<BTreeSet<String>>>>) -> bool {
+    match served {
+        Some(served) => served.changed().await.is_ok(),
+        None => std::future::pending().await,
     }
 }
 
