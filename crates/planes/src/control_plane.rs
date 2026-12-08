@@ -108,8 +108,11 @@ pub struct ControlPlaneRateLimitingService {
     #[serde(default = "default_control_plane_rate_limiting_service_forwarder_decides")]
     pub forwarder_decides: bool,
     /// MaxKeyBytes is what the keys may take in each pod's memory: past it,
-    /// keys are evicted, and start again full. Half the pods' memory limit
-    /// unless said, and with no memory limit 268,435,456 (256 MiB).
+    /// keys are evicted, and start again full. At most half the pods' memory
+    /// limit, the other half kept for what copying keys to the other pods
+    /// holds; a pod whose own limit is less runs at half of that. Half the
+    /// limit unless said, and with no memory limit half of what each pod's
+    /// cgroup has, 268,435,456 (256 MiB) where it has none.
     #[serde(rename = "maxKeyBytes")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_key_bytes: Option<i64>,

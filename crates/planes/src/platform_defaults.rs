@@ -273,8 +273,10 @@ pub struct PlatformDefaultsGatewayClassesDataPlaneRateLimiting {
     /// MaxKeyBytes is what the limits' keys may hold, once for the data plane's
     /// process: past it, keys are evicted, and start again full. Unless said, a
     /// quarter of the memory limit, or, where more, what the proxy's workers could
-    /// never use of it, less half again; 268,435,456 (256 MiB) with no memory
-    /// limit. It and half as much again must be below the memory limit. Not under
+    /// never use of it, less half again; with no memory limit, worked out so by
+    /// each proxy from the limit its cgroup has, 268,435,456 (256 MiB) where it has
+    /// none. It and half as much again must be below the memory limit, and a proxy
+    /// cuts it to what leaves each of its workers room beside it. Not under
     /// Disabled, which keeps no keys. A change rolls the proxies.
     #[serde(rename = "maxKeyBytes")]
     #[serde(default, skip_serializing_if = "Option::is_none")]

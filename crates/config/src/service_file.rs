@@ -124,7 +124,10 @@ pub struct ServiceStore {
 pub struct ServiceKeys {
     /// Bytes the keys may take in memory, worked out from what each key keeps, past which
     /// those that may be forgotten soonest are evicted, down to nine tenths, a bounded number
-    /// each cycle. 256 MiB when left out.
+    /// each cycle. Never more than half the memory limit the pod's cgroup sets it, the other
+    /// half kept for what copying to the other pods holds beside the keys: a cap past that is
+    /// cut to it, and the start says so. Half that limit when left out; 256 MiB where the pod
+    /// has none.
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
     pub max_bytes: Option<u64>,

@@ -31,6 +31,7 @@
 
 use crate::per_core::CONNECTIONS_PER_WORKER;
 use edgerush_config::memory::{default_max_key_bytes, set_aside};
+pub(crate) use edgerush_control_service::memory_limit::{Memory, memory};
 use edgerush_control_service::open_files::OpenFiles;
 use edgerush_proxy::{H1Limits, KeyCap};
 use std::num::NonZeroUsize;
@@ -55,10 +56,6 @@ const CONNECTION_FLOOR: u64 = {
         dearer
     }
 };
-
-/// Where the pod's limit is read, in a cgroup namespace or not.
-#[cfg(target_os = "linux")]
-const CGROUPS: &str = "/sys/fs/cgroup";
 
 /// Open files kept for what is not a client's connection: the listening sockets, the
 /// scrape's, the health checker's probes, files. Never more than half of a small limit.
@@ -222,87 +219,6 @@ pub(crate) struct Connections {
     pub(crate) set_by: &'static str,
     /// In bytes; none with no memory limit.
     pub(crate) memory: Option<usize>,
-}
-
-/// What memory the pod may use, as its cgroup says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Memory {
-    /// No limit, or none that could be read: no cgroup v2, a platform without cgroups, or
-    /// `max` in both files.
-    NoLimit,
-    /// The lower of `memory.max` and `memory.high`, and which of them it is.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "only Linux has cgroups to read")
-    )]
-    Limit { bytes: u64, from: &'static str },
-}
-
-/// The pod's memory limit, read from the process's own cgroup (Linux, cgroup v2).
-#[cfg(target_os = "linux")]
-pub(crate) fn memory() -> Memory {
-    let Ok(cgroups) = std::fs::read_to_string("/proc/self/cgroup") else {
-        return Memory::NoLimit;
-    };
-    let Some(own) = cgroup_of(&cgroups) else {
-        return Memory::NoLimit;
-    };
-    let directory = std::path::Path::new(CGROUPS).join(own.trim_start_matches('/'));
-    let read = |file: &str| {
-        std::fs::read_to_string(directory.join(file))
-            .ok()
-            .and_then(|written| limit_in(&written))
-    };
-    lower(read("memory.max"), read("memory.high"))
-}
-
-/// There are no cgroups to read.
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn memory() -> Memory {
-    Memory::NoLimit
-}
-
-/// The process's cgroup v2 path in what `/proc/self/cgroup` says: the line `0::<path>`,
-/// `/` inside a cgroup namespace. None where there is no cgroup v2.
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(dead_code, reason = "only Linux has cgroups to read")
-)]
-fn cgroup_of(cgroups: &str) -> Option<&str> {
-    cgroups.lines().find_map(|line| line.strip_prefix("0::"))
-}
-
-/// The limit a cgroup's `memory.max` or `memory.high` says, none for `max`. What cannot be
-/// read is taken as no limit, never as a small one.
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(dead_code, reason = "only Linux has cgroups to read")
-)]
-fn limit_in(written: &str) -> Option<u64> {
-    written.trim().parse().ok()
-}
-
-/// The lower of the two limits that are there, and which it is.
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(dead_code, reason = "only Linux has cgroups to read")
-)]
-fn lower(max: Option<u64>, high: Option<u64>) -> Memory {
-    match (max, high) {
-        (None, None) => Memory::NoLimit,
-        (Some(bytes), None) => Memory::Limit {
-            bytes,
-            from: "memory.max",
-        },
-        (Some(max), Some(high)) if max <= high => Memory::Limit {
-            bytes: max,
-            from: "memory.max",
-        },
-        (_, Some(bytes)) => Memory::Limit {
-            bytes,
-            from: "memory.high",
-        },
-    }
 }
 
 /// What each of `workers` may hold for requests under `memory`, what the keys leave of the
@@ -619,53 +535,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_cgroup_is_the_v2_line_of_proc_self_cgroup() {
-        // In a cgroup namespace, as a pod's container is.
-        assert_eq!(cgroup_of("0::/\n"), Some("/"));
-        assert_eq!(
-            cgroup_of("0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-2.scope\n"),
-            Some("/kubepods.slice/kubepods-pod1.slice/cri-containerd-2.scope")
-        );
-        // Hybrid hierarchies list v1 controllers before it.
-        assert_eq!(
-            cgroup_of("12:memory:/docker/abc\n0::/docker/abc\n"),
-            Some("/docker/abc")
-        );
-        // cgroup v1 only: no limit is read.
-        assert_eq!(cgroup_of("4:memory:/docker/abc\n"), None);
-        assert_eq!(cgroup_of(""), None);
-    }
-
-    #[test]
-    fn a_limit_is_a_number_and_max_or_anything_else_is_none() {
-        assert_eq!(limit_in("536870912\n"), Some(512 * MIB));
-        assert_eq!(limit_in("max\n"), None);
-        assert_eq!(limit_in(""), None);
-        assert_eq!(limit_in("-1\n"), None);
-    }
-
-    #[test]
-    fn the_limit_is_the_lower_of_max_and_high() {
-        assert_eq!(lower(None, None), Memory::NoLimit);
-        assert_eq!(lower(Some(GIB), None), limited(GIB));
-        assert_eq!(
-            lower(Some(GIB), Some(900 * MIB)),
-            Memory::Limit {
-                bytes: 900 * MIB,
-                from: "memory.high"
-            }
-        );
-        assert_eq!(lower(Some(GIB), Some(2 * GIB)), limited(GIB));
-        assert_eq!(
-            lower(None, Some(GIB)),
-            Memory::Limit {
-                bytes: GIB,
-                from: "memory.high"
-            }
-        );
-    }
-
     const GIB: u64 = 1024 * MIB;
 
     #[test]
@@ -939,22 +808,5 @@ mod tests {
                 ),
             }
         }
-    }
-
-    /// What is read from the process's own cgroup agrees with its files, read by hand.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_pods_limit_is_what_its_cgroup_files_say() {
-        let cgroups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-        let expected = cgroup_of(&cgroups).map_or(Memory::NoLimit, |own| {
-            let directory = std::path::Path::new(CGROUPS).join(own.trim_start_matches('/'));
-            let file = |name: &str| {
-                std::fs::read_to_string(directory.join(name))
-                    .ok()
-                    .and_then(|text| text.trim().parse::<u64>().ok())
-            };
-            lower(file("memory.max"), file("memory.high"))
-        });
-        assert_eq!(memory(), expected);
     }
 }
