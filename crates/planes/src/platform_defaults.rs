@@ -68,6 +68,15 @@ pub struct PlatformDefaultsGatewayClasses {
 /// generated DataPlane serves its Gateway alone.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct PlatformDefaultsGatewayClassesDataPlane {
+    /// DrainDelaySeconds is how long a pod told to stop keeps accepting new
+    /// connections before it drains: as long as a load balancer in front of the
+    /// Service may take to stop sending it new ones, which it learns of only by its
+    /// own health checks. Changed, it rolls the pods. 0 gives the wait up: a pod
+    /// drains as soon as it is told to stop, and a connection a load balancer still
+    /// sends it is refused.
+    #[serde(rename = "drainDelaySeconds")]
+    #[serde(default = "default_platform_defaults_gateway_classes_data_plane_drain_delay_seconds")]
+    pub drain_delay_seconds: i32,
     /// IPFamily is what each port is bound on, and the families of the data plane's
     /// Service:
     ///
@@ -699,7 +708,13 @@ fn default_platform_defaults_spec() -> PlatformDefaultsSpec {
 /// The schema's default.
 #[rustfmt::skip]
 fn default_platform_defaults_gateway_classes_data_plane() -> PlatformDefaultsGatewayClassesDataPlane {
-    PlatformDefaultsGatewayClassesDataPlane { ip_family: default_platform_defaults_gateway_classes_data_plane_ip_family(), replicas: default_platform_defaults_gateway_classes_data_plane_replicas(), service: default_platform_defaults_gateway_classes_data_plane_service(), ..Default::default() }
+    PlatformDefaultsGatewayClassesDataPlane { drain_delay_seconds: default_platform_defaults_gateway_classes_data_plane_drain_delay_seconds(), ip_family: default_platform_defaults_gateway_classes_data_plane_ip_family(), replicas: default_platform_defaults_gateway_classes_data_plane_replicas(), service: default_platform_defaults_gateway_classes_data_plane_service(), ..Default::default() }
+}
+
+/// The schema's default.
+#[rustfmt::skip]
+fn default_platform_defaults_gateway_classes_data_plane_drain_delay_seconds() -> i32 {
+    30
 }
 
 /// The schema's default.

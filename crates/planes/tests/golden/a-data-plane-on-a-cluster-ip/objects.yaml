@@ -103,6 +103,8 @@ spec:
         - /etc/edgerush/identity/tls.key
         - --authorities
         - /etc/edgerush/identity/ca.crt
+        - --health
+        - "[::]:19081"
         env:
         - name: POD_IPS
           valueFrom:
@@ -110,6 +112,16 @@ spec:
               fieldPath: status.podIPs
         image: edgerush:golden
         name: edgerush
+        ports:
+        - containerPort: 19081
+          name: health
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /ready
+            port: health
+          periodSeconds: 2
+          timeoutSeconds: 1
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -130,6 +142,7 @@ spec:
         - name: net.ipv4.ip_unprivileged_port_start
           value: "0"
       serviceAccountName: edgerush-proxy-inside
+      terminationGracePeriodSeconds: 30
       topologySpreadConstraints:
       - labelSelector:
           matchLabels:
