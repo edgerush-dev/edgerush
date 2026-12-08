@@ -36,9 +36,10 @@ use k8s_openapi::api::autoscaling::v2::{
 };
 use k8s_openapi::api::core::v1::{
     Capabilities, ConfigMap, Container, ContainerPort, EnvVar, EnvVarSource, HTTPGetAction,
-    ObjectFieldSelector, PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements,
-    SeccompProfile, SecretVolumeSource, SecurityContext, Service, ServiceAccount, ServicePort,
-    ServiceSpec, Sysctl, TopologySpreadConstraint, Volume, VolumeMount,
+    Lifecycle, LifecycleHandler, ObjectFieldSelector, PodSecurityContext, PodSpec, PodTemplateSpec,
+    Probe, ResourceRequirements, SeccompProfile, SecretVolumeSource, SecurityContext, Service,
+    ServiceAccount, ServicePort, ServiceSpec, SleepAction, Sysctl, TopologySpreadConstraint,
+    Volume, VolumeMount,
 };
 use k8s_openapi::api::networking::v1::{Ingress, IngressClass, IngressClassSpec};
 use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec};
@@ -119,6 +120,10 @@ pub const MANAGED_BY: &str = "edgerush-operator";
 /// translation refuses a Gateway's listener over TCP there, and the DataPlane's CRD an
 /// Ingress port there (05 §1). Far from the ports listeners commonly state.
 pub const PROXY_HEALTH_PORT: u16 = 19081;
+/// How long a data plane's pod has, once told to stop and past its `drainDelaySeconds`, to
+/// drain and exit: the proxy's own drain, 29 s, and the flush of its access logs after it
+/// (03 §10).
+const PROXY_DRAIN_SECONDS: i64 = 30;
 
 /// The port the control plane serves its data planes' streams on.
 const STREAM_PORT: i32 = 9443;
@@ -1066,6 +1071,13 @@ pub fn for_data_plane(
     )
     .map_err(Error::Cpu)?;
     let autoscaled = spec.replicas.max.is_some_and(|max| max > spec.replicas.min);
+    // Its readiness on every address of its family, as its listeners bind (04 §2).
+    let any = match spec.ip_family.as_str() {
+        "IPv4" => "0.0.0.0",
+        "IPv6" | "Dual" => "[::]",
+        other => return Err(Error::IpFamily(other.to_owned())),
+    };
+    let delay = i64::from(spec.drain_delay_seconds);
     let container = Container {
         name: "edgerush".to_owned(),
         image: Some(install.image.clone()),
@@ -1086,7 +1098,33 @@ pub fn for_data_plane(
             format!("{IDENTITY_MOUNT}/tls.key"),
             "--authorities".to_owned(),
             format!("{IDENTITY_MOUNT}/ca.crt"),
+            // Its readiness, which its probe asks (03 §10).
+            "--health".to_owned(),
+            format!("{any}:{PROXY_HEALTH_PORT}"),
         ]),
+        ports: Some(vec![port("health", i32::from(PROXY_HEALTH_PORT))]),
+        // In its Service once it serves its first config, out of it once it stops (05 §5):
+        // asked often, so that a pod serves soon after it can.
+        readiness_probe: Some(Probe {
+            http_get: Some(HTTPGetAction {
+                path: Some("/ready".to_owned()),
+                port: IntOrString::String("health".to_owned()),
+                ..HTTPGetAction::default()
+            }),
+            period_seconds: Some(2),
+            timeout_seconds: Some(1),
+            failure_threshold: Some(3),
+            ..Probe::default()
+        }),
+        // Told to stop, it keeps accepting while its load balancer learns it is going, and
+        // only then is sent SIGTERM (05 §5).
+        lifecycle: (delay > 0).then(|| Lifecycle {
+            pre_stop: Some(LifecycleHandler {
+                sleep: Some(SleepAction { seconds: delay }),
+                ..LifecycleHandler::default()
+            }),
+            ..Lifecycle::default()
+        }),
         // The pod's own addresses, which it never sends a request to (03 §6).
         env: Some(vec![from_field("POD_IPS", "status.podIPs")]),
         volume_mounts: Some(vec![VolumeMount {
@@ -1124,6 +1162,8 @@ pub fn for_data_plane(
                 }),
                 spec: Some(PodSpec {
                     service_account_name: Some(name.clone()),
+                    // Its wait, then its drain.
+                    termination_grace_period_seconds: Some(delay + PROXY_DRAIN_SECONDS),
                     // Run as nobody, it binds the ports its listeners state, 80 among them
                     // (05 §2).
                     security_context: Some(pod_security(Some(vec![Sysctl {

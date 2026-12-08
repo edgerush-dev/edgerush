@@ -2,7 +2,8 @@
 # namespace, each given a DataPlane in its own namespace from the class's entry. One sets
 # infrastructure labels and annotations, one of them a key of EdgeRush's own, which wins;
 # one has a name of 253 characters, which no label can hold; and two of one name, in
-# namespaces apart, have DataPlanes of one name, whose objects share none.
+# namespaces apart, have DataPlanes of one name, whose objects share none. The entry's drain
+# delay is each DataPlane's.
 apiVersion: gateway.edgerush.dev/v1alpha1
 kind: ControlPlane
 metadata: { name: edge, namespace: edge-system, uid: 6f1c2b8e-0000-4000-8000-000000000010 }
@@ -18,6 +19,7 @@ spec:
     - name: edge
       dataPlane:
         replicas: { min: 2, max: 6 }
+        drainDelaySeconds: 45
         resources: { requests: { cpu: "1", memory: 512Mi } }
         ports:
           - { port: 443, http3: {} }

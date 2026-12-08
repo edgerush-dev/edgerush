@@ -35,6 +35,15 @@ pub struct DataPlaneSpec {
     #[serde(rename = "controlPlaneRef")]
     #[serde(default)]
     pub control_plane_ref: DataPlaneControlPlaneRef,
+    /// DrainDelaySeconds is how long a pod told to stop keeps accepting new
+    /// connections before it drains: as long as a load balancer in front of the
+    /// Service may take to stop sending it new ones, which it learns of only by its
+    /// own health checks. Changed, it rolls the pods. 0 gives the wait up: a pod
+    /// drains as soon as it is told to stop, and a connection a load balancer still
+    /// sends it is refused.
+    #[serde(rename = "drainDelaySeconds")]
+    #[serde(default = "default_data_plane_spec_drain_delay_seconds")]
+    pub drain_delay_seconds: i32,
     /// Gateway, present, has the data plane serve Gateway API as a Gateway the
     /// operator makes, of the DataPlane's name and in its namespace, and keeps as
     /// stated here: an edit made to the Gateway itself is undone. Its fields are the
@@ -1613,6 +1622,12 @@ pub struct DataPlaneStatus {
     ///   one its data planes are given, or one held back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conditions: Option<Vec<Condition>>,
+}
+
+/// The schema's default.
+#[rustfmt::skip]
+fn default_data_plane_spec_drain_delay_seconds() -> i32 {
+    30
 }
 
 /// The schema's default.

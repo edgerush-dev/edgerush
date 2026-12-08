@@ -83,6 +83,19 @@ spec:
                 required:
                 - name
                 type: object
+              drainDelaySeconds:
+                default: 30
+                description: |-
+                  DrainDelaySeconds is how long a pod told to stop keeps accepting new
+                  connections before it drains: as long as a load balancer in front of the
+                  Service may take to stop sending it new ones, which it learns of only by its
+                  own health checks. Changed, it rolls the pods. 0 gives the wait up: a pod
+                  drains as soon as it is told to stop, and a connection a load balancer still
+                  sends it is refused.
+                format: int32
+                maximum: 300
+                minimum: 0
+                type: integer
               gateway:
                 description: |-
                   Gateway, present, has the data plane serve Gateway API as a Gateway the

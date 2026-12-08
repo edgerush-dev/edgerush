@@ -1,4 +1,5 @@
-# Gateway API alone, autoscaled, of a ControlPlane that watches the namespaces it selects.
+# Gateway API alone, autoscaled, of a ControlPlane that watches the namespaces it selects,
+# over both families, and of a drain delay longer than the default.
 apiVersion: gateway.edgerush.dev/v1alpha1
 kind: ControlPlane
 metadata: { name: payments, namespace: payments-edge, uid: 6f1c2b8e-0000-4000-8000-000000000003 }
@@ -31,6 +32,7 @@ spec:
             tls:
               validation: { caCertificateRefs: [{ group: "", kind: ConfigMap, name: client-ca }], mode: AllowValidOnly }
   ipFamily: Dual
+  drainDelaySeconds: 120
   ports:
     - { port: 443, http3: {}, proxyProtocol: { senders: [10.0.0.0/16] }, requestId: Generate }
     - { port: 80, proxyProtocol: { senders: [10.0.0.0/16] } }

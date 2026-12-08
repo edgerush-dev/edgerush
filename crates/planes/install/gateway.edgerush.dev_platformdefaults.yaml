@@ -72,6 +72,19 @@ spec:
                         # gatewayRef and ingress, of its CRD beside this one, written by
                         # `EDGERUSH_WRITE_TYPES=1 cargo test -p edgerush-planes --test generated`.
                         # Not to be edited.
+                        drainDelaySeconds:
+                          default: 30
+                          description: |-
+                            DrainDelaySeconds is how long a pod told to stop keeps accepting new
+                            connections before it drains: as long as a load balancer in front of the
+                            Service may take to stop sending it new ones, which it learns of only by its
+                            own health checks. Changed, it rolls the pods. 0 gives the wait up: a pod
+                            drains as soon as it is told to stop, and a connection a load balancer still
+                            sends it is refused.
+                          format: int32
+                          maximum: 300.0
+                          minimum: 0.0
+                          type: integer
                         ipFamily:
                           default: IPv4
                           description: |-

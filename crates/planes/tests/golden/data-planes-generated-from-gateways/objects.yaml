@@ -152,13 +152,29 @@ spec:
         - /etc/edgerush/identity/tls.key
         - --authorities
         - /etc/edgerush/identity/ca.crt
+        - --health
+        - 0.0.0.0:19081
         env:
         - name: POD_IPS
           valueFrom:
             fieldRef:
               fieldPath: status.podIPs
         image: edgerush:golden
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 45
         name: edgerush
+        ports:
+        - containerPort: 19081
+          name: health
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /ready
+            port: health
+          periodSeconds: 2
+          timeoutSeconds: 1
         resources:
           requests:
             cpu: "1"
@@ -183,6 +199,7 @@ spec:
         - name: net.ipv4.ip_unprivileged_port_start
           value: "0"
       serviceAccountName: edgerush-proxy-web-edge
+      terminationGracePeriodSeconds: 75
       topologySpreadConstraints:
       - labelSelector:
           matchLabels:
@@ -415,13 +432,29 @@ spec:
         - /etc/edgerush/identity/tls.key
         - --authorities
         - /etc/edgerush/identity/ca.crt
+        - --health
+        - 0.0.0.0:19081
         env:
         - name: POD_IPS
           valueFrom:
             fieldRef:
               fieldPath: status.podIPs
         image: edgerush:golden
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 45
         name: edgerush
+        ports:
+        - containerPort: 19081
+          name: health
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /ready
+            port: health
+          periodSeconds: 2
+          timeoutSeconds: 1
         resources:
           requests:
             cpu: "1"
@@ -446,6 +479,7 @@ spec:
         - name: net.ipv4.ip_unprivileged_port_start
           value: "0"
       serviceAccountName: edgerush-proxy-long-gateway-name-long-gateway-name-lon-8b3fb21b
+      terminationGracePeriodSeconds: 75
       topologySpreadConstraints:
       - labelSelector:
           matchLabels:
@@ -662,13 +696,29 @@ spec:
         - /etc/edgerush/identity/tls.key
         - --authorities
         - /etc/edgerush/identity/ca.crt
+        - --health
+        - 0.0.0.0:19081
         env:
         - name: POD_IPS
           valueFrom:
             fieldRef:
               fieldPath: status.podIPs
         image: edgerush:golden
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 45
         name: edgerush
+        ports:
+        - containerPort: 19081
+          name: health
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /ready
+            port: health
+          periodSeconds: 2
+          timeoutSeconds: 1
         resources:
           requests:
             cpu: "1"
@@ -693,6 +743,7 @@ spec:
         - name: net.ipv4.ip_unprivileged_port_start
           value: "0"
       serviceAccountName: edgerush-proxy-web-edge
+      terminationGracePeriodSeconds: 75
       topologySpreadConstraints:
       - labelSelector:
           matchLabels:

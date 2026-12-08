@@ -21,8 +21,8 @@
 #     a name that is no DNS label or too long for its Service's, a watch scope's selector
 #     without Selector or Selector without one, no replicas, a DataPlane with neither
 #     ingress nor gateway, a gateway of no listener or of one the Gateway would refuse,
-#     Ingress short of a port, with one port twice or on the pods' health port, max below
-#     min, one port's settings
+#     Ingress short of a port, with one port twice or on the pods' health port, a drain
+#     delay below 0 or past 300 seconds, max below min, one port's settings
 #     given twice, an enumerated value written in another case, a file access log of no
 #     path, a LoadBalancer's fields on another type, and, on an update, a LoadBalancer's
 #     class changed; a rate-limiting service of no pods, of no shards or more than a pod
@@ -165,6 +165,10 @@ admitted "a ControlPlane watching what it selects" "$(control_plane payments 'sp
   webhook: { enabled: false }')"
 admitted "a DataPlane of Ingress" "$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }')"
 admitted "a DataPlane of the longest name" "$(data_plane "$(name 48)" '  ingress: { httpPort: 80, httpsPort: 443 }')"
+admitted "a DataPlane of no drain delay" "$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }
+  drainDelaySeconds: 0')"
+admitted "a DataPlane of the longest drain delay" "$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }
+  drainDelaySeconds: 300')"
 admitted "a DataPlane of Gateway API" "$(data_plane api '  replicas: { min: 3, max: 20 }
   gateway:
     listeners:
@@ -286,6 +290,10 @@ refused "Ingress without its HTTPS port" "spec.ingress.httpsPort" "$(data_plane 
 refused "Ingress of one port twice" "httpPort and httpsPort must differ" "$(data_plane public '  ingress: { httpPort: 80, httpsPort: 80 }')"
 refused "Ingress over HTTP on the health port" "may be 19081" "$(data_plane public '  ingress: { httpPort: 19081, httpsPort: 443 }')"
 refused "Ingress over HTTPS on the health port" "may be 19081" "$(data_plane public '  ingress: { httpPort: 80, httpsPort: 19081 }')"
+refused "a drain delay below 0" "spec.drainDelaySeconds" "$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }
+  drainDelaySeconds: -1')"
+refused "a drain delay past 300 seconds" "spec.drainDelaySeconds" "$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }
+  drainDelaySeconds: 301')"
 refused "replicas of max below min" "max must not be below min" "$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }
   replicas: { min: 3, max: 2 }')"
 refused "one port's settings given twice" "Duplicate value" "$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }
