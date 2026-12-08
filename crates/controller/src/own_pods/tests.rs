@@ -160,31 +160,68 @@ fn own() -> Own {
     }
 }
 
-/// The control plane's Service, and every data plane's it serves: each data plane refuses
-/// the others' pods as its own (03 §6).
+/// The Services of ControlPlane `edge` itself: its controller's and its rate-limiting
+/// service's two, whether it declares the service or not.
+const OF_THE_CONTROL_PLANE: [&str; 3] = [
+    "edgerush-controller-edge",
+    "edgerush-ratelimit-edge",
+    "edgerush-ratelimit-edge-peers",
+];
+
+/// The control plane's Service, its rate-limiting service's, and every data plane's it
+/// serves: each data plane refuses the others' pods as its own (03 §6).
 #[test]
 fn the_services_are_the_control_planes_and_every_data_planes() {
     assert_eq!(
         services("edge", "edge", &Planes::new()),
-        named(&["edgerush-controller-edge"])
+        named(&OF_THE_CONTROL_PLANE)
     );
     let web = Planes::from([(
         "DataPlane edge/web".to_owned(),
         settings_of(&data_plane("web"), &own()),
     )]);
-    assert_eq!(services("edge", "edge", &web), named(&OURS));
+    let mut with_web = named(&OF_THE_CONTROL_PLANE);
+    with_web.extend(named(&["edgerush-proxy-web"]));
+    assert_eq!(services("edge", "edge", &web), with_web);
     let mut both = web;
     both.insert(
         "DataPlane edge/api".to_owned(),
         settings_of(&data_plane("api"), &own()),
     );
+    let mut with_both = with_web;
+    with_both.extend(named(&["edgerush-proxy-api"]));
+    assert_eq!(services("edge", "edge", &both), with_both);
+}
+
+/// The rate-limiting service's pods are the gateway's, ready or not, through either of its
+/// Services: the headless one, which lists them all, and the one data planes first ask.
+/// Services of the same names in another namespace are not its.
+#[test]
+fn the_rate_limiting_services_pods_are_the_gateways_ready_or_not() {
+    let slices = [
+        slice(
+            "edgerush-ratelimit-edge-peers-e5",
+            Some("edgerush-ratelimit-edge-peers"),
+            &[
+                "{ addresses: [10.0.5.2], conditions: { ready: true } }",
+                "{ addresses: [10.0.5.3], conditions: { ready: false } }",
+            ],
+        ),
+        slice(
+            "edgerush-ratelimit-edge-f6",
+            Some("edgerush-ratelimit-edge"),
+            &["{ addresses: [10.0.5.4], conditions: { ready: true } }"],
+        ),
+        slice_in(
+            "shop",
+            "edgerush-ratelimit-edge-peers-g7",
+            Some("edgerush-ratelimit-edge-peers"),
+            &["{ addresses: [10.0.6.2] }"],
+        ),
+    ];
     assert_eq!(
-        services("edge", "edge", &both),
-        named(&[
-            "edgerush-controller-edge",
-            "edgerush-proxy-api",
-            "edgerush-proxy-web"
-        ])
+        addresses(&slices, &services("edge", "edge", &Planes::new())),
+        ips(&["10.0.5.2", "10.0.5.3", "10.0.5.4"])
     );
 }
 
@@ -204,16 +241,13 @@ fn a_generated_data_planes_service_is_of_its_gateways_namespace() {
         "DataPlane shop/web-edge".to_owned(),
         settings_of(&generated(), &own()),
     )]);
-    assert_eq!(
-        services("edge", "edge", &planes),
-        BTreeSet::from([
-            ("edge".to_owned(), "edgerush-controller-edge".to_owned()),
-            ("shop".to_owned(), "edgerush-proxy-web-edge".to_owned()),
-        ])
-    );
+    let mut want = named(&OF_THE_CONTROL_PLANE);
+    want.insert(("shop".to_owned(), "edgerush-proxy-web-edge".to_owned()));
+    assert_eq!(services("edge", "edge", &planes), want);
 }
 
-/// The follow: the control plane's pods once its namespace is listed, and the data plane's
+/// The follow: the control plane's pods and its rate-limiting service's once its namespace
+/// is listed, and the data plane's
 /// too once the settings name its Service, with no restart; a generated one's in its own
 /// namespace, followed once it is named.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -229,6 +263,7 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
         "items": [
             slice("edgerush-controller-edge-a1", Some("edgerush-controller-edge"), &["{ addresses: [10.0.0.2], targetRef: { kind: Pod, name: controller-a } }"]),
             slice("edgerush-proxy-web-b2", Some("edgerush-proxy-web"), &["{ addresses: [10.0.1.2] }"]),
+            slice("edgerush-ratelimit-edge-peers-e5", Some("edgerush-ratelimit-edge-peers"), &["{ addresses: [10.0.5.2], conditions: { ready: false } }"]),
         ],
     })
     .to_string();
@@ -301,7 +336,7 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
                 }
             };
             assert!(
-                until(&found, ips(&["10.0.0.2"])).await,
+                until(&found, ips(&["10.0.0.2", "10.0.5.2"])).await,
                 "{:?}",
                 *found.borrow()
             );
@@ -310,7 +345,7 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
                 settings_of(&data_plane("web"), &own()),
             )]));
             assert!(
-                until(&found, ips(&["10.0.0.2", "10.0.1.2"])).await,
+                until(&found, ips(&["10.0.0.2", "10.0.1.2", "10.0.5.2"])).await,
                 "{:?}",
                 *found.borrow()
             );
@@ -321,7 +356,11 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
                 );
             });
             assert!(
-                until(&found, ips(&["10.0.0.2", "10.0.1.2", "10.0.4.2"])).await,
+                until(
+                    &found,
+                    ips(&["10.0.0.2", "10.0.1.2", "10.0.4.2", "10.0.5.2"])
+                )
+                .await,
                 "{:?}",
                 *found.borrow()
             );
