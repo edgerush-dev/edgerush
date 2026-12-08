@@ -21,7 +21,8 @@
 #     a name that is no DNS label or too long for its Service's, a watch scope's selector
 #     without Selector or Selector without one, no replicas, a DataPlane with neither
 #     ingress nor gateway, a gateway of no listener or of one the Gateway would refuse,
-#     Ingress short of a port or with one port twice, max below min, one port's settings
+#     Ingress short of a port, with one port twice or on the pods' health port, max below
+#     min, one port's settings
 #     given twice, an enumerated value written in another case, a file access log of no
 #     path, a LoadBalancer's fields on another type, and, on an update, a LoadBalancer's
 #     class changed; a rate-limiting service of no pods, of no shards or more than a pod
@@ -283,6 +284,8 @@ refused "a gateway's HTTP listener with TLS" "tls must not be specified" "$(data
 refused "a gateway's two listeners of one name" "Duplicate value" "$(data_plane api '  gateway: { listeners: [{ name: http, port: 80, protocol: HTTP }, { name: http, port: 81, protocol: HTTP }] }')"
 refused "Ingress without its HTTPS port" "spec.ingress.httpsPort" "$(data_plane public '  ingress: { httpPort: 80 }')"
 refused "Ingress of one port twice" "httpPort and httpsPort must differ" "$(data_plane public '  ingress: { httpPort: 80, httpsPort: 80 }')"
+refused "Ingress over HTTP on the health port" "may be 19081" "$(data_plane public '  ingress: { httpPort: 19081, httpsPort: 443 }')"
+refused "Ingress over HTTPS on the health port" "may be 19081" "$(data_plane public '  ingress: { httpPort: 80, httpsPort: 19081 }')"
 refused "replicas of max below min" "max must not be below min" "$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }
   replicas: { min: 3, max: 2 }')"
 refused "one port's settings given twice" "Duplicate value" "$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }

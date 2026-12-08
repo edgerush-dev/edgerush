@@ -1,0 +1,9 @@
+Gateway, generation 0: Accepted=True/ListenersNotValid (listeners not served: health, health-tcp); ResolvedRefs=True/ResolvedRefs
+listener http: HTTPRoute, GRPCRoute, attached 0: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener health: no kind, attached 0: Accepted=False/PortUnavailable (port 19081 is the data plane's own, where its readiness probe is answered); ResolvedRefs=True/ResolvedRefs; Programmed=False/Invalid (port 19081 is the data plane's own, where its readiness probe is answered)
+listener health-tcp: no kind, attached 0: Accepted=False/PortUnavailable (port 19081 is the data plane's own, where its readiness probe is answered); ResolvedRefs=True/ResolvedRefs; Programmed=False/Invalid (port 19081 is the data plane's own, where its readiness probe is answered)
+listener health-udp: UDPRoute, attached 0: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+attached ListenerSets: 1
+ListenerSet shop/team, generation 0: Accepted=True/ListenersNotValid (listeners not served: health)
+listener shop: HTTPRoute, GRPCRoute, attached 0: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener health: no kind, attached 0: Accepted=False/PortUnavailable (port 19081 is the data plane's own, where its readiness probe is answered); ResolvedRefs=True/ResolvedRefs; Programmed=False/Invalid (port 19081 is the data plane's own, where its readiness probe is answered)

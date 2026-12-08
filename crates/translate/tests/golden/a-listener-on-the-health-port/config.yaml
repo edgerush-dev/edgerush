@@ -1,0 +1,16 @@
+listeners:
+  port-80:
+    address: "0.0.0.0:80"
+    protocol: http
+    proxy_protocol: off
+    forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }
+    request_id: generate
+  port-19081-udp:
+    address: "0.0.0.0:19081"
+    protocol: udp
+routes:
+  - { name: gateway/edge/web/http, listeners: [port-80], hostnames: [{ name: www.example.com, falls_through: false }], rules: [] }
+  - { name: listenerset/shop/team/shop, listeners: [port-80], hostnames: [{ name: shop.example.com, falls_through: false }], rules: [] }
+udp_routes:
+  - { name: gateway/edge/web/health-udp, listeners: [port-19081-udp], backends: [{ invalid: no UDPRoute serves listener health-udp, weight: 1 }] }
+upstreams: {}

@@ -1,0 +1,6 @@
+listener http: served on port-80, taking HTTPRoute, GRPCRoute from namespace edge
+listener health: not accepted: port 19081 is the data plane's own, where its readiness probe is answered
+listener health-tcp: not accepted: port 19081 is the data plane's own, where its readiness probe is answered
+listener health-udp: served on port-19081-udp, taking UDPRoute from namespace edge
+listener shop of ListenerSet shop/team: served on port-80, taking HTTPRoute, GRPCRoute from namespace shop
+listener health of ListenerSet shop/team: not accepted: port 19081 is the data plane's own, where its readiness probe is answered

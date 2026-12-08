@@ -1188,7 +1188,8 @@ spec:
                     description: |-
                       HTTPPort is where an Ingress's hosts are served over plain HTTP, where no
                       listener of the Gateway names them. Bound only while one is, and always on
-                      the data plane's Service.
+                      the data plane's Service. Not 19081, where the data plane's pods answer
+                      their readiness probe.
                     format: int32
                     maximum: 65535
                     minimum: 1
@@ -1197,7 +1198,8 @@ spec:
                     description: |-
                       HTTPSPort is where an Ingress's TLS hosts are served, where no listener of
                       the Gateway names them. Bound only while one is, and always on the data
-                      plane's Service.
+                      plane's Service. Not 19081, where the data plane's pods answer their
+                      readiness probe.
                     format: int32
                     maximum: 65535
                     minimum: 1
@@ -1225,6 +1227,8 @@ spec:
                 x-kubernetes-validations:
                 - message: httpPort and httpsPort must differ
                   rule: self.httpPort != self.httpsPort
+                - message: neither httpPort nor httpsPort may be 19081, where the data plane's pods answer their readiness probe
+                  rule: self.httpPort != 19081 && self.httpsPort != 19081
               ipFamily:
                 default: IPv4
                 description: |-

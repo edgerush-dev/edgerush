@@ -525,6 +525,7 @@ fn conflict(problem: &ListenerProblem) -> Option<&'static str> {
         | ListenerProblem::NotDistinct { .. }
         | ListenerProblem::Http3 { .. } => Some("ProtocolConflict"),
         ListenerProblem::UnsupportedProtocol(_)
+        | ListenerProblem::HealthPort { .. }
         | ListenerProblem::PortPastSlots { .. }
         | ListenerProblem::TooManyListeners { .. }
         | ListenerProblem::NoValidCaCertificate { .. }
@@ -558,7 +559,9 @@ fn listener_conditions(listener: &ListenerOutcome) -> Vec<Condition> {
                 ListenerProblem::ProtocolConflict { .. }
                 | ListenerProblem::NotDistinct { .. }
                 | ListenerProblem::Http3 { .. } => "ProtocolConflict",
-                ListenerProblem::PortPastSlots { .. } => "PortUnavailable",
+                ListenerProblem::HealthPort { .. } | ListenerProblem::PortPastSlots { .. } => {
+                    "PortUnavailable"
+                }
                 ListenerProblem::TooManyListeners { .. } => "TooManyListeners",
                 ListenerProblem::NoValidCaCertificate { .. } => "NoValidCACertificate",
                 ListenerProblem::TlsMode(_)
