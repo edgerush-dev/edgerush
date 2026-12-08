@@ -9,10 +9,11 @@
 use crate::cluster::settings::{Settings, SettingsError, settings};
 use crate::secure::PodFiles;
 use edgerush_config::ServiceFile;
+use edgerush_control_service::memory_limit::Memory;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
-/// What `keys.max_bytes` is when left out: 256 MiB.
+/// What `keys.max_bytes` is when left out with no memory limit to work from: 256 MiB.
 pub const MAX_KEY_BYTES: u64 = 256 << 20;
 
 /// What a pod runs as: both modes, on its store.
@@ -24,8 +25,63 @@ pub struct PodSettings {
     pub metrics: Option<SocketAddr>,
     /// Its credentials, or none to be served plain.
     pub tls: Option<PodFiles>,
+    /// Its keys' cap, which the store runs at, and where it came from.
+    pub keys: Keys,
     /// The store it serves both modes on.
     pub store: Settings,
+}
+
+/// A pod's keys' cap, where it came from, and the file's where that was cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keys {
+    /// The cap, in bytes.
+    pub bytes: u64,
+    /// Where it came from, as the start says it.
+    pub whence: &'static str,
+    /// The file's cap, where it was more than half the pod's memory limit and was cut.
+    pub cut_from: Option<u64>,
+}
+
+/// The keys' cap of a pod whose file states `stated`, under a memory limit of `limit` bytes:
+/// never more than half of it, the other half kept for what copying to the other pods holds
+/// beside the keys, which the cap does not count and a pod paused or replaced has been seen
+/// to take about as much again of ([05 §1](../../../docs/05-operator.md), #796). Left out,
+/// half the limit; with no limit, the file's, or else [`MAX_KEY_BYTES`].
+#[must_use]
+pub fn keys(stated: Option<u64>, limit: Option<u64>) -> Keys {
+    let half = limit.map(|limit| (limit / 2).max(1));
+    let (bytes, whence, cut_from) = match (stated, half) {
+        (Some(stated), Some(half)) if stated > half => (half, "half the limit", Some(stated)),
+        (Some(stated), _) => (stated, "the file's", None),
+        (None, Some(half)) => (half, "half the limit", None),
+        (None, None) => (MAX_KEY_BYTES, "no limit to work from", None),
+    };
+    Keys {
+        bytes,
+        whence,
+        cut_from,
+    }
+}
+
+/// What the start says of the pod's `memory` and its `keys`.
+#[must_use]
+pub fn described(memory: Memory, keys: Keys) -> String {
+    const MIB: u64 = 1024 * 1024;
+    let held = match keys.cut_from {
+        None => format!("keys {} MiB ({})", keys.bytes / MIB, keys.whence),
+        Some(stated) => format!(
+            "keys {} MiB (the file's {} MiB, cut to {})",
+            keys.bytes / MIB,
+            stated / MIB,
+            keys.whence
+        ),
+    };
+    match memory {
+        Memory::NoLimit => format!("memory: no limit; {held}"),
+        Memory::Limit { bytes, from } => {
+            format!("memory: limit {} MiB ({from}); {held}", bytes / MIB)
+        }
+    }
 }
 
 /// Why a pod's file cannot be run, each naming what is wrong.
@@ -47,8 +103,9 @@ pub enum FileError {
 }
 
 /// What a pod runs as, from the file `yaml` states, its TLS files relative to `directory`
-/// unless absolute, and reached at `own`, the address it was given, where the file says no
-/// `pod.address`.
+/// unless absolute, reached at `own`, the address it was given, where the file says no
+/// `pod.address`, and under `limit`, the memory limit its cgroup sets it, if it has one
+/// ([`keys`]).
 ///
 /// # Errors
 ///
@@ -57,13 +114,14 @@ pub fn parsed(
     yaml: &[u8],
     directory: &Path,
     own: Option<IpAddr>,
+    limit: Option<u64>,
 ) -> Result<PodSettings, FileError> {
     // Without the lines around a mistake, which the parser quotes by default: what is said
     // of a file refused goes to the log, as the data plane's does.
     let options = serde_saphyr::options! { with_snippet: false };
     let file: ServiceFile = serde_saphyr::from_slice_with_options(yaml, options)
         .map_err(|error| FileError::Parse(Box::new(error)))?;
-    checked(file, directory, own)
+    checked(file, directory, own, limit)
 }
 
 /// What the types cannot check of `file`, and the values of what it leaves out.
@@ -71,12 +129,13 @@ fn checked(
     file: ServiceFile,
     directory: &Path,
     own: Option<IpAddr>,
+    limit: Option<u64>,
 ) -> Result<PodSettings, FileError> {
-    let max_key_bytes = file.keys.max_bytes.unwrap_or(MAX_KEY_BYTES);
-    if max_key_bytes == 0 {
+    if file.keys.max_bytes == Some(0) {
         return Err(FileError::KeyBytes);
     }
-    let store = settings(&file, max_key_bytes, own)?.ok_or(FileError::NoStore)?;
+    let keys = keys(file.keys.max_bytes, limit);
+    let store = settings(&file, keys.bytes, own)?.ok_or(FileError::NoStore)?;
     let tls = file.tls.map(|tls| PodFiles {
         certificate: directory.join(tls.certificate),
         key: directory.join(tls.key),
@@ -87,6 +146,7 @@ fn checked(
         listen: file.pod.listen,
         metrics: file.pod.metrics,
         tls,
+        keys,
         store,
     })
 }
@@ -98,7 +158,8 @@ mod tests {
     /// The settings from `yaml`, its TLS files relative to `/etc/edgerush`, a refusal as it
     /// is told.
     fn parsed_from(yaml: &str) -> Result<PodSettings, String> {
-        parsed(yaml.as_bytes(), Path::new("/etc/edgerush"), None).map_err(|error| error.to_string())
+        parsed(yaml.as_bytes(), Path::new("/etc/edgerush"), None, None)
+            .map_err(|error| error.to_string())
     }
 
     /// A pod's file, on the store, with `more` after its sections.
@@ -135,7 +196,7 @@ mod tests {
 store: {}
 ";
         let own = Some("10.1.2.3".parse().unwrap());
-        let settings = parsed(yaml, Path::new("/etc/edgerush"), own).unwrap();
+        let settings = parsed(yaml, Path::new("/etc/edgerush"), own, None).unwrap();
         assert_eq!(settings.store.address, "10.1.2.3:7000");
     }
 
@@ -190,6 +251,91 @@ store: {}
         );
         assert!(parsed_from(&with("keys: { max_bytes: lots }\n")).is_err());
         assert!(parsed_from(&sections(", metrics: nowhere", "store: {}\n")).is_err());
+    }
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    /// A pod's keys never take more than half its memory limit: the file's cap cut to that,
+    /// and half of it where the file leaves the cap out; with no limit, the file's or 256 MiB
+    /// (#796).
+    #[test]
+    fn the_keys_cap_is_never_more_than_half_the_pods_limit() {
+        let file = |bytes| Keys {
+            bytes,
+            whence: "the file's",
+            cut_from: None,
+        };
+        let half = |bytes, cut_from| Keys {
+            bytes,
+            whence: "half the limit",
+            cut_from,
+        };
+        assert_eq!(keys(None, Some(512 * MIB)), half(256 * MIB, None));
+        assert_eq!(keys(Some(100 * MIB), Some(512 * MIB)), file(100 * MIB));
+        assert_eq!(keys(Some(256 * MIB), Some(512 * MIB)), file(256 * MIB));
+        assert_eq!(
+            keys(Some(256 * MIB + 1), Some(512 * MIB)),
+            half(256 * MIB, Some(256 * MIB + 1))
+        );
+        // 05 §1's example of old: 12 GiB of a 16 GiB pod.
+        assert_eq!(
+            keys(Some(12 * GIB), Some(16 * GIB)),
+            half(8 * GIB, Some(12 * GIB))
+        );
+        assert_eq!(
+            keys(None, None),
+            Keys {
+                bytes: MAX_KEY_BYTES,
+                whence: "no limit to work from",
+                cut_from: None
+            }
+        );
+        assert_eq!(keys(Some(GIB), None), file(GIB));
+        // However small the limit, a byte.
+        assert_eq!(keys(None, Some(1)).bytes, 1);
+        // As the pod runs it, from its file.
+        let pod = parsed(
+            with("keys: { max_bytes: 1073741824 }\n").as_bytes(),
+            Path::new("/etc/edgerush"),
+            None,
+            Some(512 * MIB),
+        )
+        .unwrap();
+        assert_eq!(pod.store.config.max_key_bytes, Some(256 * MIB));
+        assert_eq!(pod.keys, half(256 * MIB, Some(GIB)));
+        let left_out = parsed(
+            with("").as_bytes(),
+            Path::new("/etc/edgerush"),
+            None,
+            Some(GIB),
+        )
+        .unwrap();
+        assert_eq!(left_out.store.config.max_key_bytes, Some(512 * MIB));
+    }
+
+    #[test]
+    fn the_start_says_the_limit_and_the_keys_cap() {
+        let pod = Memory::Limit {
+            bytes: 512 * MIB,
+            from: "memory.max",
+        };
+        assert_eq!(
+            described(pod, keys(None, Some(512 * MIB))),
+            "memory: limit 512 MiB (memory.max); keys 256 MiB (half the limit)"
+        );
+        assert_eq!(
+            described(pod, keys(Some(GIB), Some(512 * MIB))),
+            "memory: limit 512 MiB (memory.max); keys 256 MiB (the file's 1024 MiB, cut to half the limit)"
+        );
+        assert_eq!(
+            described(Memory::NoLimit, keys(None, None)),
+            "memory: no limit; keys 256 MiB (no limit to work from)"
+        );
+        assert_eq!(
+            described(Memory::NoLimit, keys(Some(MIB), None)),
+            "memory: no limit; keys 1 MiB (the file's)"
+        );
     }
 
     #[test]
@@ -274,7 +420,13 @@ spec:
             })
             .unwrap();
         let own = Some("10.1.2.3".parse().unwrap());
-        parsed(file.as_bytes(), Path::new("/etc/edgerush/ratelimit"), own).unwrap()
+        parsed(
+            file.as_bytes(),
+            Path::new("/etc/edgerush/ratelimit"),
+            own,
+            None,
+        )
+        .unwrap()
     }
 
     /// What the operator writes is a file a pod runs, as the ControlPlane declares it: each

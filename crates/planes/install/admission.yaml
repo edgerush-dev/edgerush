@@ -274,3 +274,52 @@ metadata:
 spec:
   policyName: edgerush-data-plane-key-cap
   validationActions: [Deny]
+---
+# A ControlPlane's rate-limiting service's key cap must be at most half its pods' memory
+# limit (docs/05 §1): the other half is kept for what copying keys to the other pods holds,
+# which the cap does not count. A pod holds a cap past it to half the limit its cgroup sets
+# it; this refuses it as it is applied, where the limit is declared beside it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: edgerush-rate-limiting-service-key-cap
+  labels: { app.kubernetes.io/part-of: edgerush }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [gateway.edgerush.dev]
+        apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE]
+        resources: [controlplanes]
+  matchConditions:
+    - name: a-key-cap-beside-a-memory-limit
+      expression: >-
+        has(object.spec.rateLimiting) && has(object.spec.rateLimiting.service) &&
+        has(object.spec.rateLimiting.service.maxKeyBytes) &&
+        has(object.spec.rateLimiting.service.resources) &&
+        has(object.spec.rateLimiting.service.resources.limits) &&
+        has(object.spec.rateLimiting.service.resources.limits.memory)
+  variables:
+    # A quantity, or bytes written as a bare integer.
+    - name: memory
+      expression: >-
+        type(object.spec.rateLimiting.service.resources.limits.memory) == int
+        ? quantity(string(object.spec.rateLimiting.service.resources.limits.memory))
+        : quantity(object.spec.rateLimiting.service.resources.limits.memory)
+    - name: cap
+      expression: quantity(string(object.spec.rateLimiting.service.maxKeyBytes))
+  validations:
+    # memory - cap >= cap, which overflows nothing however large the cap.
+    - expression: "!variables.memory.sub(variables.cap).isLessThan(variables.cap)"
+      message: rateLimiting.service.maxKeyBytes must be at most half of rateLimiting.service.resources.limits.memory
+      reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: edgerush-rate-limiting-service-key-cap
+  labels: { app.kubernetes.io/part-of: edgerush }
+spec:
+  policyName: edgerush-rate-limiting-service-key-cap
+  validationActions: [Deny]

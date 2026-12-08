@@ -8,7 +8,9 @@
 //! pod would run is one the target reads too, with the same options, and the pod runs what
 //! it says: where it listens and is reached, its metrics, its keys' cap and its TLS, on a
 //! store whose settings the store itself would take. It is given an address of its own, as
-//! a pod in Kubernetes is, which it is reached at where the file says none.
+//! a pod in Kubernetes is, which it is reached at where the file says none, and no memory
+//! limit, so that its keys' cap is the file's: what a limit cuts it to is arithmetic, tested
+//! beside it (`service_file::keys`).
 //!
 //! `cargo fuzz run service_file corpus/service_file seeds/service_file`.
 
@@ -24,7 +26,7 @@ use std::path::Path;
 const OWN: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
 
 fuzz_target!(|data: &[u8]| {
-    let pod = match parsed(data, Path::new("/etc/edgerush"), Some(OWN)) {
+    let pod = match parsed(data, Path::new("/etc/edgerush"), Some(OWN), None) {
         Ok(pod) => pod,
         Err(error) => {
             let _told = error.to_string();
@@ -48,5 +50,6 @@ fuzz_target!(|data: &[u8]| {
         Some(file.keys.max_bytes.unwrap_or(MAX_KEY_BYTES))
     );
     assert_ne!(store.config.max_key_bytes, Some(0));
+    assert_eq!(store.config.max_key_bytes, Some(pod.keys.bytes));
     assert_eq!(store.config.check(), Ok(()));
 });

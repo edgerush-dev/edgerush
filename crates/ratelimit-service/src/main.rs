@@ -25,7 +25,7 @@
 //!   forwarder_decides: true   # a replica decides an unheard owner's synchronous keys from
 //!                             # its copy
 //! keys:
-//!   max_bytes: 268435456      # 256 MiB when left out
+//!   max_bytes: 268435456      # half the memory limit when left out, 256 MiB with none
 //! tls:                        # served plain, to anyone, when left out
 //!   certificate: pod.pem
 //!   key: pod.key
@@ -44,7 +44,9 @@
 //! each mode counts, says at `/ready` whether it is ready, and, told to stop, hands its shards on
 //! before it does. Should its store's task end untold, which only a panic does, the pod ends
 //! too, failed, for Kubernetes to restart it. `keys.max_bytes` is what its keys of both modes may hold, past which those
-//! that may be forgotten soonest are evicted, whatever their mode.
+//! that may be forgotten soonest are evicted, whatever their mode: never more than half the
+//! memory limit its cgroup sets it, which it reads as it starts and says with the cap it runs
+//! at (`edgerush_ratelimit_service::service_file::keys`).
 //!
 //! The asynchronous mode applies each data plane's batch to the keys it owns, by the data
 //! planes' cycle the batch says, forwards the entries of keys another pod owns to it and
@@ -64,6 +66,7 @@
 
 use boring::ssl::SslConnector;
 use edgerush_cluster_modes::Pod;
+use edgerush_control_service::memory_limit::{self, Memory};
 use edgerush_control_service::open_files::{self, OpenFiles};
 use edgerush_control_service::reread;
 use edgerush_ratelimit_service::cluster::link::Dial;
@@ -71,7 +74,7 @@ use edgerush_ratelimit_service::cluster::pod::{StorePod, StoreServer};
 use edgerush_ratelimit_service::cluster::settings::member_id;
 use edgerush_ratelimit_service::scrape;
 use edgerush_ratelimit_service::secure::{self, PodFiles, PodTls};
-use edgerush_ratelimit_service::service_file::{PodSettings, parsed};
+use edgerush_ratelimit_service::service_file::{PodSettings, described, parsed};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -126,11 +129,12 @@ fn own_address(value: Option<std::ffi::OsString>) -> Result<Option<IpAddr>, Stri
 }
 
 /// The pod's settings from the config file at `path`, reached at `own` where the file says
-/// no `pod.address`.
-fn read(path: &Path, own: Option<IpAddr>) -> Result<PodSettings, String> {
+/// no `pod.address`, its keys' cap held to `memory`, the limit its cgroup sets it.
+fn read(path: &Path, own: Option<IpAddr>, memory: Memory) -> Result<PodSettings, String> {
     let yaml = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let directory = path.parent().unwrap_or(Path::new(""));
-    parsed(&yaml, directory, own).map_err(|error| format!("{}: {error}", path.display()))
+    parsed(&yaml, directory, own, memory.bytes())
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// How a pod lays out its work over its threads.
@@ -288,13 +292,20 @@ fn run(args: impl Iterator<Item = String>) -> ExitCode {
     if let (OpenFiles::Kept { .. }, Some(files)) = (open_files, open_files.described()) {
         eprintln!("edgerush-ratelimit-service: warning: {files}");
     }
-    let args = match own_address(std::env::var_os("POD_IP")).and_then(|own| read(&path, own)) {
-        Ok(args) => args,
-        Err(error) => {
-            eprintln!("edgerush-ratelimit-service: {error}");
-            return ExitCode::from(2);
-        }
-    };
+    // Its keys' cap is held to what its cgroup allows, whatever the file says (#796).
+    let memory = memory_limit::memory();
+    let args =
+        match own_address(std::env::var_os("POD_IP")).and_then(|own| read(&path, own, memory)) {
+            Ok(args) => args,
+            Err(error) => {
+                eprintln!("edgerush-ratelimit-service: {error}");
+                return ExitCode::from(2);
+            }
+        };
+    eprintln!(
+        "edgerush-ratelimit-service: {}",
+        described(memory, args.keys)
+    );
     let cpus = cpus();
     let layout = layout(cpus);
     let runtime = match runtime() {
@@ -578,9 +589,9 @@ mod tests {
             )),
         )
         .unwrap();
-        let file = read(&path, None);
+        let file = read(&path, None, Memory::NoLimit);
         let missing = directory.join("missing.yaml");
-        let not_read = read(&missing, None);
+        let not_read = read(&missing, None, Memory::NoLimit);
         std::fs::remove_dir_all(&directory).unwrap();
         let tls = file.unwrap().tls.unwrap();
         assert_eq!(
@@ -626,7 +637,7 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("service.yaml");
         std::fs::write(&path, with("shards: 256\n")).unwrap();
-        let refused = read(&path, None);
+        let refused = read(&path, None, Memory::NoLimit);
         std::fs::remove_dir_all(&directory).unwrap();
         let said = refused.unwrap_err();
         assert!(

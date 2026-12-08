@@ -13,7 +13,9 @@
 //! its own metrics, [`metrics`], its readiness, [`health`], and its replicas' snapshots to
 //! each other, [`serve_peers`] and [`follow_peer`] (04 §2). And what each of EdgeRush's
 //! processes does to keep serving with its files short: raise their limit as it starts,
-//! [`open_files`], and pause after a connection it could not take, [`accept`].
+//! [`open_files`], and pause after a connection it could not take, [`accept`]; and the
+//! memory limit the data plane and the rate-limiting service size their keys by,
+//! [`memory_limit`].
 
 use bytes::Buf;
 use std::marker::PhantomData;
@@ -27,6 +29,7 @@ pub mod accept;
 mod client;
 mod files;
 pub mod health;
+pub mod memory_limit;
 pub mod metrics;
 pub mod open_files;
 mod peers;

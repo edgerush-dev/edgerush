@@ -438,6 +438,49 @@ fn the_key_cap_policy_judges_every_data_plane_stating_a_cap_and_a_limit_and_is_b
     );
 }
 
+/// The service's key cap's policy judges every ControlPlane written that states a cap for
+/// its rate-limiting service beside the service's memory limit, by whomever (#796).
+#[test]
+fn the_service_key_cap_policy_judges_every_control_plane_stating_a_cap_and_a_limit_and_is_bound() {
+    let policies = admission_policies();
+    let (_, conditions) = policies
+        .iter()
+        .find(|(name, _)| name == "edgerush-rate-limiting-service-key-cap")
+        .expect("the policy on a rate-limiting service's key cap");
+    let [condition] = conditions.as_slice() else {
+        panic!("one condition: {conditions:?}");
+    };
+    assert!(
+        condition.contains("service.maxKeyBytes") && condition.contains("limits.memory"),
+        "{condition}"
+    );
+    assert!(!condition.contains("userInfo"), "whoever writes it");
+    let shipped: Vec<Admission> = serde_saphyr::from_multiple(&read("admission.yaml")).unwrap();
+    let rules = shipped
+        .into_iter()
+        .find_map(|object| match object {
+            Admission::ValidatingAdmissionPolicy(policy)
+                if policy.metadata.name.as_deref()
+                    == Some("edgerush-rate-limiting-service-key-cap") =>
+            {
+                policy.spec?.match_constraints?.resource_rules
+            }
+            _ => None,
+        })
+        .expect("its rules");
+    let [rule] = rules.as_slice() else {
+        panic!("one rule: {rules:?}");
+    };
+    assert_eq!(
+        rule.resources.as_deref(),
+        Some(&["controlplanes".to_owned()][..])
+    );
+    assert_eq!(
+        rule.operations.as_deref(),
+        Some(&["CREATE".to_owned(), "UPDATE".to_owned()][..])
+    );
+}
+
 #[test]
 fn the_generated_data_plane_policy_lets_through_the_operator_alone_and_is_bound() {
     let policies = admission_policies();

@@ -2,8 +2,8 @@
 # What the install ships, judged by a real API server in a kind cluster (docs/05 §1, §2;
 # docs/10): the ControlPlane, DataPlane, PlatformDefaults, RateLimitPolicy and AuthPolicy CRDs, the five
 # ClusterRoles and the admission policies, on a control plane's Services, on what it writes beyond its own
-# namespace, on generated DataPlanes and on a DataPlane's key cap, applied as a user would; beside Gateway API's
-# CRDs, which the golden cases' Gateways need.
+# namespace, on generated DataPlanes and on a DataPlane's and a rate-limiting service's key cap, applied as a
+# user would; beside Gateway API's CRDs, which the golden cases' Gateways need.
 #
 #   kind/planes.sh 1.37          make the cluster, run every check, delete the cluster
 #   KEEP=1 kind/planes.sh 1.37   the same, the cluster left for a look
@@ -26,7 +26,8 @@
 #     given twice, an enumerated value written in another case, a file access log of no
 #     path, a LoadBalancer's fields on another type, and, on an update, a LoadBalancer's
 #     class changed; a rate-limiting service of no pods, of no shards or more than a pod
-#     takes, of fewer than no copies, or whose keys may take nothing, and, on an update,
+#     takes, of fewer than no copies, whose keys may take nothing, or whose key cap is more
+#     than half its memory limit, in any of the ways a limit is written, and, on an update,
 #     its shards changed or left to their default; a PlatformDefaults not named default,
 #     an allowance of a selector of no requirement, for ControlPlanes or for what they
 #     watch, with a selector where it takes none or none where it takes one, of a scope it
@@ -219,12 +220,26 @@ defaults=$(k apply --dry-run=server -o jsonpath='{.spec.rateLimiting.service}' -
 [ "$defaults" = '{"copies":2,"forwarderDecides":true,"replicas":3,"shards":256}' ] \
     || fail "a rate-limiting service left to its defaults is $defaults"
 pass "a rate-limiting service left to its defaults has three pods, 256 shards and two copies"
-admitted "a rate-limiting service of every field" "$(serving '{ replicas: 5, resources: { requests: { cpu: "2" }, limits: { memory: 16Gi } }, shards: 1024, copies: 1, forwarderDecides: false, maxKeyBytes: 12884901888 }')"
+admitted "a rate-limiting service of every field" "$(serving '{ replicas: 5, resources: { requests: { cpu: "2" }, limits: { memory: 16Gi } }, shards: 1024, copies: 1, forwarderDecides: false, maxKeyBytes: 8589934592 }')"
 refused "a rate-limiting service of no pods" "spec.rateLimiting.service.replicas" "$(serving '{ replicas: 0 }')"
 refused "a rate-limiting service of no shards" "spec.rateLimiting.service.shards" "$(serving '{ shards: 0 }')"
 refused "a rate-limiting service of more shards than a pod takes" "spec.rateLimiting.service.shards" "$(serving '{ shards: 65536 }')"
 refused "a rate-limiting service of fewer than no copies" "spec.rateLimiting.service.copies" "$(serving '{ copies: -1 }')"
 refused "a rate-limiting service whose keys may take nothing" "spec.rateLimiting.service.maxKeyBytes" "$(serving '{ maxKeyBytes: 0 }')"
+# `service_capped <memory> <maxKeyBytes>`: a rate-limiting service of that memory limit and
+# key cap. A cap must be at most half the limit (05 §1), as an admission policy has it: 512 Mi
+# holds 268,435,456 bytes so, and no more. Waited for as the DataPlane's policy is, below.
+service_capped() { serving "{ resources: { limits: { memory: $1 } }, maxKeyBytes: $2 }"; }
+for _ in $(seq 30); do
+    k apply --dry-run=server -f - <<<"$(service_capped 512Mi 268435457)" >/dev/null 2>&1 || break
+    sleep 2
+done
+admitted "a service's bound on keys at half its memory limit" "$(service_capped 512Mi 268435456)"
+admitted "a service's bound on keys with no memory limit" "$(serving '{ maxKeyBytes: 1099511627776 }')"
+admitted "a service's bound on keys at half its memory limit, in bytes" "$(service_capped 536870912 268435456)"
+refused "a service's bound on keys past half its memory limit" "at most half" "$(service_capped 512Mi 268435457)"
+refused "a service's bound on keys past half its memory limit, in bytes" "at most half" "$(service_capped 536870912 268435457)"
+refused "a service's bound on keys past half its memory limit, quoted bytes" "at most half" "$(service_capped '"536870912"' 268435457)"
 
 # What the PlatformDefaults' rules admit and refuse.
 platform_defaults() {
