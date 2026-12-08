@@ -201,6 +201,21 @@ fn proxy_does_not_start_when_a_port_is_taken() -> io::Result<()> {
     Ok(())
 }
 
+/// A readiness port that is taken stops the process before it has done anything.
+#[test]
+fn proxy_does_not_start_when_its_readiness_port_is_taken() -> io::Result<()> {
+    let taken = TcpListener::bind("127.0.0.1:0")?;
+    let address = taken.local_addr()?;
+    let file = scratch("readiness-taken.yaml");
+    std::fs::write(&file, config("127.0.0.1:0", "up", Some(address)))?;
+    let output = edgerush(&["proxy", "--config", &file, "--health", &address.to_string()])?;
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected = format!("error: cannot listen on {address} for readiness: ");
+    assert!(stderr.starts_with(&expected), "{stderr}");
+    Ok(())
+}
+
 #[test]
 fn proxy_serves_the_file_and_follows_it() -> io::Result<()> {
     let (one, two) = (upstream("one")?, upstream("two")?);
@@ -1038,6 +1053,116 @@ fn proxy_serves_what_its_control_plane_sends_and_follows_it() -> io::Result<()> 
     Ok(())
 }
 
+/// Readiness from the stream (03 §10): 503 while the data plane waits for its first config,
+/// one refused included; 200 once a first config runs, and from then on whatever follows, a
+/// config refused and the control plane lost among it.
+#[test]
+fn readiness_waits_for_the_first_config_that_runs_and_holds_after() -> io::Result<()> {
+    let one = upstream("one")?;
+    let authority = Authority::new("stream");
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("stream-readiness");
+    std::fs::create_dir_all(&dir)?;
+    let issued = authority.issue(&["data-plane"]);
+    let file = |name: &str, contents: &str| -> io::Result<String> {
+        let path = dir.join(name);
+        std::fs::write(&path, contents)?;
+        Ok(path.to_str().expect("a path that is text").to_owned())
+    };
+    let (certificate, key, authorities) = (
+        file("tls.crt", &issued.chain)?,
+        file("tls.key", &issued.key)?,
+        file("ca.crt", &authority.pem())?,
+    );
+    let mut harness = Harness::start(&[
+        "--control-plane",
+        &address.to_string(),
+        "--certificate",
+        &certificate,
+        "--key",
+        &key,
+        "--authorities",
+        &authorities,
+        "--workers",
+        "1",
+        "--health",
+        "127.0.0.1:0",
+    ])?;
+    let health = harness.address_after("readiness is on ");
+    harness.wait_for("waiting for the first config from the control plane at 127.0.0.1:");
+    assert_eq!(status(health, "/ready")?, 503, "ready with no config");
+
+    // The control plane, serving no config yet.
+    let runtime = tokio::runtime::Runtime::new()?;
+    let (offers, offered_rx) = watch::channel(Served::Anyone(None));
+    let presented = Credentials {
+        certificate: authority.issue(&["127.0.0.1"]),
+        authorities: authority.pem(),
+    };
+    let tls = acceptor(&presented).expect("the control plane's TLS");
+    let (_tls, accepting) = watch::channel(Arc::new(tls));
+    listener.set_nonblocking(true)?;
+    let _serving = runtime.spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).expect("a listener");
+        let (_kept, addresses) =
+            tokio::sync::watch::channel::<Arc<[std::net::IpAddr]>>(Arc::from([]));
+        serve(
+            listener,
+            accepting,
+            offered_rx,
+            addresses,
+            |_peer: SocketAddr, _heard: Heard| {},
+            std::future::pending(),
+        )
+        .await
+    });
+    let mut versions = Versions::new(1);
+    let refused = offered(
+        &config("127.0.0.1:0", "elsewhere", Some(one)),
+        None,
+        &mut versions,
+    );
+    offers.send_replace(Served::Anyone(Some(Arc::new(refused.clone()))));
+    harness.wait_for("config from the control plane refused");
+    assert_eq!(status(health, "/ready")?, 503, "ready on a config refused");
+
+    let first = offered(
+        &config("127.0.0.1:0", "up", Some(one)),
+        Some(&refused),
+        &mut versions,
+    );
+    offers.send_replace(Served::Anyone(Some(Arc::new(first.clone()))));
+    let web = harness.address_after("listener \"web\" is on ");
+    harness.wait_for("config from the control plane runs");
+    assert_eq!(status(health, "/ready")?, 200);
+    assert!(get(web, "/")?.contains("x-upstream: one"));
+
+    let later = offered(
+        &config("127.0.0.1:0", "elsewhere", Some(one)),
+        Some(&first),
+        &mut versions,
+    );
+    offers.send_replace(Served::Anyone(Some(Arc::new(later))));
+    harness.wait_for("config from the control plane refused, the one before it runs on");
+    assert_eq!(
+        status(health, "/ready")?,
+        200,
+        "unready on a config refused"
+    );
+
+    // The control plane gone, its connections with it.
+    drop(runtime);
+    harness.wait_for("dialled again in");
+    assert_eq!(
+        status(health, "/ready")?,
+        200,
+        "unready without a control plane"
+    );
+    assert!(get(web, "/")?.contains("x-upstream: one"));
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn every_worker_serves_the_file_and_follows_it() -> io::Result<()> {
@@ -1179,6 +1304,60 @@ fn told_to_stop_it_finishes_what_is_under_way_and_exits() -> io::Result<()> {
     let answer = answer.to_lowercase();
     assert!(answer.starts_with("http/1.1 200 ok\r\n"), "{answer}");
     assert!(answer.contains("connection: close\r\n"), "{answer}");
+    harness.wait_for("drained");
+    assert_eq!(harness.exited()?.code(), Some(0));
+    Ok(())
+}
+
+/// Readiness from a file (03 §10): 200 once its listeners are accepted on, though the
+/// rate-limiting service it names cannot be reached; 503 from the moment the data plane is
+/// told to stop, while what is under way finishes.
+#[cfg(unix)]
+#[test]
+fn readiness_is_given_up_as_the_drain_begins() -> io::Result<()> {
+    let (up, arrived, release) = held_upstream()?;
+    let limits = scratch("readiness-limits.yaml");
+    std::fs::write(
+        &limits,
+        "limits:\n  - { name: per-client, key: client, model: { bucket: { rate: 10/h, burst: 2 } } }\n",
+    )?;
+    let file = scratch("readiness.yaml");
+    let limited = config("127.0.0.1:0", "up", Some(up)).replace(
+        "        forward:",
+        "        rate_limits: [per-client]\n        forward:",
+    ) + &format!(
+        "rate_limiting: {{ mode: asynchronous, service: {{ addresses: [\"127.0.0.1:1\"], key_secret: 00112233445566778899aabbccddeeff }} }}\nlimits_file: '{limits}'\n"
+    );
+    std::fs::write(&file, limited)?;
+    let mut harness = Harness::start(&[
+        "--config",
+        &file,
+        "--workers",
+        "1",
+        "--health",
+        "127.0.0.1:0",
+    ])?;
+    let health = harness.address_after("readiness is on ");
+    let web = harness.address_after("listener \"web\" is on ");
+    becomes_ready(health)?;
+
+    let mut under_way = TcpStream::connect(web)?;
+    under_way.set_read_timeout(Some(PATIENCE))?;
+    under_way.write_all(b"GET / HTTP/1.1\r\nhost: harness.test\r\n\r\n")?;
+    arrived
+        .recv_timeout(PATIENCE)
+        .expect("the request reached the upstream");
+    harness.signal("TERM")?;
+    harness.wait_for("draining");
+    assert_eq!(status(health, "/ready")?, 503, "ready while draining");
+
+    release.send(()).expect("the upstream waits");
+    let mut answer = String::new();
+    under_way.read_to_string(&mut answer)?;
+    assert!(
+        answer.to_lowercase().starts_with("http/1.1 200 ok\r\n"),
+        "{answer}"
+    );
     harness.wait_for("drained");
     assert_eq!(harness.exited()?.code(), Some(0));
     Ok(())
@@ -1469,6 +1648,29 @@ fn get(to: SocketAddr, target: &str) -> io::Result<String> {
     let mut answer = String::new();
     stream.read_to_string(&mut answer)?;
     Ok(answer)
+}
+
+/// The status of the answer to a GET of `target` at `to`.
+fn status(to: SocketAddr, target: &str) -> io::Result<u16> {
+    let answer = get(to, target)?;
+    let status = answer.split(' ').nth(1).and_then(|code| code.parse().ok());
+    Ok(status.unwrap_or_else(|| panic!("no status line: {answer:?}")))
+}
+
+/// Waits for `/ready` at `health` to answer 200, 503 until then, for no longer than
+/// [`PATIENCE`].
+#[cfg(unix)]
+fn becomes_ready(health: SocketAddr) -> io::Result<()> {
+    let began = std::time::Instant::now();
+    loop {
+        match status(health, "/ready")? {
+            200 => return Ok(()),
+            503 => {}
+            other => panic!("/ready answered {other}"),
+        }
+        assert!(began.elapsed() < PATIENCE, "never ready");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// How long a test waits for what should come within a second or two.

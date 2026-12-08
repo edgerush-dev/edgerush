@@ -1,5 +1,6 @@
-//! The control plane's readiness, for its readiness probe
-//! ([04 §2](../../../docs/04-control-plane.md)): plain HTTP/1.1 on a listener of its own,
+//! A replica's readiness, for its readiness probe: the control plane's
+//! ([04 §2](../../../docs/04-control-plane.md)) and the data plane's
+//! ([03 §10](../../../docs/03-data-plane.md)). Plain HTTP/1.1 on a listener of its own,
 //! `GET` or `HEAD` [`PATH`] answered 200 while the replica is ready and 503 while not. This
 //! knows nothing of what makes it ready.
 //!

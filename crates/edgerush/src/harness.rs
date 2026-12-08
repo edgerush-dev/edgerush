@@ -19,6 +19,12 @@
 //! finished, and the process exits once every connection has gone or [`DRAIN`] is up. A
 //! second signal while draining exits at once.
 //!
+//! With `--health`, a readiness probe is answered at `/ready` ([03 §10] in the docs), on a
+//! thread of its own as scrapes are: 503 until every listener of the first config is open
+//! and its workers accept on them, and from the stream until that config has been said to
+//! run; 200 from then on, whatever comes after, the control plane lost and a config refused
+//! among it; and 503 again from the moment the data plane is told to stop.
+//!
 //! Workers past the first share the port of every listener (`SO_REUSEPORT`), which only
 //! Unix has; a single worker has the port to itself and needs nothing of the kind, so
 //! that is the shape the harness runs in on Windows.
@@ -74,6 +80,9 @@ Options:
       --authorities <FILE> The stream's authorities, which the control plane's
                            certificate must be signed by
       --metrics <ADDRESS>  Serve /metrics there, as in 127.0.0.1:9090 [default: nowhere]
+      --health <ADDRESS>   Answer readiness probes at /ready there, as in 127.0.0.1:9091:
+                           503 until the first config's listeners are accepted on, then
+                           200 until told to stop [default: nowhere]
       --accept <BY>        Whose a new connection is. balanced: the worker that holds the
                            fewest; kernel: the one the kernel gave it to, by its hash of
                            the addresses [default: balanced]
@@ -141,6 +150,8 @@ enum Parsed {
 struct Options {
     source: Source,
     metrics: Option<SocketAddr>,
+    /// Where readiness probes are answered.
+    health: Option<SocketAddr>,
     /// `None` is one for every CPU the process may use.
     workers: Option<NonZeroUsize>,
     accept: Accept,
@@ -192,6 +203,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, UsageError> {
     let mut control_plane = None;
     let (mut certificate, mut key, mut authorities) = (None, None, None);
     let mut metrics: Option<SocketAddr> = None;
+    let mut health: Option<SocketAddr> = None;
     let mut workers = None;
     let mut accept = None;
     let mut limits = H1Limits::default();
@@ -233,6 +245,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, UsageError> {
                 let address = address.parse().map_err(|_| UsageError::Address(address))?;
                 if metrics.replace(address).is_some() {
                     return Err(UsageError::Twice("--metrics"));
+                }
+            }
+            "--health" => {
+                let address = args.next().ok_or(UsageError::NoValue("--health"))?;
+                let address = address.parse().map_err(|_| UsageError::Address(address))?;
+                if health.replace(address).is_some() {
+                    return Err(UsageError::Twice("--health"));
                 }
             }
             "--workers" => {
@@ -308,6 +327,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, UsageError> {
     Ok(Parsed::Run(Box::new(Options {
         source,
         metrics,
+        health,
         workers,
         accept: accept.unwrap_or(Accept::Balanced),
         limits,
@@ -372,6 +392,7 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
     let Options {
         source,
         metrics,
+        health,
         workers,
         accept,
         limits,
@@ -406,6 +427,19 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
         }
     })
     .map_err(Failure::Runtime)?;
+    // Before anything is waited for, the first config above all, so that a probe is
+    // answered 503 meanwhile rather than refused, and a port that is taken stops the process
+    // before it has waited for anything.
+    let ready = match health {
+        Some(address) => {
+            let socket = open("readiness".to_owned(), address, Port::Own)?;
+            let address = socket.local_addr().map_err(Failure::Runtime)?;
+            let ready = readiness(socket, &stopping).map_err(Failure::Runtime)?;
+            say(stderr, format_args!("readiness is on {address}"));
+            Some(ready)
+        }
+        None => None,
+    };
     let mut gateway: Vec<std::net::IpAddr> = Vec::new();
     // Where the stream, if the config comes from one, hears what is served of its listeners.
     let mut reporting: Option<tokio::sync::watch::Sender<Served>> = None;
@@ -605,8 +639,22 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
         ),
     );
 
-    if let Some(ran) = first_ran {
-        let _gone = ran.send(Ok(()));
+    let streamed = match first_ran {
+        Some(ran) => {
+            let _gone = ran.send(Ok(()));
+            true
+        }
+        None => false,
+    };
+    // Ready from here, for as long as the data plane runs: every listener of the first config
+    // is open and its workers accept on them, and the stream has been told that it runs,
+    // which is what has its Gateway programmed (03 §10). Nothing that comes after, a control
+    // plane lost or a config refused, takes it back; the rate-limiting service is not waited
+    // on, as an unreachable one is `when_unreachable`'s to answer for.
+    if let Some(ready) = &ready {
+        ready.send_replace(true);
+    }
+    if streamed {
         say(stderr, format_args!("config from the control plane runs"));
     }
 
@@ -690,6 +738,11 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
     // A config handed over from here on is refused as the data plane stops.
     drop(configs);
     drop(stopping);
+    // Not ready from the moment it is told to stop: each worker stops accepting at its next
+    // sweep.
+    if let Some(ready) = &ready {
+        ready.send_replace(false);
+    }
     say(stderr, format_args!("draining"));
     proxy.drain();
     // The workers' TCP connections, and every connection the data plane counts open,
@@ -1494,6 +1547,36 @@ fn scrapes(
     Ok(())
 }
 
+/// Answers readiness probes on `socket` ([`edgerush_control_service::health`]), on a small
+/// runtime and a thread of their own, as scrapes are, so that a worker saturated with
+/// requests cannot make the data plane look unready; 503 until the sender returned says
+/// otherwise. Told on `tell` if it ever ends ([`crate::essential`]).
+fn readiness(
+    socket: std::net::TcpListener,
+    tell: &Sender<Told>,
+) -> io::Result<tokio::sync::watch::Sender<bool>> {
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    // The socket is handed to the runtime that is entered, as the scrapes' is.
+    let entered = runtime.enter();
+    let socket = TcpListener::from_std(socket)?;
+    drop(entered);
+    let (ready, answered) = tokio::sync::watch::channel(false);
+    let tell = tell.clone();
+    thread::Builder::new()
+        .name("readiness".to_owned())
+        .spawn(move || {
+            let mut essential = Essential::new("the readiness probe's listener".to_owned(), &tell);
+            runtime.block_on(edgerush_control_service::health::serve(
+                socket,
+                answered,
+                edgerush_control_service::health::DEADLINE,
+                std::future::pending(),
+            ));
+            essential.finished();
+        })?;
+    Ok(ready)
+}
+
 /// Probes the upstreams that ask for health checks, on a runtime and a thread of their
 /// own: a worker saturated with requests must not starve the checks that decide where
 /// its requests go ([03 §6] in the docs). Told on `tell` if it ever ends
@@ -2042,6 +2125,7 @@ limits:
         let options = Options {
             source: Source::File(PathBuf::from("dev.yaml")),
             metrics: None,
+            health: None,
             workers: None,
             accept: Accept::Balanced,
             limits: H1Limits::default(),
@@ -2059,6 +2143,7 @@ limits:
         let options = Options {
             source: Source::File(PathBuf::from("dev.yaml")),
             metrics: None,
+            health: None,
             workers: None,
             accept: Accept::Balanced,
             limits: H1Limits {
@@ -2105,6 +2190,7 @@ limits:
         let options = Options {
             source: Source::File(PathBuf::from("dev.yaml")),
             metrics: None,
+            health: None,
             workers: NonZeroUsize::new(4),
             accept: Accept::Balanced,
             limits: H1Limits::default(),
@@ -2120,6 +2206,7 @@ limits:
         let options = Options {
             source: Source::File(PathBuf::from("dev.yaml")),
             metrics: Some("[::]:9090".parse().unwrap()),
+            health: None,
             workers: None,
             accept: Accept::Balanced,
             limits: H1Limits::default(),
@@ -2127,6 +2214,41 @@ limits:
         assert_eq!(
             parsed(&["--metrics", "[::]:9090", "--config", "dev.yaml"]),
             Ok(Parsed::Run(Box::new(options)))
+        );
+    }
+
+    #[test]
+    fn readiness_is_answered_where_the_command_line_says() {
+        let options = Options {
+            source: Source::File(PathBuf::from("dev.yaml")),
+            metrics: None,
+            health: Some("[::]:9091".parse().unwrap()),
+            workers: None,
+            accept: Accept::Balanced,
+            limits: H1Limits::default(),
+        };
+        assert_eq!(
+            parsed(&["--health", "[::]:9091", "--config", "dev.yaml"]),
+            Ok(Parsed::Run(Box::new(options)))
+        );
+        assert_eq!(
+            parsed(&["--config", "dev.yaml", "--health", "localhost:9091"]),
+            Err(UsageError::Address("localhost:9091".to_owned()))
+        );
+        assert_eq!(
+            parsed(&["--config", "dev.yaml", "--health"]),
+            Err(UsageError::NoValue("--health"))
+        );
+        assert_eq!(
+            parsed(&[
+                "--config",
+                "dev.yaml",
+                "--health",
+                "[::]:9091",
+                "--health",
+                "[::]:9092"
+            ]),
+            Err(UsageError::Twice("--health"))
         );
     }
 
