@@ -19,7 +19,9 @@
 //! left, half, shared among the workers, is for what the storage account counts, never more
 //! than a worker's own bound, which is also what it has without a limit; the rest is for
 //! what it does not — connection and TLS state, the kernel's socket buffers, what the
-//! allocator keeps.
+//! allocator keeps. The cap is never more than leaves each worker its floors, storage's and
+//! one connection's, within the limit: one beyond that, as a limit the config did not know
+//! of (a LimitRange's) can make it, is cut to the most that does.
 //!
 //! That rest holds the connections, which no storage account counts: so it is shared out as
 //! the memory each worker's connections may be charged, each kind at what it was measured
@@ -68,7 +70,8 @@ const PER_CONNECTION: u64 = 2;
 /// The rate limits' keys as the data plane starts: the cap `stated` by its first config
 /// (the outer none where the mode keeps no keys, the inner where it leaves the cap to the
 /// data plane), and the cap a config leaving it out runs at, worked out from `memory` and
-/// `workers`. The cap it starts with is the most any later config has it hold.
+/// `workers`; either cut to what fits beside the workers' floors ([`fitting`]). The cap it
+/// starts with is the most any later config has it hold.
 pub(crate) fn key_cap(stated: Option<Option<u64>>, memory: Memory, workers: NonZeroUsize) -> Keys {
     let limit = match memory {
         Memory::NoLimit => None,
@@ -76,28 +79,65 @@ pub(crate) fn key_cap(stated: Option<Option<u64>>, memory: Memory, workers: NonZ
     };
     let count = std::num::NonZeroU64::try_from(workers).unwrap_or(std::num::NonZeroU64::MIN);
     let default = default_max_key_bytes(limit, count);
-    let (most, whence) = match (stated, limit) {
+    let (wanted, whence) = match (stated, limit) {
         (None, _) => (0, OFF),
         (Some(Some(stated)), _) => (stated, "the config's"),
         (Some(None), None) => (default, "no limit to work from"),
         (Some(None), Some(limit)) if default == limit / 4 => (default, "a quarter of the limit"),
         (Some(None), Some(_)) => (default, "what the workers leave, less half again"),
     };
+    let fits = limit.map(|bytes| fitting(bytes, workers));
+    let most = fits.map_or(wanted, |fits| wanted.min(fits));
     Keys {
         cap: KeyCap { default, most },
         whence,
+        cut_from: (most < wanted).then_some(wanted),
+        fits,
     }
+}
+
+/// The largest key cap whose share of a limit of `bytes`, the cap and half again
+/// ([`set_aside`]), leaves each of `workers` its floors: storage's and the dearest
+/// connection's. Nothing where the floors alone take the limit.
+pub(crate) fn fitting(bytes: u64, workers: NonZeroUsize) -> u64 {
+    let storage = STORAGE_FLOOR.min(H1Limits::default().storage);
+    let floor = u64::try_from(storage)
+        .unwrap_or(u64::MAX)
+        .saturating_add(CONNECTION_FLOOR);
+    let count = u64::try_from(workers.get()).unwrap_or(u64::MAX);
+    let room = bytes.saturating_sub(count.saturating_mul(floor));
+    // The most whose half again is within `room`, two thirds of it: of each whole three,
+    // two, and of the one or two bytes left over, the one that integer halving lets in.
+    room / 3 * 2 + (room % 3 * 2 + 1) / 3
 }
 
 /// Where a key cap comes from when the mode keeps no keys.
 const OFF: &str = "rate limiting off";
 
-/// The rate limits' keys as the data plane starts: what they may hold, and where the cap
-/// it started with came from.
+/// The rate limits' keys as the data plane starts: what they may hold, where the cap it
+/// started with came from, and the most the pod's memory holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Keys {
     pub(crate) cap: KeyCap,
     pub(crate) whence: &'static str,
+    /// The cap, stated or worked out, that was cut to what fits; none where it fit.
+    pub(crate) cut_from: Option<u64>,
+    /// The most that fits beside the workers' floors ([`fitting`]); none with no limit.
+    pub(crate) fits: Option<u64>,
+}
+
+/// What a reload asking its keys to hold `wanted` bytes, which the data plane runs at
+/// `running` instead, is warned of: a restart raises the cap only up to what the pod's
+/// memory fits beside the workers' floors (`fits`), so not at all where it holds that.
+pub(crate) fn held_back(wanted: u64, running: u64, fits: Option<u64>) -> String {
+    match fits {
+        Some(fits) if fits <= running => format!(
+            "the keys' cap of {wanted} bytes is more than the pod's memory holds beside each worker's floors: they hold {running}"
+        ),
+        _ => format!(
+            "the keys' cap of {wanted} bytes is more than the data plane started with: they hold {running} until it restarts"
+        ),
+    }
 }
 
 /// What `memory` leaves storage and connections once what a key cap of `most` sets aside
@@ -286,22 +326,28 @@ pub(crate) fn described_memory(memory: Memory, keys: Keys, storage: usize) -> St
     const MIB: u64 = 1024 * 1024;
     let each = format!("{} MiB storage a worker", storage / (1024 * 1024));
     let cap = keys.cap.most;
-    let held = if keys.whence == OFF {
-        format!("no keys ({OFF})")
-    } else {
-        format!("keys {} MiB ({})", cap / MIB, keys.whence)
+    let held = match keys.cut_from {
+        _ if keys.whence == OFF => format!("no keys ({OFF})"),
+        None => format!("keys {} MiB ({})", cap / MIB, keys.whence),
+        Some(wanted) if cap == 0 => format!(
+            "no room for keys ({}, {} MiB, cut: each worker's floors alone take the limit)",
+            keys.whence,
+            wanted / MIB
+        ),
+        Some(wanted) => format!(
+            "keys {} MiB ({}, {} MiB, cut to what fits beside each worker's floors)",
+            cap / MIB,
+            keys.whence,
+            wanted / MIB
+        ),
     };
     match memory {
         Memory::NoLimit => format!("memory: no limit; {held}; {each}"),
         Memory::Limit { bytes, from } => {
-            let aside = set_aside(cap);
-            let aside = match (cap, aside >= bytes) {
-                (0, _) => String::new(),
-                (_, false) => format!(", {} MiB set aside", aside / MIB),
-                (_, true) => format!(
-                    ", {} MiB set aside: nothing left beside them, storage and connections at their floors",
-                    aside / MIB
-                ),
+            // Never all of the limit: the cap leaves every worker its floors (`fitting`).
+            let aside = match cap {
+                0 => String::new(),
+                _ => format!(", {} MiB set aside", set_aside(cap) / MIB),
             };
             format!(
                 "memory: limit {} MiB ({from}); {held}{aside}; {each}",
@@ -698,7 +744,9 @@ mod tests {
             key_cap(None, limited(512 * MIB), four),
             Keys {
                 cap: cap(0),
-                whence: OFF
+                whence: OFF,
+                cut_from: None,
+                fits: Some(fitting(512 * MIB, four)),
             },
             "keeping no keys, it keeps no room for them"
         );
@@ -743,9 +791,16 @@ mod tests {
             ),
             "memory: limit 16384 MiB (memory.max); keys 7509 MiB (what the workers leave, less half again), 11263 MiB set aside; 256 MiB storage a worker"
         );
+        // Cut: 400 MiB and half again would take 600 MiB of 512.
         assert_eq!(
             described_memory(pod, keys(Some(Some(400 * MIB)), pod), 8 << 20),
-            "memory: limit 512 MiB (memory.max); keys 400 MiB (the config's), 600 MiB set aside: nothing left beside them, storage and connections at their floors; 8 MiB storage a worker"
+            "memory: limit 512 MiB (memory.max); keys 319 MiB (the config's, 400 MiB, cut to what fits beside each worker's floors), 479 MiB set aside; 8 MiB storage a worker"
+        );
+        // A default cut: 16 workers' floors take all of 128 MiB.
+        let small = limited(128 * MIB);
+        assert_eq!(
+            described_memory(small, key_cap(Some(None), small, workers(16)), 8 << 20),
+            "memory: limit 128 MiB (memory.max); no room for keys (a quarter of the limit, 32 MiB, cut: each worker's floors alone take the limit); 8 MiB storage a worker"
         );
         assert_eq!(
             described_memory(
@@ -755,6 +810,135 @@ mod tests {
             ),
             "memory: no limit; keys 256 MiB (no limit to work from); 256 MiB storage a worker"
         );
+    }
+
+    /// What every worker keeps however small the limit: storage's floor and one HTTP/3
+    /// connection's cost.
+    const WORKER_FLOOR: u64 = STORAGE_FLOOR as u64 + CONNECTION_FLOOR;
+
+    /// The case #796 was found by: a DataPlane stating a cap of 256 MiB and no memory
+    /// limit, whose pods a LimitRange gave 256 MiB. The cap and half again would have taken
+    /// 384 MiB; it is cut to what leaves the four workers their floors, which is where
+    /// storage and connections then are.
+    #[test]
+    fn a_cap_the_limit_cannot_hold_is_cut_to_what_fits_beside_the_floors() {
+        let four = workers(4);
+        let pod = limited(256 * MIB);
+        let keys = key_cap(Some(Some(256 * MIB)), pod, four);
+        // Two thirds of 256 MiB less four floors of 8 MiB 48 KiB: 149 MiB and some.
+        assert_eq!(keys.cap.most, 156_456_277);
+        assert_eq!(keys.cut_from, Some(256 * MIB));
+        assert_eq!(keys.fits, Some(156_456_277));
+        let rest = beside_keys(pod, keys.cap.most);
+        assert_eq!(storage_per_worker(rest, four), STORAGE_FLOOR);
+        assert_eq!(
+            connections_per_worker(OpenFiles::NoLimit, rest, four).memory,
+            Some(48 * 1024)
+        );
+        // A cap that fits is left as it is, and so is any cap with no limit to fit.
+        let fits = key_cap(Some(Some(100 * MIB)), pod, four);
+        assert_eq!((fits.cap.most, fits.cut_from), (100 * MIB, None));
+        let unlimited = key_cap(Some(Some(256 * MIB)), Memory::NoLimit, four);
+        assert_eq!(
+            (unlimited.cap.most, unlimited.cut_from, unlimited.fits),
+            (256 * MIB, None, None)
+        );
+    }
+
+    /// Where the floors alone take the limit, no cap fits: the keys get none, the least,
+    /// however the cap came.
+    #[test]
+    fn where_the_floors_take_the_limit_the_keys_have_no_room() {
+        let sixteen = workers(16);
+        for limit in [16 * WORKER_FLOOR, 16 * WORKER_FLOOR - 1, 128 * MIB, 0] {
+            assert_eq!(fitting(limit, sixteen), 0, "{limit}");
+            for stated in [Some(Some(GIB)), Some(Some(1)), Some(None)] {
+                let keys = key_cap(stated, limited(limit), sixteen);
+                assert_eq!(keys.cap.most, 0, "{limit} {stated:?}");
+            }
+        }
+        // One byte past the floors fits a cap of one byte, whose half again is none.
+        assert_eq!(fitting(16 * WORKER_FLOOR + 1, sixteen), 1);
+        assert_eq!(fitting(16 * WORKER_FLOOR + 2, sixteen), 1);
+        assert_eq!(fitting(16 * WORKER_FLOOR + 3, sixteen), 2);
+    }
+
+    #[test]
+    fn a_reload_held_back_says_whether_a_restart_would_raise_it() {
+        assert_eq!(
+            held_back(2 * MIB, MIB, None),
+            "the keys' cap of 2097152 bytes is more than the data plane started with: they hold 1048576 until it restarts"
+        );
+        // Started lower than the memory fits: a restart raises it.
+        assert_eq!(
+            held_back(2 * MIB, MIB, Some(3 * MIB)),
+            "the keys' cap of 2097152 bytes is more than the data plane started with: they hold 1048576 until it restarts"
+        );
+        // Started at what the memory fits, or above what fits none: a restart does not.
+        for (running, fits) in [(MIB, MIB), (1, 0)] {
+            assert_eq!(
+                held_back(2 * MIB, running, Some(fits)),
+                format!(
+                    "the keys' cap of 2097152 bytes is more than the pod's memory holds beside each worker's floors: they hold {running}"
+                )
+            );
+        }
+    }
+
+    proptest::proptest! {
+        /// The most that fits, fits, and a byte more does not, whatever the limit and
+        /// workers, up to the largest numbers.
+        #[test]
+        fn fitting_is_the_most_that_fits(
+            bytes in proptest::prelude::any::<u64>(),
+            count in 1_usize..100_000,
+        ) {
+            let fits = fitting(bytes, workers(count));
+            let floors = count as u64 * WORKER_FLOOR;
+            proptest::prop_assume!(floors <= bytes);
+            proptest::prop_assert!(set_aside(fits) <= bytes - floors);
+            proptest::prop_assert!(set_aside(fits + 1) > bytes - floors);
+        }
+
+        /// #796's guarantee: wherever the workers' floors fit, the keys' share, every
+        /// worker's storage and what its connections may be charged are within the limit,
+        /// whatever cap the config states or leaves to the data plane; a cap cut is cut no
+        /// further than that needs; and one that fits is not cut.
+        #[test]
+        fn the_keys_storage_and_connections_fit_the_limit(
+            mebibytes in 0_u64..65_536,
+            bytes in 0_u64..MIB,
+            count in 1_usize..64,
+            stated in proptest::option::of(proptest::option::of(0_u64..128 * GIB)),
+        ) {
+            let limit = mebibytes * MIB + bytes;
+            let pod = limited(limit);
+            let each = workers(count);
+            let keys = key_cap(stated, pod, each);
+            let rest = beside_keys(pod, keys.cap.most);
+            let storage = storage_per_worker(rest, each) as u64;
+            let connections = connections_per_worker(OpenFiles::NoLimit, rest, each)
+                .memory
+                .unwrap() as u64;
+            let floors = count as u64 * WORKER_FLOOR;
+            let used = set_aside(keys.cap.most) + count as u64 * (storage + connections);
+            if floors <= limit {
+                proptest::prop_assert!(used <= limit, "{} of {}: {:?}", used, limit, keys);
+            }
+            match keys.cut_from {
+                Some(wanted) => {
+                    proptest::prop_assert!(keys.cap.most < wanted);
+                    proptest::prop_assert!(
+                        set_aside(keys.cap.most + 1) + floors > limit,
+                        "cut further than needed: {:?}", keys
+                    );
+                }
+                None => proptest::prop_assert!(
+                    set_aside(keys.cap.most) + floors <= limit || keys.cap.most == 0,
+                    "not cut, and does not fit: {:?}", keys
+                ),
+            }
+        }
     }
 
     /// What is read from the process's own cgroup agrees with its files, read by hand.

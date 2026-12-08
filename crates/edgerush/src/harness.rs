@@ -606,6 +606,7 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
         workers: &running,
         count: workers,
         port,
+        keys_fit: keys.fits,
     };
     let mut listeners = Listeners {
         bound,
@@ -878,12 +879,14 @@ fn runnable(config: &Compiled, outside: Option<&ApiError>) -> Result<(), String>
 }
 
 /// What the main loop reloads with: the data plane, its workers, how many there are and
-/// how they share a port.
+/// how they share a port, and the most its keys' cap fits in its memory.
 struct Listening<'a> {
     proxy: &'a Proxy,
     workers: &'a Workers,
     count: NonZeroUsize,
     port: Port,
+    /// [`crate::limits::Keys::fits`]: what a restart could raise a cap held back to.
+    keys_fit: Option<u64>,
 }
 
 /// The listeners the main loop keeps sockets for, and those it is to.
@@ -1015,9 +1018,7 @@ impl Listening<'_> {
         warnings.extend(unplaced(&config));
         // Its memory was shared out beside the cap it started with (06 §8).
         if let Some((wanted, running)) = self.proxy.key_cap_held_back(&config) {
-            warnings.push(format!(
-                "the keys' cap of {wanted} bytes is more than the data plane started with: they hold {running} until it restarts"
-            ));
+            warnings.push(crate::limits::held_back(wanted, running, self.keys_fit));
         }
         let turned = http3_turned(&listeners.bound, &config);
         // Taken away: gone from the config, or moved, which is gone and added.
@@ -2522,6 +2523,7 @@ limits:
             workers: &running,
             count: NonZeroUsize::MIN,
             port: Port::Own,
+            keys_fit: None,
         };
         let wanted = bound.clone();
         let mut listeners = Listeners {
@@ -2593,6 +2595,7 @@ limits:
             workers: &running,
             count: NonZeroUsize::MIN,
             port: Port::Own,
+            keys_fit: None,
         };
         let wanted = bound.clone();
         let mut state = Listeners {
