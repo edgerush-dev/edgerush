@@ -308,9 +308,11 @@ fn a_data_planes_rate_limiting_is_its_planes() {
     );
 }
 
-/// A cap left out is stated all the same where keys are kept: worked out from the pods'
-/// memory limit and workers as the proxy would from its cgroup (06 §8), 256 MiB with no
-/// limit; so that a pod whose real limit differs still runs the DataPlane's.
+/// A cap left out is stated all the same where keys are kept and the pods' memory limit is
+/// declared: worked out from it and their workers as the proxy would from its cgroup
+/// (06 §8), so that a proxy which cannot read its cgroup still runs the DataPlane's. With
+/// no limit declared it stays left out, for each proxy to work out from the limit its cgroup
+/// has, a LimitRange's perhaps, which the DataPlane does not say (#796).
 #[test]
 fn a_key_cap_left_out_is_worked_out_from_the_pods() {
     const MIB: u64 = 1024 * 1024;
@@ -332,7 +334,11 @@ fn a_key_cap_left_out_is_worked_out_from_the_pods() {
         .unwrap()
         .max_key_bytes
     };
-    assert_eq!(cap(""), Some(256 * MIB));
+    assert_eq!(cap(""), None);
+    assert_eq!(
+        cap("  resources: { requests: { cpu: 4, memory: 512Mi } }\n"),
+        None
+    );
     // 512 MiB on 4 workers: a quarter.
     assert_eq!(
         cap("  resources: { requests: { cpu: 4 }, limits: { memory: 512Mi } }\n"),
@@ -968,8 +974,23 @@ fn under_a_control_plane_declaring_no_service_it_is_served_as_local() {
             ),
             (&None, &None, &None)
         );
-        // Its cap stated, as any mode's that keeps keys.
-        assert_eq!(limiting.max_key_bytes, Some(256 * 1024 * 1024));
+        // Its cap left to its pods with no memory limit declared, and worked out from one
+        // declared, as any mode's that keeps keys.
+        assert_eq!(limiting.max_key_bytes, None, "{rate_limiting}");
+        let limited = web(
+            1,
+            &format!(
+                "  ingress: {{ httpPort: 80, httpsPort: 443 }}\n  rateLimiting: {rate_limiting}\n  resources: {{ limits: {{ memory: 512Mi }} }}\n"
+            ),
+            &accepted("True", 1),
+        );
+        let cap = settings(&limited, &sharing_own(Some(false), None))
+            .unwrap()
+            .plane
+            .rate_limiting
+            .unwrap()
+            .max_key_bytes;
+        assert_eq!(cap, Some(128 * 1024 * 1024), "{rate_limiting}");
     }
     // Another mode is left as it is, whatever the ControlPlane declares.
     for declared in [None, Some(false), Some(true)] {

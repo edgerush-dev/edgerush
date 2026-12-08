@@ -192,8 +192,9 @@ pub struct PlaneRateLimiting {
     /// Which mode.
     pub mode: PlaneRateLimitMode,
     /// Bytes the limits' keys may hold, as the config's `rate_limiting.max_key_bytes`:
-    /// always stated by the control plane where the mode keeps keys, worked out from the
-    /// DataPlane's memory limit and workers where it leaves it out.
+    /// stated by the control plane where the mode keeps keys, worked out from the
+    /// DataPlane's memory limit and workers where it leaves it out; none where it declares
+    /// no memory limit either, for the data plane to work out from its cgroup's.
     #[serde(default)]
     pub max_key_bytes: Option<u64>,
     /// The limits every request the data plane forwards is under, each written as the
