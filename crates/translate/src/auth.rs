@@ -23,6 +23,14 @@
 //! And one whose status holds as many ancestors as it can, none of them one this data plane
 //! writes, cannot be implemented here (GEP-713), and answers 500 on what it targets. No
 //! version last accepted is kept, as a RateLimitPolicy's is.
+//!
+//! **A policy asking an API key or a user reads its Secret whole**, in its own namespace,
+//! labelled for what it holds (04 §1): one that cannot be used answers 500 on what the
+//! policy applies to, never line by line; one of none refuses every request, 401. Each set
+//! is named in the config as its Secret, `<namespace>/<name>`, so that policies naming one
+//! Secret share one set; a key leaves as its SHA-256 alone. What two of the Secrets of the
+//! policies applied both hold, a caller's name, a key or a user, is set aside in each, as
+//! the data plane would set it aside, and said in their status.
 
 use crate::gateway::GatewayOutcome;
 use crate::http_route::RouteOutcome;
@@ -30,11 +38,20 @@ use crate::key_fetch::KeyFetch;
 use crate::rate_limits::{GATEWAY_GROUP, INGRESS_GROUP, Place, Target, not_there, sections_of};
 use crate::status::{AuthPolicyStatus, Condition, GatewayStatus, RouteStatus};
 use crate::{Cluster, Finding, GATEWAY_CONTROLLER, Object, Problem, namespace};
-use edgerush_config::{IssuerKeys, JwtAuth, JwtIssuer, MOST_ISSUERS, RuleAuth};
+use edgerush_config::{
+    ApiKeyAuth, BasicAuth, Clash, CompiledApiKeys, CompiledUsers, IssuerKeys, JwtAuth, JwtIssuer,
+    MOST_API_KEYS, MOST_ISSUERS, RuleAuth, is_key_header, is_realm, set_aside_shared,
+};
 use edgerush_jwt::KeySet;
-use edgerush_planes::auth_policy::{AuthPolicy, AuthPolicyJwtIssuers, AuthPolicySpec};
+use edgerush_planes::auth_policy::{
+    AuthPolicy, AuthPolicyApiKey, AuthPolicyBasic, AuthPolicyJwtIssuers, AuthPolicySpec,
+};
+use edgerush_planes::credentials;
+use k8s_openapi::api::core::v1::Secret;
 use std::cell::RefCell;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 /// The condition on an object an AuthPolicy that applies targets, as GEP-713 has a policy
 /// say so on its target, so that `kubectl describe` shows it (04 §6).
@@ -43,8 +60,15 @@ pub const AUTH_AFFECTED: &str = "gateway.edgerush.dev/AuthPolicyAffected";
 /// The most ancestors a policy's status holds, as its CRD has it.
 const MOST_ANCESTORS: usize = 16;
 
+/// The fewest characters an API key may be.
+const SHORTEST_KEY: usize = 16;
+
+/// The most characters an API key may be: the most a data plane reads of one a request
+/// brings (03 §5).
+const LONGEST_KEY: usize = 256;
+
 /// What a policy asks, judged alone.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Asked {
     /// What the rules it applies to carry: none for `anonymous`.
     auth: Option<RuleAuth>,
@@ -64,6 +88,40 @@ struct Asked {
     invalid: Option<String>,
     /// Whether it asks a token, so that its status says whether its keys can be used.
     jwt: bool,
+    /// What its Secret holds, where it asks an API key or a user and its Secret is looked
+    /// at: by translation, never by the webhook.
+    credentials: Option<Credentials>,
+}
+
+/// What a policy's Secret of credentials holds, read.
+#[derive(Debug)]
+struct Credentials {
+    /// Which kind of set it is.
+    held: Held,
+    /// The Secret, `<namespace>/<name>`: the set's name in the config.
+    secret: String,
+    /// The set as the data plane reads it, and how many it holds; or why the Secret cannot
+    /// be used.
+    read: Result<(String, usize), String>,
+}
+
+/// Which kind of set a Secret of credentials holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// API keys, by their callers' names.
+    ApiKeys,
+    /// Users, by basic authentication.
+    Users,
+}
+
+impl Held {
+    /// What it holds, as said.
+    fn said(self) -> &'static str {
+        match self {
+            Self::ApiKeys => "keys",
+            Self::Users => "users",
+        }
+    }
 }
 
 /// What became of one of a policy's targets.
@@ -118,6 +176,9 @@ pub(crate) struct Auth {
     overridden: RefCell<BTreeMap<usize, BTreeSet<usize>>>,
     /// The policies that apply to some rule, as rules are translated.
     applied: RefCell<BTreeSet<usize>>,
+    /// What two of the sets of the policies applied both hold, set aside in each, once
+    /// [`Auth::sets`] has written them.
+    clashes: RefCell<Vec<Clash>>,
 }
 
 impl Auth {
@@ -205,7 +266,13 @@ impl Auth {
             if !targets.is_empty() && none_there {
                 say(Problem::AuthTargetsNoneThere);
             }
-            let asked = asked(&object, &policy.spec, &cluster.fetched, &cluster.key_fetch);
+            let asked = asked(
+                &object,
+                &policy.spec,
+                &cluster.fetched,
+                &cluster.key_fetch,
+                Some(&cluster.secrets),
+            );
             let unimplementable = unimplementable(policy, &ancestors);
             if let Some(why) = &unimplementable {
                 say(Problem::AuthPolicyUnimplementable(why.clone()));
@@ -223,6 +290,17 @@ impl Auth {
                     say(Problem::AuthKeysStale {
                         issuer: issuer.clone(),
                         why: why.clone(),
+                    });
+                }
+                if let Some(Credentials {
+                    held,
+                    secret,
+                    read: Ok((_, 0)),
+                }) = &asked.credentials
+                {
+                    say(Problem::AuthCredentialsNone {
+                        secret: secret.clone(),
+                        what: held.said(),
                     });
                 }
             }
@@ -279,6 +357,116 @@ impl Auth {
             .filter(|judged| judged.unimplementable.is_none() && judged.asked.invalid.is_none())
             .flat_map(|judged| judged.asked.issuers.iter().cloned())
             .collect()
+    }
+
+    /// The sets of API keys and of users the rules translated take, by their names in the
+    /// config, their Secrets': those of each policy that applies to one and can be served,
+    /// what two of them hold set aside in each, as the data plane would (03 §5), and said in
+    /// `report` on each policy naming one, and later in its status. Once every rule is
+    /// translated.
+    pub(crate) fn sets(
+        &self,
+        report: &mut Vec<Finding>,
+    ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+        let (mut api_keys, mut users) = (BTreeMap::new(), BTreeMap::new());
+        let applied = self.applied.borrow();
+        let served = applied
+            .iter()
+            .map(|&at| &self.judged[at])
+            .filter(|judged| judged.unimplementable.is_none() && judged.asked.invalid.is_none());
+        for judged in served {
+            let Some(Credentials {
+                held,
+                secret,
+                read: Ok((text, _)),
+            }) = &judged.asked.credentials
+            else {
+                continue;
+            };
+            let sets = match held {
+                Held::ApiKeys => &mut api_keys,
+                Held::Users => &mut users,
+            };
+            sets.insert(secret.clone(), text.clone());
+        }
+        let clashes = set_aside_shared(&mut api_keys, &mut users);
+        for judged in &self.judged {
+            let Some(credentials) = &judged.asked.credentials else {
+                continue;
+            };
+            for said in self.set_aside_from(&clashes, &credentials.secret) {
+                report.push(Finding {
+                    object: judged.object.clone(),
+                    problem: Problem::AuthSetAside(said),
+                });
+            }
+        }
+        *self.clashes.borrow_mut() = clashes;
+        (api_keys, users)
+    }
+
+    /// What of `clashes` is set aside from the set of the Secret `secret`, each said as its
+    /// policy's status says it: with the other Secrets that hold it, and the policies that
+    /// name them.
+    fn set_aside_from(&self, clashes: &[Clash], secret: &str) -> Vec<String> {
+        let mut said = Vec::new();
+        for clash in clashes {
+            match clash {
+                Clash::Caller { name, sets } | Clash::User { name, sets }
+                    if sets.iter().any(|set| set == secret) =>
+                {
+                    let others: Vec<String> = sets
+                        .iter()
+                        .filter(|set| *set != secret)
+                        .map(|set| self.secret_said(set))
+                        .collect();
+                    let (who, refused) = match clash {
+                        Clash::Caller { .. } => ("caller", ", all its keys refused"),
+                        _ => ("user", ""),
+                    };
+                    said.push(format!(
+                        "the {who} `{name}` is in {} too: set aside in {}{refused}",
+                        listed(&others),
+                        in_each(others.len())
+                    ));
+                }
+                Clash::Key { holders } => {
+                    let Some((_, caller)) = holders.iter().find(|(set, _)| set == secret) else {
+                        continue;
+                    };
+                    let others: Vec<String> = holders
+                        .iter()
+                        .filter(|(set, _)| set != secret)
+                        .map(|(set, other)| format!("`{other}`'s in {}", self.secret_said(set)))
+                        .collect();
+                    said.push(format!(
+                        "a key of the caller `{caller}` is {} too: that key set aside in {}, \
+                         `{caller}`'s other keys served",
+                        listed(&others),
+                        in_each(others.len())
+                    ));
+                }
+                _ => {}
+            }
+        }
+        said
+    }
+
+    /// The Secret `set`, said with the policies that name it.
+    fn secret_said(&self, set: &str) -> String {
+        let naming: Vec<String> = self
+            .judged
+            .iter()
+            .filter(|judged| {
+                judged
+                    .asked
+                    .credentials
+                    .as_ref()
+                    .is_some_and(|credentials| credentials.secret == set)
+            })
+            .map(|judged| judged.object.to_string())
+            .collect();
+        format!("Secret {set} ({})", naming.join(", "))
     }
 
     /// Says on each object of the Gateway API a policy holds that it does, as GEP-713 has
@@ -354,6 +542,10 @@ impl Auth {
                 let mut conditions = vec![accepted(judged)];
                 if judged.asked.jwt {
                     conditions.push(resolved(&judged.asked));
+                } else if let Some(credentials) = &judged.asked.credentials {
+                    let set_aside =
+                        self.set_aside_from(&self.clashes.borrow(), &credentials.secret);
+                    conditions.push(resolved_credentials(credentials, set_aside));
                 }
                 if let Some(by) = overridden.get(&at) {
                     let names: Vec<String> = by
@@ -499,40 +691,51 @@ fn unimplementable(policy: &AuthPolicy, ancestors: &[Object]) -> Option<String> 
 }
 
 /// What `spec`, of the policy `object`, asks, judged alone, its fetched key sets as
-/// `fetched` holds them: its issuers named for the config as `<namespace>/<name>/<position>`.
+/// `fetched` holds them: its issuers named for the config as `<namespace>/<name>/<position>`;
+/// its Secret of API keys or users read from `secrets`, where they are looked at, and named
+/// as `<namespace>/<name>`.
 fn asked(
     object: &Object,
     spec: &AuthPolicySpec,
     fetched: &BTreeMap<String, FetchedKeys>,
     platform: &KeyFetch,
+    secrets: Option<&[Secret]>,
 ) -> Asked {
     let invalid = |why: &str| Asked {
         auth: Some(RuleAuth::Invalid(why.to_owned())),
-        issuers: Vec::new(),
-        unusable: Vec::new(),
-        unavailable: Vec::new(),
-        not_permitted: Vec::new(),
-        stale: Vec::new(),
         invalid: Some(why.to_owned()),
-        jwt: false,
+        ..Asked::default()
     };
-    // Its CRD has it say exactly one; a policy that says neither never opens anything.
-    let jwt = match (&spec.jwt, &spec.anonymous) {
-        (Some(jwt), None) => jwt,
-        (None, Some(_)) => {
-            return Asked {
-                auth: None,
-                issuers: Vec::new(),
-                unusable: Vec::new(),
-                unavailable: Vec::new(),
-                not_permitted: Vec::new(),
-                stale: Vec::new(),
-                invalid: None,
-                jwt: false,
-            };
-        }
-        (Some(_), Some(_)) => return invalid("it says both jwt and anonymous"),
-        (None, None) => return invalid("it says neither jwt nor anonymous"),
+    // Its CRD has it say exactly one; a policy that says none never opens anything.
+    let says = [
+        ("jwt", spec.jwt.is_some()),
+        ("apiKey", spec.api_key.is_some()),
+        ("basic", spec.basic.is_some()),
+        ("anonymous", spec.anonymous.is_some()),
+    ];
+    let said: Vec<&str> = says
+        .iter()
+        .filter(|(_, says)| *says)
+        .map(|(name, _)| *name)
+        .collect();
+    if said.is_empty() {
+        return invalid("it says none of jwt, apiKey, basic and anonymous");
+    }
+    if said.len() > 1 {
+        return invalid(&format!(
+            "it says {}, where a policy says one of them",
+            said.join(" and ")
+        ));
+    }
+    if let Some(api_key) = &spec.api_key {
+        return api_key_asked(object, api_key, secrets);
+    }
+    if let Some(basic) = &spec.basic {
+        return basic_asked(object, basic, secrets);
+    }
+    let Some(jwt) = &spec.jwt else {
+        // Anonymous: nothing asked.
+        return Asked::default();
     };
     let mut issuers = Vec::new();
     let mut unusable = Vec::new();
@@ -620,7 +823,222 @@ fn asked(
         stale,
         invalid: None,
         jwt: true,
+        credentials: None,
     }
+}
+
+/// What a policy, `object`, asking an API key as `api_key` says asks: its Secret read from
+/// `secrets`, where they are looked at. Its CRD has the header a field name and never
+/// `Authorization`; one that came otherwise would have the data plane refuse the whole
+/// config.
+fn api_key_asked(object: &Object, api_key: &AuthPolicyApiKey, secrets: Option<&[Secret]>) -> Asked {
+    let name = &api_key.secret_ref.name;
+    let credentials = secrets.map(|secrets| Credentials {
+        held: Held::ApiKeys,
+        secret: format!("{}/{name}", object.namespace),
+        read: read_api_keys(secrets, &object.namespace, name),
+    });
+    let refused = (!is_key_header(&api_key.header)).then(|| {
+        format!(
+            "its header {} is not a field name, or is Authorization",
+            api_key.header
+        )
+    });
+    credentials_asked(
+        RuleAuth::ApiKey(ApiKeyAuth {
+            keys: format!("{}/{name}", object.namespace),
+            header: api_key.header.to_ascii_lowercase(),
+            forward_key: api_key.forward_key.unwrap_or(false),
+        }),
+        refused,
+        credentials,
+    )
+}
+
+/// What a policy, `object`, asking a user as `basic` says asks: its Secret read from
+/// `secrets`, where they are looked at. Its CRD has the realm one a challenge can say; one
+/// that came otherwise would have the data plane refuse the whole config.
+fn basic_asked(object: &Object, basic: &AuthPolicyBasic, secrets: Option<&[Secret]>) -> Asked {
+    let name = &basic.secret_ref.name;
+    let credentials = secrets.map(|secrets| Credentials {
+        held: Held::Users,
+        secret: format!("{}/{name}", object.namespace),
+        read: read_users(secrets, &object.namespace, name),
+    });
+    let refused = (!is_realm(&basic.realm)).then(|| {
+        "its realm is not 1 to 128 characters of visible ASCII and spaces, neither a double \
+         quote nor a backslash"
+            .to_owned()
+    });
+    credentials_asked(
+        RuleAuth::Basic(BasicAuth {
+            users: format!("{}/{name}", object.namespace),
+            realm: basic.realm.clone(),
+            forward_credentials: basic.forward_credentials.unwrap_or(false),
+        }),
+        refused,
+        credentials,
+    )
+}
+
+/// What a policy asking `auth` of a Secret's `credentials` asks: nothing that can pass where
+/// it is `refused` or its Secret cannot be used, said in that order.
+fn credentials_asked(
+    auth: RuleAuth,
+    refused: Option<String>,
+    credentials: Option<Credentials>,
+) -> Asked {
+    let unusable = credentials
+        .as_ref()
+        .and_then(|credentials| credentials.read.as_ref().err().cloned());
+    match refused.or(unusable) {
+        Some(why) => Asked {
+            auth: Some(RuleAuth::Invalid(why.clone())),
+            invalid: Some(why),
+            credentials,
+            ..Asked::default()
+        },
+        None => Asked {
+            auth: Some(auth),
+            credentials,
+            ..Asked::default()
+        },
+    }
+}
+
+/// The data of the Secret `name` of `namespace` of `secrets`, key by key, `stringData`
+/// written over `data` as the API server does when it stores one; or why it cannot be used:
+/// it is not there, or not labelled as holding `kind`.
+fn credentials_data<'a>(
+    secrets: &'a [Secret],
+    namespace: &str,
+    name: &str,
+    kind: &str,
+) -> Result<BTreeMap<&'a str, &'a [u8]>, String> {
+    let secret = secrets
+        .iter()
+        .find(|secret| {
+            secret.metadata.name.as_deref() == Some(name)
+                && crate::namespace(&secret.metadata) == namespace
+        })
+        .ok_or_else(|| format!("Secret {namespace}/{name} does not exist"))?;
+    let label = secret
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(credentials::LABEL));
+    match label {
+        Some(label) if label == kind => {}
+        Some(label) => {
+            return Err(format!(
+                "Secret {namespace}/{name} is labelled {}: {label}, not {kind}",
+                credentials::LABEL
+            ));
+        }
+        None => {
+            return Err(format!(
+                "Secret {namespace}/{name} is not labelled {}: {kind}",
+                credentials::LABEL
+            ));
+        }
+    }
+    let mut data: BTreeMap<&str, &[u8]> = secret
+        .data
+        .iter()
+        .flatten()
+        .map(|(key, value)| (key.as_str(), value.0.as_slice()))
+        .collect();
+    data.extend(
+        secret
+            .string_data
+            .iter()
+            .flatten()
+            .map(|(key, value)| (key.as_str(), value.as_bytes())),
+    );
+    Ok(data)
+}
+
+/// The set of API keys the Secret `name` of `namespace` holds, as the data plane reads it,
+/// and how many keys: each data key a caller's name, its value the caller's keys, a line
+/// each, split at LF, a CR before it dropped and blank lines skipped; each key 16 to 256
+/// characters of visible ASCII, sent as its SHA-256 alone. Or why the Secret cannot be
+/// used, naming a caller and never a key.
+fn read_api_keys(
+    secrets: &[Secret],
+    namespace: &str,
+    name: &str,
+) -> Result<(String, usize), String> {
+    let data = credentials_data(secrets, namespace, name, credentials::API_KEYS)?;
+    let said = format!("Secret {namespace}/{name}");
+    let mut text = String::new();
+    // Each key's SHA-256, and its caller.
+    let mut held: BTreeMap<[u8; 32], &str> = BTreeMap::new();
+    for (caller, value) in data {
+        let mut any = false;
+        for (at, line) in value.split(|byte| *byte == b'\n').enumerate() {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                continue;
+            }
+            if !(SHORTEST_KEY..=LONGEST_KEY).contains(&line.len())
+                || !line.iter().all(u8::is_ascii_graphic)
+            {
+                return Err(format!(
+                    "{said}: line {} of the caller `{caller}` is not a key of {SHORTEST_KEY} to \
+                     {LONGEST_KEY} characters of visible ASCII",
+                    at + 1
+                ));
+            }
+            any = true;
+            let digest = boring::sha::sha256(line);
+            match held.entry(digest) {
+                Entry::Occupied(first) if *first.get() != caller => {
+                    return Err(format!(
+                        "{said}: one key is both `{}`'s and `{caller}`'s",
+                        first.get()
+                    ));
+                }
+                Entry::Occupied(_) => {}
+                Entry::Vacant(free) => {
+                    free.insert(caller);
+                }
+            }
+            text.push_str(caller);
+            text.push(':');
+            for byte in digest {
+                // Writing to a String does not fail.
+                let _ = write!(text, "{byte:02x}");
+            }
+            text.push('\n');
+        }
+        if !any {
+            return Err(format!("{said}: the caller `{caller}` holds no key"));
+        }
+    }
+    if held.len() > MOST_API_KEYS {
+        return Err(format!(
+            "{said} holds {} keys, more than the {MOST_API_KEYS} a set may",
+            held.len()
+        ));
+    }
+    // Read as the data plane reads it, so that one it would refuse is never sent.
+    CompiledApiKeys::parse(&text).map_err(|error| format!("{said}: {error}"))?;
+    Ok((text, held.len()))
+}
+
+/// The set of users the Secret `name` of `namespace` holds under its data key `auth`, as
+/// the data plane reads it, and how many: htpasswd's lines, read by the data plane's own
+/// code. Or why the Secret cannot be used, naming a line and a user, never a hash.
+fn read_users(secrets: &[Secret], namespace: &str, name: &str) -> Result<(String, usize), String> {
+    let data = credentials_data(secrets, namespace, name, credentials::USERS)?;
+    let said = format!("Secret {namespace}/{name}");
+    let value = data
+        .get(credentials::USERS_KEY)
+        .ok_or_else(|| format!("{said} has no {}", credentials::USERS_KEY))?;
+    let text = std::str::from_utf8(value)
+        .map_err(|_| format!("{said}: its {} is not UTF-8", credentials::USERS_KEY))?;
+    let users = CompiledUsers::parse(text).map_err(|error| format!("{said}: {error}"))?;
+    Ok((text.to_owned(), users.len()))
 }
 
 /// An issuer's key set, as its policy writes it or `fetched` holds it.
@@ -758,9 +1176,11 @@ fn usable(issuer: &str, document: &str) -> Result<(), String> {
 
 /// Why `spec` cannot be served as written, judged alone but for `platform`, what the
 /// platform allows of the key sets fetched, as the admission webhook judges a policy
-/// (04 §3): it says both `jwt` and `anonymous`, or neither; or an issuer of it cannot be
-/// served, or may not be fetched from where it says, each said. A key set fetched from a
-/// `uri` is not fetched here, and not judged. None where it can.
+/// (04 §3): it says more than one of `jwt`, `apiKey`, `basic` and `anonymous`, or none; an
+/// API key's header is not a field name, or is `Authorization`; a realm cannot be said; or
+/// an issuer of it cannot be served, or may not be fetched from where it says, each said. A
+/// key set fetched from a `uri` is not fetched here, and not judged; nor is a Secret looked
+/// at. None where it can.
 #[must_use]
 pub fn auth_policy_refused_alone(spec: &AuthPolicySpec, platform: &KeyFetch) -> Option<String> {
     let object = Object {
@@ -768,7 +1188,7 @@ pub fn auth_policy_refused_alone(spec: &AuthPolicySpec, platform: &KeyFetch) -> 
         namespace: String::new(),
         name: String::new(),
     };
-    let asked = asked(&object, spec, &BTreeMap::new(), platform);
+    let asked = asked(&object, spec, &BTreeMap::new(), platform, None);
     if let Some(why) = asked.invalid {
         return Some(why);
     }
@@ -812,6 +1232,39 @@ fn accepted(judged: &Judged) -> Condition {
         return Condition::new("Accepted", false, "TargetNotFound", not_found.join("; "));
     }
     Condition::new("Accepted", true, "Accepted", String::new())
+}
+
+/// A policy's `ResolvedRefs`, of one that asks an API key or a user: false
+/// `InvalidCredentials`, ours, naming its Secret and why it cannot be used, never a key; else
+/// true, naming what of its Secret is `set_aside`, and saying where it holds none.
+fn resolved_credentials(credentials: &Credentials, mut set_aside: Vec<String>) -> Condition {
+    match &credentials.read {
+        Err(why) => Condition::new("ResolvedRefs", false, "InvalidCredentials", why.clone()),
+        Ok((_, held)) => {
+            if *held == 0 {
+                set_aside.push(format!(
+                    "Secret {} holds no {}: every request is answered 401",
+                    credentials.secret,
+                    credentials.held.said()
+                ));
+            }
+            Condition::new("ResolvedRefs", true, "ResolvedRefs", set_aside.join("; "))
+        }
+    }
+}
+
+/// Names written as a list: `a` and `b`, or `a`, `b` and `c`.
+fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Where a set aside thing is: in both, beside one other, else in each.
+fn in_each(others: usize) -> &'static str {
+    if others == 1 { "both" } else { "each" }
 }
 
 /// A policy's `ResolvedRefs`, of one that asks a token: false `InvalidKeys` naming each

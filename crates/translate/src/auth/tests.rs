@@ -462,8 +462,9 @@ fn a_target_not_there_is_a_note_and_none_there_is_told() {
 }
 
 /// Judged alone, as the admission webhook judges it: a policy with an issuer that cannot be
-/// served is refused, and so is one saying both `jwt` and `anonymous`; one that can be
-/// served is not.
+/// served is refused, and so is one saying two of `jwt`, `apiKey`, `basic` and `anonymous`,
+/// or none, one whose key's header is `Authorization` or no field name, and one whose realm
+/// a challenge cannot say; one that can be served is not, its Secret never looked at.
 #[test]
 fn a_policy_alone_is_refused_where_an_issuer_cannot_be_served() {
     let spec = |asks: &str| -> AuthPolicySpec {
@@ -505,8 +506,43 @@ fn a_policy_alone_is_refused_where_an_issuer_cannot_be_served() {
             )),
             &KeyFetch::default()
         ),
-        Some("it says both jwt and anonymous".to_owned())
+        Some("it says jwt and anonymous, where a policy says one of them".to_owned())
     );
+    let refused = |asks: &str| auth_policy_refused_alone(&spec(asks), &KeyFetch::default());
+    let key = |header: &str| {
+        format!("apiKey: {{ header: '{header}', secretRef: {{ name: not-there }} }}")
+    };
+    let basic =
+        |realm: &str| format!("basic: {{ realm: '{realm}', secretRef: {{ name: not-there }} }}");
+    assert_eq!(refused(&key("X-Api-Key")), None);
+    assert_eq!(refused(&basic("shop admin")), None);
+    assert_eq!(
+        refused(&format!("{}\n{}", key("x-api-key"), basic("shop"))),
+        Some("it says apiKey and basic, where a policy says one of them".to_owned())
+    );
+    assert_eq!(
+        refused(""),
+        Some("it says none of jwt, apiKey, basic and anonymous".to_owned())
+    );
+    for header in ["Authorization", "x api key"] {
+        assert_eq!(
+            refused(&key(header)),
+            Some(format!(
+                "its header {header} is not a field name, or is Authorization"
+            ))
+        );
+    }
+    for realm in ["say \"hi\"", ""] {
+        assert_eq!(
+            refused(&basic(realm)),
+            Some(
+                "its realm is not 1 to 128 characters of visible ASCII and spaces, neither a \
+                 double quote nor a backslash"
+                    .to_owned()
+            ),
+            "{realm}"
+        );
+    }
 }
 
 /// As [`translated`], the control plane holding `fetched` of the key sets it fetches.
@@ -1065,4 +1101,433 @@ fn an_ingress_under_a_token_is_under_a_limit_keyed_by_its_principal() {
         [["platform-per-caller"]]
     );
     assert_eq!(translation.global_on_no_route, []);
+}
+
+/// As [`translated`], the cluster holding `secrets` (YAML) too.
+fn translated_secrets(policies: &str, secrets: &str) -> Translation {
+    let plane: Plane = serde_saphyr::from_str(PLANE).unwrap();
+    let mut cluster = cluster(policies);
+    cluster.secrets = serde_saphyr::from_multiple(secrets).unwrap();
+    let translation = translate(&plane, &cluster);
+    let compiled = edgerush_config::compile(&translation.config);
+    assert!(
+        compiled.is_ok(),
+        "the data plane takes the config: {:?}",
+        compiled.err()
+    );
+    translation
+}
+
+/// The Secret `name` of namespace `shop`, labelled as holding `kind`, if some, its
+/// `stringData` `data` (YAML).
+fn secret(name: &str, kind: Option<&str>, data: &str) -> String {
+    let labels = kind
+        .map(|kind| format!("\n  labels: {{ gateway.edgerush.dev/credentials: {kind} }}"))
+        .unwrap_or_default();
+    format!("metadata:\n  name: {name}\n  namespace: shop{labels}\nstringData: {data}\n---\n")
+}
+
+/// `apiKey:` from `X-Api-Key`, of the Secret `secret`.
+fn api_key(secret: &str) -> String {
+    format!("apiKey: {{ header: X-Api-Key, secretRef: {{ name: {secret} }} }}")
+}
+
+/// `basic:` in the realm `shop`, of the Secret `secret`.
+fn basic(secret: &str) -> String {
+    format!("basic: {{ realm: shop, secretRef: {{ name: {secret} }} }}")
+}
+
+/// `Hello world!` under the salt `saltstring`, by `openssl passwd -5`.
+const HELLO: &str = "$5$saltstring$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5";
+
+/// The caller a set's key `key` passes as, read as the data plane reads the set.
+fn caller_of(set: &str, key: &str) -> Option<String> {
+    let keys = edgerush_config::CompiledApiKeys::parse(set).unwrap();
+    let caller = keys.find(&boring::sha::sha256(key.as_bytes()))?;
+    keys.name(caller).map(str::to_owned)
+}
+
+/// A policy asking an API key sends its Secret's keys as their digests alone, a set named
+/// as the Secret: a line a key, split at LF, a CR before it dropped, blank lines skipped,
+/// a caller under several keys. The rules it applies to read the header it names, in lower
+/// case, and take its key off; its status resolves.
+#[test]
+fn a_policy_asking_an_api_key_sends_its_secrets_keys_as_digests() {
+    let secrets = secret(
+        "keys",
+        Some("api-keys"),
+        r#"{ acme: "acme-key-0123456789\r\nacme-next-0123456789\n\n", partner: partner-key-0123456789 }"#,
+    );
+    let translation = translated_secrets(
+        &policy("keys", 1, &on("HTTPRoute", "web", None), &api_key("keys")),
+        &secrets,
+    );
+    let asks = Some(RuleAuth::ApiKey(ApiKeyAuth {
+        keys: "shop/keys".to_owned(),
+        header: "x-api-key".to_owned(),
+        forward_key: false,
+    }));
+    assert_eq!(
+        auth_of(&translation, "httproute/shop/web/"),
+        [asks.clone(), asks]
+    );
+    let sets = &translation.config.api_keys;
+    assert_eq!(sets.keys().collect::<Vec<_>>(), ["shop/keys"]);
+    let set = &sets["shop/keys"];
+    for (key, caller) in [
+        ("acme-key-0123456789", "acme"),
+        ("acme-next-0123456789", "acme"),
+        ("partner-key-0123456789", "partner"),
+    ] {
+        assert_eq!(caller_of(set, key).as_deref(), Some(caller), "{key}");
+        assert!(!set.contains(key), "{set}");
+    }
+    assert_eq!(set.lines().count(), 3, "{set}");
+    assert_eq!(
+        statuses(&translation),
+        [
+            "AuthPolicy shop/keys, generation 1, of Gateway shop/web: Accepted=True/Accepted; \
+          ResolvedRefs=True/ResolvedRefs"
+        ]
+    );
+    assert_eq!(report(&translation), Vec::<String>::new());
+}
+
+/// A policy asking a user sends its Secret's users, under `auth`, the Secret's other data
+/// keys not read, as a set named as the Secret; the rules it applies to challenge in its
+/// realm, and keep the credentials where it says to.
+#[test]
+fn a_policy_asking_a_user_sends_its_secrets_users() {
+    let secrets = secret(
+        "admins",
+        Some("users"),
+        &format!(r##"{{ auth: "# admins\nann:{HELLO}\n", notes: not read }}"##),
+    );
+    let asks =
+        "basic: { realm: shop admin, secretRef: { name: admins }, forwardCredentials: true }";
+    let translation = translated_secrets(
+        &policy("admins", 1, &on("Ingress", "web", None), asks),
+        &secrets,
+    );
+    assert_eq!(
+        auth_of(&translation, "ingress/shop/web/"),
+        [Some(RuleAuth::Basic(BasicAuth {
+            users: "shop/admins".to_owned(),
+            realm: "shop admin".to_owned(),
+            forward_credentials: true,
+        }))]
+    );
+    assert_eq!(
+        translation.config.users,
+        BTreeMap::from([("shop/admins".to_owned(), format!("ann:{HELLO}\n"))])
+    );
+    assert!(translation.config.api_keys.is_empty());
+    assert_eq!(
+        statuses(&translation),
+        [
+            "AuthPolicy shop/admins, generation 1, of Ingress shop/web: Accepted=True/Accepted; \
+          ResolvedRefs=True/ResolvedRefs"
+        ]
+    );
+}
+
+/// A Secret that cannot be used, judged whole, answers 500 on what its policy applies to
+/// and sends nothing of it: not there, not labelled or labelled for the other kind, a key
+/// too short, too long or not of visible ASCII, a caller of no key, one key under two
+/// callers, more than 1,024 keys; a users Secret of no `auth`, of a line the data plane
+/// refuses. Its status is not accepted, its refs unresolved, each naming the Secret and
+/// why, a caller or a user, never a key.
+#[test]
+fn a_secret_that_cannot_be_used_answers_500_and_says_why() {
+    let many: String = (0..1025).map(|n| format!("key-{n:012}\\n")).collect();
+    let keys = |secrets: &str, why: &str| (api_key("keys"), secrets.to_owned(), why.to_owned());
+    let users = |secrets: &str, why: &str| (basic("keys"), secrets.to_owned(), why.to_owned());
+    let labelled = |data: &str| secret("keys", Some("api-keys"), data);
+    let cases = [
+        keys("", "Secret shop/keys does not exist"),
+        keys(
+            &secret("keys", None, "{ acme: acme-key-0123456789 }"),
+            "Secret shop/keys is not labelled gateway.edgerush.dev/credentials: api-keys",
+        ),
+        keys(
+            &secret("keys", Some("users"), "{ acme: acme-key-0123456789 }"),
+            "Secret shop/keys is labelled gateway.edgerush.dev/credentials: users, not api-keys",
+        ),
+        keys(
+            &labelled(r#"{ acme: "acme-key-0123456789\nshort-key" }"#),
+            "Secret shop/keys: line 2 of the caller `acme` is not a key of 16 to 256 \
+             characters of visible ASCII",
+        ),
+        keys(
+            &labelled(&format!("{{ acme: {} }}", "k".repeat(257))),
+            "Secret shop/keys: line 1 of the caller `acme` is not a key of 16 to 256 \
+             characters of visible ASCII",
+        ),
+        keys(
+            &labelled(r#"{ acme: "acme key 0123456789" }"#),
+            "Secret shop/keys: line 1 of the caller `acme` is not a key of 16 to 256 \
+             characters of visible ASCII",
+        ),
+        keys(
+            &labelled(r#"{ acme: "\n\r\n" }"#),
+            "Secret shop/keys: the caller `acme` holds no key",
+        ),
+        keys(
+            &labelled("{ acme: shared-key-0123456789, partner: shared-key-0123456789 }"),
+            "Secret shop/keys: one key is both `acme`'s and `partner`'s",
+        ),
+        keys(
+            &labelled(&format!(r#"{{ acme: "{many}" }}"#)),
+            "Secret shop/keys holds 1025 keys, more than the 1024 a set may",
+        ),
+        users(
+            &secret(
+                "keys",
+                Some("users"),
+                &format!(r#"{{ htpasswd: "ann:{HELLO}" }}"#),
+            ),
+            "Secret shop/keys has no auth",
+        ),
+        users(
+            &secret("keys", Some("users"), r#"{ auth: "ann:$apr1$x$y" }"#),
+            "Secret shop/keys: line 1: the user `ann`: its hash is not SHA-crypt, `$5$` or \
+             `$6$`: no other format is taken",
+        ),
+        users(
+            &secret(
+                "keys",
+                Some("api-keys"),
+                &format!(r#"{{ auth: "ann:{HELLO}" }}"#),
+            ),
+            "Secret shop/keys is labelled gateway.edgerush.dev/credentials: api-keys, not users",
+        ),
+    ];
+    for (asks, secrets, why) in cases {
+        let translation = translated_secrets(
+            &policy("keys", 1, &on("HTTPRoute", "web", None), &asks),
+            &secrets,
+        );
+        let invalid = Some(RuleAuth::Invalid(why.clone()));
+        assert_eq!(
+            auth_of(&translation, "httproute/shop/web/"),
+            [invalid.clone(), invalid],
+            "{why}"
+        );
+        assert!(translation.config.api_keys.is_empty(), "{why}");
+        assert!(translation.config.users.is_empty(), "{why}");
+        assert_eq!(
+            statuses(&translation),
+            [format!(
+                "AuthPolicy shop/keys, generation 1, of Gateway shop/web: \
+                 Accepted=False/Invalid ({why}); ResolvedRefs=False/InvalidCredentials ({why})"
+            )]
+        );
+        assert_eq!(
+            report(&translation),
+            [format!(
+                "AuthPolicy shop/keys: what it applies to is answered 500: {why}"
+            )]
+        );
+        assert!(!why.contains("0123456789"), "{why}");
+    }
+}
+
+/// A Secret of none is served, refusing every request, 401: said in its status and as a
+/// note.
+#[test]
+fn a_secret_of_none_refuses_everyone_and_says_so() {
+    let translation = translated_secrets(
+        &policy("keys", 1, &on("HTTPRoute", "web", None), &api_key("keys")),
+        &secret("keys", Some("api-keys"), "{}"),
+    );
+    assert_eq!(
+        translation.config.api_keys,
+        BTreeMap::from([("shop/keys".to_owned(), String::new())])
+    );
+    assert_eq!(
+        statuses(&translation),
+        [
+            "AuthPolicy shop/keys, generation 1, of Gateway shop/web: Accepted=True/Accepted; \
+          ResolvedRefs=True/ResolvedRefs (Secret shop/keys holds no keys: every request is \
+          answered 401)"
+        ]
+    );
+    assert_eq!(
+        report(&translation),
+        [
+            "AuthPolicy shop/keys: its Secret shop/keys holds no keys: every request it applies \
+          to is answered 401"
+        ]
+    );
+}
+
+/// What the Secrets of two policies applied both hold is set aside in both before a data
+/// plane sees it, as it would set it aside (#771 Q3a-c): a caller's name, all its keys; a
+/// key under callers of their own, that key alone; a user. The rest of each is served, and
+/// each policy's status says what of its Secret is set aside, and where else it is. A
+/// policy applied nowhere sends nothing, so nothing of its Secret is set aside.
+#[test]
+fn what_two_policies_secrets_hold_is_set_aside_in_both_and_said() {
+    let secrets = [
+        secret(
+            "keys",
+            Some("api-keys"),
+            "{ acme: acme-key-0123456789, partner: shared-key-0123456789 }",
+        ),
+        secret(
+            "more",
+            Some("api-keys"),
+            "{ acme: acme-more-0123456789, other: shared-key-0123456789, solo: solo-key-0123456789 }",
+        ),
+        secret("unused", Some("api-keys"), "{ solo: solo-key-0123456789 }"),
+        secret(
+            "admins",
+            Some("users"),
+            &format!(r#"{{ auth: "ann:{HELLO}\nbob:{HELLO}\n" }}"#),
+        ),
+        secret(
+            "staff",
+            Some("users"),
+            &format!(r#"{{ auth: "ann:{HELLO}\ncat:{HELLO}\n" }}"#),
+        ),
+    ]
+    .concat();
+    let policies = [
+        policy("unused", 1, &on("Gateway", "web", None), &api_key("unused")),
+        policy("keys", 2, &on("HTTPRoute", "web", None), &api_key("keys")),
+        policy(
+            "staff",
+            3,
+            &on("HTTPRoute", "web", Some("health")),
+            &basic("staff"),
+        ),
+        policy("more", 4, &on("HTTPRoute", "other", None), &api_key("more")),
+        policy("admins", 5, &on("Ingress", "web", None), &basic("admins")),
+    ]
+    .concat();
+    let translation = translated_secrets(&policies, &secrets);
+    let config = &translation.config;
+    assert_eq!(
+        config.api_keys.keys().collect::<Vec<_>>(),
+        ["shop/keys", "shop/more"],
+        "a policy applied nowhere sends nothing"
+    );
+    assert_eq!(config.api_keys["shop/keys"], "");
+    assert_eq!(
+        caller_of(&config.api_keys["shop/more"], "solo-key-0123456789").as_deref(),
+        Some("solo")
+    );
+    assert_eq!(config.api_keys["shop/more"].lines().count(), 1);
+    assert_eq!(config.users["shop/admins"], format!("bob:{HELLO}\n"));
+    assert_eq!(config.users["shop/staff"], format!("cat:{HELLO}\n"));
+    let compiled = edgerush_config::compile(config).unwrap();
+    assert!(
+        compiled.clashes().is_empty(),
+        "nothing left for the data plane to set aside: {:?}",
+        compiled.clashes()
+    );
+    let keys = "the caller `acme` is in Secret shop/more (AuthPolicy shop/more) too: set aside \
+                in both, all its keys refused";
+    let more = "the caller `acme` is in Secret shop/keys (AuthPolicy shop/keys) too: set aside \
+                in both, all its keys refused";
+    let shared = |caller: &str, other: &str, secret: &str| {
+        format!(
+            "a key of the caller `{caller}` is `{other}`'s in Secret shop/{secret} (AuthPolicy \
+             shop/{secret}) too: that key set aside in both, `{caller}`'s other keys served"
+        )
+    };
+    let user = |secret: &str| {
+        format!(
+            "the user `ann` is in Secret shop/{secret} (AuthPolicy shop/{secret}) too: set aside in both"
+        )
+    };
+    let statuses = statuses(&translation);
+    assert_eq!(
+        statuses[1],
+        format!(
+            "AuthPolicy shop/keys, generation 1, of Gateway shop/web: Accepted=True/Accepted; \
+             ResolvedRefs=True/ResolvedRefs ({keys}; {}); Overridden=True/Overridden \
+             (replaced, whole, by AuthPolicy shop/staff)",
+            shared("partner", "other", "more")
+        )
+    );
+    assert_eq!(
+        statuses[3],
+        format!(
+            "AuthPolicy shop/more, generation 1, of Gateway shop/web: Accepted=True/Accepted; \
+             ResolvedRefs=True/ResolvedRefs ({more}; {})",
+            shared("other", "partner", "keys")
+        )
+    );
+    assert_eq!(
+        statuses[2],
+        format!(
+            "AuthPolicy shop/staff, generation 1, of Gateway shop/web: Accepted=True/Accepted; \
+             ResolvedRefs=True/ResolvedRefs ({})",
+            user("admins")
+        )
+    );
+    assert_eq!(
+        statuses[4],
+        format!(
+            "AuthPolicy shop/admins, generation 1, of Ingress shop/web: Accepted=True/Accepted; \
+             ResolvedRefs=True/ResolvedRefs ({})",
+            user("staff")
+        )
+    );
+    assert!(
+        statuses[0].contains("ResolvedRefs=True/ResolvedRefs; Overridden"),
+        "{}",
+        statuses[0]
+    );
+    let notes: Vec<String> = report(&translation);
+    for said in [
+        format!("AuthPolicy shop/keys: {keys}"),
+        format!(
+            "AuthPolicy shop/keys: {}",
+            shared("partner", "other", "more")
+        ),
+        format!("AuthPolicy shop/more: {more}"),
+        format!("AuthPolicy shop/staff: {}", user("admins")),
+        format!("AuthPolicy shop/admins: {}", user("staff")),
+    ] {
+        assert!(notes.contains(&said), "{said} not in {notes:#?}");
+    }
+    assert!(
+        translation
+            .report
+            .iter()
+            .all(|finding| finding.problem.is_note())
+    );
+}
+
+/// Policies naming one Secret share one set: nothing of it is set aside.
+#[test]
+fn policies_naming_one_secret_share_its_set() {
+    let translation = translated_secrets(
+        &[
+            policy("web", 1, &on("HTTPRoute", "web", None), &api_key("keys")),
+            policy(
+                "other",
+                2,
+                &on("HTTPRoute", "other", None),
+                &api_key("keys"),
+            ),
+        ]
+        .concat(),
+        &secret("keys", Some("api-keys"), "{ acme: acme-key-0123456789 }"),
+    );
+    assert_eq!(
+        translation.config.api_keys.keys().collect::<Vec<_>>(),
+        ["shop/keys"]
+    );
+    assert_eq!(
+        caller_of(
+            &translation.config.api_keys["shop/keys"],
+            "acme-key-0123456789"
+        )
+        .as_deref(),
+        Some("acme")
+    );
+    assert_eq!(report(&translation), Vec::<String>::new());
 }

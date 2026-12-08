@@ -545,6 +545,8 @@ impl Problem {
                 | Self::LimitOnNoRoute(_)
                 | Self::AuthTargetNotFound { .. }
                 | Self::AuthKeysStale { .. }
+                | Self::AuthCredentialsNone { .. }
+                | Self::AuthSetAside(_)
         )
     }
 }
@@ -1187,6 +1189,20 @@ pub enum Problem {
         /// What is said of them.
         why: String,
     },
+    /// An AuthPolicy whose Secret of credentials holds none: every request it applies to is
+    /// answered 401, as the Secret says. A note (04 §4).
+    #[error("its Secret {secret} holds no {what}: every request it applies to is answered 401")]
+    AuthCredentialsNone {
+        /// The Secret, `<namespace>/<name>`.
+        secret: String,
+        /// What it would hold: keys or users.
+        what: &'static str,
+    },
+    /// What an AuthPolicy's Secret holds that the Secret of another policy applied on the
+    /// data plane holds too, a caller's name, a key or a user: set aside in both, the rest
+    /// of each served. A note (04 §4).
+    #[error("{0}")]
+    AuthSetAside(String),
     /// An AuthPolicy that cannot be served: what it applies to is answered 500, never let
     /// through (04 §4).
     #[error("what it applies to is answered 500: {0}")]
@@ -2266,6 +2282,7 @@ fn translated(
         )
     };
     config.issuers = auth.issuers();
+    (config.api_keys, config.users) = auth.sets(&mut report);
     config.tls_routes = passthrough;
     config.tcp_routes = tcp;
     config.udp_routes = udp;
@@ -2976,9 +2993,8 @@ fn config_of(
             .map(|(name, certificate, _)| (name.clone(), certificate.clone()))
             .collect(),
         limits: None,
-        // No AuthPolicy is translated yet.
+        // AuthPolicies' issuers and sets are written once every rule is translated.
         issuers: BTreeMap::new(),
-        // Nor an API key's or a user's, which AuthPolicy does not take yet.
         api_keys: BTreeMap::new(),
         users: BTreeMap::new(),
     }

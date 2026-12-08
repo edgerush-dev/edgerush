@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::fmt::Write as _;
 use std::num::NonZeroU32;
 
 /// The most keys a set holds; larger sets are Tables' ([07 §3](../../../docs/07-config-and-dsl.md)).
@@ -170,6 +171,32 @@ impl CompiledApiKeys {
                 .and_then(|position| names.get(position));
             !name.is_some_and(|name| aside(digest, name))
         });
+    }
+
+    /// The set as [`parse`](Self::parse) reads it, of the keys it holds: a line a key, the
+    /// callers in the order they are first written, each one's keys by digest, so that one
+    /// set is always written alike.
+    pub(crate) fn written(&self) -> String {
+        let mut keys: Vec<(Caller, &[u8; 32])> = self
+            .by_digest
+            .iter()
+            .map(|(digest, caller)| (*caller, digest))
+            .collect();
+        keys.sort_by_key(|(caller, digest)| (caller.0, **digest));
+        let mut text = String::new();
+        for (caller, digest) in keys {
+            let Some(name) = self.name(caller) else {
+                continue;
+            };
+            text.push_str(name);
+            text.push(':');
+            for byte in digest {
+                // Writing to a String does not fail.
+                let _ = write!(text, "{byte:02x}");
+            }
+            text.push('\n');
+        }
+        text
     }
 
     /// How many keys it holds.

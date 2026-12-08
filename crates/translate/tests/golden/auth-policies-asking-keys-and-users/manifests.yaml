@@ -1,0 +1,126 @@
+# AuthPolicies asking API keys and users of labelled Secrets: the HTTPRoute web's asks a key
+# from X-Api-Key of the Secret keys, forwarded, and its rule `health`'s a user of the Secret
+# admins, whose other data keys are not read; the HTTPRoute other's asks a key of the Secret
+# more, which holds the caller acme too, so that acme is set aside in both, the rest of each
+# served; and the Ingress's names a Secret not labelled, so that it answers 500. Each set
+# leaves as its Secret's name, a key as its SHA-256 alone.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: edgerush }
+spec:
+  controllerName: edgerush.dev/gateway-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: web, namespace: shop }
+spec:
+  gatewayClassName: edgerush
+  listeners:
+    - { name: http, port: 8080, protocol: HTTP }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: web, namespace: shop }
+spec:
+  parentRefs: [{ name: web }]
+  hostnames: [web.example.com]
+  rules:
+    - name: health
+      matches: [{ path: { type: PathPrefix, value: /health } }]
+      backendRefs: [{ name: web, port: 80 }]
+    - backendRefs: [{ name: web, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: other, namespace: shop }
+spec:
+  parentRefs: [{ name: web }]
+  hostnames: [other.example.com]
+  rules:
+    - backendRefs: [{ name: web, port: 80 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: web, namespace: shop }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: shop.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: web, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: keys
+  namespace: shop
+  labels: { gateway.edgerush.dev/credentials: api-keys }
+stringData:
+  acme: acme-key-0123456789
+  partner: |
+    partner-key-0123456789
+    partner-next-0123456789
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: more
+  namespace: shop
+  labels: { gateway.edgerush.dev/credentials: api-keys }
+data:
+  # acme-more-0123456789, and search-key-0123456789
+  acme: YWNtZS1tb3JlLTAxMjM0NTY3ODk=
+  search: c2VhcmNoLWtleS0wMTIzNDU2Nzg5
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: admins
+  namespace: shop
+  labels: { gateway.edgerush.dev/credentials: users }
+stringData:
+  # `Hello world!` under the salt `saltstring`, by `openssl passwd -5`.
+  auth: |
+    ann:$5$saltstring$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5
+  notes: not read
+---
+apiVersion: v1
+kind: Secret
+metadata: { name: unlabelled, namespace: shop }
+stringData:
+  acme: acme-key-0123456789
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AuthPolicy
+metadata: { name: keys, namespace: shop, generation: 1, creationTimestamp: "2026-01-01T00:00:00Z" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: web }]
+  apiKey: { header: X-Api-Key, secretRef: { name: keys }, forwardKey: true }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AuthPolicy
+metadata: { name: admins, namespace: shop, generation: 1, creationTimestamp: "2026-01-02T00:00:00Z" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: web, sectionName: health }]
+  basic: { realm: shop admin, secretRef: { name: admins } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AuthPolicy
+metadata: { name: more, namespace: shop, generation: 1, creationTimestamp: "2026-01-03T00:00:00Z" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: other }]
+  apiKey: { header: x-api-key, secretRef: { name: more } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AuthPolicy
+metadata: { name: unlabelled, namespace: shop, generation: 1, creationTimestamp: "2026-01-04T00:00:00Z" }
+spec:
+  targetRefs: [{ group: networking.k8s.io, kind: Ingress, name: web }]
+  apiKey: { header: x-api-key, secretRef: { name: unlabelled } }

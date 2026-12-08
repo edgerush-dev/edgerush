@@ -52,14 +52,19 @@
 #     beside a name, ignoring a name twice, or of a limit a DataPlane's rules would refuse;
 #     an AuthPolicy of no target or of more than 16, of a kind it does not take or one of
 #     another group, of targets of two levels, of a section on some alone, naming one
-#     twice, naming a Gateway's or an Ingress's section, of neither jwt nor anonymous or of
-#     both, anonymous holding a field, of no issuer or more than 16, naming an issuer
+#     twice, naming a Gateway's or an Ingress's section, of none of jwt, apiKey, basic and
+#     anonymous or of two, anonymous holding a field, an API key of no header, from
+#     Authorization in any case or a header that is no field name, of no Secret or one
+#     whose name is none, basic auth of no realm, an empty one, one of more than 128
+#     characters or holding a double quote or a backslash, of no Secret, either holding a
+#     field it does not know, of no issuer or more than 16, naming an issuer
 #     twice, of an empty issuer, of no key set or an empty one, naming an audience twice,
 #     or of more than 64 audiences, of a key set both inline and fetched or neither, or
 #     fetched from a URL neither https nor http, over http without plainHttp Allow, naming
 #     a user or a fragment, or that is no URL, or plainHttp of a value other than Allow;
 #     and AuthPolicies on each level it takes, whole and by section, asking a token of 16
-#     issuers, of a key set fetched, over https and over http allowed, and asking none, are
+#     issuers, of a key set fetched, over https and over http allowed, asking an API key or a
+#     user, kept or taken off, a realm of 128 characters, and asking none, are
 #     admitted, and PlatformDefaults of a key fetch's list, exact and wildcard, and plain
 #     http allowed;
 #   - a naming of the rate-limiting service's pods in a ControlPlane's status is read back
@@ -544,12 +549,47 @@ refused "an AuthPolicy on a Gateway's listener" "only a route's rule is a sectio
 $jwt")"
 refused "an AuthPolicy naming an Ingress's section" "only a route's rule is a section to name" "$(auth "  targetRefs: [$(target Ingress shop rule)]
 $jwt")"
-refused "an AuthPolicy of neither jwt nor anonymous" "exactly one of the two" "$(auth "  targetRefs: [$(target Gateway web)]")"
-refused "an AuthPolicy of jwt and anonymous" "exactly one of the two" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+refused "an AuthPolicy of none of jwt, apiKey, basic and anonymous" "exactly one of them" "$(auth "  targetRefs: [$(target Gateway web)]")"
+refused "an AuthPolicy of jwt and anonymous" "exactly one of them" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
 $jwt
   anonymous: {}")"
 refused "an AuthPolicy's anonymous holding a field" "unknown field" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
   anonymous: { issuers: [] }")"
+# `key <fields>`: an AuthPolicy on a Gateway asking an API key of `fields`; `user <fields>`,
+# a user by basic authentication.
+key() {
+    auth "  targetRefs: [$(target Gateway web)]
+  apiKey: { $1 }"
+}
+user() {
+    auth "  targetRefs: [$(target Gateway web)]
+  basic: { $1 }"
+}
+admitted "an AuthPolicy asking an API key" "$(key "header: X-Api-Key, secretRef: { name: shop-keys }")"
+admitted "an AuthPolicy asking an API key, keeping it" "$(key "header: x-api-key, secretRef: { name: shop.keys }, forwardKey: true")"
+admitted "an AuthPolicy asking a user" "$(user "realm: shop admin, secretRef: { name: shop-users }")"
+admitted "an AuthPolicy asking a user, keeping the credentials, of a realm of 128 characters" "$(user "realm: '$(printf 'r%.0s' $(seq 127))!', secretRef: { name: shop-users }, forwardCredentials: true")"
+refused "an AuthPolicy of an API key and a user" "exactly one of them" "$(auth "  targetRefs: [$(target Gateway web)]
+  apiKey: { header: x-api-key, secretRef: { name: shop-keys } }
+  basic: { realm: shop, secretRef: { name: shop-users } }")"
+refused "an AuthPolicy of jwt and an API key" "exactly one of them" "$(auth "  targetRefs: [$(target Gateway web)]
+$jwt
+  apiKey: { header: x-api-key, secretRef: { name: shop-keys } }")"
+refused "an AuthPolicy's API key of no header" "spec.apiKey.header" "$(key "secretRef: { name: shop-keys }")"
+for header in Authorization authorization AUTHORIZATION; do
+    refused "an AuthPolicy's API key from $header" "a key's header is never Authorization" "$(key "header: $header, secretRef: { name: shop-keys }")"
+done
+refused "an AuthPolicy's API key from a header that is no field name" "spec.apiKey.header" "$(key "header: 'x api key', secretRef: { name: shop-keys }")"
+refused "an AuthPolicy's API key of no Secret" "spec.apiKey.secretRef" "$(key "header: x-api-key")"
+refused "an AuthPolicy's API key of a Secret whose name is none" "spec.apiKey.secretRef.name" "$(key "header: x-api-key, secretRef: { name: Shop_Keys }")"
+refused "an AuthPolicy's API key holding a field it does not know" "unknown field" "$(key "header: x-api-key, secretRef: { name: shop-keys }, query: key")"
+refused "an AuthPolicy's user of no realm" "spec.basic.realm" "$(user "secretRef: { name: shop-users }")"
+refused "an AuthPolicy's user of an empty realm" "spec.basic.realm" "$(user "realm: '', secretRef: { name: shop-users }")"
+refused "an AuthPolicy's user of a realm of 129 characters" "spec.basic.realm" "$(user "realm: '$(printf 'r%.0s' $(seq 129))', secretRef: { name: shop-users }")"
+refused "an AuthPolicy's realm holding a double quote" "spec.basic.realm" "$(user "realm: 'say \"hi\"', secretRef: { name: shop-users }")"
+refused "an AuthPolicy's realm holding a backslash" "spec.basic.realm" "$(user "realm: 'back\slash', secretRef: { name: shop-users }")"
+refused "an AuthPolicy's user of no Secret" "spec.basic.secretRef" "$(user "realm: shop")"
+refused "an AuthPolicy's user holding a field it does not know" "unknown field" "$(user "realm: shop, secretRef: { name: shop-users }, hashes: sha")"
 refused "an AuthPolicy of no issuer" "spec.jwt.issuers" "$(auth "  targetRefs: [$(target Gateway web)]
   jwt: { issuers: [] }")"
 refused "an AuthPolicy of 17 issuers" "spec.jwt.issuers" "$(auth "  targetRefs: [$(target Gateway web)]

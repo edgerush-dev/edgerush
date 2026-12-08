@@ -9,6 +9,7 @@
 
 use crate::Caller;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::num::NonZeroU32;
 
 /// The most users a set holds; larger sets are Tables' ([07 §3](../../../docs/07-config-and-dsl.md)).
@@ -274,6 +275,31 @@ impl CompiledUsers {
     /// does not hold.
     pub(crate) fn set_aside(&mut self, aside: impl Fn(&str) -> bool) {
         self.by_name.retain(|name, _| !aside(name));
+    }
+
+    /// The set as [`parse`](Self::parse) reads it, of the users it holds: a line a user, in
+    /// the order they are written, each hash as SHA-crypt writes it, its rounds stated
+    /// unless they are its own 5,000, which hash alike either way.
+    pub(crate) fn written(&self) -> String {
+        let mut text = String::new();
+        let held = self
+            .users
+            .iter()
+            .filter(|(name, _)| self.by_name.contains_key(name));
+        for (name, hash) in held {
+            text.push_str(name);
+            text.push(':');
+            text.push_str(hash.digest.prefix());
+            if hash.rounds != DEFAULT_ROUNDS {
+                // Writing to a String does not fail.
+                let _ = write!(text, "rounds={}$", hash.rounds);
+            }
+            text.push_str(&hash.salt);
+            text.push('$');
+            text.push_str(&hash.hash);
+            text.push('\n');
+        }
+        text
     }
 
     /// How many users it holds.

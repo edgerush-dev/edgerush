@@ -672,6 +672,69 @@ async fn a_crd_is_asked_for_by_its_name_and_kept_without_its_schemas() {
 /// besides, and the whole again in kubectl's annotation.
 const SECRET: &str = r#"{"metadata":{"name":"tls","namespace":"shop","resourceVersion":"3","labels":{"app":"web"},"annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{\"data\":{\"password\":\"aHVudGVyMg==\"}}"},"managedFields":[{"manager":"kubectl"}]},"type":"kubernetes.io/tls","data":{"tls.crt":"Y2VydA==","tls.key":"a2V5","ca.crt":"Y2E=","key-secret":"czM=","password":"aHVudGVyMg=="}}"#;
 
+/// A Secret labelled as an AuthPolicy's credentials keeps that label alone of its labels,
+/// and beside a certificate's keys, every data key where it holds API keys, and `auth`
+/// alone where it holds users; one labelled otherwise keeps a certificate's keys alone,
+/// and the label, so that what it is labelled is said.
+#[test]
+fn a_secret_of_credentials_keeps_its_label_and_its_credentials() {
+    let kept = |kind: &str| -> (Option<BTreeMap<String, String>>, Vec<String>) {
+        let mut secret = Secret {
+            metadata: ObjectMeta {
+                name: Some("keys".to_owned()),
+                labels: Some(BTreeMap::from([
+                    ("app".to_owned(), "shop".to_owned()),
+                    (
+                        "gateway.edgerush.dev/credentials".to_owned(),
+                        kind.to_owned(),
+                    ),
+                ])),
+                annotations: Some(BTreeMap::from([("a".to_owned(), "b".to_owned())])),
+                ..ObjectMeta::default()
+            },
+            data: Some(
+                ["acme", "auth", "tls.crt", "password"]
+                    .into_iter()
+                    .map(|key| (key.to_owned(), ByteString(b"x".to_vec())))
+                    .collect(),
+            ),
+            string_data: Some(BTreeMap::from([("auth".to_owned(), "y".to_owned())])),
+            ..Secret::default()
+        };
+        secret.trim();
+        assert_eq!(secret.metadata.annotations, None);
+        assert_eq!(secret.string_data, None);
+        let keys = secret.data.unwrap_or_default().into_keys().collect();
+        (secret.metadata.labels, keys)
+    };
+    let label = |kind: &str| {
+        Some(BTreeMap::from([(
+            "gateway.edgerush.dev/credentials".to_owned(),
+            kind.to_owned(),
+        )]))
+    };
+    assert_eq!(
+        kept("api-keys"),
+        (
+            label("api-keys"),
+            vec![
+                "acme".to_owned(),
+                "auth".to_owned(),
+                "password".to_owned(),
+                "tls.crt".to_owned()
+            ]
+        )
+    );
+    assert_eq!(
+        kept("users"),
+        (
+            label("users"),
+            vec!["auth".to_owned(), "tls.crt".to_owned()]
+        )
+    );
+    assert_eq!(kept("keys"), (label("keys"), vec!["tls.crt".to_owned()]));
+}
+
 /// [`SECRET`] as it is kept.
 fn trimmed_secret() -> Secret {
     Secret {

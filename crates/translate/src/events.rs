@@ -158,6 +158,8 @@ impl Problem {
             Self::AuthConflicted { .. } => "AuthConflicted",
             Self::AuthIssuerUnusable { .. } => "AuthIssuerUnusable",
             Self::AuthKeysStale { .. } => "AuthKeysStale",
+            Self::AuthCredentialsNone { .. } => "AuthCredentialsNone",
+            Self::AuthSetAside(_) => "AuthSetAside",
             Self::AuthPolicyFailing(_) => "AuthPolicyFailing",
             Self::AuthPolicyUnimplementable(_) => "AuthPolicyUnimplementable",
             Self::HostnameTaken { .. } => "HostnameTaken",

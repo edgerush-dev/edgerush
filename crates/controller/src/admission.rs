@@ -397,6 +397,33 @@ mod tests {
         );
     }
 
+    /// An AuthPolicy asking an API key is read, and admitted without its Secret looked for,
+    /// which the webhook never sees; refused, saying why, where its header is
+    /// `Authorization`.
+    #[test]
+    fn an_auth_policy_asking_a_key_is_admitted_without_its_secret() {
+        let asking = |header: &str| {
+            let mut policy = shop_auth("");
+            policy["spec"] = json!({
+                "targetRefs": [{
+                    "group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": "shop"
+                }],
+                "apiKey": { "header": header, "secretRef": { "name": "not-there" } }
+            });
+            policy
+        };
+        let review = read(&bytes(&review_of(auth_kind(), asking("x-api-key")))).unwrap();
+        let Asked::AuthPolicy(policy) = review.asked else {
+            panic!("not read as an AuthPolicy: {:?}", review.asked);
+        };
+        assert_eq!(judge_auth_policy(&policy, &KeyFetch::default()), None);
+        let refused: AuthPolicy = serde_json::from_value(asking("Authorization")).unwrap();
+        assert_eq!(
+            judge_auth_policy(&refused, &KeyFetch::default()).as_deref(),
+            Some("its header Authorization is not a field name, or is Authorization")
+        );
+    }
+
     #[test]
     fn an_ingress_asked_about_is_read_with_the_requests_uid() {
         let review = read(&bytes(&review_of(ingress_kind(), web()))).unwrap();

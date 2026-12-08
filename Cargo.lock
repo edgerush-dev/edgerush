@@ -730,6 +730,7 @@ dependencies = [
 name = "edgerush-translate"
 version = "0.0.0"
 dependencies = [
+ "boring",
  "edgerush-certificates",
  "edgerush-config",
  "edgerush-gateway-api",

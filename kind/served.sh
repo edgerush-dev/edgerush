@@ -30,7 +30,14 @@
 #     PlatformDefaults `default` listing its host and allowing plain http: `account`
 #     trusting it beside the first, its key set fetched by the control plane, a token it
 #     signed is served; the list narrowed, its host left off, its tokens are answered 503
-#     and the policy's status says RefNotPermitted, the first issuer's tokens still served.
+#     and the policy's status says RefNotPermitted, the first issuer's tokens still served;
+#   - AuthPolicy `keyed` asks Ingress `keyed` an API key of Secret `keys`, labelled as
+#     holding API keys, and `staff` asks Ingress `staff` a user of Secret `staff`, labelled
+#     as holding users: none, or a key no caller holds, is answered 401 `WWW-Authenticate:
+#     Key`, and a key acme holds is served; none, or a wrong password, is answered 401
+#     `Basic realm="staff"`, and ann's is served; both policies accepted. A key added to the
+#     Secret is served from the next config; the Secret's label taken off, its policy
+#     answers 500, its status saying InvalidCredentials.
 #
 # Linux only (kind, docker); on Ubuntu 26.04 as the laptop is.
 set -euo pipefail
@@ -414,3 +421,105 @@ until_true '[ "$(resolved)" = RefNotPermitted ]' 60 ||
     fail "the list narrowed, AuthPolicy account's status does not say RefNotPermitted: $(k -n edge get authpolicy account -o jsonpath='{.status}')"
 pass "the list narrowed, the issuer in the cluster's tokens are answered 503 and AuthPolicy account's status says RefNotPermitted; the first issuer's still served"
 rm -rf "$keys"
+
+echo "== API keys and users of labelled Secrets"
+k apply -f - >/dev/null <<'EOF'
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: keyed, namespace: edge }
+spec:
+  ingressClassName: edge.web
+  rules:
+    - host: keyed.example
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: shop, port: { name: http } } } }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: staff, namespace: edge }
+spec:
+  ingressClassName: edge.web
+  rules:
+    - host: staff.example
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: shop, port: { name: http } } } }
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: keys
+  namespace: edge
+  labels: { gateway.edgerush.dev/credentials: api-keys }
+stringData:
+  acme: acme-key-0123456789
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: staff
+  namespace: edge
+  labels: { gateway.edgerush.dev/credentials: users }
+stringData:
+  # `Hello world!` under the salt `saltstring`, by `openssl passwd -5`.
+  auth: 'ann:$5$saltstring$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5'
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AuthPolicy
+metadata: { name: keyed, namespace: edge }
+spec:
+  targetRefs: [{ group: networking.k8s.io, kind: Ingress, name: keyed }]
+  apiKey: { header: x-api-key, secretRef: { name: keys } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AuthPolicy
+metadata: { name: staff, namespace: edge }
+spec:
+  targetRefs: [{ group: networking.k8s.io, kind: Ingress, name: staff }]
+  basic: { realm: staff, secretRef: { name: staff } }
+EOF
+# `answered <host> [curl arguments]`: the status and WWW-Authenticate of a request to
+# `host`, with the arguments given.
+answered() {
+    local host=$1
+    shift
+    curl -s -o /dev/null -D - -H "host: $host" "$@" "http://127.0.0.1:$port/hostname" |
+        awk 'NR == 1 { status = $2 } tolower($1) == "www-authenticate:" { sub(/\r$/, ""); $1 = ""; challenge = substr($0, 2) } END { print status " " challenge }'
+}
+until_true '[ "$(answered keyed.example)" = "401 Key" ]' 60 ||
+    fail "a request to Ingress keyed without a key is not answered 401 Key: $(answered keyed.example)"
+[ "$(answered keyed.example -H 'x-api-key: wrong-key-0123456789')" = "401 Key" ] ||
+    fail "a key no caller holds is not answered 401 Key: $(answered keyed.example -H 'x-api-key: wrong-key-0123456789')"
+[ "$(answered keyed.example -H 'x-api-key: acme-key-0123456789')" = "200 " ] ||
+    fail "a key acme holds is not served: $(answered keyed.example -H 'x-api-key: acme-key-0123456789')"
+pass "a key acme holds is served; none, or one no caller holds, is answered 401, WWW-Authenticate: Key"
+challenge='401 Basic realm="staff", charset="UTF-8"'
+until_true '[ "$(answered staff.example)" = "$challenge" ]' 60 ||
+    fail "a request to Ingress staff without a user is not answered $challenge: $(answered staff.example)"
+[ "$(answered staff.example -u 'ann:wrong')" = "$challenge" ] ||
+    fail "a wrong password is not answered $challenge: $(answered staff.example -u 'ann:wrong')"
+[ "$(answered staff.example -u 'ann:Hello world!')" = "200 " ] ||
+    fail "ann's password is not served: $(answered staff.example -u 'ann:Hello world!')"
+pass "ann's password is served; none, or a wrong one, is answered $challenge"
+# `said <policy> <type>`: the status and reason of condition `type` of AuthPolicy `policy`.
+said() {
+    k -n edge get authpolicy "$1" -o jsonpath="{.status.ancestors[0].conditions[?(@.type==\"$2\")].status} {.status.ancestors[0].conditions[?(@.type==\"$2\")].reason}"
+}
+for policy in keyed staff; do
+    until_true '[ "$(said '"$policy"' Accepted)" = "True Accepted" ]' 60 ||
+        fail "AuthPolicy $policy's status does not accept it: $(k -n edge get authpolicy "$policy" -o jsonpath='{.status}')"
+done
+pass "AuthPolicies keyed and staff are accepted"
+
+echo "== a key added to Secret keys; its label taken off"
+k -n edge patch secret keys --type merge -p '{"stringData":{"partner":"partner-key-0123456789"}}' >/dev/null
+until_true '[ "$(answered keyed.example -H "x-api-key: partner-key-0123456789")" = "200 " ]' 60 ||
+    fail "a key added to Secret keys is not served: $(answered keyed.example -H 'x-api-key: partner-key-0123456789')"
+pass "a key added to Secret keys is served"
+k -n edge label secret keys gateway.edgerush.dev/credentials- >/dev/null
+until_true '[ "$(answered keyed.example -H "x-api-key: acme-key-0123456789")" = "500 " ]' 60 ||
+    fail "Secret keys unlabelled, a key acme held is not answered 500: $(answered keyed.example -H 'x-api-key: acme-key-0123456789')"
+until_true '[ "$(said keyed ResolvedRefs)" = "False InvalidCredentials" ]' 60 ||
+    fail "Secret keys unlabelled, AuthPolicy keyed's status does not say InvalidCredentials: $(k -n edge get authpolicy keyed -o jsonpath='{.status}')"
+pass "Secret keys unlabelled, Ingress keyed answers 500 and AuthPolicy keyed's status says InvalidCredentials"

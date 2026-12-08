@@ -1,0 +1,8 @@
+Gateway, generation 0: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener http: HTTPRoute, GRPCRoute, attached 2: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/other, generation 0, parent web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AuthPolicyAffected=True/Accepted (affected by AuthPolicy shop/more)
+HTTPRoute shop/web, generation 0, parent web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AuthPolicyAffected=True/Accepted (affected by AuthPolicy shop/keys, AuthPolicy shop/admins)
+AuthPolicy shop/keys, generation 1, of Gateway shop/web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs (the caller `acme` is in Secret shop/more (AuthPolicy shop/more) too: set aside in both, all its keys refused); Overridden=True/Overridden (replaced, whole, by AuthPolicy shop/admins)
+AuthPolicy shop/admins, generation 1, of Gateway shop/web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+AuthPolicy shop/more, generation 1, of Gateway shop/web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs (the caller `acme` is in Secret shop/keys (AuthPolicy shop/keys) too: set aside in both, all its keys refused)
+AuthPolicy shop/unlabelled, generation 1, of Ingress shop/web: Accepted=False/Invalid (Secret shop/unlabelled is not labelled gateway.edgerush.dev/credentials: api-keys); ResolvedRefs=False/InvalidCredentials (Secret shop/unlabelled is not labelled gateway.edgerush.dev/credentials: api-keys)

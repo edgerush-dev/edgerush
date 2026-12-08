@@ -977,5 +977,102 @@ proptest! {
             }
         }
         prop_assert_eq!(errors.len(), sets.len() - held.len());
+
+        // The control plane's setting aside says the same, and leaves a data plane nothing
+        // to set aside and the same keys passing; a set refused is left as it was.
+        let mut written = texts.clone();
+        let said = super::set_aside_shared(&mut written, &mut BTreeMap::new());
+        prop_assert_eq!(&said, &clashes);
+        let (mut errors_again, mut clashes_again) = (Vec::new(), Vec::new());
+        let again = super::compile_api_keys(&written, &mut errors_again, &mut clashes_again);
+        prop_assert!(clashes_again.is_empty(), "{:?}", clashes_again);
+        prop_assert_eq!(errors_again.len(), errors.len());
+        for (set, lines) in &sets {
+            if !read_ok(lines) {
+                prop_assert_eq!(&written[set], &texts[set]);
+            }
+            for (caller, n) in lines {
+                let before = read.by_name.get(set).and_then(|keys| passes(keys, *n));
+                let after = again.by_name.get(set).and_then(|keys| passes(keys, *n));
+                prop_assert_eq!(after, before, "{} {}:{}", set, caller, n);
+            }
+        }
+    }
+}
+
+/// The control plane sets aside what two sets hold as a config's compiling would, writing
+/// each set again as the data plane reads it: a line a key or a user held, comments, blank
+/// lines and CRLF dropped, a hash's rounds stated unless SHA-crypt's own; a set that cannot
+/// be read is left as it was.
+#[test]
+fn the_control_plane_sets_aside_what_two_sets_hold_and_writes_the_rest() {
+    let named = |sets: &[(&str, String)]| -> BTreeMap<String, String> {
+        sets.iter()
+            .map(|(name, text)| ((*name).to_owned(), text.clone()))
+            .collect()
+    };
+    let mut api_keys = named(&[
+        (
+            "shop",
+            format!(
+                "# callers\r\npartner:{:064x}\r\n\r\nacme:{:064x}\npartner:{:064X}\n",
+                3, 1, 2
+            ),
+        ),
+        ("blog", format!("acme:{:064x}\nother:{:064x}\n", 4, 5)),
+        ("old", "not a line\n".to_owned()),
+    ]);
+    let a_thousand = format!("$6$rounds=1000$pepper${}", "a".repeat(86));
+    let stated = format!("$5$rounds=5000$saltstring${}", &HELLO[14..]);
+    let mut users = named(&[
+        (
+            "admins",
+            format!("# admins\nann:{HELLO}\r\nbob:{a_thousand}\n"),
+        ),
+        ("staff", format!("ann:{HELLO}\ncat:{stated}")),
+    ]);
+    let clashes = super::set_aside_shared(&mut api_keys, &mut users);
+    assert_eq!(
+        clashes,
+        [
+            Clash::Caller {
+                name: "acme".to_owned(),
+                sets: vec!["blog".to_owned(), "shop".to_owned()],
+            },
+            Clash::User {
+                name: "ann".to_owned(),
+                sets: vec!["admins".to_owned(), "staff".to_owned()],
+            },
+        ]
+    );
+    assert_eq!(
+        api_keys["shop"],
+        format!("partner:{:064x}\npartner:{:064x}\n", 2, 3)
+    );
+    assert_eq!(api_keys["blog"], format!("other:{:064x}\n", 5));
+    assert_eq!(api_keys["old"], "not a line\n", "left as it was");
+    assert_eq!(users["admins"], format!("bob:{a_thousand}\n"));
+    assert_eq!(
+        users["staff"],
+        format!("cat:{HELLO}\n"),
+        "5,000 rounds unsaid"
+    );
+    let read = crate::CompiledUsers::parse(&users["staff"]).unwrap();
+    let cat = read.find("cat").unwrap();
+    assert_eq!(
+        read.hash(cat),
+        Some(&crate::PasswordHash::parse(&stated).unwrap()),
+        "the same hash"
+    );
+}
+
+/// A key's header is a field name in any case, never `Authorization`.
+#[test]
+fn a_keys_header_is_a_field_name_and_never_authorization() {
+    for header in ["x-api-key", "X-Api-Key", "apikey"] {
+        assert!(super::is_key_header(header), "{header}");
+    }
+    for header in ["Authorization", "authorization", "x api key", "", "x-ключ"] {
+        assert!(!super::is_key_header(header), "{header}");
     }
 }

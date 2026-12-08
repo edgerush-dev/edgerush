@@ -33,7 +33,7 @@ mod users;
 pub use api_keys::{ApiKeysError, Caller, CompiledApiKeys, MOST_API_KEYS};
 pub use auth::{
     ApiKeyAuth, BasicAuth, Clash, CompiledAuth, IssuerKeys, JwtAuth, JwtIssuer, MOST_ISSUERS,
-    RuleAuth,
+    RuleAuth, is_key_header, is_realm, set_aside_shared,
 };
 pub use backends::{Destination, UpstreamId, WeightedBackends};
 pub use compile::{

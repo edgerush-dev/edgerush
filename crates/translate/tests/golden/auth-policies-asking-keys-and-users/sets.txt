@@ -1,0 +1,7 @@
+api keys shop/keys
+  partner:4d46f1bb8a93157e4a9a01822e5bbc15a8471590ea96500107bbfdcf7cec2a5f
+  partner:e3a9ab3072756cb2b404980ba837bec9a0931d8b35ae3b406e5f0246d4cf7033
+api keys shop/more
+  search:4aaf7fac83aecc22263b2f279c218fef9d4328610a58ecb7b95bbe3fffb5647e
+users shop/admins
+  ann:$5$saltstring$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5
