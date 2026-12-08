@@ -12,7 +12,8 @@ use edgerush_jwt::{Issuer, KeySet};
 use edgerush_rules::Method;
 use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
 /// The most issuers a rule may trust: a token of any one of them passes.
@@ -254,17 +255,19 @@ pub(crate) struct CompiledApiKeySets {
     refused: BTreeSet<String>,
 }
 
-/// The sets `sets` writes, by name; every problem pushed to `errors`.
+/// The sets `sets` writes, by name; every problem pushed to `errors`, and each caller's name
+/// or key in two of them set aside in each, pushed to `clashes`.
 pub(crate) fn compile_api_keys(
     sets: &BTreeMap<String, String>,
     errors: &mut Vec<ConfigError>,
+    clashes: &mut Vec<Clash>,
 ) -> CompiledApiKeySets {
-    let mut by_name = BTreeMap::new();
+    let mut read = BTreeMap::new();
     let mut refused = BTreeSet::new();
     for (name, text) in sets {
         match CompiledApiKeys::parse(text) {
             Ok(keys) => {
-                by_name.insert(name.clone(), Arc::new(keys));
+                read.insert(name.clone(), keys);
             }
             Err(error) => {
                 errors.push(
@@ -274,7 +277,55 @@ pub(crate) fn compile_api_keys(
             }
         }
     }
-    CompiledApiKeySets { by_name, refused }
+    set_aside_api_keys(&mut read, clashes);
+    CompiledApiKeySets {
+        by_name: read
+            .into_iter()
+            .map(|(name, keys)| (name, Arc::new(keys)))
+            .collect(),
+        refused,
+    }
+}
+
+/// Sets aside, in each set, a caller's name that two sets hold, all its keys; then a key
+/// that two sets hold under callers' names of their own, that key alone, its callers going
+/// on with their other keys (03 §5). Each pushed to `clashes`, as the sets' names, the
+/// callers' and never the key.
+fn set_aside_api_keys(sets: &mut BTreeMap<String, CompiledApiKeys>, clashes: &mut Vec<Clash>) {
+    // Each caller's name, and the sets that hold it.
+    let mut callers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (set, keys) in &*sets {
+        for caller in keys.callers() {
+            callers
+                .entry(caller.to_owned())
+                .or_default()
+                .push(set.clone());
+        }
+    }
+    callers.retain(|_, holding| holding.len() > 1);
+    // Each key of a caller not set aside, and where it is: the set and the caller.
+    let mut keys: HashMap<[u8; 32], Vec<(String, String)>> = HashMap::new();
+    for (set, held) in &*sets {
+        for (digest, caller) in held.keys() {
+            if !callers.contains_key(caller) {
+                keys.entry(*digest)
+                    .or_default()
+                    .push((set.clone(), caller.to_owned()));
+            }
+        }
+    }
+    keys.retain(|_, holding| holding.len() > 1);
+    for held in sets.values_mut() {
+        held.set_aside(|digest, caller| callers.contains_key(caller) || keys.contains_key(digest));
+    }
+    clashes.extend(
+        callers
+            .into_iter()
+            .map(|(name, sets)| Clash::Caller { name, sets }),
+    );
+    let mut keys: Vec<Vec<(String, String)>> = keys.into_values().collect();
+    keys.sort();
+    clashes.extend(keys.into_iter().map(|holders| Clash::Key { holders }));
 }
 
 /// The sets of users of a config, read, by name; and the names of those refused, which a
@@ -285,17 +336,19 @@ pub(crate) struct CompiledUserSets {
     refused: BTreeSet<String>,
 }
 
-/// The sets of users `sets` writes, by name; every problem pushed to `errors`.
+/// The sets of users `sets` writes, by name; every problem pushed to `errors`, and each user
+/// in two of them set aside in each, pushed to `clashes`.
 pub(crate) fn compile_users(
     sets: &BTreeMap<String, String>,
     errors: &mut Vec<ConfigError>,
+    clashes: &mut Vec<Clash>,
 ) -> CompiledUserSets {
-    let mut by_name = BTreeMap::new();
+    let mut read = BTreeMap::new();
     let mut refused = BTreeSet::new();
     for (name, text) in sets {
         match CompiledUsers::parse(text) {
             Ok(users) => {
-                by_name.insert(name.clone(), Arc::new(users));
+                read.insert(name.clone(), users);
             }
             Err(error) => {
                 errors.push(Place::of(Object::Users(name.clone())).problem(Problem::Users(error)));
@@ -303,7 +356,115 @@ pub(crate) fn compile_users(
             }
         }
     }
-    CompiledUserSets { by_name, refused }
+    // Each user, and the sets that hold it.
+    let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (set, held) in &read {
+        for user in held.names() {
+            users.entry(user.to_owned()).or_default().push(set.clone());
+        }
+    }
+    users.retain(|_, holding| holding.len() > 1);
+    for held in read.values_mut() {
+        held.set_aside(|user| users.contains_key(user));
+    }
+    clashes.extend(
+        users
+            .into_iter()
+            .map(|(name, sets)| Clash::User { name, sets }),
+    );
+    CompiledUserSets {
+        by_name: read
+            .into_iter()
+            .map(|(name, users)| (name, Arc::new(users)))
+            .collect(),
+        refused,
+    }
+}
+
+/// What two of a config's sets both hold, and so is set aside in each, the rest of them
+/// served (03 §5): a request carrying it is refused as one the set does not hold. Who
+/// passed must be one caller, whichever rule it passed on, so that a limit keyed by
+/// `auth.api_key` or `auth.user` counts one client as one. Nothing of a key is said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Clash {
+    /// A caller's name that sets of API keys both hold: all its keys, in each.
+    Caller {
+        /// The caller's name.
+        name: String,
+        /// The sets, by name, in order.
+        sets: Vec<String>,
+    },
+    /// A key that sets of API keys both hold, under callers' names of their own: that key
+    /// alone, its callers going on with their other keys.
+    Key {
+        /// Each set holding it, by name, in order, and its caller there.
+        holders: Vec<(String, String)>,
+    },
+    /// A user that sets of users both hold, in each.
+    User {
+        /// The user.
+        name: String,
+        /// The sets, by name, in order.
+        sets: Vec<String>,
+    },
+}
+
+impl fmt::Display for Clash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Caller { name, sets } => write!(
+                f,
+                "the caller `{name}` is in the sets of API keys {}: set aside in {}, its keys refused",
+                Listed(sets),
+                each(sets.len()),
+            ),
+            Self::Key { holders } => {
+                f.write_str("one key is ")?;
+                for (at, (set, caller)) in holders.iter().enumerate() {
+                    f.write_str(joint(at, holders.len()))?;
+                    write!(f, "`{caller}`'s in the set of API keys `{set}`")?;
+                }
+                write!(
+                    f,
+                    ": set aside in {}, the callers keeping their other keys",
+                    each(holders.len())
+                )
+            }
+            Self::User { name, sets } => write!(
+                f,
+                "the user `{name}` is in the sets of users {}: set aside in {}",
+                Listed(sets),
+                each(sets.len()),
+            ),
+        }
+    }
+}
+
+/// Names written as a list: `a` and `b`, or `a`, `b` and `c`.
+struct Listed<'a>(&'a [String]);
+
+impl fmt::Display for Listed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (at, name) in self.0.iter().enumerate() {
+            f.write_str(joint(at, self.0.len()))?;
+            write!(f, "`{name}`")?;
+        }
+        Ok(())
+    }
+}
+
+/// What goes before the item at `at` of a list of `of`.
+fn joint(at: usize, of: usize) -> &'static str {
+    match at {
+        0 => "",
+        _ if at + 1 == of => " and ",
+        _ => ", ",
+    }
+}
+
+/// "both" for two, "each" for more.
+fn each(of: usize) -> &'static str {
+    if of == 2 { "both" } else { "each" }
 }
 
 /// The longest realm a rule may say.

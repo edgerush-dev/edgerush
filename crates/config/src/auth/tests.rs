@@ -1,6 +1,8 @@
-use crate::{CompiledAuth, Config, ConfigError, Object, Problem, compile};
+use crate::{Clash, CompiledAuth, Config, ConfigError, Object, Problem, compile};
 use edgerush_jwt::KeySetError;
 use edgerush_rules::Method;
+use proptest::prelude::*;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// A key set of one RSA key of 2048 bits, its numbers made up, as JSON.
@@ -744,4 +746,236 @@ fn a_limit_keyed_by_the_user_is_on_the_rule_that_takes_basic_credentials() {
             }
         )]
     );
+}
+
+/// The SHA-256 `format!("{n:064x}")` writes.
+fn digest(n: u32) -> [u8; 32] {
+    let mut digest = [0; 32];
+    digest[28..].copy_from_slice(&n.to_be_bytes());
+    digest
+}
+
+/// A config whose rule `/api` takes keys of the set `shop`, and `/old` of the set `blog`.
+fn two_sets(shop: &str, blog: &str) -> Config {
+    let mut config = keyed("x-api-key");
+    if let Some(crate::RuleAuth::ApiKey(api_key)) = &mut config.routes[0].rules[1].auth {
+        "blog".clone_into(&mut api_key.keys);
+    }
+    config.api_keys.insert("shop".to_owned(), shop.to_owned());
+    config.api_keys.insert("blog".to_owned(), blog.to_owned());
+    config
+}
+
+/// The set of API keys rule `at` takes.
+fn keys_of(compiled: &crate::Compiled, at: usize) -> Arc<crate::CompiledApiKeys> {
+    match &compiled.rules_of(0)[at].auth {
+        Some(CompiledAuth::ApiKey { keys, .. }) => Arc::clone(keys),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The caller a set's key `n` passes as, if it passes.
+fn passes(keys: &crate::CompiledApiKeys, n: u32) -> Option<&str> {
+    keys.find(&digest(n)).and_then(|caller| keys.name(caller))
+}
+
+/// A caller's name that two sets of API keys hold is set aside in both, all its keys
+/// refused, and said; the config is served, and so is every other caller (#771 Q3a).
+#[test]
+fn a_caller_two_sets_hold_is_set_aside_in_both_and_the_rest_served() {
+    let compiled = compile(&two_sets(
+        &format!("acme:{:064x}\nacme:{:064x}\npartner:{:064x}\n", 1, 2, 3),
+        &format!("acme:{:064x}\nother:{:064x}\n", 4, 5),
+    ))
+    .unwrap();
+    let (shop, blog) = (keys_of(&compiled, 0), keys_of(&compiled, 1));
+    assert_eq!(
+        [passes(&shop, 1), passes(&shop, 2), passes(&blog, 4)],
+        [None; 3]
+    );
+    assert_eq!(passes(&shop, 3), Some("partner"));
+    assert_eq!(passes(&blog, 5), Some("other"));
+    assert_eq!((shop.len(), blog.len()), (1, 1));
+    assert_eq!(
+        compiled.clashes(),
+        [Clash::Caller {
+            name: "acme".to_owned(),
+            sets: vec!["blog".to_owned(), "shop".to_owned()],
+        }]
+    );
+    assert_eq!(
+        compiled.clashes()[0].to_string(),
+        "the caller `acme` is in the sets of API keys `blog` and `shop`: set aside in both, its keys refused"
+    );
+}
+
+/// A key that two sets hold under callers' names of their own is set aside in both, that
+/// key alone, and said without the key; each caller goes on with its other keys (#771
+/// Q3c). Under one name in both, it is that name that two sets hold.
+#[test]
+fn a_key_two_sets_hold_under_names_of_their_own_is_set_aside_alone() {
+    let compiled = compile(&two_sets(
+        &format!("partner:{:064x}\npartner:{:064x}\n", 1, 2),
+        &format!("acme:{:064x}\nacme:{:064x}\n", 1, 3),
+    ))
+    .unwrap();
+    let (shop, blog) = (keys_of(&compiled, 0), keys_of(&compiled, 1));
+    assert_eq!([passes(&shop, 1), passes(&blog, 1)], [None; 2]);
+    assert_eq!(passes(&shop, 2), Some("partner"));
+    assert_eq!(passes(&blog, 3), Some("acme"));
+    assert_eq!(
+        compiled.clashes(),
+        [Clash::Key {
+            holders: vec![
+                ("blog".to_owned(), "acme".to_owned()),
+                ("shop".to_owned(), "partner".to_owned()),
+            ],
+        }]
+    );
+    let said = compiled.clashes()[0].to_string();
+    assert_eq!(
+        said,
+        "one key is `acme`'s in the set of API keys `blog` and `partner`'s in the set of API keys `shop`: set aside in both, the callers keeping their other keys"
+    );
+    assert!(!said.contains("0000001"), "{said}");
+
+    let same = format!("acme:{:064x}\n", 1);
+    let compiled = compile(&two_sets(&same, &same)).unwrap();
+    assert_eq!(
+        compiled.clashes(),
+        [Clash::Caller {
+            name: "acme".to_owned(),
+            sets: vec!["blog".to_owned(), "shop".to_owned()],
+        }]
+    );
+}
+
+/// What three sets hold is said of each, in a list; a set refused holds nothing, so that
+/// nothing of it is set aside elsewhere.
+#[test]
+fn what_three_sets_hold_is_said_of_each_and_a_refused_set_holds_nothing() {
+    let sets: BTreeMap<String, String> = [
+        ("a", format!("acme:{:064x}\nx:{:064x}\n", 1, 9)),
+        ("b", format!("acme:{:064x}\n", 2)),
+        ("c", format!("acme:{:064x}\n", 3)),
+        ("d", format!("x:{:064x}\nnot a line\n", 4)),
+    ]
+    .into_iter()
+    .map(|(name, text)| (name.to_owned(), text))
+    .collect();
+    let (mut errors, mut clashes) = (Vec::new(), Vec::new());
+    let read = super::compile_api_keys(&sets, &mut errors, &mut clashes);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(passes(&read.by_name["a"], 9), Some("x"));
+    assert_eq!(
+        clashes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        [
+            "the caller `acme` is in the sets of API keys `a`, `b` and `c`: set aside in each, its keys refused"
+        ]
+    );
+}
+
+/// A user that two sets of users hold is set aside in both, and said, whether or not a
+/// rule names both sets; the rest are served, and a set refused holds nobody (#771 Q3b).
+#[test]
+fn a_user_two_sets_hold_is_set_aside_in_both() {
+    let mut config = with_users("shop");
+    config
+        .users
+        .insert("staff".to_owned(), format!("ann:{HELLO}\ncat:{HELLO}\n"));
+    config
+        .users
+        .insert("ops".to_owned(), format!("bob:{HELLO}\nnot a line\n"));
+    let Err(errors) = compile(&config) else {
+        panic!("compiled with a set that cannot be read");
+    };
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    config.users.remove("ops");
+    let compiled = compile(&config).unwrap();
+    let Some(CompiledAuth::Basic { users, .. }) = &compiled.rules_of(0)[0].auth else {
+        panic!("{:?}", compiled.rules_of(0)[0].auth);
+    };
+    assert_eq!(users.find("ann"), None);
+    assert!(users.find("bob").is_some());
+    assert_eq!(users.len(), 1);
+    assert_eq!(
+        compiled.clashes(),
+        [Clash::User {
+            name: "ann".to_owned(),
+            sets: vec!["admins".to_owned(), "staff".to_owned()],
+        }]
+    );
+    assert_eq!(
+        compiled.clashes()[0].to_string(),
+        "the user `ann` is in the sets of users `admins` and `staff`: set aside in both"
+    );
+
+    let sets: BTreeMap<String, String> = [
+        ("admins", format!("ann:{HELLO}\n")),
+        ("ops", format!("ann:{HELLO}\nnot a line\n")),
+    ]
+    .into_iter()
+    .map(|(name, text)| (name.to_owned(), text))
+    .collect();
+    let (mut errors, mut clashes) = (Vec::new(), Vec::new());
+    let read = super::compile_users(&sets, &mut errors, &mut clashes);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(clashes.is_empty(), "{clashes:?}");
+    assert!(read.by_name["admins"].find("ann").is_some());
+}
+
+proptest! {
+    /// Whatever sets of API keys hold, a key passes, as its caller, exactly where a naive
+    /// reading of every line says: its set read, its caller's name in no other set read,
+    /// and the key itself in no other set read under a caller not set aside.
+    #[test]
+    fn nothing_two_sets_hold_passes_and_everything_else_does(
+        sets in proptest::collection::btree_map(
+            "[a-c]",
+            proptest::collection::vec(("[p-s]", 0_u32..6), 0..5),
+            0..4,
+        ),
+    ) {
+        let texts: BTreeMap<String, String> = sets
+            .iter()
+            .map(|(set, lines)| {
+                let text = lines
+                    .iter()
+                    .map(|(caller, n)| format!("{caller}:{n:064x}\n"))
+                    .collect();
+                (set.clone(), text)
+            })
+            .collect();
+        let (mut errors, mut clashes) = (Vec::new(), Vec::new());
+        let read = super::compile_api_keys(&texts, &mut errors, &mut clashes);
+        // A set is refused whole for a key under two names of its own.
+        let read_ok = |lines: &Vec<(String, u32)>| {
+            lines.iter().all(|(caller, n)| {
+                lines.iter().all(|(other, m)| m != n || other == caller)
+            })
+        };
+        let held: Vec<(&String, &Vec<(String, u32)>)> =
+            sets.iter().filter(|(_, lines)| read_ok(lines)).collect();
+        let in_sets = |caller: &str| {
+            held.iter()
+                .filter(|(_, lines)| lines.iter().any(|(other, _)| other == caller))
+                .count()
+        };
+        let key_in_sets = |n: u32| {
+            held.iter()
+                .filter(|(_, lines)| {
+                    lines.iter().any(|(caller, m)| *m == n && in_sets(caller) < 2)
+                })
+                .count()
+        };
+        for (set, lines) in &sets {
+            for (caller, n) in lines {
+                let expected = (read_ok(lines) && in_sets(caller) < 2 && key_in_sets(*n) < 2)
+                    .then_some(caller.as_str());
+                let found = read.by_name.get(set).and_then(|keys| passes(keys, *n));
+                prop_assert_eq!(found, expected, "{} {}:{}", set, caller, n);
+            }
+        }
+        prop_assert_eq!(errors.len(), sets.len() - held.len());
+    }
 }

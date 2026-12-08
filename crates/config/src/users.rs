@@ -265,16 +265,27 @@ impl CompiledUsers {
         self.users.get(place)
     }
 
+    /// Each user's name.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.by_name.keys().map(|name| &**name)
+    }
+
+    /// Sets aside each user `aside` says of, by name: found no longer, as a user the set
+    /// does not hold.
+    pub(crate) fn set_aside(&mut self, aside: impl Fn(&str) -> bool) {
+        self.by_name.retain(|name, _| !aside(name));
+    }
+
     /// How many users it holds.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.users.len()
+        self.by_name.len()
     }
 
     /// Whether it holds none, and so refuses every request.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.users.is_empty()
+        self.by_name.is_empty()
     }
 }
 
