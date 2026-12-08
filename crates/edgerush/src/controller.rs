@@ -1258,7 +1258,8 @@ async fn control_until(
         &key_metrics.borrow(),
     ));
     // Whether this replica is ready, for its readiness probe: once the stream serves, with
-    // its first certificate, or at once where it serves none.
+    // its first certificate, and knows the gateway's own pods, or at once where it serves
+    // none.
     let (readies, ready) = watch::channel(false);
     // Whether the stream serves, which readiness waits on.
     let (streams, streaming) = watch::channel(false);
@@ -1324,12 +1325,15 @@ async fn control_until(
                 watch::channel(whom_once_listed(&planes.borrow(), listing.as_ref()));
             tasks.push(tokio::task::spawn_local(follow_served(
                 planes.clone(),
-                listing,
+                listing.clone(),
                 offers.clone(),
                 Rc::clone(&runs),
                 pods.clone(),
             )));
-            let (gateway, addresses) = watch::channel::<Arc<[IpAddr]>>(Arc::from([]));
+            // Not known until the gateway's own pods are listed, where they are followed, and
+            // the stream sends nothing meanwhile (03 §6); known to be none where they are not.
+            let known = serving.own.is_none().then(|| Arc::from([]));
+            let (gateway, addresses) = watch::channel::<Option<Arc<[IpAddr]>>>(known);
             gateway_addresses = Some(addresses.clone());
             let (replicas_out, replicas) = watch::channel::<Arc<[Replica]>>(Arc::from([]));
             if let Some(own) = serving.own {
@@ -1339,6 +1343,9 @@ async fn control_until(
                     own.namespace,
                     own.control_plane,
                     planes.clone(),
+                    // The first addresses wait for the namespaces of the data planes served
+                    // once whom it serves is known.
+                    listing,
                     gateway,
                     snapshot.is_some().then_some(replicas_out),
                     move |line| telling(line),
@@ -1544,6 +1551,7 @@ async fn control_until(
             .as_ref()
             .map(|offering| offering.served.subscribe()),
         snapshot.as_ref().map(watch::Sender::subscribe),
+        gateway_addresses.clone(),
         readies,
     )));
     // The webhook, on a thread of its own: what it says is said here, where `say` lives.
@@ -1577,7 +1585,7 @@ async fn control_until(
                         api_server,
                         gateway: gateway_addresses
                             .as_ref()
-                            .map(|gateway| gateway.borrow().to_vec())
+                            .and_then(|gateway| gateway.borrow().as_deref().map(<[_]>::to_vec))
                             .unwrap_or_default(),
                     };
                     denied.refusal(address)
@@ -1738,17 +1746,22 @@ async fn control_until(
 /// Publishes on `readies` whether this replica is ready, as each part changes: once the
 /// stream serves, as `streaming` says, once whom it serves is known, as `served` says,
 /// and, where the replicas share a snapshot, once this one holds one in `holding` (04 §2),
-/// the leader its own, taken as it translates, a follower the leader's. Once the stream is
+/// the leader its own, taken as it translates, a follower the leader's; and, where the
+/// stream serves, once the gateway's own pods are known, as `gateway` says, which it sends
+/// nothing before (03 §6), never if whoever says them is gone first. Once the stream is
 /// done saying, the last it said stands.
 async fn readiness(
     mut streaming: watch::Receiver<bool>,
     mut served: Option<watch::Receiver<Served>>,
     mut holding: Option<watch::Receiver<Option<Arc<Snapshot>>>>,
+    mut gateway: Option<watch::Receiver<Option<Arc<[IpAddr]>>>>,
     readies: watch::Sender<bool>,
 ) {
     let mut open = true;
     // Once known, it stays known: no offer after it need be looked at.
     let mut known = served.is_none();
+    // Likewise the gateway's own pods: the stream sends what it has from then on.
+    let mut listed = gateway.is_none();
     loop {
         if let Some(now) = &mut served
             && !matches!(*now.borrow_and_update(), Served::Unknown)
@@ -1756,10 +1769,16 @@ async fn readiness(
             known = true;
             served = None;
         }
+        if let Some(now) = &mut gateway
+            && now.borrow_and_update().is_some()
+        {
+            listed = true;
+            gateway = None;
+        }
         let holds = holding
             .as_mut()
             .is_none_or(|holding| holding.borrow_and_update().is_some());
-        let now = *streaming.borrow_and_update() && known && holds;
+        let now = *streaming.borrow_and_update() && known && holds && listed;
         readies.send_if_modified(|ready| std::mem::replace(ready, now) != now);
         let knowing = async {
             match served.as_mut() {
@@ -1773,15 +1792,30 @@ async fn readiness(
                 None => std::future::pending().await,
             }
         };
+        let listing = async {
+            match gateway.as_mut() {
+                Some(gateway) => gateway.changed().await.is_ok(),
+                None => std::future::pending().await,
+            }
+        };
         let mut unknown_for_good = false;
+        let mut unlisted_for_good = false;
         tokio::select! {
             changed = streaming.changed(), if open => open = changed.is_ok(),
             still = knowing => unknown_for_good = !still,
             still = held => if !still { return },
+            still = listing => unlisted_for_good = !still,
             () = readies.closed() => return,
         }
         if unknown_for_good {
             served = None;
+        }
+        if unlisted_for_good {
+            // The last said stands: listed if they were known by then, and never otherwise.
+            listed |= gateway
+                .as_ref()
+                .is_some_and(|gateway| gateway.borrow().is_some());
+            gateway = None;
         }
     }
 }

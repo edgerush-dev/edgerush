@@ -248,59 +248,61 @@ fn it_raises_its_open_file_limit_as_it_starts() {
 /// A fake API server of IngressClass `edge`, Ingress `shop/web` on `shop.example`,
 /// Service `shop/web` and no Secrets, each kind's watch open and quiet.
 async fn cluster() -> Fake {
-    Fake::start(&["127.0.0.1"], |path| {
-        if path.contains("watch=true") {
-            return Answer {
-                status: 200,
-                chunks: vec!["\n".into()],
-                pause: Duration::from_secs(60),
-            };
-        }
-        let list = |kind: &str, version: &str, item: &str| {
-            answer(
-                200,
-                &format!(
-                    r#"{{"apiVersion":"{version}","kind":"{kind}List","metadata":{{"resourceVersion":"5"}},"items":[{item}]}}"#
-                ),
-            )
+    Fake::start(&["127.0.0.1"], cluster_answer).await
+}
+
+/// What [`cluster`] answers `path` with.
+fn cluster_answer(path: &str) -> Answer {
+    if path.contains("watch=true") {
+        return Answer {
+            status: 200,
+            chunks: vec!["\n".into()],
+            pause: Duration::from_secs(60),
         };
-        match path.split('?').next().unwrap_or_default() {
-            "/apis/networking.k8s.io/v1/ingressclasses" => list(
-                "IngressClass",
-                "networking.k8s.io/v1",
-                r#"{"metadata":{"name":"edge"},"spec":{"controller":"edgerush.dev/ingress-controller"}}"#,
+    }
+    let list = |kind: &str, version: &str, item: &str| {
+        answer(
+            200,
+            &format!(
+                r#"{{"apiVersion":"{version}","kind":"{kind}List","metadata":{{"resourceVersion":"5"}},"items":[{item}]}}"#
             ),
-            "/apis/networking.k8s.io/v1/ingresses" => list(
-                "Ingress",
-                "networking.k8s.io/v1",
-                r#"{"metadata":{"name":"web","namespace":"shop"},"spec":{"ingressClassName":"edge","rules":[{"host":"shop.example","http":{"paths":[{"path":"/","pathType":"Prefix","backend":{"service":{"name":"web","port":{"number":80}}}}]}}]}}"#,
-            ),
-            "/api/v1/services" => list(
-                "Service",
-                "v1",
-                r#"{"metadata":{"name":"web","namespace":"shop"},"spec":{"ports":[{"name":"http","port":80}]}}"#,
-            ),
-            "/api/v1/secrets" => list("Secret", "v1", ""),
-            "/apis/gateway.edgerush.dev/v1alpha1/ratelimitpolicies" => {
-                list("RateLimitPolicy", "gateway.edgerush.dev/v1alpha1", "")
-            }
-            "/apis/gateway.edgerush.dev/v1alpha1/authpolicies" => {
-                list("AuthPolicy", "gateway.edgerush.dev/v1alpha1", "")
-            }
-            "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults" => {
-                list("PlatformDefaults", "gateway.edgerush.dev/v1alpha1", "")
-            }
-            // The control plane's own Service's endpoints, one not ready, and another
-            // Service's, which are not the gateway's.
-            "/apis/discovery.k8s.io/v1/namespaces/edge/endpointslices" => list(
-                "EndpointSlice",
-                "discovery.k8s.io/v1",
-                r#"{"metadata":{"name":"edgerush-controller-edge-a1","namespace":"edge","labels":{"kubernetes.io/service-name":"edgerush-controller-edge"}},"addressType":"IPv4","endpoints":[{"addresses":["10.244.0.6"],"conditions":{"ready":true}},{"addresses":["10.244.0.5"],"conditions":{"ready":false}}]},{"metadata":{"name":"web-b2","namespace":"edge","labels":{"kubernetes.io/service-name":"web"}},"addressType":"IPv4","endpoints":[{"addresses":["10.244.0.9"]}]}"#,
-            ),
-            _ => answer(500, ""),
+        )
+    };
+    match path.split('?').next().unwrap_or_default() {
+        "/apis/networking.k8s.io/v1/ingressclasses" => list(
+            "IngressClass",
+            "networking.k8s.io/v1",
+            r#"{"metadata":{"name":"edge"},"spec":{"controller":"edgerush.dev/ingress-controller"}}"#,
+        ),
+        "/apis/networking.k8s.io/v1/ingresses" => list(
+            "Ingress",
+            "networking.k8s.io/v1",
+            r#"{"metadata":{"name":"web","namespace":"shop"},"spec":{"ingressClassName":"edge","rules":[{"host":"shop.example","http":{"paths":[{"path":"/","pathType":"Prefix","backend":{"service":{"name":"web","port":{"number":80}}}}]}}]}}"#,
+        ),
+        "/api/v1/services" => list(
+            "Service",
+            "v1",
+            r#"{"metadata":{"name":"web","namespace":"shop"},"spec":{"ports":[{"name":"http","port":80}]}}"#,
+        ),
+        "/api/v1/secrets" => list("Secret", "v1", ""),
+        "/apis/gateway.edgerush.dev/v1alpha1/ratelimitpolicies" => {
+            list("RateLimitPolicy", "gateway.edgerush.dev/v1alpha1", "")
         }
-    })
-    .await
+        "/apis/gateway.edgerush.dev/v1alpha1/authpolicies" => {
+            list("AuthPolicy", "gateway.edgerush.dev/v1alpha1", "")
+        }
+        "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults" => {
+            list("PlatformDefaults", "gateway.edgerush.dev/v1alpha1", "")
+        }
+        // The control plane's own Service's endpoints, one not ready, and another
+        // Service's, which are not the gateway's.
+        "/apis/discovery.k8s.io/v1/namespaces/edge/endpointslices" => list(
+            "EndpointSlice",
+            "discovery.k8s.io/v1",
+            r#"{"metadata":{"name":"edgerush-controller-edge-a1","namespace":"edge","labels":{"kubernetes.io/service-name":"edgerush-controller-edge"}},"addressType":"IPv4","endpoints":[{"addresses":["10.244.0.6"],"conditions":{"ready":true}},{"addresses":["10.244.0.5"],"conditions":{"ready":false}}]},{"metadata":{"name":"web-b2","namespace":"edge","labels":{"kubernetes.io/service-name":"web"}},"addressType":"IPv4","endpoints":[{"addresses":["10.244.0.9"]}]}"#,
+        ),
+        _ => answer(500, ""),
+    }
 }
 
 /// Runs the control plane against `fake` for `plane` until `done` holds of what it said,
@@ -1506,6 +1508,137 @@ async fn each_config_translated_is_sent_to_a_data_plane_and_what_it_says_is_said
     );
 }
 
+/// A control plane that has not yet listed the gateway's own pods sends a data plane that
+/// dials it nothing, neither their addresses nor a config, however long the list takes, so
+/// that one reconnecting keeps the addresses it holds; once they are listed, they come
+/// first and the config after (03 §6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_data_plane_is_sent_nothing_until_the_gateways_pods_are_listed() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    const OWN_PODS: &str = "/apis/discovery.k8s.io/v1/namespaces/edge/endpointslices";
+    // The own pods' list fails until `listed`; `asked` counts its tries.
+    let listed = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (listing, asking) = (Arc::clone(&listed), Arc::clone(&asked));
+    let fake = Fake::start(&["127.0.0.1"], move |path| {
+        if !path.contains("watch=true") && path.split('?').next() == Some(OWN_PODS) {
+            asking.fetch_add(1, Ordering::SeqCst);
+            if !listing.load(Ordering::SeqCst) {
+                return answer(500, "");
+            }
+        }
+        cluster_answer(path)
+    })
+    .await;
+    let authority = Authority::new("stream");
+    let files = stream_files("unlisted", &authority, "control.test");
+    let credentials = files.read().await.unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let serving = Serving {
+        listener,
+        credentials: Credentialing::Files {
+            files,
+            credentials,
+            reread: Duration::from_secs(60),
+        },
+        versions: Versions::new(7),
+        own: Some(OwnPods {
+            api: fake.client(
+                &token("controller-unlisted-own", "secret"),
+                Timing::default(),
+            ),
+            namespace: "edge".to_owned(),
+            control_plane: "edge".to_owned(),
+        }),
+    };
+    // What the data plane is handed, when: a config (none), or the gateway's addresses.
+    let (handed, mut handing) =
+        tokio::sync::mpsc::unbounded_channel::<(Instant, Option<Vec<std::net::IpAddr>>)>();
+    let tls = edgerush_control_service::connector(&Credentials {
+        certificate: authority.issue(&["data-plane"]),
+        authorities: authority.pem(),
+    })
+    .unwrap();
+    let _following = tokio::spawn(async move {
+        let mut staging = Staging::new();
+        let configs = handed.clone();
+        edgerush_control_service::follow(
+            &address,
+            "control.test",
+            &tls,
+            &mut staging,
+            move |_config| {
+                let _ = configs.send((Instant::now(), None));
+                std::future::ready(Ok(()))
+            },
+            move |addresses| {
+                let _ = handed.send((Instant::now(), Some(addresses)));
+            },
+            None,
+        )
+        .await
+    });
+    // The list is let through a while after it was first tried: by then the config has
+    // long been translated, and would have been sent.
+    let let_through: Arc<Mutex<Option<Instant>>> = Arc::default();
+    let letting = Arc::clone(&let_through);
+    tokio::spawn(async move {
+        while asked.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        *letting.lock().unwrap() = Some(Instant::now());
+        listed.store(true, Ordering::SeqCst);
+    });
+    let lines = run_until(
+        &fake,
+        "controller-unlisted",
+        &plane(),
+        None,
+        Listeners {
+            stream: Some(serving),
+            webhook: None,
+            metrics: None,
+            health: None,
+            peers: None,
+        },
+        |lines| {
+            lines.iter().any(|line| {
+                line.starts_with("data plane 127.0.0.1:") && line.contains(": runs config 7.")
+            })
+        },
+    )
+    .await;
+    let let_through = let_through
+        .lock()
+        .unwrap()
+        .unwrap_or_else(|| panic!("the list was never let through: {lines:?}"));
+    let mut all = Vec::new();
+    while let Ok(one) = handing.try_recv() {
+        all.push(one);
+    }
+    assert!(
+        all.iter().all(|(when, _)| *when >= let_through),
+        "handed before the gateway's pods were listed: {all:?}"
+    );
+    let what: Vec<_> = all.into_iter().map(|(_, what)| what).collect();
+    assert_eq!(
+        what,
+        [
+            Some(vec![
+                "10.244.0.5".parse::<std::net::IpAddr>().unwrap(),
+                "10.244.0.6".parse().unwrap()
+            ]),
+            None
+        ],
+        "{lines:?}"
+    );
+}
+
 /// Each translation is offered to the data plane it was made for alone, built on what that
 /// one was offered last, and every other's offer left as it was; the stream serves whom the
 /// settings say, none without them, and lets go of a data plane no longer served.
@@ -2457,7 +2590,7 @@ async fn a_replica_sharing_snapshots_is_ready_once_it_holds_one() {
     let (streams, streaming) = watch::channel(false);
     let (snapshot, holding) = watch::channel(None::<Arc<Snapshot>>);
     let (readies, ready) = watch::channel(false);
-    let _readying = tokio::spawn(readiness(streaming, None, Some(holding), readies));
+    let _readying = tokio::spawn(readiness(streaming, None, Some(holding), None, readies));
     streams.send_replace(true);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!*ready.borrow(), "ready before it holds a snapshot");
@@ -2474,7 +2607,7 @@ async fn a_replica_sharing_snapshots_is_ready_once_it_holds_one() {
     // Not sharing them: ready once the stream serves.
     let (streams, streaming) = watch::channel(false);
     let (readies, ready) = watch::channel(false);
-    let _readying = tokio::spawn(readiness(streaming, None, None, readies));
+    let _readying = tokio::spawn(readiness(streaming, None, None, None, readies));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!*ready.borrow());
     streams.send_replace(true);
@@ -2488,13 +2621,47 @@ async fn a_replica_is_ready_once_whom_its_stream_serves_is_known() {
     let (_streams, streaming) = watch::channel(true);
     let (offers, served) = watch::channel(Served::Unknown);
     let (readies, mut ready) = watch::channel(false);
-    let _readying = tokio::spawn(readiness(streaming, Some(served), None, readies));
+    let _readying = tokio::spawn(readiness(streaming, Some(served), None, None, readies));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!*ready.borrow(), "ready before whom it serves is known");
     // Known to be nobody yet is known: each data plane is judged.
     offers.send_replace(Served::default());
     let readied = tokio::time::timeout(Duration::from_secs(5), ready.wait_for(|now| *now)).await;
     assert!(readied.is_ok(), "not ready once whom it serves is known");
+}
+
+/// A replica whose stream serves is ready only once it has listed the gateway's own pods,
+/// which its stream sends nothing before (03 §6): known to be none is known. One whose list
+/// can no longer come is never ready.
+#[tokio::test]
+async fn a_replica_is_ready_once_it_has_listed_the_gateways_pods() {
+    let (_streams, streaming) = watch::channel(true);
+    let (gateway, knowing) = watch::channel(None::<Arc<[IpAddr]>>);
+    let (readies, mut ready) = watch::channel(false);
+    let _readying = tokio::spawn(readiness(streaming, None, None, Some(knowing), readies));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !*ready.borrow(),
+        "ready before the gateway's pods are listed"
+    );
+    gateway.send_replace(Some(Arc::from([])));
+    let readied = tokio::time::timeout(Duration::from_secs(5), ready.wait_for(|now| *now)).await;
+    assert!(
+        readied.is_ok(),
+        "not ready once the gateway's pods are listed"
+    );
+    // Whoever lists them gone before they were: never ready, and the probe is still served.
+    let (_streams, streaming) = watch::channel(true);
+    let (gateway, knowing) = watch::channel(None::<Arc<[IpAddr]>>);
+    let (readies, ready) = watch::channel(false);
+    let readying = tokio::spawn(readiness(streaming, None, None, Some(knowing), readies));
+    drop(gateway);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !*ready.borrow(),
+        "ready though the gateway's pods were never listed"
+    );
+    assert!(!readying.is_finished(), "readiness stopped");
 }
 
 /// Where the settings are of DataPlanes, whom the stream serves is not known until they

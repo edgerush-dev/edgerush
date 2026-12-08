@@ -190,7 +190,8 @@ pub enum ServeError {
 /// Serves the config stream on `listener` until `stop`: each data plane that dials it is
 /// sent the latest of `gateway`, the addresses of the gateway's own pods, and each later
 /// one, then what the latest of `served` offers it, and each later one, and what it says
-/// goes to `heard`, with its address. A data plane `served` does not serve is refused, with
+/// goes to `heard`, with its address. Until those addresses are known it is sent nothing,
+/// however long that takes, so that one reconnecting keeps those it holds (03 §6). A data plane `served` does not serve is refused, with
 /// why, as it dials or once `served` no longer serves it. Each connection takes the latest
 /// of `tls`, so that certificates replaced serve the next. Streams end as it stops.
 ///
@@ -201,7 +202,7 @@ pub async fn serve(
     listener: TcpListener,
     tls: watch::Receiver<Arc<SslAcceptor>>,
     served: watch::Receiver<Served>,
-    gateway: watch::Receiver<Arc<[IpAddr]>>,
+    gateway: watch::Receiver<Option<Arc<[IpAddr]>>>,
     heard: impl Fn(SocketAddr, Heard) + Send + Sync + 'static,
     stop: impl Future<Output = ()> + Send,
 ) -> Result<(), ServeError> {
@@ -323,7 +324,7 @@ impl AsyncWrite for Secured {
 #[derive(Clone)]
 struct Control {
     served: watch::Receiver<Served>,
-    gateway: watch::Receiver<Arc<[IpAddr]>>,
+    gateway: watch::Receiver<Option<Arc<[IpAddr]>>>,
     stopped: watch::Receiver<()>,
     heard: Arc<dyn Fn(SocketAddr, Heard) + Send + Sync>,
 }
@@ -446,18 +447,21 @@ async fn subscribed(
                 return Some(refuse(&sent, unserved.status()).await);
             }
         };
-        // The gateway's addresses first, so that none is sent to by a config it runs.
-        let addresses = Arc::clone(&gateway.borrow_and_update());
-        if let Some(message) = session.gateway(&addresses)
-            && sent.send(Ok(message)).await.is_err()
-        {
-            return Some("the data plane is gone".to_owned());
-        }
-        // The latest offer, as far as the data plane does not hold it already.
-        if let Some(offer) = offer {
-            for message in session.send(&offer) {
-                if sent.send(Ok(message)).await.is_err() {
-                    return Some("the data plane is gone".to_owned());
+        // The gateway's addresses first, so that none is sent to by a config it runs; and
+        // nothing until they are known.
+        let addresses = gateway.borrow_and_update().clone();
+        if let Some(addresses) = addresses {
+            if let Some(message) = session.gateway(&addresses)
+                && sent.send(Ok(message)).await.is_err()
+            {
+                return Some("the data plane is gone".to_owned());
+            }
+            // The latest offer, as far as the data plane does not hold it already.
+            if let Some(offer) = offer {
+                for message in session.send(&offer) {
+                    if sent.send(Ok(message)).await.is_err() {
+                        return Some("the data plane is gone".to_owned());
+                    }
                 }
             }
         }

@@ -299,7 +299,7 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
     local
         .run_until(async {
             let (settings, planes) = watch::channel(Planes::new());
-            let (out, found) = watch::channel::<Arc<[IpAddr]>>(Arc::from([]));
+            let (out, found) = watch::channel::<Option<Arc<[IpAddr]>>>(None);
             let (replicas_out, mut replicas_found) =
                 watch::channel::<Arc<[Replica]>>(Arc::from([]));
             let _following = tokio::task::spawn_local(follow_own_pods(
@@ -307,6 +307,7 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
                 "edge".to_owned(),
                 "edge".to_owned(),
                 planes,
+                None,
                 out,
                 Some(replicas_out),
                 |_| {},
@@ -327,12 +328,15 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
                     ready: true,
                 }]
             );
-            let until = |found: &watch::Receiver<Arc<[IpAddr]>>, want: Arc<[IpAddr]>| {
+            let until = |found: &watch::Receiver<Option<Arc<[IpAddr]>>>, want: Arc<[IpAddr]>| {
                 let mut found = found.clone();
                 async move {
-                    tokio::time::timeout(Duration::from_secs(5), found.wait_for(|now| *now == want))
-                        .await
-                        .is_ok()
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        found.wait_for(|now| now.as_ref() == Some(&want)),
+                    )
+                    .await
+                    .is_ok()
                 }
             };
             assert!(
@@ -361,6 +365,296 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
                     ips(&["10.0.0.2", "10.0.1.2", "10.0.4.2", "10.0.5.2"])
                 )
                 .await,
+                "{:?}",
+                *found.borrow()
+            );
+        })
+        .await;
+}
+
+/// While a namespace first followed cannot be listed, nothing is published: the addresses
+/// stay unknown, not none, however long it takes (03 §6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_published_until_the_namespaces_are_listed() {
+    use edgerush_kubernetes::Timing;
+    use edgerush_kubernetes::testing::{Fake, answer, token};
+    use std::time::Duration;
+
+    let fake = Fake::start(&["127.0.0.1"], |_path| answer(500, "")).await;
+    let api = fake.client(
+        &token("controller-own-pods-unlisted", "secret"),
+        Timing::default(),
+    );
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (_settings, planes) = watch::channel(Planes::new());
+            let (out, mut found) = watch::channel::<Option<Arc<[IpAddr]>>>(None);
+            let (said, mut saying) = tokio::sync::mpsc::unbounded_channel();
+            let _following = tokio::task::spawn_local(follow_own_pods(
+                api,
+                "edge".to_owned(),
+                "edge".to_owned(),
+                planes,
+                None,
+                out,
+                None,
+                move |line| {
+                    let _ = said.send(line.to_owned());
+                },
+            ));
+            // Once the list has failed, and a while after.
+            let failed = tokio::time::timeout(Duration::from_secs(5), saying.recv()).await;
+            assert!(failed.is_ok(), "the list never failed");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!found.has_changed().unwrap(), "{:?}", *found.borrow());
+            assert!(found.borrow_and_update().is_none());
+        })
+        .await;
+}
+
+/// A fake API server listing the control plane's namespace `edge` at once, its own pod at
+/// 10.0.0.2 and data plane `api`'s at 10.0.1.3, and namespace `shop`, a generated data
+/// plane's pod at 10.0.4.2, only once `shop_listed`; every watch open and quiet.
+async fn edge_and_shop(
+    shop_listed: Arc<std::sync::atomic::AtomicBool>,
+) -> edgerush_kubernetes::testing::Fake {
+    use edgerush_kubernetes::testing::{Answer, Fake, answer};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let list = |items: Vec<EndpointSlice>| {
+        serde_json::json!({
+            "apiVersion": "discovery.k8s.io/v1",
+            "kind": "EndpointSliceList",
+            "metadata": { "resourceVersion": "5" },
+            "items": items,
+        })
+        .to_string()
+    };
+    let edge = list(vec![
+        slice(
+            "edgerush-controller-edge-a1",
+            Some("edgerush-controller-edge"),
+            &["{ addresses: [10.0.0.2] }"],
+        ),
+        slice(
+            "edgerush-proxy-api-b3",
+            Some("edgerush-proxy-api"),
+            &["{ addresses: [10.0.1.3] }"],
+        ),
+    ]);
+    let shop = list(vec![slice_in(
+        "shop",
+        "edgerush-proxy-web-edge-c3",
+        Some("edgerush-proxy-web-edge"),
+        &["{ addresses: [10.0.4.2] }"],
+    )]);
+    Fake::start(&["127.0.0.1"], move |path| {
+        if path.contains("watch=true") {
+            return Answer {
+                status: 200,
+                chunks: vec![bytes::Bytes::from_static(b"\n")],
+                pause: Duration::from_secs(60),
+            };
+        }
+        if path.starts_with("/apis/discovery.k8s.io/v1/namespaces/edge/endpointslices?") {
+            answer(200, &edge)
+        } else if path.starts_with("/apis/discovery.k8s.io/v1/namespaces/shop/endpointslices?")
+            && shop_listed.load(Ordering::SeqCst)
+        {
+            answer(200, &shop)
+        } else {
+            answer(500, "")
+        }
+    })
+    .await
+}
+
+/// Waits until `found` holds `want`, for at most a few seconds: whether it came to.
+async fn found_within(found: &watch::Receiver<Option<Arc<[IpAddr]>>>, want: &[&str]) -> bool {
+    let want = ips(want);
+    let mut found = found.clone();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        found.wait_for(|now| now.as_ref() == Some(&want)),
+    )
+    .await
+    .is_ok()
+}
+
+/// The first addresses wait for every namespace of the data planes served once they are
+/// known, the DataPlanes listed, a generated one's elsewhere among them: until then none are
+/// published, however long it takes, as a data plane may hold any of their pods (03 §6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_addresses_wait_for_every_namespace_of_the_data_planes_first_served() {
+    use edgerush_kubernetes::Timing;
+    use edgerush_kubernetes::testing::token;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let shop_listed = Arc::new(AtomicBool::new(false));
+    let fake = edge_and_shop(Arc::clone(&shop_listed)).await;
+    let api = fake.client(
+        &token("controller-own-pods-first", "secret"),
+        Timing::default(),
+    );
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (settings, planes) = watch::channel(Planes::new());
+            let (listing, listed) = watch::channel(None::<BTreeSet<String>>);
+            let (out, found) = watch::channel::<Option<Arc<[IpAddr]>>>(None);
+            let (said, mut saying) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let _following = tokio::task::spawn_local(follow_own_pods(
+                api,
+                "edge".to_owned(),
+                "edge".to_owned(),
+                planes,
+                Some(listed),
+                out,
+                None,
+                move |line| {
+                    let _ = said.send(line.to_owned());
+                },
+            ));
+            // The control plane's namespace listed, but whom it serves not known yet.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(found.borrow().is_none(), "{:?}", *found.borrow());
+            // Known, as follow_data_planes says it: the settings, and that they are listed.
+            settings.send_replace(Planes::from([(
+                "DataPlane shop/web-edge".to_owned(),
+                settings_of(&generated(), &own()),
+            )]));
+            listing.send_replace(Some(BTreeSet::new()));
+            // Its namespace failing, and a while after.
+            loop {
+                let line = tokio::time::timeout(Duration::from_secs(5), saying.recv())
+                    .await
+                    .expect("shop's list never failed")
+                    .unwrap();
+                if line.contains("shop") {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(found.borrow().is_none(), "{:?}", *found.borrow());
+            shop_listed.store(true, Ordering::SeqCst);
+            assert!(
+                found_within(&found, &["10.0.0.2", "10.0.4.2"]).await,
+                "{:?}",
+                *found.borrow()
+            );
+        })
+        .await;
+}
+
+/// A namespace the first addresses wait on stops being waited on once it is no longer
+/// followed, its DataPlane gone before it could be listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_namespace_no_longer_followed_is_no_longer_waited_on() {
+    use edgerush_kubernetes::Timing;
+    use edgerush_kubernetes::testing::token;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let fake = edge_and_shop(Arc::new(AtomicBool::new(false))).await;
+    let api = fake.client(
+        &token("controller-own-pods-gone", "secret"),
+        Timing::default(),
+    );
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (settings, planes) = watch::channel(Planes::from([(
+                "DataPlane shop/web-edge".to_owned(),
+                settings_of(&generated(), &own()),
+            )]));
+            let (_listing, listed) = watch::channel(Some(BTreeSet::<String>::new()));
+            let (out, found) = watch::channel::<Option<Arc<[IpAddr]>>>(None);
+            let (said, mut saying) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let _following = tokio::task::spawn_local(follow_own_pods(
+                api,
+                "edge".to_owned(),
+                "edge".to_owned(),
+                planes,
+                Some(listed),
+                out,
+                None,
+                move |line| {
+                    let _ = said.send(line.to_owned());
+                },
+            ));
+            loop {
+                let line = tokio::time::timeout(Duration::from_secs(5), saying.recv())
+                    .await
+                    .expect("shop's list never failed")
+                    .unwrap();
+                if line.contains("shop") {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(found.borrow().is_none(), "{:?}", *found.borrow());
+            settings.send_replace(Planes::new());
+            assert!(
+                found_within(&found, &["10.0.0.2"]).await,
+                "{:?}",
+                *found.borrow()
+            );
+        })
+        .await;
+}
+
+/// A namespace followed after the first addresses, of a DataPlane added, is not waited on:
+/// while it cannot be listed, the addresses go on changing without it, as no data plane
+/// holds its pods yet (03 §6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_namespace_followed_later_is_not_waited_on() {
+    use edgerush_kubernetes::Timing;
+    use edgerush_kubernetes::testing::token;
+    use std::sync::atomic::AtomicBool;
+
+    let fake = edge_and_shop(Arc::new(AtomicBool::new(false))).await;
+    let api = fake.client(
+        &token("controller-own-pods-later", "secret"),
+        Timing::default(),
+    );
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (settings, planes) = watch::channel(Planes::new());
+            let (_listing, listed) = watch::channel(Some(BTreeSet::<String>::new()));
+            let (out, found) = watch::channel::<Option<Arc<[IpAddr]>>>(None);
+            let _following = tokio::task::spawn_local(follow_own_pods(
+                api,
+                "edge".to_owned(),
+                "edge".to_owned(),
+                planes,
+                Some(listed),
+                out,
+                None,
+                |_| {},
+            ));
+            assert!(
+                found_within(&found, &["10.0.0.2"]).await,
+                "{:?}",
+                *found.borrow()
+            );
+            // A Gateway's DataPlane in `shop`, which cannot be listed, and one in `edge`,
+            // whose pods are listed already.
+            settings.send_replace(Planes::from([
+                (
+                    "DataPlane shop/web-edge".to_owned(),
+                    settings_of(&generated(), &own()),
+                ),
+                (
+                    "DataPlane edge/api".to_owned(),
+                    settings_of(&data_plane("api"), &own()),
+                ),
+            ]));
+            assert!(
+                found_within(&found, &["10.0.0.2", "10.0.1.3"]).await,
                 "{:?}",
                 *found.borrow()
             );
