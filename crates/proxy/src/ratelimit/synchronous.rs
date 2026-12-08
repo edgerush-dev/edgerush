@@ -1325,19 +1325,30 @@ impl SyncLimiter {
 
     /// Gives back one charged under `key` and `rule`, answered with `receipt`, to the key's
     /// owner as the table names it then: sent again at [`GIVE_BACK_AGAIN`] and [`GIVE_BACK_LATER`]
-    /// while unanswered, three sends at most (T6a), on a task of the worker's own.
+    /// while unanswered, three sends at most (T6a), and again as [`giving_back`] says when a
+    /// pod answers that it did not count it, on a task of the worker's own.
     fn give_back(self: &Rc<Self>, key: Key, rule: Rule, receipt: u64) {
         tokio::task::spawn_local(give_back(Rc::downgrade(self), key, rule, receipt));
     }
 
-    /// Sends the give-back of `key` once: its answer to come, if it could be sent.
+    /// Sends the give-back of `key` once, past the members and seeds in `avoid`: whom it went
+    /// to and its answer to come, if it could be sent.
     fn send_give_back(
         self: &Rc<Self>,
         key: Key,
         rule: Rule,
         receipt: u64,
-    ) -> Option<oneshot::Receiver<Answered>> {
-        let (_, address) = self.route(key, &[], &[])?;
+        avoid: &[To],
+    ) -> Option<(To, oneshot::Receiver<Answered>)> {
+        let mut members = Vec::new();
+        let mut seeds = Vec::new();
+        for to in avoid {
+            match *to {
+                To::Member(member) => members.push(member),
+                To::Seed(at) => seeds.push(at),
+            }
+        }
+        let (to, address) = self.route(key, &members, &seeds)?;
         let id = self.number();
         let asking = self
             .plane
@@ -1350,7 +1361,7 @@ impl SyncLimiter {
             .waiting
             .borrow_mut()
             .insert(id, (generation, Waiter::Asked(answered)));
-        Some(answer)
+        Some((to, answer))
     }
 
     /// Which of `limits` refused a request from `client` under those `limited` marks, and
@@ -1396,48 +1407,79 @@ impl SyncLimiter {
 /// Gives back one charged under `key` and `rule` with `receipt`, for `limiter`'s worker:
 /// sent, then sent again while unanswered as [`Giving`] says, until answered or dropped.
 async fn give_back(limiter: Weak<SyncLimiter>, key: Key, rule: Rule, receipt: u64) {
-    giving_back(|| {
+    giving_back(|avoid| {
         let held = limiter.upgrade()?;
-        Some(held.send_give_back(key, rule, receipt))
+        Some(held.send_give_back(key, rule, receipt, avoid))
     })
     .await;
 }
 
 /// Sends a give-back with `send`, then sends it again while unanswered as [`Giving`] says,
-/// until answered, dropped, or `send` finds its worker gone (`None`). `send` gives the answer
-/// to come, if the give-back could be sent. An answer that comes as a failure (its stream
-/// broken or never opened) counts as none: the give-back is sent again when it is due, not
-/// at once, so that a failing stream does not use up its sends.
-async fn giving_back(mut send: impl FnMut() -> Option<Option<oneshot::Receiver<Answered>>>) {
+/// until a pod counts it, it is dropped, or `send` finds its worker gone (`None`). `send`
+/// sends it past the members and seeds it is given and gives whom it went to and the answer to
+/// come, if it could be sent. An answer that comes as a failure (its stream broken or never
+/// opened) counts as none: the give-back is sent again when it is due, not at once, so that a
+/// failing stream does not use up its sends. Neither a pod not serving its key nor one that
+/// says it is elsewhere counted it, so sending it again cannot count it twice: the first is
+/// passed over from then on and the answer counts as none, as the model's client does; the
+/// second's table, if later, is taken in with its answer, and the give-back sent at once to
+/// the owner the table names, as a request's key is, its wait begun again — at most
+/// [`SENDS_A_KEY`] − 1 times, then that answer too counts as none.
+async fn giving_back(
+    mut send: impl FnMut(&[To]) -> Option<Option<(To, oneshot::Receiver<Answered>)>>,
+) {
     let start = tokio::time::Instant::now();
     // Read by the clock the waits run on, so that a wait over finds the give-back due.
     let since = |at: tokio::time::Instant| {
         u64::try_from(at.duration_since(start).as_nanos()).unwrap_or(u64::MAX)
     };
     let mut giving = Giving::sent(since(start));
-    let Some(mut answer) = send() else {
+    let mut avoid = Vec::new();
+    let mut redirected = 0;
+    let Some(mut answer) = send(&avoid) else {
         return;
     };
     let mut wait = Duration::from_nanos(GIVE_BACK_AGAIN);
     let mut until = start + wait;
     loop {
         match &mut answer {
-            Some(waiting) => match tokio::time::timeout_at(until, waiting).await {
-                Ok(Ok(Ok(_))) => return,
-                // An answer come is never awaited again (tokio panics): the rest of the wait
-                // goes by without it.
-                Ok(_) => {
-                    answer = None;
-                    continue;
+            Some((to, waiting)) => {
+                let to = *to;
+                match tokio::time::timeout_at(until, waiting).await {
+                    Ok(Ok(Ok(Answer::NotServing))) => {
+                        avoid.push(to);
+                        answer = None;
+                        continue;
+                    }
+                    Ok(Ok(Ok(Answer::Elsewhere(_)))) if redirected < SENDS_A_KEY - 1 => {
+                        redirected += 1;
+                        let Some(sent) = send(&avoid) else {
+                            return;
+                        };
+                        answer = sent;
+                        until = tokio::time::Instant::now() + wait;
+                        continue;
+                    }
+                    Ok(Ok(Ok(Answer::Elsewhere(_)))) => {
+                        answer = None;
+                        continue;
+                    }
+                    Ok(Ok(Ok(_))) => return,
+                    // An answer come is never awaited again (tokio panics): the rest of the
+                    // wait goes by without it.
+                    Ok(_) => {
+                        answer = None;
+                        continue;
+                    }
+                    Err(_) => {}
                 }
-                Err(_) => {}
-            },
+            }
             None => tokio::time::sleep_until(until).await,
         }
         let now = tokio::time::Instant::now();
         match giving.due(since(now)) {
             Due::Again => {
-                let Some(sent) = send() else {
+                let Some(sent) = send(&avoid) else {
                     return;
                 };
                 answer = sent;
@@ -1682,7 +1724,9 @@ const fn ended_by(answer: &Answer) -> Ended {
 
 #[cfg(test)]
 mod tests {
-    use super::{Answered, Checked, Gone, Health, Misses, Process, SyncLimiter, giving_back};
+    use super::{
+        Answered, Checked, Gone, Health, Misses, Process, SENDS_A_KEY, SyncLimiter, To, giving_back,
+    };
     use edgerush_cluster::Table;
     use edgerush_config::{CompiledSynchronous, KeySecret, WhenUnreachable};
     use edgerush_ratelimit_service::cluster::plane::{
@@ -2153,14 +2197,12 @@ upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
         for how in 0..3 {
             let start = tokio::time::Instant::now();
             let mut sends = Vec::new();
-            giving_back(|| {
+            giving_back(|_| {
                 sends.push(start.elapsed());
                 if sends.len() == 1 {
-                    return Some(Some(failing(how)));
+                    return Some(Some((To::Member(1), failing(how))));
                 }
-                let (answered, answer) = oneshot::channel();
-                answered.send(Ok(Answer::Counted(0))).unwrap();
-                Some(Some(answer))
+                Some(Some((To::Member(1), answered(Answer::Counted(0)))))
             })
             .await;
             assert_eq!(
@@ -2177,15 +2219,104 @@ upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
     async fn a_give_back_whose_every_stream_breaks_is_dropped_when_due() {
         let start = tokio::time::Instant::now();
         let mut sends = Vec::new();
-        giving_back(|| {
+        giving_back(|_| {
             sends.push(start.elapsed());
-            Some(Some(failing(0)))
+            Some(Some((To::Member(1), failing(0))))
         })
         .await;
         let again = Duration::from_nanos(GIVE_BACK_AGAIN);
         let later = Duration::from_nanos(GIVE_BACK_LATER);
         assert_eq!(sends, [Duration::ZERO, again, again + later]);
         assert_eq!(GIVE_BACK_SENDS, 3);
+        assert_eq!(start.elapsed(), again + later * 2, "dropped when due");
+    }
+
+    /// An answer come already.
+    fn answered(answer: Answer) -> oneshot::Receiver<Answered> {
+        let (answered, waiting) = oneshot::channel();
+        answered.send(Ok(answer)).unwrap();
+        waiting
+    }
+
+    /// A give-back its owner answers it does not serve the key, counting nothing, is sent
+    /// again when due, not at once, past that owner from then on (#797).
+    #[tokio::test(start_paused = true)]
+    async fn a_give_back_its_owner_does_not_serve_is_sent_past_it_when_due() {
+        let start = tokio::time::Instant::now();
+        let mut sends = Vec::new();
+        giving_back(|avoid| {
+            sends.push((start.elapsed(), avoid.to_vec()));
+            if sends.len() == 1 {
+                return Some(Some((To::Member(1), answered(Answer::NotServing))));
+            }
+            Some(Some((To::Member(2), answered(Answer::Counted(0)))))
+        })
+        .await;
+        assert_eq!(
+            sends,
+            [
+                (Duration::ZERO, vec![]),
+                (Duration::from_nanos(GIVE_BACK_AGAIN), vec![To::Member(1)]),
+            ]
+        );
+    }
+
+    /// A give-back a pod answers is elsewhere, counting nothing, is sent again at once, to
+    /// the owner the table names, its wait begun again (#797).
+    #[tokio::test(start_paused = true)]
+    async fn a_give_back_answered_elsewhere_is_sent_again_at_once() {
+        let start = tokio::time::Instant::now();
+        let mut sends = Vec::new();
+        giving_back(|avoid| {
+            sends.push((start.elapsed(), avoid.to_vec()));
+            match sends.len() {
+                1 => {
+                    let (answered, answer) = oneshot::channel();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        assert!(answered.send(Ok(Answer::Elsewhere(None))).is_ok());
+                    });
+                    Some(Some((To::Member(1), answer)))
+                }
+                // Unanswered: due again a whole wait after it was sent.
+                2 => Some(Some((To::Member(2), oneshot::channel().1))),
+                _ => Some(Some((To::Member(2), answered(Answer::Counted(0))))),
+            }
+        })
+        .await;
+        let at_once = Duration::from_millis(60);
+        assert_eq!(
+            sends,
+            [
+                (Duration::ZERO, vec![]),
+                (at_once, vec![]),
+                (at_once + Duration::from_nanos(GIVE_BACK_AGAIN), vec![]),
+            ]
+        );
+    }
+
+    /// A give-back answered elsewhere every time is sent again at once [`SENDS_A_KEY`] − 1
+    /// times at most, then only when due, and dropped as one unanswered is.
+    #[tokio::test(start_paused = true)]
+    async fn a_give_back_always_elsewhere_is_sent_at_once_a_bounded_number_of_times() {
+        let start = tokio::time::Instant::now();
+        let mut sends = Vec::new();
+        giving_back(|_| {
+            sends.push(start.elapsed());
+            // Bounded, should it not be: counted at the 20th, it does not hang the test.
+            let answer = if sends.len() < 20 {
+                Answer::Elsewhere(None)
+            } else {
+                Answer::Counted(0)
+            };
+            Some(Some((To::Member(1), answered(answer))))
+        })
+        .await;
+        let again = Duration::from_nanos(GIVE_BACK_AGAIN);
+        let later = Duration::from_nanos(GIVE_BACK_LATER);
+        let mut expected = vec![Duration::ZERO; usize::from(SENDS_A_KEY)];
+        expected.extend([again, again + later]);
+        assert_eq!(sends, expected);
         assert_eq!(start.elapsed(), again + later * 2, "dropped when due");
     }
 }
