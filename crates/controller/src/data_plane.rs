@@ -15,10 +15,9 @@
 //! writes as the DataPlane shapes it (05 §2).
 //!
 //! A DataPlane of a mode that shares counts is given its ControlPlane's rate-limiting
-//! service where the ControlPlane declares one: the ClusterIP Service it first asks, its
-//! key secret, and TLS to the pods by its own certificate. Where none is declared it is
-//! served as Local, its config without `service`, so that its data planes start afresh with
-//! a service declared later, its `Served` saying so (05 §2).
+//! service: the ClusterIP Service it first asks, its key secret, and TLS to the pods by its
+//! own certificate. Where none is declared, which the operator refuses it for (05 §1), it
+//! waits, its last accepted served meanwhile.
 
 use edgerush_config::{
     AccessLog, Certificate, Forwarding, Http3, ListenerProxyProtocol, PathParameters,
@@ -777,13 +776,14 @@ pub fn service_certificate(namespace: &str, name: &str) -> String {
 /// Gives `plane`, of `data_plane`, of a mode that shares counts, its ControlPlane's
 /// rate-limiting service, as `own` holds what it needs (05 §2): the ClusterIP Service it
 /// first asks, its key secret, and mutual TLS to the pods by its own certificate, checking
-/// each for the pods' ID against its bundle. Where its ControlPlane declares no service, it
-/// is served as Local, its config without `service`. Of another mode, it is left as it is.
+/// each for the pods' ID against its bundle. Of another mode, it is left as it is.
 ///
 /// # Errors
 ///
-/// [`Unshared`] where what it needs is not there yet: whether the service is declared, its
-/// certificate or its key secret; or where the control plane signs no certificates.
+/// [`Unshared`] where what it needs is not there yet: whether the service is declared, the
+/// service, its certificate or its key secret; or where the control plane signs no
+/// certificates. One whose ControlPlane declares no service the operator refuses (05 §1):
+/// here it only waits, as for the rest, the DataPlane last accepted served meanwhile.
 pub fn share(plane: &mut Plane, data_plane: &DataPlane, own: &Own) -> Result<(), Unshared> {
     let Some(limiting) = plane.rate_limiting.as_mut() else {
         return Ok(());
@@ -809,12 +809,9 @@ pub fn share(plane: &mut Plane, data_plane: &DataPlane, own: &Own) -> Result<(),
         None => Err(unshared(
             "whether its ControlPlane declares a rate-limiting service is not known yet".to_owned(),
         )),
-        Some(false) => {
-            limiting.mode = PlaneRateLimitMode::Local;
-            limiting.service = None;
-            limiting.synchronous = None;
-            Ok(())
-        }
+        Some(false) => Err(unshared(
+            "its ControlPlane declares no rate-limiting service".to_owned(),
+        )),
         Some(true) => {
             let held = sharing
                 .planes

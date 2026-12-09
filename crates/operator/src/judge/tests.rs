@@ -31,9 +31,58 @@ fn data_plane(namespace: &str, name: &str, of: &str, at: i64) -> DataPlane {
     data_plane
 }
 
-/// Judged with no `PlatformDefaults`.
+/// Judged with no `PlatformDefaults`, and no rate-limiting service made.
 fn judged<'a>(control_planes: &'a [ControlPlane], data_planes: &'a [DataPlane]) -> Judged<'a> {
-    judge(control_planes, data_planes, None, &BTreeMap::new(), &[])
+    judged_holding(control_planes, data_planes, &[])
+}
+
+/// Judged with no `PlatformDefaults`, the ControlPlanes `holding`, as `<namespace>/<name>`,
+/// having a rate-limiting service made.
+fn judged_holding<'a>(
+    control_planes: &'a [ControlPlane],
+    data_planes: &'a [DataPlane],
+    holding: &[&str],
+) -> Judged<'a> {
+    let services = holding
+        .iter()
+        .map(|held| {
+            let (namespace, name) = held.split_once('/').unwrap();
+            (namespace.to_owned(), name.to_owned())
+        })
+        .collect();
+    judge(
+        control_planes,
+        data_planes,
+        None,
+        &BTreeMap::new(),
+        &[],
+        &services,
+    )
+}
+
+/// `control_plane` declaring a rate-limiting service.
+fn declaring(mut control_plane: ControlPlane) -> ControlPlane {
+    control_plane.spec.rate_limiting =
+        Some(serde_json::from_value(serde_json::json!({ "service": {} })).unwrap());
+    control_plane
+}
+
+/// `data_plane` of rate-limiting mode `mode`.
+fn limiting(mut data_plane: DataPlane, mode: &str) -> DataPlane {
+    data_plane.spec.rate_limiting =
+        Some(serde_json::from_value(serde_json::json!({ "mode": mode })).unwrap());
+    data_plane
+}
+
+/// DataPlanes of ControlPlane `edge` of namespace `a`, one of each mode and one that
+/// limits nothing: `sync`, `async`, `local`, `none`.
+fn of_every_mode() -> [DataPlane; 4] {
+    [
+        limiting(data_plane("a", "sync", "edge", 20), "Synchronous"),
+        limiting(data_plane("a", "async", "edge", 21), "Asynchronous"),
+        limiting(data_plane("a", "local", "edge", 22), "Local"),
+        data_plane("a", "none", "edge", 23),
+    ]
 }
 
 /// `control_plane` watching the namespaces of `selector`, as JSON.
@@ -196,7 +245,14 @@ fn an_allowance_lets_the_control_planes_of_the_namespaces_it_picks_watch_what_it
         // A namespace not seen has no labels: no allowance picks it.
         control_plane("gone", "gone-all", 10, "u6", "All"),
     ];
-    let judged = judge(&control_planes, &[], Some(&platform), &namespaces, &[]);
+    let judged = judge(
+        &control_planes,
+        &[],
+        Some(&platform),
+        &namespaces,
+        &[],
+        &BTreeSet::new(),
+    );
     let reasons: Vec<_> = judged
         .control_planes
         .iter()
@@ -232,11 +288,28 @@ fn a_platform_defaults_of_another_name_allows_nothing() {
     let named_so = platform("default", scopes.clone());
     let other = platform("other", scopes);
     assert_eq!(
-        judge(&control_planes, &[], Some(&named_so), &namespaces, &[]).control_planes[0].1,
+        judge(
+            &control_planes,
+            &[],
+            Some(&named_so),
+            &namespaces,
+            &[],
+            &BTreeSet::new()
+        )
+        .control_planes[0]
+            .1,
         Ok(())
     );
     assert!(
-        judge(&control_planes, &[], Some(&other), &namespaces, &[]).control_planes[0]
+        judge(
+            &control_planes,
+            &[],
+            Some(&other),
+            &namespaces,
+            &[],
+            &BTreeSet::new()
+        )
+        .control_planes[0]
             .1
             .is_err()
     );
@@ -256,7 +329,14 @@ fn a_refusal_for_its_scope_says_what_was_asked_and_what_is_allowed() {
         control_plane("pay", "pay", 10, "u1", "All"),
         control_plane("other", "other", 10, "u2", "All"),
     ];
-    let judged = judge(&control_planes, &[], Some(&platform), &namespaces, &[]);
+    let judged = judge(
+        &control_planes,
+        &[],
+        Some(&platform),
+        &namespaces,
+        &[],
+        &BTreeSet::new(),
+    );
     let messages: Vec<String> = judged
         .control_planes
         .iter()
@@ -380,10 +460,26 @@ fn each_refusal_has_its_reason_and_says_what_holds_or_is_asked() {
             "NoControlPlane",
             "edge-system/edge",
         ),
+        (
+            Refused::NoRateLimitingService {
+                control_plane: "edge-system/edge".to_owned(),
+            },
+            "NoRateLimitingService",
+            "edge-system/edge",
+        ),
+        (
+            Refused::RateLimitingServiceInUse {
+                data_planes: vec!["shop/sync".to_owned(), "shop/async".to_owned()],
+            },
+            "RateLimitingServiceInUse",
+            "shop/sync, shop/async",
+        ),
     ];
     for (refused, reason, named) in cases {
         assert_eq!(refused.reason(), reason);
         assert!(refused.message().contains(named), "{}", refused.message());
+        // A message wrapped in the source and not continued keeps the source's indent.
+        assert!(!refused.message().contains("  "), "{}", refused.message());
     }
 }
 
@@ -421,6 +517,7 @@ fn judged_beside_the_gateway<'a>(
         None,
         &BTreeMap::new(),
         &[gateway()],
+        &BTreeSet::new(),
     )
 }
 
@@ -483,4 +580,130 @@ fn a_data_plane_naming_another_namespace_or_a_gateway_by_hand_is_refused() {
         Err(Refused::NotGenerated { .. })
     ));
     assert!(judged.data_planes[2].1.is_ok());
+}
+
+/// A DataPlane of a mode that shares counts needs its ControlPlane's rate-limiting service
+/// (05 §1): under one that declares none, and has none made, it is refused, whether new or
+/// edited to it, and its ControlPlane is accepted. Those of the other modes are accepted.
+#[test]
+fn a_data_plane_sharing_counts_is_refused_where_its_control_plane_declares_no_service() {
+    let control_planes = [control_plane("a", "edge", 10, "u1", "Same")];
+    let data_planes = of_every_mode();
+    let judged = judged(&control_planes, &data_planes);
+    assert_eq!(verdicts(&judged), [("a/edge".to_owned(), Ok(()))]);
+    let none = || {
+        Err(Refused::NoRateLimitingService {
+            control_plane: "a/edge".to_owned(),
+        })
+    };
+    assert_eq!(
+        data_plane_verdicts(&judged),
+        [
+            ("a/sync".to_owned(), none()),
+            ("a/async".to_owned(), none()),
+            ("a/local".to_owned(), Ok("a/edge".to_owned())),
+            ("a/none".to_owned(), Ok("a/edge".to_owned())),
+        ]
+    );
+}
+
+#[test]
+fn a_data_plane_sharing_counts_is_accepted_where_its_control_plane_declares_the_service() {
+    let control_planes = [declaring(control_plane("a", "edge", 10, "u1", "Same"))];
+    let data_planes = of_every_mode();
+    // Before its service is made, and after.
+    for holding in [&[][..], &["a/edge"][..]] {
+        let judged = judged_holding(&control_planes, &data_planes, holding);
+        assert_eq!(verdicts(&judged), [("a/edge".to_owned(), Ok(()))]);
+        assert!(
+            judged
+                .data_planes
+                .iter()
+                .all(|(_, verdict)| verdict.is_ok()),
+            "{:?}",
+            data_plane_verdicts(&judged)
+        );
+        assert_eq!(judged.services_kept, BTreeSet::new());
+    }
+}
+
+/// The service taken off a ControlPlane while DataPlanes share counts through it: the
+/// ControlPlane is refused, naming them, and its service kept for them, so they stay
+/// accepted, and so is one of a sharing mode made meanwhile.
+#[test]
+fn a_service_taken_away_while_data_planes_share_counts_through_it_is_refused() {
+    let control_planes = [control_plane("a", "edge", 10, "u1", "Same")];
+    let data_planes = of_every_mode();
+    let judged = judged_holding(&control_planes, &data_planes, &["a/edge"]);
+    assert_eq!(
+        verdicts(&judged),
+        [(
+            "a/edge".to_owned(),
+            Err(Refused::RateLimitingServiceInUse {
+                data_planes: vec!["a/sync".to_owned(), "a/async".to_owned()],
+            })
+        )]
+    );
+    assert!(
+        judged
+            .data_planes
+            .iter()
+            .all(|(_, verdict)| verdict.is_ok()),
+        "{:?}",
+        data_plane_verdicts(&judged)
+    );
+    assert_eq!(
+        judged.services_kept,
+        BTreeSet::from([("a".to_owned(), "edge".to_owned())])
+    );
+}
+
+/// Once no DataPlane shares counts through it, the service taken away is: the ControlPlane
+/// is accepted. A DataPlane of another ControlPlane, or of a ControlPlane of the name in
+/// another namespace, holds none of it.
+#[test]
+fn a_service_taken_away_once_no_data_plane_shares_counts_through_it_is_accepted() {
+    let control_planes = [
+        control_plane("a", "edge", 10, "u1", "Same"),
+        declaring(control_plane("a", "other", 11, "u2", "Same")),
+    ];
+    let data_planes = [
+        limiting(data_plane("a", "local", "edge", 20), "Local"),
+        limiting(data_plane("a", "elsewhere", "other", 21), "Synchronous"),
+        limiting(data_plane("b", "stranger", "edge", 22), "Synchronous"),
+    ];
+    let judged = judged_holding(&control_planes, &data_planes, &["a/edge", "a/other"]);
+    assert_eq!(
+        verdicts(&judged),
+        [
+            ("a/edge".to_owned(), Ok(())),
+            ("a/other".to_owned(), Ok(()))
+        ]
+    );
+    assert_eq!(judged.services_kept, BTreeSet::new());
+}
+
+/// A refusal for the ControlPlane's name or scope comes first, and works as it does; its
+/// service is still kept for the DataPlanes sharing counts through it, which stay accepted.
+#[test]
+fn a_control_plane_refused_for_its_scope_still_keeps_the_service_in_use() {
+    let control_planes = [control_plane("a", "edge", 10, "u1", "All")];
+    let data_planes = of_every_mode();
+    let judged = judged_holding(&control_planes, &data_planes, &["a/edge"]);
+    assert!(matches!(
+        judged.control_planes[0].1,
+        Err(Refused::ScopeNotAllowed(_))
+    ));
+    assert!(
+        judged
+            .data_planes
+            .iter()
+            .all(|(_, verdict)| verdict.is_ok()),
+        "{:?}",
+        data_plane_verdicts(&judged)
+    );
+    assert_eq!(
+        judged.services_kept,
+        BTreeSet::from([("a".to_owned(), "edge".to_owned())])
+    );
 }

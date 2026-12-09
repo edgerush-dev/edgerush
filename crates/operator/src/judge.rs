@@ -15,6 +15,12 @@
 //! narrowed, refuses none of its DataPlanes: what was made for it is kept, but for the
 //! rights beyond its own namespace, as the control plane keeps the last accepted, and it
 //! would stop serving a DataPlane refused.
+//!
+//! A DataPlane of a mode that shares counts, Synchronous or Asynchronous, needs its
+//! ControlPlane's rate-limiting service: it is refused where the ControlPlane declares none
+//! and keeps none. A ControlPlane is not let take its service away while a DataPlane shares
+//! counts through it: taken off its spec while one of its objects is still made, the
+//! ControlPlane is refused, and held whole, and the service kept, until none does.
 
 use crate::allowance::{self, Beyond, Labels};
 use crate::gateway_first;
@@ -23,8 +29,8 @@ use edgerush_planes::control_plane::ControlPlane;
 use edgerush_planes::data_plane::DataPlane;
 use edgerush_planes::platform_defaults::PlatformDefaults;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Why a resource is not accepted: its `Accepted` condition's reason and message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +53,18 @@ pub enum Refused {
         /// The ControlPlane it names, as `<namespace>/<name>`.
         control_plane: String,
     },
+    /// A DataPlane of a mode that shares counts whose ControlPlane declares no
+    /// rate-limiting service, and keeps none.
+    NoRateLimitingService {
+        /// Its ControlPlane, as `<namespace>/<name>`.
+        control_plane: String,
+    },
+    /// A ControlPlane whose rate-limiting service is taken off its spec while DataPlanes
+    /// share counts through it: held whole, its service kept, until none does.
+    RateLimitingServiceInUse {
+        /// Those DataPlanes, each as `<namespace>/<name>`.
+        data_planes: Vec<String>,
+    },
 }
 
 impl Refused {
@@ -58,6 +76,8 @@ impl Refused {
             Self::ScopeNotAllowed(_) => "ScopeNotAllowed",
             // Gateway API's reason, as for any DataPlane its ControlPlane does not serve.
             Self::NoControlPlane { .. } | Self::NotGenerated { .. } => "NoControlPlane",
+            Self::NoRateLimitingService { .. } => "NoRateLimitingService",
+            Self::RateLimitingServiceInUse { .. } => "RateLimitingServiceInUse",
         }
     }
 
@@ -94,6 +114,17 @@ impl Refused {
                  ControlPlane {control_plane} may name a Gateway, or that ControlPlane from \
                  another namespace, and this is not it: the operator alone writes one."
             ),
+            Self::NoRateLimitingService { control_plane } => format!(
+                "ControlPlane {control_plane} declares no rate-limiting service \
+                 (rateLimiting.service), which a DataPlane of the Synchronous or the \
+                 Asynchronous mode shares its counts through."
+            ),
+            Self::RateLimitingServiceInUse { data_planes } => format!(
+                "The rate-limiting service is taken away while DataPlanes {} share their \
+                 counts through it: this generation is held, and the service kept, until \
+                 none of them is of the Synchronous or the Asynchronous mode.",
+                data_planes.join(", ")
+            ),
         }
     }
 }
@@ -106,11 +137,16 @@ pub struct Judged<'a> {
     pub control_planes: Vec<(&'a ControlPlane, Result<(), Refused>)>,
     /// Each DataPlane: accepted, with the ControlPlane it is of, or why not.
     pub data_planes: Vec<(&'a DataPlane, Result<&'a ControlPlane, Refused>)>,
+    /// Each ControlPlane, by namespace and name, whose rate-limiting service is kept though
+    /// it declares none, as DataPlanes share counts through it.
+    pub services_kept: BTreeSet<(String, String)>,
 }
 
 /// Judges every ControlPlane and DataPlane of the cluster, as `platform` allows, each
 /// ControlPlane's namespace's labels found by its name in `namespaces`, the generated
-/// DataPlanes against `gateways`, every Gateway of the cluster.
+/// DataPlanes against `gateways`, every Gateway of the cluster; `services` the
+/// ControlPlanes, by namespace and name, with an object of their rate-limiting service
+/// made.
 #[must_use]
 pub fn judge<'a>(
     control_planes: &'a [ControlPlane],
@@ -118,6 +154,7 @@ pub fn judge<'a>(
     platform: Option<&PlatformDefaults>,
     namespaces: &BTreeMap<String, Labels>,
     gateways: &[Gateway],
+    services: &BTreeSet<(String, String)>,
 ) -> Judged<'a> {
     // The holder of each name: the oldest.
     let mut holders: BTreeMap<&str, &ControlPlane> = BTreeMap::new();
@@ -136,36 +173,6 @@ pub fn judge<'a>(
             }
         }
     }
-    let judged_control_planes = control_planes
-        .iter()
-        .map(|control_plane| {
-            let holder = control_plane
-                .metadata
-                .name
-                .as_deref()
-                .and_then(|name| holders.get(name));
-            let verdict = match holder {
-                Some(holder) if !std::ptr::eq(*holder, control_plane) => Err(Refused::NameTaken {
-                    holder: named(&holder.metadata),
-                }),
-                _ => {
-                    let labels = control_plane
-                        .metadata
-                        .namespace
-                        .as_ref()
-                        .and_then(|namespace| namespaces.get(namespace));
-                    allowance::allows(
-                        platform,
-                        labels.unwrap_or(&Labels::new()),
-                        &control_plane.spec.watch.namespaces,
-                    )
-                    .map_err(Refused::ScopeNotAllowed)
-                }
-            };
-            (control_plane, verdict)
-        })
-        .collect();
-
     // Each DataPlane's ControlPlane, where one of the namespace it names, its own unless it
     // names another, holds the name it names: every one that does is served. One naming a
     // Gateway or another namespace only where it is the generated one.
@@ -192,14 +199,116 @@ pub fn judge<'a>(
                 name: reference.name.clone(),
             })
     };
-    let judged_data_planes = data_planes
+    let data_planes_of: Vec<(&'a DataPlane, Result<&'a ControlPlane, Refused>)> = data_planes
         .iter()
         .map(|data_plane| (data_plane, of(data_plane)))
+        .collect();
+
+    // The DataPlanes sharing counts through each ControlPlane's service, by its namespace
+    // and name, of those whose service is kept: made, though no longer declared.
+    let mut kept: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for (data_plane, of) in &data_planes_of {
+        let Ok(control_plane) = of else {
+            continue;
+        };
+        let key = key(control_plane);
+        if shares_counts(data_plane) && !declares_service(control_plane) && services.contains(&key)
+        {
+            kept.entry(key)
+                .or_default()
+                .push(named(&data_plane.metadata));
+        }
+    }
+
+    let judged_control_planes = control_planes
+        .iter()
+        .map(|control_plane| {
+            let holder = control_plane
+                .metadata
+                .name
+                .as_deref()
+                .and_then(|name| holders.get(name));
+            let verdict = match holder {
+                Some(holder) if !std::ptr::eq(*holder, control_plane) => Err(Refused::NameTaken {
+                    holder: named(&holder.metadata),
+                }),
+                _ => {
+                    let labels = control_plane
+                        .metadata
+                        .namespace
+                        .as_ref()
+                        .and_then(|namespace| namespaces.get(namespace));
+                    allowance::allows(
+                        platform,
+                        labels.unwrap_or(&Labels::new()),
+                        &control_plane.spec.watch.namespaces,
+                    )
+                    .map_err(Refused::ScopeNotAllowed)
+                }
+            };
+            // Checked once its name and scope are, which come first.
+            let verdict = verdict.and_then(|()| match kept.get(&key(control_plane)) {
+                Some(data_planes) => Err(Refused::RateLimitingServiceInUse {
+                    data_planes: data_planes.clone(),
+                }),
+                None => Ok(()),
+            });
+            (control_plane, verdict)
+        })
+        .collect();
+
+    // A DataPlane sharing counts where its ControlPlane neither declares the service nor
+    // keeps it for others has none to share them through.
+    let judged_data_planes = data_planes_of
+        .into_iter()
+        .map(|(data_plane, of)| {
+            let verdict = of.and_then(|control_plane| {
+                if shares_counts(data_plane)
+                    && !declares_service(control_plane)
+                    && !kept.contains_key(&key(control_plane))
+                {
+                    Err(Refused::NoRateLimitingService {
+                        control_plane: named(&control_plane.metadata),
+                    })
+                } else {
+                    Ok(control_plane)
+                }
+            });
+            (data_plane, verdict)
+        })
         .collect();
     Judged {
         control_planes: judged_control_planes,
         data_planes: judged_data_planes,
+        services_kept: kept.into_keys().collect(),
     }
+}
+
+/// Whether `data_plane`, as it now is, shares its counts through its ControlPlane's
+/// rate-limiting service: of the Synchronous or the Asynchronous mode.
+fn shares_counts(data_plane: &DataPlane) -> bool {
+    data_plane
+        .spec
+        .rate_limiting
+        .as_ref()
+        .is_some_and(|limiting| matches!(limiting.mode.as_str(), "Synchronous" | "Asynchronous"))
+}
+
+/// Whether `control_plane`, as it now is, declares its rate-limiting service.
+fn declares_service(control_plane: &ControlPlane) -> bool {
+    control_plane
+        .spec
+        .rate_limiting
+        .as_ref()
+        .is_some_and(|limiting| limiting.service.is_some())
+}
+
+/// `control_plane`'s namespace and name.
+fn key(control_plane: &ControlPlane) -> (String, String) {
+    (
+        control_plane.metadata.namespace.clone().unwrap_or_default(),
+        control_plane.metadata.name.clone().unwrap_or_default(),
+    )
 }
 
 /// What orders ControlPlanes of one name: the oldest first, then by UID.

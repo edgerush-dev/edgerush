@@ -2641,3 +2641,258 @@ async fn an_object_of_the_services_name_and_labels_is_the_operators_one_without_
         );
     }
 }
+
+/// The message of the `Accepted` condition last written to `path`'s status.
+fn accepted_message(asked: &[Asked], path: &str) -> String {
+    let written = asked
+        .iter()
+        .rev()
+        .find(|asked| asked.method == "PATCH" && asked.path == format!("{path}/status{APPLY}"))
+        .unwrap_or_else(|| panic!("no status written to {path}"));
+    let body: serde_json::Value = serde_json::from_str(&written.body).unwrap();
+    let conditions = body["status"]["conditions"].as_array().unwrap();
+    let accepted = conditions
+        .iter()
+        .find(|condition| condition["type"] == "Accepted")
+        .unwrap();
+    accepted["message"].as_str().unwrap().to_owned()
+}
+
+/// [`made_then`], its DataPlane of rate-limiting mode `mode`, and made so.
+fn made_sharing_then(
+    made_as: &ControlPlane,
+    selected: &BTreeSet<String>,
+    seen_as: &ControlPlane,
+    platform: Option<PlatformDefaults>,
+    mode: &str,
+) -> Seen {
+    let mut seen = made_then(made_as, selected, seen_as, platform);
+    let mut data_plane = data_plane();
+    data_plane.spec.rate_limiting =
+        Some(serde_json::from_value(serde_json::json!({ "mode": mode })).unwrap());
+    let for_data_plane =
+        objects::for_data_plane(&data_plane, made_as, selected, &install()).unwrap();
+    seen.children
+        .retain(|child| !child.labels.contains_key(objects::DATA_PLANE_LABEL));
+    seen.children.extend(children_of(&for_data_plane, "1"));
+    seen.data_planes[0].spec = data_plane.spec;
+    seen
+}
+
+/// `control_plane`, its bundle published, declaring its rate-limiting service or not.
+fn publishing(mut control_plane: ControlPlane, declaring: bool) -> ControlPlane {
+    if declaring {
+        control_plane.spec.rate_limiting = declaring_service().spec.rate_limiting;
+    }
+    published(control_plane, BUNDLE)
+}
+
+/// ControlPlane `edge` watching every namespace, as allowed, its bundle published,
+/// declaring its rate-limiting service or not.
+fn watching_all(declaring: bool) -> ControlPlane {
+    publishing(control_plane("All"), declaring)
+}
+
+/// The service taken off a ControlPlane while its DataPlane shares counts through it: the
+/// ControlPlane is refused, naming the DataPlane, and held whole (05 §1). Nothing of it is
+/// applied or deleted — its rights beyond its own namespace, its webhook's registration
+/// and its service among them — and a service Deployment deleted by hand meanwhile is not
+/// made again: the hold stands on the service's other objects. Its DataPlanes are applied
+/// as usual, over the namespaces it now selects, and nothing of theirs deleted, though its
+/// selector, narrowed in the same edit, no longer selects a namespace they are bound in:
+/// the one sharing counts, and a new one that shares them too, through the service kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_taken_away_while_in_use_holds_its_control_plane_whole() {
+    let new_data_plane = DATA_PLANE.replace("dataplanes/web", "dataplanes/new");
+    let mut pay_alone = selecting_payments();
+    pay_alone.spec.watch.namespaces = serde_json::from_value(serde_json::json!({
+        "from": "Selector",
+        "selector": { "matchLabels": { "team": "payments", "kubernetes.io/metadata.name": "pay" } },
+    }))
+    .unwrap();
+    for (mode, deployment_deleted, all) in [
+        ("Synchronous", false, true),
+        ("Asynchronous", false, true),
+        ("Synchronous", true, true),
+        ("Synchronous", false, false),
+    ] {
+        let (fake, api) = cluster(|_, _| None).await;
+        let (made_as, made_over, seen_as, allowed, selected) = if all {
+            (
+                watching_all(true),
+                BTreeSet::new(),
+                watching_all(false),
+                allowing(serde_json::json!({ "from": "All" })),
+                BTreeSet::new(),
+            )
+        } else {
+            (
+                publishing(selecting_payments(), true),
+                BTreeSet::from(["bill".to_owned(), "pay".to_owned()]),
+                publishing(pay_alone.clone(), false),
+                payments(),
+                BTreeSet::from(["pay".to_owned()]),
+            )
+        };
+        let mut seen = made_sharing_then(&made_as, &made_over, &seen_as, Some(allowed), mode);
+        seen.control_planes[0].metadata.generation = Some(2);
+        for kind in ["ValidatingWebhookConfiguration", "ConfigMap"] {
+            assert!(
+                seen.children.iter().any(|child| child.kind == kind),
+                "no {kind} made"
+            );
+        }
+        assert!(
+            seen.children
+                .iter()
+                .any(|child| child.kind.ends_with("RoleBinding")
+                    && child.namespace != "edge"
+                    && !child.labels.contains_key(objects::DATA_PLANE_LABEL)),
+            "no right beyond its own namespace made"
+        );
+        assert!(
+            all || seen.children.iter().any(|child| child.namespace == "bill"
+                && child.labels.contains_key(objects::DATA_PLANE_LABEL)),
+            "no DataPlane bound in a namespace no longer selected"
+        );
+        if deployment_deleted {
+            seen.children.retain(|child| {
+                !(child.kind == "Deployment" && child.name == "edgerush-ratelimit-edge")
+            });
+        }
+        let mut new = seen.data_planes[0].clone();
+        new.metadata.name = Some("new".to_owned());
+        new.metadata.uid = Some("new-uid".to_owned());
+        new.metadata.finalizers = None;
+        new.metadata.resource_version = None;
+        new.status = None;
+        seen.data_planes.push(new);
+        let said = Said::default();
+        let mut operator = Operator::new(install());
+        assert!(
+            operator.step(&api, &seen, &time(10), &said.say()).await,
+            "{:?}",
+            said.0
+        );
+        let asked = fake.seen();
+        let mut expected = vec![format!("PATCH {CONTROL_PLANE}/status{APPLY}")];
+        for (data_plane, path) in seen.data_planes.iter().zip([DATA_PLANE, &new_data_plane]) {
+            if data_plane.metadata.finalizers.is_none() {
+                expected.push(format!("PATCH {path}{APPLY}"));
+            }
+            let objects =
+                objects::for_data_plane(data_plane, &seen.control_planes[0], &selected, &install())
+                    .unwrap();
+            expected.extend(
+                objects
+                    .iter()
+                    .map(|object| format!("PATCH {}{APPLY}", path_of(object))),
+            );
+            expected.push(format!("PATCH {path}/status{APPLY}"));
+        }
+        assert_eq!(
+            writes(&asked),
+            expected,
+            "{mode}, its Deployment deleted: {deployment_deleted}, all: {all}"
+        );
+        assert_eq!(
+            status_written(&asked, CONTROL_PLANE),
+            conditions_of(&[
+                ("Accepted", "False", "RateLimitingServiceInUse"),
+                ("Programmed", "False", "Pending")
+            ])
+        );
+        let message = accepted_message(&asked, CONTROL_PLANE);
+        assert!(
+            message.contains("edge/web") && message.contains("edge/new"),
+            "{message}"
+        );
+        for path in [DATA_PLANE, &new_data_plane] {
+            assert_eq!(
+                status_written(&asked, path),
+                conditions_of(&[
+                    ("Accepted", "True", "Accepted"),
+                    ("Programmed", "False", "Pending")
+                ]),
+                "{path}"
+            );
+        }
+    }
+}
+
+/// The service taken off a ControlPlane refused for its scope while its DataPlane shares
+/// counts through it: its rights beyond its own namespace are taken back, as for any such
+/// refusal, and its service kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_control_plane_refused_for_its_scope_keeps_its_service_in_use() {
+    let (fake, api) = cluster(|_, _| None).await;
+    let seen = made_sharing_then(
+        &watching_all(true),
+        &BTreeSet::new(),
+        &watching_all(false),
+        None,
+        "Synchronous",
+    );
+    let said = Said::default();
+    let mut operator = Operator::new(install());
+    assert!(
+        operator.step(&api, &seen, &time(10), &said.say()).await,
+        "{:?}",
+        said.0
+    );
+    let asked = fake.seen();
+    assert_eq!(
+        status_written(&asked, CONTROL_PLANE)[0],
+        conditions_of(&[("Accepted", "False", "ScopeNotAllowed")])[0]
+    );
+    let deleted = written(&asked, "DELETE");
+    assert!(
+        deleted
+            .iter()
+            .any(|path| path.starts_with(CLUSTER_ROLE_BINDINGS)),
+        "{deleted:?}"
+    );
+    assert!(deleted.is_disjoint(&service_paths()), "{deleted:?}");
+}
+
+/// A DataPlane edited to share its counts under a ControlPlane that declares no
+/// rate-limiting service is refused (05 §1): nothing of its new generation is applied, and
+/// nothing made for it is deleted, as the control plane keeps serving the generation it
+/// last accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_data_plane_sharing_counts_without_a_service_is_refused_and_keeps_what_was_made() {
+    for mode in ["Synchronous", "Asynchronous"] {
+        let (fake, api) = cluster(|_, _| None).await;
+        let mut seen = after_first("1", 1);
+        seen.data_planes[0].spec.rate_limiting =
+            Some(serde_json::from_value(serde_json::json!({ "mode": mode })).unwrap());
+        seen.data_planes[0].metadata.generation = Some(2);
+        let said = Said::default();
+        let mut operator = Operator::new(install());
+        assert!(
+            operator.step(&api, &seen, &time(10), &said.say()).await,
+            "{:?}",
+            said.0
+        );
+        let asked = fake.seen();
+        assert_eq!(written(&asked, "DELETE"), BTreeSet::new(), "{mode}");
+        let of_data_plane: Vec<String> = writes(&asked)
+            .into_iter()
+            .filter(|write| write.contains("edgerush-proxy-web") || write.contains(DATA_PLANE))
+            .collect();
+        assert_eq!(
+            of_data_plane,
+            [format!("PATCH {DATA_PLANE}/status{APPLY}")],
+            "{mode}"
+        );
+        assert_eq!(
+            status_written(&asked, DATA_PLANE)[0],
+            conditions_of(&[("Accepted", "False", "NoRateLimitingService")])[0]
+        );
+        assert!(
+            accepted_message(&asked, DATA_PLANE).contains("ControlPlane edge/edge"),
+            "{}",
+            accepted_message(&asked, DATA_PLANE)
+        );
+    }
+}

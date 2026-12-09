@@ -955,44 +955,9 @@ fn a_data_plane_sharing_counts_is_given_its_control_planes_service() {
     assert!(service.tls.is_some() && service.key_secret.is_some());
 }
 
-/// Under a ControlPlane declaring no service, it is served as Local, its config without
-/// `service`, so that its data planes start afresh with a service declared later (05 §2).
+/// A DataPlane of another mode is left as it is, whatever its ControlPlane declares.
 #[test]
-fn under_a_control_plane_declaring_no_service_it_is_served_as_local() {
-    for rate_limiting in [SYNCHRONOUS, "{ mode: Asynchronous }"] {
-        let limiting = settings(&sharing_web(rate_limiting), &sharing_own(Some(false), None))
-            .unwrap()
-            .plane
-            .rate_limiting
-            .unwrap();
-        assert_eq!(limiting.mode, PlaneRateLimitMode::Local, "{rate_limiting}");
-        assert_eq!(
-            (
-                &limiting.service,
-                &limiting.synchronous,
-                &limiting.certificate
-            ),
-            (&None, &None, &None)
-        );
-        // Its cap left to its pods with no memory limit declared, and worked out from one
-        // declared, as any mode's that keeps keys.
-        assert_eq!(limiting.max_key_bytes, None, "{rate_limiting}");
-        let limited = web(
-            1,
-            &format!(
-                "  ingress: {{ httpPort: 80, httpsPort: 443 }}\n  rateLimiting: {rate_limiting}\n  resources: {{ limits: {{ memory: 512Mi }} }}\n"
-            ),
-            &accepted("True", 1),
-        );
-        let cap = settings(&limited, &sharing_own(Some(false), None))
-            .unwrap()
-            .plane
-            .rate_limiting
-            .unwrap()
-            .max_key_bytes;
-        assert_eq!(cap, Some(128 * 1024 * 1024), "{rate_limiting}");
-    }
-    // Another mode is left as it is, whatever the ControlPlane declares.
+fn a_data_plane_of_local_mode_is_left_as_it_is_whatever_its_control_plane_declares() {
     for declared in [None, Some(false), Some(true)] {
         let limiting = settings(
             &sharing_web("{ mode: Local }"),
@@ -1027,6 +992,20 @@ fn a_data_plane_sharing_counts_waits_on_what_its_service_needs() {
         waits(&sharing_own(None, Some(held()))),
         "DataPlane edge/web: whether its ControlPlane declares a rate-limiting service is not known yet"
     );
+    // Never served as Local: one whose ControlPlane declares no service the operator
+    // refuses (05 §1), and should it be accepted all the same, it waits.
+    for rate_limiting in [SYNCHRONOUS, "{ mode: Asynchronous }"] {
+        match settings(
+            &sharing_web(rate_limiting),
+            &sharing_own(Some(false), Some(held())),
+        ) {
+            Err(Unserved::Sharing(unshared)) => assert_eq!(
+                unshared.to_string(),
+                "DataPlane edge/web: its ControlPlane declares no rate-limiting service"
+            ),
+            other => panic!("{rate_limiting}: {other:?}"),
+        }
+    }
     assert_eq!(
         waits(&sharing_own(Some(true), None)),
         "DataPlane edge/web: its Secrets are not read yet"

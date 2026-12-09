@@ -20,10 +20,14 @@
 #     the ControlPlane programmed;
 #     both DataPlanes programmed and served;
 #   - each DataPlane limits across its two pods, as one;
-#   - the service taken away, its objects are gone and its naming dropped, both DataPlanes
-#     say they are served as Local, and each of their pods limits alone;
-#   - declared again, its pods are named afresh, generation 1 again, the DataPlanes served
-#     again, and each limits across its pods as one again;
+#   - the service taken away while both share counts through it, the ControlPlane is
+#     refused, naming them, and the service kept whole, its naming too, both DataPlanes
+#     still served by it and limiting as one;
+#   - both moved to Local, the ControlPlane is accepted, the service's objects are gone and
+#     its naming dropped, and each of their pods limits alone;
+#   - one moved back to Synchronous with no service declared is refused;
+#   - declared again, its pods are named afresh, generation 1 again, the refused DataPlane
+#     accepted, both served by it again, and each limits across its pods as one again;
 #   - the service's pods rolled (its copies changed), load near a limit's rate and within
 #     it (two clients, each a request every 100 ms, against 20 a second: some nine tenths of
 #     it) to both DataPlanes all through the rollout is answered 200 every time, the naming
@@ -47,7 +51,7 @@ echo "== the service declared"
 # refusal.
 limits="$(limit warm 1000 1000)
 $(limit steady "$RATE" "$BURST")
-$(for phase in shared local again rolled; do limit "$phase" "$RATE" "$BURST"; done)"
+$(for phase in shared held local again rolled; do limit "$phase" "$RATE" "$BURST"; done)"
 declared "$limits"
 
 formed
@@ -95,25 +99,59 @@ echo "== each DataPlane limiting across its pods"
 counted shared shared
 pass "each DataPlane, Synchronous and Asynchronous, limits across its two pods as one"
 
-echo "== the service taken away"
+echo "== the service taken away while in use"
 service_objects() {
     k -n edge get serviceaccounts,configmaps,deployments,poddisruptionbudgets,services \
         -l app.kubernetes.io/component=ratelimit,gateway.edgerush.dev/control-plane=edge -o name 2>/dev/null
 }
+# The message of condition $3 of resource $1 in namespace $2.
+message() {
+    k -n "$2" get "$1" -o jsonpath="{.status.conditions[?(@.type==\"$3\")].message}" 2>/dev/null
+}
 k -n edge patch controlplane edge --type=json -p '[{"op":"remove","path":"/spec/rateLimiting"}]' >/dev/null
+condition_is controlplane/edge edge Accepted "False RateLimitingServiceInUse" 60 ||
+    fail "ControlPlane edge, its service taken away while in use: $(condition controlplane/edge edge Accepted)"
+for plane in sync async; do
+    message controlplane/edge edge Accepted | grep -q "edge/$plane" ||
+        fail "ControlPlane edge's refusal does not name DataPlane $plane: $(message controlplane/edge edge Accepted)"
+done
+[ "$(service_objects | wc -l)" = 6 ] ||
+    fail "the service taken away while in use is not kept whole: $(service_objects | tr '\n' ' ')"
+service_ready || fail "the service taken away while in use is not Ready: $(k -n edge get deploy $rl -o jsonpath='{.status}')"
+[ "$(naming | cut -d" " -f1)" = 1 ] || fail "the service taken away while in use lost its naming: '$(naming)'"
+served Served
+pass "the service taken away while both DataPlanes share counts through it is refused, naming them, and kept whole"
+counted held shared
+pass "each DataPlane still limits across its pods as one"
+
+echo "== both DataPlanes moved to Local"
+k -n edge patch dataplane sync --type=merge -p '{"spec":{"rateLimiting":{"mode":"Local","synchronous":null}}}' >/dev/null
+k -n edge patch dataplane async --type=merge -p '{"spec":{"rateLimiting":{"mode":"Local"}}}' >/dev/null
+condition_is controlplane/edge edge Accepted "True Accepted" 60 ||
+    fail "ControlPlane edge, no DataPlane sharing counts: $(condition controlplane/edge edge Accepted)"
 until_true '[ -z "$(service_objects)" ]' 90 || fail "the service taken away left $(service_objects | tr '\n' ' ')"
 until_true '[ -z "$(k -n edge get controlplane edge -o jsonpath="{.status.rateLimiting.naming}")" ]' 60 ||
     fail "the service taken away, its naming is kept: $(k -n edge get controlplane edge -o jsonpath='{.status.rateLimiting}')"
-served ServedAsLocal
-pass "the service taken away is gone whole, its naming dropped, both DataPlanes served as Local"
+served Served
+pass "once neither DataPlane shares counts, the service taken away is gone whole and its naming dropped"
 counted local local
-pass "with no service, each data-plane pod limits alone"
+pass "in Local mode, each data-plane pod limits alone"
+
+echo "== a DataPlane sharing counts with no service"
+synchronous='{"mode":"Synchronous","synchronous":{"timeoutMs":20,"whenUnreachable":"Local","healthCheck":{"intervalMs":100,"timeoutMs":200,"misses":3}}}'
+k -n edge patch dataplane sync --type=merge -p "{\"spec\":{\"rateLimiting\":$synchronous}}" >/dev/null
+condition_is dataplane/sync edge Accepted "False NoRateLimitingService" 60 ||
+    fail "DataPlane sync, Synchronous with no service: $(condition dataplane/sync edge Accepted)"
+pass "a DataPlane moved to Synchronous under a ControlPlane with no service is refused"
 
 echo "== the service declared again"
 k -n edge patch controlplane edge --type=merge -p '{"spec":{"rateLimiting":{"service":{}}}}' >/dev/null
 formed
+condition_is dataplane/sync edge Accepted "True Accepted" 60 ||
+    fail "DataPlane sync, the service declared again: $(condition dataplane/sync edge Accepted)"
+k -n edge patch dataplane async --type=merge -p '{"spec":{"rateLimiting":{"mode":"Asynchronous"}}}' >/dev/null
 served Served
-pass "the service declared again is named afresh, generation 1, and its DataPlanes served by it again"
+pass "the service declared again is named afresh, generation 1, the refused DataPlane accepted, and both served by it again"
 counted again shared
 pass "each DataPlane limits across its pods as one again"
 
