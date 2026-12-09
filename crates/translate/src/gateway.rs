@@ -1524,6 +1524,10 @@ mod tests {
                 "{hand_made}"
             );
         }
+        assert_eq!(
+            crate::Problem::GatewayClassNotMade.to_string(),
+            "is not the class the operator made for this ControlPlane, so its Gateway is not translated"
+        );
     }
 
     /// Listeners that clash go to the first: a later one stating a port taken for another

@@ -983,7 +983,7 @@ pub enum Problem {
     /// The data plane's Gateway's GatewayClass names this controller but is not the one the
     /// operator made for this control plane's ControlPlane.
     #[error(
-        "is not the class the operator made for this ControlPlane, so its Gateway is not          translated"
+        "is not the class the operator made for this ControlPlane, so its Gateway is not translated"
     )]
     GatewayClassNotMade,
     /// A listener of the data plane's Gateway is not accepted, or is and serves nothing.

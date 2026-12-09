@@ -548,9 +548,13 @@ fn a_policy_alone_is_refused_where_an_issuer_cannot_be_served() {
         ),
         (
             "[{ type: URI, hostname: a.example }]",
-            "a name of its client certificate's of type URI says other than",
+            "a name of its client certificate's of type URI says other than a hostname for a \
+             Hostname, or a uri for a URI or a URIPrefix",
         ),
-        ("[]", "its client certificate lists 0 names"),
+        (
+            "[]",
+            "its client certificate lists 0 names, where it lists 1 to 64, or none for any",
+        ),
     ] {
         let said = refused(&format!(
             "clientCertificate: {{ subjectAltNames: {names} }}"
