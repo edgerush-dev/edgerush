@@ -22,7 +22,7 @@ use edgerush_cluster::{
 };
 use edgerush_cluster_asynchronous::{Batch, Entry, Message as AsyncMessage, Unserved, Why};
 use edgerush_cluster_modes::{Pod, Value};
-use edgerush_cluster_synchronous::{Answer, Message as SyncMessage};
+use edgerush_cluster_synchronous::{Answer, Message as SyncMessage, Rule};
 use edgerush_ratelimit::service::{Contract, Report};
 use edgerush_ratelimit_service::cluster::link::Dial;
 use edgerush_ratelimit_service::cluster::pod::{
@@ -248,7 +248,8 @@ async fn decided_answer(stream: &mut DecideStream, id: u64) -> Option<Answer> {
     }
 }
 
-/// A synchronous data plane's request `id`, counting one under `key`.
+/// A synchronous data plane's request `id`, counting one under `key`: under a rule, as every
+/// data plane's is, far from its limit.
 fn request(id: u64, key: Key, table: &Table) -> SyncMessage {
     SyncMessage::Request {
         client: 0,
@@ -258,7 +259,10 @@ fn request(id: u64, key: Key, table: &Table) -> SyncMessage {
         hops: 0,
         via: None,
         give_back: false,
-        rule: None,
+        rule: Some(Rule::Window {
+            per: 1_000_000,
+            window: 3_600_000_000_000,
+        }),
         receipt: 0,
     }
 }
@@ -336,10 +340,8 @@ async fn both_modes_data_planes_are_served_by_one_set_of_pods() {
         .send(batch_to_wire(batch(&table, asynchronous, 3)))
         .await
         .unwrap();
-    assert_eq!(
-        decided_answer(&mut deciding, 7).await,
-        Some(Answer::Counted(1))
-    );
+    let answer = decided_answer(&mut deciding, 7).await;
+    assert!(matches!(answer, Some(Answer::Admitted(_))), "{answer:?}");
     let answers = exchanged_answers(&mut exchanging).await.unwrap();
     assert!(answers.unserved.is_empty(), "{answers:?}");
     assert_eq!(answers.entries.len(), 1, "{answers:?}");
