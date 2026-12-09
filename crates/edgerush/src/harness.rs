@@ -1630,7 +1630,7 @@ fn denied(pod_ips: Option<&str>, api_server: Option<&str>) -> edgerush_proxy::eg
 /// each config that sets it (03 §6).
 fn unrestricted(config: &Compiled) -> Option<&'static str> {
     config.data_plane().unrestricted_egress.then_some(
-        "data_plane.experimental_unrestricted_egress is set: addresses discovered or resolved          are sent to whatever they are, loopback, link-local and the gateway's own pods among          them; for development alone",
+        "data_plane.experimental_unrestricted_egress is set: addresses discovered or resolved are sent to whatever they are, loopback, link-local and the gateway's own pods among them; for development alone",
     )
 }
 
@@ -2004,7 +2004,12 @@ upstreams: {{}}
             None
         );
         let on = config("data_plane: { experimental_unrestricted_egress: true }");
-        assert!(unrestricted(&on).is_some_and(|said| said.contains("for development alone")));
+        assert_eq!(
+            unrestricted(&on),
+            Some(
+                "data_plane.experimental_unrestricted_egress is set: addresses discovered or resolved are sent to whatever they are, loopback, link-local and the gateway's own pods among them; for development alone"
+            )
+        );
     }
 
     /// The requests a limit let through without a key are said once a minute at most, a line

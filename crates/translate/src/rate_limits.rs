@@ -1872,7 +1872,7 @@ spec:
         if let Some(status) = edited.status.as_mut() {
             status.ancestors.push(
                 serde_saphyr::from_str(
-                    "{ ancestorRef: { group: networking.k8s.io, kind: Ingress, name: web },                      controllerName: edgerush.dev/gateway-controller, conditions: [] }",
+                    "{ ancestorRef: { group: networking.k8s.io, kind: Ingress, name: web }, controllerName: edgerush.dev/gateway-controller, conditions: [] }",
                 )
                 .unwrap(),
             );

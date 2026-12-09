@@ -225,7 +225,7 @@ fn every_case_makes_its_objects() {
                 assert_eq!(
                     read(&expected_at),
                     made,
-                    "{name} makes another Service than its service.yaml says; if that is                      meant, write it again with EDGERUSH_WRITE_GOLDEN=1 cargo test -p                      edgerush-planes --test golden, and read it over"
+                    "{name} makes another Service than its service.yaml says; if that is meant, write it again with EDGERUSH_WRITE_GOLDEN=1 cargo test -p edgerush-planes --test golden, and read it over"
                 );
             }
         }

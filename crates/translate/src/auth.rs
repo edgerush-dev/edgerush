@@ -929,7 +929,7 @@ fn certificate_asked(asked: Asked, certificate: &AuthPolicyClientCertificate) ->
         Some(listed) => {
             if listed.is_empty() || listed.len() > MOST_CERTIFICATE_NAMES {
                 return invalid(format!(
-                    "its client certificate lists {} names, where it lists 1 to                      {MOST_CERTIFICATE_NAMES}, or none for any",
+                    "its client certificate lists {} names, where it lists 1 to {MOST_CERTIFICATE_NAMES}, or none for any",
                     listed.len()
                 ));
             }
@@ -943,7 +943,7 @@ fn certificate_asked(asked: Asked, certificate: &AuthPolicyClientCertificate) ->
                     ("URIPrefix", None, Some(uri)) => CertificateName::UriPrefix(uri.clone()),
                     (kind, ..) => {
                         return invalid(format!(
-                            "a name of its client certificate's of type {kind} says other than                              a hostname for a Hostname, or a uri for a URI or a URIPrefix"
+                            "a name of its client certificate's of type {kind} says other than a hostname for a Hostname, or a uri for a URI or a URIPrefix"
                         ));
                     }
                 };
