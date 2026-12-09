@@ -9,15 +9,19 @@
 
 use crate::asked::{Asked, Invalid};
 use edgerush_config::{
-    Compiled, CompiledApiKeys, CompiledAuth, CompiledLimit, CompiledListener, CompiledModel,
-    CompiledRule, CompiledUsers, Config, ConfigError, EncodedSlash, Filter, HeaderChanges, MatchId,
-    Matches, PathChange, Protocol, RequestId, Rule, RuleAuth, Scheme, compile_with_matches,
+    CertificateName, Compiled, CompiledApiKeys, CompiledLimit, CompiledListener, CompiledMethod,
+    CompiledModel, CompiledRule, CompiledUsers, Config, ConfigError, EncodedSlash, Filter,
+    HeaderChanges, MatchId, Matches, PathChange, Protocol, RequestId, Rule, RuleAuth, RuleMethod,
+    Scheme, compile_with_matches,
 };
 use edgerush_proxy::Asked as Handshake;
-use edgerush_proxy::{Client, Decision, JwtKeys, KeyRefused, Rejection, decide_routed};
+use edgerush_proxy::{
+    CertificateRefusal, Client, Decision, JwtKeys, KeyRefused, Rejection, decide_routed,
+};
 use edgerush_router::{Explanation, Failure, Key, Seen, Verdict, Wanted, explain};
 use http::header::{HeaderMap, HeaderValue};
 use http::{Method, Version};
+use std::sync::Arc;
 
 /// A config as `explain` and `test` read it: compiled, with every listener's matches kept,
 /// and its issuers' keys made BoringSSL's, as a data plane makes them.
@@ -62,6 +66,13 @@ pub enum Unexplained {
         "the request reaches a rule with auth, which checks a token's times: say when it is asked (seconds since the epoch)"
     )]
     Untimed,
+    /// A request that reached a rule asking a client certificate, on a listener that
+    /// validates clients, without saying what its client showed
+    /// ([22 §2](../../../docs/22-explain-and-test.md)).
+    #[error(
+        "the request reaches a rule asking a client certificate: say what its client showed (none, unverified, nameless, a uri or a dns name)"
+    )]
+    Uncertified,
 }
 
 impl Snapshot {
@@ -138,6 +149,10 @@ impl Snapshot {
         if let (Some(shared), Some(sni)) = (shared, &asked.sni) {
             client.asked(Handshake::new(shared, sni.as_deref()));
         }
+        // Said only for a listener that validates clients, and checked so by `head` above.
+        if let Some(shown) = &asked.client_certificate {
+            client.showed(Arc::new(shown.showed()));
+        }
         // Asked only of a rule with auth, which checks a token's times against it.
         let mut asked_the_time = false;
         let mut clock = || {
@@ -174,6 +189,21 @@ impl Snapshot {
         }
         if asked_the_time && asked.at.is_none() {
             return Err(Unexplained::Untimed);
+        }
+        // Refused for showing none, which was never said: on a listener that validates
+        // clients, what the client showed decides.
+        let validates = listener
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.client_validation.is_some());
+        if validates
+            && asked.client_certificate.is_none()
+            && matches!(
+                decided,
+                Err(Rejection::Certificate(CertificateRefusal::Missing))
+            )
+        {
+            return Err(Unexplained::Uncertified);
         }
         Ok(Explained {
             snapshot: self,
@@ -260,11 +290,14 @@ fn text(
     let Snapshot {
         config, compiled, ..
     } = snapshot;
-    let sni = match &asked.sni {
+    let mut sni = match &asked.sni {
         None => String::new(),
         Some(None) => "  no SNI".to_owned(),
         Some(Some(name)) => format!("  SNI {name}"),
     };
+    if let Some(shown) = &asked.client_certificate {
+        sni.push_str(&format!("  {shown}"));
+    }
     let mut lines = vec![
         format!(
             "{} ({})  {} {}  {}  from {}{sni}",
@@ -475,12 +508,17 @@ fn text(
                 field(&mut lines, "passed", passed(forward.rule, verified));
             }
             // And the API key's caller or the user, by name, never the credential.
-            let passed = match &forward.rule.auth {
-                Some(CompiledAuth::ApiKey { keys, .. }) => forward
+            let passed = match forward
+                .rule
+                .auth
+                .as_ref()
+                .and_then(|auth| auth.method.as_ref())
+            {
+                Some(CompiledMethod::ApiKey { keys, .. }) => forward
                     .caller
                     .and_then(|at| keys.name(at))
                     .map(|name| format!("api key of {name}")),
-                Some(CompiledAuth::Basic { users, .. }) => forward
+                Some(CompiledMethod::Basic { users, .. }) => forward
                     .caller
                     .and_then(|at| users.name(at))
                     .map(|name| format!("user {name}")),
@@ -512,7 +550,9 @@ fn passed(rule: &CompiledRule, verified: &edgerush_jwt::Verified) -> Vec<String>
         Some((issuer, subject)) => format!("principal {issuer}/{subject}"),
         None => "no subject, so no principal".to_owned(),
     }];
-    if let Some(CompiledAuth::Jwt { claims, .. }) = &rule.auth {
+    if let Some(CompiledMethod::Jwt { claims, .. }) =
+        rule.auth.as_ref().and_then(|auth| auth.method.as_ref())
+    {
         for (at, name) in claims.iter().enumerate() {
             said.push(match verified.claim(at) {
                 Some(value) => format!("claims[{name:?}] {value:?}"),
@@ -523,19 +563,44 @@ fn passed(rule: &CompiledRule, verified: &edgerush_jwt::Verified) -> Vec<String>
     said
 }
 
-/// What a rule's auth asks of a request on `listener`, a line each: the issuers it trusts,
-/// with their keys and those set aside, or the header and the set of its API keys, and
-/// whether the credential goes on.
+/// What a rule's auth asks of a request on `listener`, a line each: the client certificate
+/// it takes, whether the listener asks for one; the issuers it trusts, with their keys and
+/// those set aside, or the header and the set of its API keys, and whether the credential
+/// goes on.
 fn auth_said(
     snapshot: &Snapshot,
     listener: &CompiledListener,
     rule: &Rule,
     auth: &RuleAuth,
 ) -> Vec<String> {
-    if let RuleAuth::Invalid(why) = auth {
+    if let Some(why) = auth.invalid_why() {
         return vec![format!("cannot be served: {why}")];
     }
     let mut said = Vec::new();
+    if let Some(certificate) = &auth.client_certificate {
+        let taken = match certificate.names.as_deref() {
+            None => "any certificate the listener verifies".to_owned(),
+            Some(names) => {
+                let names: Vec<String> = names
+                    .iter()
+                    .map(|name| match name {
+                        CertificateName::Hostname(host) => host.clone(),
+                        CertificateName::Uri(uri) => uri.clone(),
+                        CertificateName::UriPrefix(prefix) => format!("{prefix}…"),
+                    })
+                    .collect();
+                format!("a certificate of {}", names.join(", "))
+            }
+        };
+        said.push(format!("client certificate: {taken}"));
+        if listener
+            .tls
+            .as_ref()
+            .is_none_or(|tls| tls.client_validation.is_none())
+        {
+            said.push("the listener validates no clients, so every request answers 403".to_owned());
+        }
+    }
     let to_https = listener.protocol == Protocol::Http
         && rule
             .redirect
@@ -544,9 +609,9 @@ fn auth_said(
     if to_https {
         said.push("not asked: plain HTTP sent to https".to_owned());
     }
-    let jwt = match auth {
-        RuleAuth::Jwt(jwt) => jwt,
-        RuleAuth::ApiKey(api_key) => {
+    let jwt = match &auth.method {
+        Some(RuleMethod::Jwt(jwt)) => jwt,
+        Some(RuleMethod::ApiKey(api_key)) => {
             let held = snapshot
                 .config
                 .api_keys
@@ -573,7 +638,7 @@ fn auth_said(
             );
             return said;
         }
-        RuleAuth::Basic(basic) => {
+        Some(RuleMethod::Basic(basic)) => {
             let held = snapshot
                 .config
                 .users
@@ -599,7 +664,7 @@ fn auth_said(
             );
             return said;
         }
-        RuleAuth::Invalid(_) => return said,
+        Some(RuleMethod::Invalid(_)) | None => return said,
     };
     let compiled = &snapshot.compiled;
     for name in &jwt.issuers {
@@ -898,6 +963,7 @@ fn version_name(version: Version) -> &'static str {
 mod tests {
     use super::*;
     use crate::asked;
+    use crate::asked::Shown;
 
     /// Every kind of verdict and outcome: precedence by host, path and method; a header
     /// against a regex; a query decoded; a hostname that does not fall through; a redirect,
@@ -998,6 +1064,7 @@ tcp_routes:
             connect_protocol: None,
             sni: None,
             at: None,
+            client_certificate: None,
         }
     }
 
@@ -1612,6 +1679,7 @@ rate_limiting: {{ mode: local }}
             let bearer = format!("Authorization: Bearer {token}");
             let asked = Asked {
                 at: Some(1_800_000_000),
+                client_certificate: None,
                 ..asked(
                     "1.1",
                     "GET",
@@ -1781,6 +1849,7 @@ issuers:
         let bearer = format!("Authorization: Bearer {FOR_ORDERS}");
         let asked_at = |token: &str, at: Option<u64>| Asked {
             at,
+            client_certificate: None,
             ..asked("1.1", "GET", "http://api.example.com/orders/7", &[token])
         };
         let text = snapshot
@@ -1913,5 +1982,148 @@ auth      jwt idp: https://idp.example.com/, for orders, 1 key
             "{text}"
         );
         assert!(text.ends_with("answer    500 auth_invalid\n"), "{text}");
+    }
+
+    /// A config of an `https` listener `secure`, validating clients in `mode`, whose
+    /// `/partner` takes acme's billing certificate, and of an `http` listener `web` under
+    /// the same rules, which validates none.
+    fn under_certificates(mode: &str) -> Snapshot {
+        let yaml = format!(
+            r#"
+listeners:
+  secure: {{ address: "[::]:8443", protocol: https, proxy_protocol: off, tls: {{ certificates: [site], without_sni: site, client_validation: {{ authorities: [ca], mode: {mode} }} }}, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: pass }}
+  web: {{ address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: pass }}
+routes:
+  - name: api
+    listeners: [secure, web]
+    hostnames: [{{ name: "*", falls_through: true }}]
+    rules:
+      - matches: [{{ path: {{ prefix: /partner }} }}]
+        auth: {{ client_certificate: {{ names: [{{ uri: "spiffe://partners.example/acme/billing" }}] }} }}
+        forward: {{ backends: [{{ upstream: web, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: / }} }}]
+        forward: {{ backends: [{{ upstream: web, weight: 1 }}] }}
+upstreams:
+  web: {{ load_balancer: p2c, endpoints: {{ listed: ["127.0.0.1:9000"] }} }}
+"#
+        );
+        let mut config: edgerush_config::Config = serde_saphyr::from_str(&yaml).unwrap();
+        let site = edgerush_config::Certificate {
+            chain: String::new(),
+            key: String::new(),
+        };
+        config.certificates.insert("site".to_owned(), site);
+        Snapshot::new(config).unwrap()
+    }
+
+    /// A request reaching a rule asking a client certificate is decided by what it says its
+    /// client showed, which the first line names, and the rule shows the names it takes; one
+    /// that says nothing is not explained, one that reaches no such rule needs say nothing.
+    #[test]
+    fn a_client_certificate_said_decides_a_rule_asking_one() {
+        let snapshot = under_certificates("allow_insecure_fallback");
+        let secure = snapshot.listener("secure").unwrap();
+        let showing = |shown: Option<Shown>, url: &str| Asked {
+            client_certificate: shown,
+            ..asked("1.1", "GET", url, &[])
+        };
+        let billing = Shown::Uri("spiffe://partners.example/acme/billing".to_owned());
+        let text = snapshot
+            .explain(
+                secure,
+                &showing(Some(billing), "https://a.example.com/partner"),
+            )
+            .unwrap()
+            .text();
+        assert!(
+            text.starts_with(
+                "secure (https)  GET https://a.example.com/partner  HTTP/1.1  from 203.0.113.7  client certificate spiffe://partners.example/acme/billing\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("auth      client certificate: a certificate of spiffe://partners.example/acme/billing\n"),
+            "{text}"
+        );
+        assert!(text.contains("backends  web (weight 1)"), "{text}");
+        for (shown, answer) in [
+            (Shown::None, "403 auth_certificate_missing"),
+            (Shown::Unverified, "403 auth_certificate_unverified"),
+            (Shown::Nameless, "403 auth_certificate_not_taken"),
+            (
+                Shown::Dns("billing.acme.example".to_owned()),
+                "403 auth_certificate_not_taken",
+            ),
+        ] {
+            let text = snapshot
+                .explain(
+                    secure,
+                    &showing(Some(shown), "https://a.example.com/partner"),
+                )
+                .unwrap()
+                .text();
+            assert!(text.ends_with(&format!("answer    {answer}\n")), "{text}");
+        }
+        assert!(matches!(
+            snapshot.explain(secure, &showing(None, "https://a.example.com/partner")),
+            Err(Unexplained::Uncertified)
+        ));
+        assert!(
+            snapshot
+                .explain(secure, &showing(None, "https://a.example.com/open"))
+                .is_ok()
+        );
+    }
+
+    /// What a client showed is said only to a listener that validates clients, and never as
+    /// what that listener's handshake refuses; a name is one a certificate can give.
+    #[test]
+    fn a_client_certificate_is_said_only_where_it_can_be_shown() {
+        let fallback = under_certificates("allow_insecure_fallback");
+        let web = fallback.listener("web").unwrap();
+        let said = Asked {
+            client_certificate: Some(Shown::Nameless),
+            ..asked("1.1", "GET", "http://a.example.com/partner", &[])
+        };
+        assert!(matches!(
+            fallback.explain(web, &said),
+            Err(Unexplained::Invalid(Invalid::ClientCertificateUnwanted(_)))
+        ));
+        // No certificate said, on a listener asking none: refused 403, as a data plane does.
+        let text = fallback
+            .explain(
+                web,
+                &asked("1.1", "GET", "http://a.example.com/partner", &[]),
+            )
+            .unwrap()
+            .text();
+        assert!(
+            text.contains("the listener validates no clients, so every request answers 403"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("answer    403 auth_certificate_missing\n"),
+            "{text}"
+        );
+        let strict = under_certificates("allow_valid_only");
+        let secure = strict.listener("secure").unwrap();
+        for shown in [Shown::None, Shown::Unverified] {
+            let said = Asked {
+                client_certificate: Some(shown),
+                ..asked("1.1", "GET", "https://a.example.com/partner", &[])
+            };
+            assert!(matches!(
+                strict.explain(secure, &said),
+                Err(Unexplained::Invalid(Invalid::ClientCertificateRefused(_)))
+            ));
+        }
+        let said = Asked {
+            client_certificate: Some(Shown::Uri("spiffe://a b".to_owned())),
+            ..asked("1.1", "GET", "https://a.example.com/partner", &[])
+        };
+        assert!(matches!(
+            strict.explain(secure, &said),
+            Err(Unexplained::Invalid(Invalid::ClientCertificateName(_)))
+        ));
     }
 }

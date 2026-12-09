@@ -20,14 +20,15 @@
 
 use crate::api_key::{self, ApiKeyRefusal};
 use crate::basic::{self, BasicRefusal};
+use crate::client_name::{self, CertificateRefusal};
 use crate::forwarding::{Client, Requester, forward};
 use crate::head::Head;
 use crate::hop_by_hop::ConnectionError;
 use crate::host::{HostError, bare_host};
 use crate::jwt::JwtKeys;
 use edgerush_config::{
-    Caller, Compiled, CompiledAuth, CompiledListener, CompiledRule, Destination, Outcome, Protocol,
-    RuleId, Step, UpstreamId,
+    Caller, Compiled, CompiledListener, CompiledMethod, CompiledRule, Destination, Outcome,
+    Protocol, RuleId, Step, UpstreamId,
 };
 use edgerush_filters::{Requested, Scheme, UrlRewrite};
 use edgerush_jwt::{Refusal, Verified, bearer, check};
@@ -250,6 +251,10 @@ pub enum Rejection {
     /// Its API key does not let it through its rule ([03 §5](../../docs/03-data-plane.md)).
     #[error("auth: {0}")]
     ApiKey(ApiKeyRefusal),
+    /// Its client certificate does not let it through its rule
+    /// ([03 §5](../../docs/03-data-plane.md)): 403.
+    #[error("auth: {0}")]
+    Certificate(CertificateRefusal),
     /// Its basic credentials do not let it through its rule, whose realm its answer names
     /// ([03 §5](../../docs/03-data-plane.md)): the serving path finds the rule as it notes
     /// it while deciding, so that a rejection, and every result that may be one, stays as
@@ -275,7 +280,7 @@ impl Rejection {
     /// 404 for one that no rule is for, and 500 for a rule with nowhere to send it, as
     /// Gateway API asks. A token refused is 401, or 403 for a wrong audience alone, and 503
     /// where its issuer's keys are not known; an API key or basic credentials refused is 401;
-    /// auth that cannot be served is 500.
+    /// a client certificate refused is 403; auth that cannot be served is 500.
     #[must_use]
     pub fn status(&self) -> StatusCode {
         match self {
@@ -288,6 +293,7 @@ impl Rejection {
             }
             Self::Auth(Refusal::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Auth(refusal) if refusal.is_forbidden() => StatusCode::FORBIDDEN,
+            Self::Certificate(_) => StatusCode::FORBIDDEN,
             Self::Auth(_) | Self::ApiKey(_) | Self::Basic(_) => StatusCode::UNAUTHORIZED,
             Self::Protocol => StatusCode::NOT_IMPLEMENTED,
             Self::Misdirected => StatusCode::MISDIRECTED_REQUEST,
@@ -619,17 +625,22 @@ fn decide_with<'a, H: Head>(
         return Err(NormaliseError::EncodedSlash.into());
     }
     // Who the request must be, before anything the rule does to it or answers it with
-    // (03 §5), and what that establishes. A rule that asks nothing costs this one branch.
+    // (03 §5), and what that establishes: the client certificate its connection showed
+    // first, then a method's credential. A rule that asks nothing costs this one branch.
     let mut verified = None;
     let mut caller = None;
     if let Some(auth) = &rule.auth
         && !to_https(rule, listener)
     {
-        match auth {
-            CompiledAuth::Invalid(_) => return Err(Rejection::InvalidAuth),
-            CompiledAuth::Jwt {
+        if let Some(taken) = &auth.client_certificate {
+            client_name::check(client.shown(), taken).map_err(Rejection::Certificate)?;
+        }
+        match &auth.method {
+            None => {}
+            Some(CompiledMethod::Invalid(_)) => return Err(Rejection::InvalidAuth),
+            Some(CompiledMethod::Jwt {
                 issuers, claims, ..
-            } => {
+            }) => {
                 // A rule none of whose issuers can be served, BoringSSL taking none of their
                 // keys, serves nothing, whatever token comes; one issuer that cannot has its
                 // own tokens refused, 503, by the check.
@@ -648,12 +659,12 @@ fn decide_with<'a, H: Head>(
                 .map_err(Rejection::Auth)?;
                 verified = Some(Box::new(passed));
             }
-            CompiledAuth::ApiKey { keys, header, .. } => {
+            Some(CompiledMethod::ApiKey { keys, header, .. }) => {
                 let passed = api_key::check(head.fields().values(header), keys)
                     .map_err(Rejection::ApiKey)?;
                 caller = Some(passed);
             }
-            CompiledAuth::Basic { users, .. } => {
+            Some(CompiledMethod::Basic { users, .. }) => {
                 let passed = basic::check(head.fields().values(&AUTHORIZATION), users)
                     .map_err(Rejection::Basic)?;
                 caller = Some(passed);
@@ -790,17 +801,17 @@ fn decide_with<'a, H: Head>(
     // A token, a key or credentials that passed go no further than the gateway unless the rule
     // forwards it: neither to the backend nor to a mirror. A rule's own header changes,
     // after, may set the field for the backend afresh.
-    match &rule.auth {
-        Some(CompiledAuth::Jwt {
+    match rule.auth.as_ref().and_then(|auth| auth.method.as_ref()) {
+        Some(CompiledMethod::Jwt {
             forward_token: false,
             ..
         }) => head.remove_where(|name| name.eq_ignore_ascii_case(b"authorization"))?,
-        Some(CompiledAuth::ApiKey {
+        Some(CompiledMethod::ApiKey {
             header,
             forward_key: false,
             ..
         }) => head.remove_where(|name| name.eq_ignore_ascii_case(header.as_str().as_bytes()))?,
-        Some(CompiledAuth::Basic {
+        Some(CompiledMethod::Basic {
             forward_credentials: false,
             ..
         }) => head.remove_where(|name| name.eq_ignore_ascii_case(b"authorization"))?,
@@ -3940,7 +3951,12 @@ upstreams:
 
     /// The caller of the API key a request was forwarded with, by its rule's set.
     fn caller_of<'a>(forward: &Forward<'a>) -> Option<&'a str> {
-        let Some(CompiledAuth::ApiKey { keys, .. }) = &forward.rule.auth else {
+        let Some(CompiledMethod::ApiKey { keys, .. }) = forward
+            .rule
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.method.as_ref())
+        else {
             return None;
         };
         keys.name(forward.caller?)
@@ -4104,7 +4120,12 @@ upstreams:
         let good = crate::basic::field("ann", "Hello world!");
         let mut head = head_with("/orders/7", &good);
         let forward = forwarding(decided_under(&under, "web", &mut head).unwrap());
-        let Some(CompiledAuth::Basic { users, .. }) = &forward.rule.auth else {
+        let Some(CompiledMethod::Basic { users, .. }) = forward
+            .rule
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.method.as_ref())
+        else {
             panic!("{:?}", forward.rule.auth);
         };
         assert_eq!(forward.caller.and_then(|at| users.name(at)), Some("ann"));

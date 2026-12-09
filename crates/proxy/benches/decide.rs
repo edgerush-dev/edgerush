@@ -24,17 +24,19 @@
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+use edgerush_config::ClientName;
 use edgerush_config::{Compiled, Config, compile};
 use edgerush_proxy::map_head::MapHead;
 use edgerush_proxy::storage::{LIMIT, Storage};
 use edgerush_proxy::upstream::h1::blocks::{Blocks, Sizes};
-use edgerush_proxy::{Asked, Client, JwtKeys, decide};
+use edgerush_proxy::{Asked, Client, JwtKeys, Showed, decide};
 use http::request::Parts;
 use http::{HeaderValue, Request};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use std::cell::RefCell;
 use std::hint::black_box;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// The ID a listener that generates them gives the request, made beforehand: making one is
 /// the filters crate's `request_id` benchmark.
@@ -227,6 +229,45 @@ fn head_with(target: &str, host: Option<&str>, more: &[(&'static str, &'static s
     request.body(()).expect("valid request").into_parts().0
 }
 
+/// The shop with a rule `/partner` taking client certificates of 64 names, the most a rule
+/// lists: 63 URIs, `spiffe://partners.example/team-<n>/billing`, then a prefix,
+/// `spiffe://partners.example/acme/`, last, so that a client it takes by the prefix is
+/// matched against every name; and `/staff`, taking any certificate verified.
+fn certified() -> Compiled {
+    let names: String = (0..63)
+        .map(|n| format!("{{ uri: \"spiffe://partners.example/team-{n}/billing\" }}, "))
+        .collect();
+    let rule = format!(
+        "    rules:
+      - matches:
+          - path: {{ prefix: /partner }}
+        auth: {{ client_certificate: {{ names: [{names}{{ uri_prefix: \"spiffe://partners.example/acme/\" }}] }} }}
+        forward:
+          backends:
+            - {{ upstream: pages, weight: 1 }}
+      - matches:
+          - path: {{ prefix: /staff }}
+        auth: {{ client_certificate: {{}} }}
+        forward:
+          backends:
+            - {{ upstream: pages, weight: 1 }}
+"
+    );
+    let yaml = SHOP.replacen("    rules:\n", &rule, 1);
+    let config: Config = serde_saphyr::from_str(&yaml).expect("valid YAML");
+    compile(&config).expect("valid config")
+}
+
+/// A client whose certificate verified at its handshake, giving it `name`.
+fn verified(name: &str) -> Client {
+    let client = peer();
+    client.showed(Arc::new(Showed::verified(
+        Some(ClientName::Uri(name.into())),
+        None,
+    )));
+    client
+}
+
 /// The core's random draw. A function of its own, not a closure written in the benchmark:
 /// the core is generic over it, and a closure's type would put the benchmark's path into the
 /// names of the core's own functions, which iai-callgrind then stops counting in (10 §3).
@@ -333,6 +374,31 @@ fn draw() -> u64 {
         Some("shop.example.com"),
         &[("authorization", "Basic Y2Fyb2w6SGVsbG8gd29ybGQh")]
     ))
+)]
+#[bench::certified_shop_without_auth(
+    certified(),
+    verified("spiffe://partners.example/acme/billing"),
+    mapped(head("/pages/about?lang=en", Some("shop.example.com")))
+)]
+#[bench::certificate_any_verified(
+    certified(),
+    verified("spiffe://partners.example/acme/billing"),
+    mapped(head("/staff/rota", Some("shop.example.com")))
+)]
+#[bench::certificate_first_of_64(
+    certified(),
+    verified("spiffe://partners.example/team-0/billing"),
+    mapped(head("/partner/invoices", Some("shop.example.com")))
+)]
+#[bench::certificate_by_prefix_last_of_64(
+    certified(),
+    verified("spiffe://partners.example/acme/billing"),
+    mapped(head("/partner/invoices", Some("shop.example.com")))
+)]
+#[bench::certificate_not_taken_of_64(
+    certified(),
+    verified("spiffe://partners.example/other/billing"),
+    mapped(head("/partner/invoices", Some("shop.example.com")))
 )]
 #[bench::tls_usual_form(
     alone(),

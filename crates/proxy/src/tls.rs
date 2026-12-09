@@ -20,6 +20,7 @@
 //! rotates the TCP front's every two days.
 
 use crate::client_certificate;
+use crate::forwarding::Showed;
 use crate::offered::{Curve, Hello, Key, Offered};
 use arc_swap::ArcSwap;
 use boring::error::ErrorStack;
@@ -31,14 +32,13 @@ use boring::ssl::{
     SslContextBuilder, SslMethod, SslRef, SslSessionCacheMode, SslVerifyMode, SslVersion,
     select_next_proto,
 };
-use boring::x509::X509;
 use boring::x509::store::X509StoreBuilder;
+use boring::x509::{X509, X509Ref};
 use edgerush_certificates::{CertificateError, Identity};
 use edgerush_config::{
     ClientValidation, ClientValidationMode, CompiledTls, NamedCertificate, PresentedCertificate,
     SharedListeners,
 };
-use http::HeaderValue;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -277,31 +277,59 @@ impl Tls {
         &self.front.acceptor
     }
 
-    /// What upstreams are told of the certificate the client of `ssl`, its handshake done,
-    /// showed: where this forwards client certificates, and the certificate verified. A
-    /// verify callback that lets any through (`AllowInsecureFallback`) leaves the
-    /// verification's result to say so.
-    pub(crate) fn client_certificate(&self, ssl: &SslRef) -> Option<HeaderValue> {
-        if !self.front.forwards {
-            return None;
-        }
-        let certificate = ssl.peer_certificate()?;
-        ssl.verify_result().ok()?;
-        client_certificate::value(&certificate)
+    /// What the client of `ssl`, its handshake done, showed, where this validates clients
+    /// (03 §5): whether it showed a certificate, whether that verified, and the name it
+    /// gives; and what upstreams are told of it, where this forwards client certificates
+    /// and it verified. A verify callback that lets any through (`AllowInsecureFallback`)
+    /// leaves the verification's result to say so. None where this validates no clients:
+    /// nothing is read, and a rule asking for a certificate refuses every request.
+    pub(crate) fn showed(&self, ssl: &SslRef) -> Option<Showed> {
+        self.front.validation.as_ref()?;
+        let Some(certificate) = ssl.peer_certificate() else {
+            return Some(Showed::nothing());
+        };
+        Some(self.verified(&certificate, ssl.verify_result().is_ok()))
     }
 
     /// Whether upstreams are told of the certificates its clients show.
+    #[cfg(test)]
     pub(crate) fn forwards_client_certificate(&self) -> bool {
         self.front.forwards
     }
 
+    /// Whether this validates clients, and so reads what they show.
+    pub(crate) fn validates_clients(&self) -> bool {
+        self.front.validation.is_some()
+    }
+
     /// The same over QUIC, for `quic`, its handshake done.
-    pub(crate) fn quic_client_certificate(&self, quic: &quiche::Connection) -> Option<HeaderValue> {
-        if !self.front.forwards || !quic.peer_cert_verified() {
-            return None;
+    pub(crate) fn quic_showed(&self, quic: &quiche::Connection) -> Option<Showed> {
+        self.front.validation.as_ref()?;
+        let Some(der) = quic.peer_cert() else {
+            return Some(Showed::nothing());
+        };
+        // A certificate BoringSSL read in the handshake reads again.
+        let Ok(certificate) = X509::from_der(der) else {
+            return Some(Showed::unverified());
+        };
+        Some(self.verified(&certificate, quic.peer_cert_verified()))
+    }
+
+    /// What a client that showed `certificate` showed, `verified` or not.
+    fn verified(&self, certificate: &X509Ref, verified: bool) -> Showed {
+        if !verified {
+            return Showed::unverified();
         }
-        let certificate = X509::from_der(quic.peer_cert()?).ok()?;
-        client_certificate::value(&certificate)
+        let name = certificate
+            .to_der()
+            .ok()
+            .and_then(|der| crate::client_name::of(&der));
+        let header = if self.front.forwards {
+            client_certificate::value(certificate)
+        } else {
+            None
+        };
+        Showed::verified(name, header)
     }
 
     /// Whether this was made from `source`, and can serve a snapshot that has it.
@@ -979,6 +1007,7 @@ mod tests {
         //! validation, and tickets that resume on any worker.
 
         use super::*;
+        use crate::forwarding::Shown;
         use crate::h3_peer::{Pipe, client_config, client_config_over, client_for, id};
         use crate::h3_peer::{client_addr, server_addr, server_config};
         use boring::ssl::{SslContextBuilder, SslMethod};
@@ -1293,11 +1322,17 @@ upstreams: {}
                 );
                 let vouched = shown == Some(&trusted);
                 assert_eq!(pipe.server.peer_cert_verified(), vouched, "{shown:?}");
-                assert_eq!(
-                    tls.quic_client_certificate(&pipe.server).is_some(),
-                    vouched,
-                    "{shown:?}"
-                );
+                let showed = tls.quic_showed(&pipe.server).expect("validating clients");
+                assert_eq!(showed.header().is_some(), vouched, "{shown:?}");
+                let expected = match shown {
+                    None => Shown::Nothing,
+                    Some(_) if !vouched => Shown::Unverified,
+                    // `client` is the DNS name it gives.
+                    Some(_) => {
+                        Shown::Verified(Some(edgerush_config::ClientName::Dns("client".into())))
+                    }
+                };
+                assert_eq!(showed.shown(), &expected, "{shown:?}");
             }
         }
 

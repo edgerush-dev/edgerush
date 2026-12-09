@@ -753,7 +753,7 @@ fn admit<T: Fn() -> Option<InForce>>(
     let sharing = in_force.tls.shared_by().cloned();
     let certifying = in_force
         .tls
-        .forwards_client_certificate()
+        .validates_clients()
         .then(|| Arc::clone(&in_force.tls));
     let accepting = accepting_for(accepting, in_force.tls, &shared.settings)?;
     accepting.config.set_stateless_reset_token(Some(reset));

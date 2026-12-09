@@ -904,12 +904,11 @@ impl RateLimits {
         if self.needs.is_empty() {
             return names;
         }
-        let established = auth.and_then(RuleAuth::establishes);
         names
             .into_iter()
             .filter(|name| match self.needs.get(name) {
                 None => true,
-                Some(needs) if Some(*needs) == established => {
+                Some(needs) if auth.is_some_and(|auth| auth.establishes(*needs)) => {
                     self.placed.borrow_mut().insert(name.clone());
                     true
                 }

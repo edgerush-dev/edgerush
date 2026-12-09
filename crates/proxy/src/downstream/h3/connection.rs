@@ -47,6 +47,7 @@ use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -527,7 +528,7 @@ fn turn(conn: &Rc<Conn>, shared: &Shared, driving: &mut Driving, found: &mut Vec
             sharing,
             asked,
             certifying,
-            certificate,
+            showed,
             ..
         } = state;
         let established = driving.handshaking && quic.is_established();
@@ -537,7 +538,7 @@ fn turn(conn: &Rc<Conn>, shared: &Shared, driving: &mut Driving, found: &mut Vec
             *asked = Some(Asked::new(&sharing, quic.server_name()));
         }
         if established && let Some(tls) = certifying.take() {
-            *certificate = tls.quic_client_certificate(quic);
+            *showed = tls.quic_showed(quic).map(Arc::new);
         }
         // HTTP/3 only where the handshake agreed on it: the interop build offers HTTP/0.9
         // as well.
@@ -806,7 +807,7 @@ fn send_interim(responder: &mut Responder, interim: &Interim) {
 /// the one the connection began on (RFC 9000 §9). The client last made is kept while that
 /// stays the same, so that it is not written out again for every request; each made
 /// carries the listener the handshake's name is for, where listeners share the port, and
-/// what upstreams are told of the certificate its client showed, where they are.
+/// what its client showed at the handshake, where its listener validates clients.
 fn client_now(peer: SocketAddr, state: &mut State) -> Rc<Client> {
     match &state.client {
         Some(client) if client.peer() == Some(peer) => Rc::clone(client),
@@ -815,8 +816,8 @@ fn client_now(peer: SocketAddr, state: &mut State) -> Rc<Client> {
             if let Some(asked) = &state.asked {
                 client.asked(asked.clone());
             }
-            if let Some(certificate) = &state.certificate {
-                client.certified(certificate.clone());
+            if let Some(showed) = &state.showed {
+                client.showed(Arc::clone(showed));
             }
             let client = Rc::new(client);
             state.client = Some(Rc::clone(&client));

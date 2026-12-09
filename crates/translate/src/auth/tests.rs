@@ -152,10 +152,10 @@ fn auth_of(translation: &Translation, route: &str) -> Vec<Option<RuleAuth>> {
 
 /// A rule's auth trusting the issuers named `names`.
 fn trusting(names: &[&str]) -> Option<RuleAuth> {
-    Some(RuleAuth::Jwt(JwtAuth {
+    Some(RuleAuth::method(RuleMethod::Jwt(JwtAuth {
         issuers: names.iter().map(|&name| name.to_owned()).collect(),
         forward_token: false,
-    }))
+    })))
 }
 
 fn report(translation: &Translation) -> Vec<String> {
@@ -309,7 +309,7 @@ fn an_older_policy_that_cannot_be_served_holds_its_target() {
                material (d); a key set is public keys alone)";
     assert_eq!(
         auth_of(&translation, "httproute/shop/other/"),
-        [Some(RuleAuth::Invalid(why.to_owned()))]
+        [Some(RuleAuth::invalid(why))]
     );
     assert!(translation.config.issuers.is_empty());
     assert_eq!(
@@ -345,10 +345,10 @@ fn an_issuer_that_cannot_be_served_is_written_without_keys() {
     let translation = translated(&policies);
     assert_eq!(
         auth_of(&translation, "httproute/shop/other/"),
-        [Some(RuleAuth::Jwt(JwtAuth {
+        [Some(RuleAuth::method(RuleMethod::Jwt(JwtAuth {
             issuers: vec!["shop/two/0".to_owned(), "shop/two/1".to_owned()],
             forward_token: true,
-        }))]
+        })))]
     );
     let issuers = &translation.config.issuers;
     assert_eq!(issuers["shop/two/0"].keys, IssuerKeys::Jwks(good()));
@@ -404,7 +404,7 @@ fn a_policy_with_a_full_ancestor_list_fails_closed() {
                cannot be implemented there";
     assert_eq!(
         auth_of(&translation, "httproute/shop/other/"),
-        [Some(RuleAuth::Invalid(why.to_owned()))]
+        [Some(RuleAuth::invalid(why))]
     );
     assert_eq!(
         report(&translation),
@@ -701,7 +701,7 @@ fn a_fetched_key_set_boringssl_refuses_cannot_be_served() {
     assert!(
         matches!(
             &auth_of(&translation, "httproute/shop/other/")[0],
-            Some(RuleAuth::Invalid(why)) if why.starts_with("none of its issuers can be served")
+            Some(auth) if auth.invalid_why().is_some_and(|why| why.starts_with("none of its issuers can be served"))
         ),
         "{:?}",
         auth_of(&translation, "httproute/shop/other/")
@@ -831,7 +831,7 @@ fn a_policy_no_issuer_of_which_is_permitted_cannot_be_served() {
     let translation = translate(&plane, &cluster);
     let rules = auth_of(&translation, "httproute/shop/other/");
     assert!(
-        matches!(&rules[0], Some(RuleAuth::Invalid(why)) if why.contains("plain http is not allowed by the platform")),
+        matches!(&rules[0], Some(auth) if auth.invalid_why().is_some_and(|why| why.contains("plain http is not allowed by the platform"))),
         "{rules:?}"
     );
     assert!(
@@ -1055,7 +1055,9 @@ fn a_rule_whose_auth_cannot_be_served_establishes_nothing() {
     assert_eq!(
         auth_of(&translation, "httproute/shop/web/")
             .iter()
-            .map(|auth| matches!(auth, Some(RuleAuth::Invalid(_))))
+            .map(|auth| auth
+                .as_ref()
+                .is_some_and(|auth| auth.invalid_why().is_some()))
             .collect::<Vec<_>>(),
         [true, true]
     );
@@ -1162,11 +1164,11 @@ fn a_policy_asking_an_api_key_sends_its_secrets_keys_as_digests() {
         &policy("keys", 1, &on("HTTPRoute", "web", None), &api_key("keys")),
         &secrets,
     );
-    let asks = Some(RuleAuth::ApiKey(ApiKeyAuth {
+    let asks = Some(RuleAuth::method(RuleMethod::ApiKey(ApiKeyAuth {
         keys: "shop/keys".to_owned(),
         header: "x-api-key".to_owned(),
         forward_key: false,
-    }));
+    })));
     assert_eq!(
         auth_of(&translation, "httproute/shop/web/"),
         [asks.clone(), asks]
@@ -1211,11 +1213,11 @@ fn a_policy_asking_a_user_sends_its_secrets_users() {
     );
     assert_eq!(
         auth_of(&translation, "ingress/shop/web/"),
-        [Some(RuleAuth::Basic(BasicAuth {
+        [Some(RuleAuth::method(RuleMethod::Basic(BasicAuth {
             users: "shop/admins".to_owned(),
             realm: "shop admin".to_owned(),
             forward_credentials: true,
-        }))]
+        })))]
     );
     assert_eq!(
         translation.config.users,
@@ -1307,7 +1309,7 @@ fn a_secret_that_cannot_be_used_answers_500_and_says_why() {
             &policy("keys", 1, &on("HTTPRoute", "web", None), &asks),
             &secrets,
         );
-        let invalid = Some(RuleAuth::Invalid(why.clone()));
+        let invalid = Some(RuleAuth::invalid(why.clone()));
         assert_eq!(
             auth_of(&translation, "httproute/shop/web/"),
             [invalid.clone(), invalid],

@@ -24,6 +24,11 @@ pub mod balance;
 #[cfg(not(feature = "fuzzing"))]
 mod balance;
 mod client_certificate;
+// Private, save when the fuzz targets are being built.
+#[cfg(feature = "fuzzing")]
+pub mod client_name;
+#[cfg(not(feature = "fuzzing"))]
+mod client_name;
 pub mod connections;
 mod cookies;
 mod descriptors;
@@ -158,8 +163,9 @@ mod websocket;
 
 pub use api_key::ApiKeyRefusal;
 pub use basic::BasicRefusal;
+pub use client_name::CertificateRefusal;
 pub use fields::OverlayFull;
-pub use forwarding::{Asked, Client};
+pub use forwarding::{Asked, Client, Showed, Shown};
 pub use hop_by_hop::ConnectionError;
 pub use host::HostError;
 pub use jwt::{JwtKeys, KeyRefused};

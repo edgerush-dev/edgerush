@@ -250,6 +250,69 @@
         "key_file"
       ]
     },
+    "CertificateName": {
+      "description": "A name a rule takes a client of.",
+      "oneOf": [
+        {
+          "description": "A DNS name, as Gateway API writes a hostname: lower case, exact, or with a leftmost\n`*.` that takes one label or more before the rest, never the rest itself. Compared\nwith a client's name with case ignored. At most 253 bytes.",
+          "type": "object",
+          "properties": {
+            "hostname": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "hostname"
+          ]
+        },
+        {
+          "description": "A URI, with a scheme and an authority (`scheme://authority...`), compared byte for\nbyte. At most 2,048 bytes.",
+          "type": "object",
+          "properties": {
+            "uri": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "uri"
+          ]
+        },
+        {
+          "description": "The start of URIs: a scheme, `://`, an authority and whole path segments, ending in\n`/`, none of its segments empty, `.` or `..`, and no `%`, `?` or `#` in it. It takes a\nURI that starts with it and goes on with one or more segments, none empty, `.` or\n`..`, and no `%`, `?` or `#`: a URI with those never matches a prefix, but may match\na `uri` byte for byte. At most 2,048 bytes.",
+          "type": "object",
+          "properties": {
+            "uri_prefix": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "uri_prefix"
+          ]
+        }
+      ]
+    },
+    "ClientCertificateAuth": {
+      "description": "A rule's client certificate: whom its requests' connections must have shown a\ncertificate of, verified by their port's validation.",
+      "type": "object",
+      "properties": {
+        "names": {
+          "description": "The names it takes: a client whose name is one of them passes. A client's name is\nits certificate's first URI SAN, else its first DNS SAN, if that is 1 to 2,048 bytes\nof visible ASCII; a certificate whose first such SAN is not has no name. Left out,\nany certificate its port verified passes, one of no name too. 1 to 64 when given.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/CertificateName"
+          },
+          "maxItems": 64,
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false
+    },
     "ClientValidation": {
       "description": "Whom a listener trusts to vouch for its clients (Gateway API's frontend validation), and\nwhat becomes of a client they do not vouch for.",
       "type": "object",
@@ -1890,61 +1953,62 @@
       ]
     },
     "RuleAuth": {
-      "description": "What a rule asks of its requests before they go on.",
-      "oneOf": [
-        {
-          "description": "A JSON Web Token of an issuer it trusts.",
-          "type": "object",
-          "properties": {
-            "jwt": {
-              "$ref": "#/$defs/JwtAuth"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "jwt"
-          ]
-        },
-        {
+      "description": "What a rule asks of its requests before they go on: a client certificate, a method of\nauthentication, or both, the certificate checked first; or that it cannot be served.\nWritten as one mapping (`auth: { client_certificate: {...}, jwt: {...} }`).",
+      "type": "object",
+      "properties": {
+        "api_key": {
           "description": "An API key of a set it names.",
-          "type": "object",
-          "properties": {
-            "api_key": {
+          "anyOf": [
+            {
               "$ref": "#/$defs/ApiKeyAuth"
+            },
+            {
+              "type": "null"
             }
-          },
-          "additionalProperties": false,
-          "required": [
-            "api_key"
           ]
         },
-        {
+        "basic": {
           "description": "A user of a set it names, by basic authentication.",
-          "type": "object",
-          "properties": {
-            "basic": {
+          "anyOf": [
+            {
               "$ref": "#/$defs/BasicAuth"
+            },
+            {
+              "type": "null"
             }
-          },
-          "additionalProperties": false,
-          "required": [
-            "basic"
           ]
         },
-        {
-          "description": "Nothing can pass: the policy that would say what cannot be served, and every request\nis answered 500 (a gRPC call `UNAVAILABLE`), as a backend the control plane could not\nfollow is. Why, for `explain` and `test` to show; nothing acts on it.",
-          "type": "object",
-          "properties": {
-            "invalid": {
-              "type": "string"
+        "client_certificate": {
+          "description": "A client certificate its port verified, of a name it takes, checked before any\nmethod beside it: on a port that validates no clients, every request is refused.\nNo certificate, one that did not verify, or a name not taken is answered 403 (a gRPC\ncall `PERMISSION_DENIED`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientCertificateAuth"
+            },
+            {
+              "type": "null"
             }
-          },
-          "additionalProperties": false,
-          "required": [
-            "invalid"
+          ]
+        },
+        "invalid": {
+          "description": "Nothing can pass: the policy that would say what cannot be served, and every request\nis answered 500 (a gRPC call `UNAVAILABLE`), as a backend the control plane could not\nfollow is. Why, for `explain` and `test` to show; nothing acts on it. Alone.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "jwt": {
+          "description": "A JSON Web Token of an issuer it trusts. At most one of `jwt`, `api_key` and\n`basic`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JwtAuth"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
-      ]
+      },
+      "additionalProperties": false
     },
     "RulePaths": {
       "description": "How a rule takes request paths.",

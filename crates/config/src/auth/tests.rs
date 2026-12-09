@@ -1,4 +1,4 @@
-use crate::{Clash, CompiledAuth, Config, ConfigError, Object, Problem, compile};
+use crate::{Clash, CompiledAuth, CompiledMethod, Config, ConfigError, Object, Problem, compile};
 use edgerush_jwt::KeySetError;
 use edgerush_rules::Method;
 use proptest::prelude::*;
@@ -38,6 +38,11 @@ issuers: {{ {issuers} }}
     serde_saphyr::from_str(&yaml).unwrap_or_else(|error| panic!("{error}\n{yaml}"))
 }
 
+/// The method a rule's compiled auth asks, if any.
+fn method(auth: &Option<CompiledAuth>) -> Option<&CompiledMethod> {
+    auth.as_ref().and_then(|auth| auth.method.as_ref())
+}
+
 fn problems(config: &Config) -> Vec<(Object, Option<usize>, Problem)> {
     let Err(errors) = compile(config) else {
         panic!("compiled");
@@ -70,11 +75,11 @@ fn a_rule_trusts_the_issuers_it_names() {
     assert_eq!(issuers[1].audiences(), ["shop"]);
     for at in 0..2 {
         let rule = compiled.rules_of(0)[at].clone();
-        let Some(CompiledAuth::Jwt {
+        let Some(CompiledMethod::Jwt {
             issuers: trusted,
             forward_token,
             claims,
-        }) = &rule.auth
+        }) = method(&rule.auth)
         else {
             panic!("rule {at}: {:?}", rule.auth);
         };
@@ -95,8 +100,8 @@ fn a_rule_may_forward_the_token_or_be_invalid_or_ask_nothing() {
     ))
     .unwrap();
     assert!(matches!(
-        forwarding.rules_of(0)[0].auth,
-        Some(CompiledAuth::Jwt {
+        method(&forwarding.rules_of(0)[0].auth),
+        Some(CompiledMethod::Jwt {
             forward_token: true,
             ..
         })
@@ -106,7 +111,7 @@ fn a_rule_may_forward_the_token_or_be_invalid_or_ask_nothing() {
         r#"auth: { invalid: "AuthPolicy shop/api: no host allowed" }"#,
     ))
     .unwrap();
-    let Some(CompiledAuth::Invalid(why)) = &invalid.rules_of(0)[0].auth else {
+    let Some(CompiledMethod::Invalid(why)) = method(&invalid.rules_of(0)[0].auth) else {
         panic!("{:?}", invalid.rules_of(0)[0].auth);
     };
     assert_eq!(&**why, "AuthPolicy shop/api: no host allowed");
@@ -298,27 +303,39 @@ fn names(compiled: &crate::Compiled, at: usize) -> Vec<String> {
 fn a_rule_establishes_the_same_as_written_and_compiled() {
     let compiled = limited("", "", "", AUTH_LIMITS).unwrap();
     let written = [
-        Some(crate::RuleAuth::Jwt(crate::JwtAuth {
-            issuers: vec!["idp".to_owned()],
-            forward_token: false,
-        })),
+        Some(crate::RuleAuth::method(crate::RuleMethod::Jwt(
+            crate::JwtAuth {
+                issuers: vec!["idp".to_owned()],
+                forward_token: false,
+            },
+        ))),
         None,
-        Some(crate::RuleAuth::Invalid(
-            "AuthPolicy shop/api: no key can be used".to_owned(),
+        Some(crate::RuleAuth::invalid(
+            "AuthPolicy shop/api: no key can be used",
         )),
     ];
-    let established: Vec<Option<Method>> = written
+    let methods = [Method::Jwt, Method::ApiKey, Method::Basic];
+    let established: Vec<Vec<Method>> = written
         .iter()
-        .map(|auth| auth.as_ref().and_then(crate::RuleAuth::establishes))
+        .map(|auth| {
+            methods
+                .into_iter()
+                .filter(|needs| auth.as_ref().is_some_and(|auth| auth.establishes(*needs)))
+                .collect()
+        })
         .collect();
-    assert_eq!(established, [Some(Method::Jwt), None, None]);
+    assert_eq!(established, [vec![Method::Jwt], vec![], vec![]]);
     for (at, written) in established.iter().enumerate() {
         let rule = &compiled.rules_of(0)[at];
-        assert_eq!(
-            rule.auth.as_ref().and_then(CompiledAuth::establishes),
-            *written,
-            "rule {at}"
-        );
+        let compiled: Vec<Method> = methods
+            .into_iter()
+            .filter(|needs| {
+                rule.auth
+                    .as_ref()
+                    .is_some_and(|auth| auth.establishes(*needs))
+            })
+            .collect();
+        assert_eq!(&compiled, written, "rule {at}");
     }
 }
 
@@ -376,12 +393,12 @@ fn a_rules_check_is_asked_for_the_claims_its_limits_read() {
         "per-org, key: 'auth.claims[\"tenant\"]'",
     );
     let compiled = limited("per-org", "", "", &limits).unwrap();
-    let Some(CompiledAuth::Jwt { claims, .. }) = &compiled.rules_of(0)[0].auth else {
+    let Some(CompiledMethod::Jwt { claims, .. }) = method(&compiled.rules_of(0)[0].auth) else {
         panic!("{:?}", compiled.rules_of(0)[0].auth);
     };
     assert_eq!(&**claims, [Box::<str>::from("tenant")]);
     let with_org = limited("per-org", "", "", AUTH_LIMITS).unwrap();
-    let Some(CompiledAuth::Jwt { claims, .. }) = &with_org.rules_of(0)[0].auth else {
+    let Some(CompiledMethod::Jwt { claims, .. }) = method(&with_org.rules_of(0)[0].auth) else {
         panic!();
     };
     assert_eq!(&**claims, [Box::<str>::from("tenant"), "org".into()]);
@@ -463,29 +480,34 @@ fn keyed(header: &str) -> Config {
 fn a_rule_takes_api_keys_of_a_set_the_config_holds() {
     let compiled = compile(&keyed("X-Api-Key")).unwrap();
     let rule = compiled.rules_of(0)[0].clone();
-    let Some(
-        auth @ CompiledAuth::ApiKey {
-            keys,
-            header,
-            forward_key,
-        },
-    ) = &rule.auth
+    let Some(auth) = &rule.auth else {
+        panic!("no auth");
+    };
+    let Some(CompiledMethod::ApiKey {
+        keys,
+        header,
+        forward_key,
+    }) = &auth.method
     else {
         panic!("{:?}", rule.auth);
     };
     assert_eq!(header.as_str(), "x-api-key");
     assert_eq!(keys.len(), 2);
     assert!(!forward_key, "left out, the key is taken off");
-    assert_eq!(auth.establishes(), Some(Method::ApiKey));
+    assert!(auth.establishes(Method::ApiKey) && !auth.establishes(Method::Jwt));
     assert_eq!(auth.credential(), Some(("x-api-key", "`auth.api_key`")));
     let mut forwarding = keyed("x-api-key");
-    if let Some(crate::RuleAuth::ApiKey(api_key)) = &mut forwarding.routes[0].rules[0].auth {
+    if let Some(crate::RuleAuth {
+        method: Some(crate::RuleMethod::ApiKey(api_key)),
+        ..
+    }) = &mut forwarding.routes[0].rules[0].auth
+    {
         api_key.forward_key = true;
     }
     let compiled = compile(&forwarding).unwrap();
     assert!(matches!(
-        compiled.rules_of(0)[0].auth,
-        Some(CompiledAuth::ApiKey {
+        method(&compiled.rules_of(0)[0].auth),
+        Some(CompiledMethod::ApiKey {
             forward_key: true,
             ..
         })
@@ -630,13 +652,14 @@ fn a_config_printed_names_its_sets_and_never_their_text() {
 fn a_rule_takes_basic_users_of_a_set_the_config_holds() {
     let compiled = compile(&with_users("shop admin")).unwrap();
     let rule = compiled.rules_of(0)[0].clone();
-    let Some(
-        auth @ CompiledAuth::Basic {
-            users,
-            challenge,
-            forward_credentials,
-        },
-    ) = &rule.auth
+    let Some(auth) = &rule.auth else {
+        panic!("no auth");
+    };
+    let Some(CompiledMethod::Basic {
+        users,
+        challenge,
+        forward_credentials,
+    }) = &auth.method
     else {
         panic!("{:?}", rule.auth);
     };
@@ -646,7 +669,7 @@ fn a_rule_takes_basic_users_of_a_set_the_config_holds() {
         !forward_credentials,
         "left out, the credentials are taken off"
     );
-    assert_eq!(auth.establishes(), Some(Method::Basic));
+    assert!(auth.establishes(Method::Basic) && !auth.establishes(Method::ApiKey));
     assert_eq!(auth.credential(), Some(("authorization", "`auth.user`")));
 }
 
@@ -758,7 +781,11 @@ fn digest(n: u32) -> [u8; 32] {
 /// A config whose rule `/api` takes keys of the set `shop`, and `/old` of the set `blog`.
 fn two_sets(shop: &str, blog: &str) -> Config {
     let mut config = keyed("x-api-key");
-    if let Some(crate::RuleAuth::ApiKey(api_key)) = &mut config.routes[0].rules[1].auth {
+    if let Some(crate::RuleAuth {
+        method: Some(crate::RuleMethod::ApiKey(api_key)),
+        ..
+    }) = &mut config.routes[0].rules[1].auth
+    {
         "blog".clone_into(&mut api_key.keys);
     }
     config.api_keys.insert("shop".to_owned(), shop.to_owned());
@@ -768,8 +795,8 @@ fn two_sets(shop: &str, blog: &str) -> Config {
 
 /// The set of API keys rule `at` takes.
 fn keys_of(compiled: &crate::Compiled, at: usize) -> Arc<crate::CompiledApiKeys> {
-    match &compiled.rules_of(0)[at].auth {
-        Some(CompiledAuth::ApiKey { keys, .. }) => Arc::clone(keys),
+    match method(&compiled.rules_of(0)[at].auth) {
+        Some(CompiledMethod::ApiKey { keys, .. }) => Arc::clone(keys),
         other => panic!("{other:?}"),
     }
 }
@@ -892,7 +919,7 @@ fn a_user_two_sets_hold_is_set_aside_in_both() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     config.users.remove("ops");
     let compiled = compile(&config).unwrap();
-    let Some(CompiledAuth::Basic { users, .. }) = &compiled.rules_of(0)[0].auth else {
+    let Some(CompiledMethod::Basic { users, .. }) = method(&compiled.rules_of(0)[0].auth) else {
         panic!("{:?}", compiled.rules_of(0)[0].auth);
     };
     assert_eq!(users.find("ann"), None);
@@ -1075,4 +1102,113 @@ fn a_keys_header_is_a_field_name_and_never_authorization() {
     for header in ["Authorization", "authorization", "x api key", "", "x-ключ"] {
         assert!(!super::is_key_header(header), "{header}");
     }
+}
+
+/// A rule asks a client certificate alone, or beside one method, the two compiled side by
+/// side; listing no names takes any certificate its port verified. Written and read back
+/// the same.
+#[test]
+fn a_client_certificate_stands_alone_or_beside_one_method() {
+    let issuers = format!("idp: {{ issuer: i, keys: {{ jwks: '{}' }} }}", jwks());
+    let both = config(
+        &issuers,
+        "auth: { client_certificate: { names: [{ uri: 'spiffe://partners.example/acme/billing' }, { hostname: '*.acme.example' }, { uri_prefix: 'spiffe://partners.example/acme/' }] }, jwt: { issuers: [idp] } }",
+    );
+    let compiled = compile(&both).unwrap();
+    let Some(auth) = &compiled.rules_of(0)[0].auth else {
+        panic!("no auth");
+    };
+    let certificate = auth
+        .client_certificate
+        .as_ref()
+        .expect("a certificate asked");
+    assert_eq!(certificate.len(), 3);
+    assert!(matches!(auth.method, Some(CompiledMethod::Jwt { .. })));
+    assert!(auth.establishes(Method::Jwt));
+    let written = serde_saphyr::to_string(&both).unwrap();
+    let read: Config = serde_saphyr::from_str(&written).unwrap();
+    assert_eq!(read, both, "{written}");
+
+    let alone = compile(&config("", "auth: { client_certificate: {} }")).unwrap();
+    let Some(auth) = &alone.rules_of(0)[0].auth else {
+        panic!("no auth");
+    };
+    assert!(auth.method.is_none());
+    assert!(
+        auth.client_certificate
+            .as_ref()
+            .is_some_and(crate::CompiledClientCertificate::takes_any)
+    );
+    assert!(!auth.establishes(Method::Jwt));
+    assert_eq!(auth.credential(), None);
+}
+
+/// `auth` asks something, at most one method, and `invalid` alone: refused as it is read.
+#[test]
+fn auth_says_at_most_one_method_and_invalid_alone() {
+    let issuers = format!("idp: {{ issuer: i, keys: {{ jwks: '{}' }} }}", jwks());
+    for (auth, said) in [
+        ("auth: {}", "asks nothing"),
+        (
+            "auth: { jwt: { issuers: [idp] }, basic: { users: u, realm: r } }",
+            "more than one of",
+        ),
+        (
+            "auth: { client_certificate: {}, invalid: broken }",
+            "stands alone",
+        ),
+    ] {
+        let yaml = format!(
+            r#"
+listeners:
+  web: {{ address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: shop
+    listeners: [web]
+    hostnames: [{{ name: shop.example.com, falls_through: false }}]
+    rules:
+      - matches: [{{ path: {{ prefix: /api }} }}]
+        {auth}
+        forward: {{ backends: [{{ upstream: u, weight: 1 }}] }}
+upstreams: {{ u: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }} }}
+issuers: {{ {issuers} }}
+"#
+        );
+        let error = serde_saphyr::from_str::<Config>(&yaml).expect_err(auth);
+        assert!(error.to_string().contains(said), "{auth}: {error}");
+    }
+}
+
+/// Names that cannot be listed are problems of the rule, each with its text and why; an
+/// empty list and one too long likewise.
+#[test]
+fn client_certificate_names_that_cannot_be_listed_are_problems() {
+    let refused = config(
+        "",
+        "auth: { client_certificate: { names: [{ hostname: 'UP.example' }, { uri_prefix: 'spiffe://td/acme' }, { uri: 'spiffe://td/ok' }] } }",
+    );
+    let found = problems(&refused);
+    let said: Vec<&str> = found
+        .iter()
+        .filter_map(|(_, _, problem)| match problem {
+            Problem::CertificateName { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "UP.example",
+            "spiffe://td/acme",
+            "UP.example",
+            "spiffe://td/acme"
+        ]
+    );
+    assert!(found.iter().all(|(_, rule, _)| rule.is_some()), "{found:?}");
+    let empty = config("", "auth: { client_certificate: { names: [] } }");
+    assert!(
+        problems(&empty)
+            .iter()
+            .any(|(_, _, problem)| *problem == Problem::CertificateNamesEmpty)
+    );
 }

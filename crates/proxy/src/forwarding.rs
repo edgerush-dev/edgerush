@@ -19,7 +19,7 @@
 use crate::client_certificate;
 use crate::head::Head;
 use crate::request::Rejection;
-use edgerush_config::{CompiledListener, Protocol, SharedListeners};
+use edgerush_config::{ClientName, CompiledListener, Protocol, SharedListeners};
 use edgerush_filters::forwarding::{address_value, client_address, proto_value, via_value};
 use edgerush_filters::request_id;
 use edgerush_router::Fields;
@@ -50,10 +50,76 @@ pub struct Client {
     /// The listener its handshake's name is for, where listeners share the port; set once
     /// the handshake is done, and never where none do.
     asked: OnceCell<Asked>,
-    /// What `X-Forwarded-Client-Cert` says of the certificate its client showed, on a
-    /// listener that forwards it: set once the handshake is done, where the certificate
-    /// verified, and never otherwise.
-    certificate: OnceCell<HeaderValue>,
+    /// What its client showed at the handshake, on a listener that validates clients: set
+    /// once the handshake is done, and never on one that does not.
+    showed: OnceCell<Arc<Showed>>,
+}
+
+/// What a connection's client showed at its handshake, on a listener that validates
+/// clients (03 §3, §5): a certificate or none, whether it verified, the name it gives its
+/// client, and what upstreams are told of it. One record a connection, shared by the
+/// clients made for its paths over QUIC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Showed {
+    shown: Shown,
+    /// What `X-Forwarded-Client-Cert` says of the certificate, on a listener that forwards
+    /// it, where it verified.
+    header: Option<HeaderValue>,
+}
+
+/// Whether a client showed a certificate, whether it verified, and the name it gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shown {
+    /// No certificate.
+    Nothing,
+    /// A certificate the listener's validation did not vouch for, let through by
+    /// `allow_insecure_fallback`.
+    Unverified,
+    /// A certificate that verified, and its client's name, if it gives one.
+    Verified(Option<ClientName>),
+}
+
+impl Showed {
+    /// No certificate.
+    #[must_use]
+    pub fn nothing() -> Self {
+        Self {
+            shown: Shown::Nothing,
+            header: None,
+        }
+    }
+
+    /// A certificate that did not verify.
+    #[must_use]
+    pub fn unverified() -> Self {
+        Self {
+            shown: Shown::Unverified,
+            header: None,
+        }
+    }
+
+    /// A certificate that verified, giving its client `name`; `header` what upstreams are
+    /// told of it, where they are.
+    #[must_use]
+    pub fn verified(name: Option<ClientName>, header: Option<HeaderValue>) -> Self {
+        Self {
+            shown: Shown::Verified(name),
+            header,
+        }
+    }
+
+    /// What was shown.
+    #[must_use]
+    pub fn shown(&self) -> &Shown {
+        &self.shown
+    }
+
+    /// What `X-Forwarded-Client-Cert` says of it, where its listener forwards it and it
+    /// verified.
+    #[must_use]
+    pub fn header(&self) -> Option<&HeaderValue> {
+        self.header.as_ref()
+    }
 }
 
 /// Which of the listeners sharing a port a connection was made for: the one the name its
@@ -94,7 +160,7 @@ impl Client {
             value: address_value(address),
             peer: None,
             asked: OnceCell::new(),
-            certificate: OnceCell::new(),
+            showed: OnceCell::new(),
         }
     }
 
@@ -105,17 +171,30 @@ impl Client {
         let _ = self.asked.set(asked);
     }
 
-    /// Its client showed a certificate that verified, which `value` tells upstreams of, on
-    /// a listener that forwards it. Once; a second time is not taken.
-    pub fn certified(&self, value: HeaderValue) {
+    /// What its client showed at the handshake, on a listener that validates clients.
+    /// Once; a second time is not taken.
+    pub fn showed(&self, showed: Arc<Showed>) {
         // Only the handshake sets it, once for the connection.
-        let _ = self.certificate.set(value);
+        let _ = self.showed.set(showed);
+    }
+
+    /// What its client showed at the handshake, for the clients made for its other paths.
+    #[must_use]
+    pub fn showed_record(&self) -> Option<&Arc<Showed>> {
+        self.showed.get()
+    }
+
+    /// What its client showed, on a listener that validates clients; none on one that does
+    /// not, where nothing is asked or read.
+    #[must_use]
+    pub fn shown(&self) -> Option<&Shown> {
+        self.showed.get().map(|showed| &showed.shown)
     }
 
     /// What `X-Forwarded-Client-Cert` says of its client's certificate, if it is told.
     #[must_use]
     pub fn certificate(&self) -> Option<&HeaderValue> {
-        self.certificate.get()
+        self.showed.get().and_then(|showed| showed.header())
     }
 
     /// Whether a request for `host` is for another listener than its connection was made

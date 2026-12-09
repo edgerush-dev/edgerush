@@ -24,6 +24,11 @@ Request, every part of it required for an http or https listener:
       --connect-protocol <NAME>  An extended CONNECT's protocol, over HTTP/2 or HTTP/3
       --at <SECONDS>             When it is asked, in seconds since the epoch: needed where
                                  a rule with auth checks a token's times against it
+      --client-certificate <SHOWN>
+                                 What its client showed at the handshake, on an https
+                                 listener that validates clients: none, unverified,
+                                 nameless, uri:NAME or dns:NAME; needed where a rule asks
+                                 a client certificate
 
 Connection to a tls listener, or to an https one whose port listeners share, one of the
 two (a tcp listener's takes nothing, nor do a udp listener's datagrams; one whose name an
@@ -74,6 +79,7 @@ struct Options {
     headers: Vec<String>,
     connect_protocol: Option<String>,
     at: Option<String>,
+    client_certificate: Option<String>,
     sni: Option<String>,
     no_sni: bool,
 }
@@ -112,6 +118,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, UsageError> {
             "--header" => "--header",
             "--connect-protocol" => "--connect-protocol",
             "--at" => "--at",
+            "--client-certificate" => "--client-certificate",
             "--sni" => "--sni",
             _ => return Err(UsageError::Unexpected(arg)),
         };
@@ -125,6 +132,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, UsageError> {
             "--url" => &mut options.url,
             "--connect-protocol" => &mut options.connect_protocol,
             "--at" => &mut options.at,
+            "--client-certificate" => &mut options.client_certificate,
             "--sni" => &mut options.sni,
             _ => {
                 options.headers.push(value);
@@ -188,6 +196,7 @@ fn run(options: &Options) -> Result<String, Failed> {
         ("--header", !options.headers.is_empty()),
         ("--connect-protocol", options.connect_protocol.is_some()),
         ("--at", options.at.is_some()),
+        ("--client-certificate", options.client_certificate.is_some()),
     ];
     let sni = [
         ("--sni", options.sni.is_some()),
@@ -266,6 +275,11 @@ fn run(options: &Options) -> Result<String, Failed> {
             .at
             .as_deref()
             .map(|at| at.parse().map_err(|_| Failed::At(at.to_owned())))
+            .transpose()?,
+        client_certificate: options
+            .client_certificate
+            .as_deref()
+            .map(asked::client_certificate)
             .transpose()?,
     };
     Ok(snapshot.explain(listener, &asked)?.text())
@@ -453,6 +467,76 @@ redirect  301 to /open
             stderr.starts_with(
                 "error: '--client' does not apply to a name passed through by an https listener"
             ),
+            "{stderr}"
+        );
+    }
+
+    /// An `https` listener that validates clients takes what a request's client showed,
+    /// in a word or by its name, and needs it where a rule asking a certificate is reached;
+    /// a listener that validates none takes none.
+    #[test]
+    fn a_client_certificate_is_said_where_a_rule_asks_one() {
+        let secure = "  secure: { address: \"[::]:8443\", protocol: https, proxy_protocol: off, tls: { certificates: [site], without_sni: site, client_validation: { authorities: [ca], mode: allow_insecure_fallback } }, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }\n  db: {";
+        let mut https = CONFIG.replace("  db: {", secure).replacen(
+            "    listeners: [web]\n",
+            "    listeners: [web, secure]\n",
+            1,
+        );
+        https = https.replacen(
+            "    rules:\n",
+            "    rules:\n      - matches: [{ path: { prefix: /partner } }]\n        auth: { client_certificate: { names: [{ uri: \"spiffe://partners.example/acme/billing\" }] } }\n        forward: { backends: [{ upstream: fallback, weight: 1 }] }\n",
+            1,
+        );
+        https.push_str("certificates:\n  site: { chain_file: /nowhere/site.pem, key_file: /nowhere/site.key }\n");
+        let run = |test: &str, listener: &str, url: &str, more: &[&str]| {
+            let mut args = request(listener, "1.1", "GET", url);
+            args.extend_from_slice(more);
+            explain_on(&https, test, &args)
+        };
+        let partner = "https://shop.example.com/partner";
+        let shown = [
+            "--client-certificate",
+            "uri:spiffe://partners.example/acme/billing",
+        ];
+        let (status, text, stderr) = run("certified", "secure", partner, &shown);
+        assert_eq!((status, stderr.as_str()), (0, ""), "{text}");
+        assert!(
+            text.contains("  client certificate spiffe://partners.example/acme/billing\n"),
+            "{text}"
+        );
+        let (status, text, _) = run(
+            "unverified",
+            "secure",
+            partner,
+            &["--client-certificate", "unverified"],
+        );
+        assert_eq!(status, 0);
+        assert!(
+            text.ends_with("answer    403 auth_certificate_unverified\n"),
+            "{text}"
+        );
+        let (status, _, stderr) = run("uncertified", "secure", partner, &[]);
+        assert_eq!(status, 2);
+        assert!(
+            stderr.starts_with("error: the request reaches a rule asking a client certificate"),
+            "{stderr}"
+        );
+        let (status, _, stderr) = run(
+            "bogus",
+            "secure",
+            partner,
+            &["--client-certificate", "spiffe://x"],
+        );
+        assert_eq!(status, 2);
+        assert!(
+            stderr.starts_with("error: 'spiffe://x' is not a client certificate"),
+            "{stderr}"
+        );
+        let plain = "http://shop.example.com/partner";
+        let (status, _, stderr) = run("plain", "web", plain, &["--client-certificate", "nameless"]);
+        assert_eq!(status, 2);
+        assert!(
+            stderr.starts_with("error: listener web validates no clients"),
             "{stderr}"
         );
     }
