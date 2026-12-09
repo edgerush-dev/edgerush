@@ -114,13 +114,16 @@ pub(super) fn advanced(bucket: &Rate, fields: Fields, advance: Advance, now: u64
     }
     let current = cycle_of(now, advance.cycle);
     let after_share = advance.others > 0 && fields.shared && step == Step::Next;
+    // Among the others and this one: an owner's answer of every participant there could be,
+    // which none gives, is still a share, never a division by nothing.
+    let sharing = advance.others.saturating_add(1);
     // What the cycle left: nothing while no cycle has set an allowance.
     let left = if fields.set { fields.left } else { 0 };
     let allowance = if after_share {
-        (advance.refill / (advance.others + 1)).max(1) + left
+        (advance.refill / sharing).max(1) + left
     } else {
         let sees = bucket.remaining_within(fields.arrival, bucket.units(now), advance.refill_units);
-        (sees / (advance.others + 1)).max(1) + left.min(1)
+        (sees / sharing).max(1) + left.min(1)
     };
     Fields {
         // Within the most whenever the contract fits (`fits`), which the proxy requires.
@@ -204,6 +207,21 @@ mod tests {
             bucket.remaining_within(first.arrival, bucket.units(4 * cycle), bucket.units(cycle))
                 / 2
         );
+    }
+
+    /// An owner saying every participant there could be admits the key — an answer no owner
+    /// gives, from a service gone wrong — leaves each cycle its least, one, sharing out the
+    /// copy or the refill alike: never a division by nothing.
+    #[test]
+    fn every_participant_admitting_leaves_a_cycle_its_least() {
+        let (bucket, advance) = tenth(u64::MAX);
+        let start = charged_at(&bucket, 1, 0);
+        let first = advanced(&bucket, start, advance, LENGTH);
+        assert!(first.shared, "the first shares out the copy");
+        assert_eq!(first.left, 1);
+        let next = advanced(&bucket, Fields { left: 0, ..first }, advance, 2 * LENGTH);
+        assert!(!next.shared, "the next shares out the refill");
+        assert_eq!(next.left, 1);
     }
 
     const LENGTH: u64 = 10_000_000;
