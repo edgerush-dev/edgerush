@@ -110,6 +110,7 @@ struct ByKey<'f> {
     client: Requester,
     fields: Option<&'f dyn HeaderLookup>,
     established: Option<Established<'f>>,
+    certificate: Option<&'f str>,
 }
 
 /// What a request's authentication established, for its limits' keys.
@@ -140,6 +141,9 @@ pub(crate) struct KeyedBy<'f> {
     pub(crate) fields: Option<&'f dyn HeaderLookup>,
     /// What its authentication established, if it passed one.
     pub(crate) established: Option<Established<'f>>,
+    /// The name its client certificate gives its client, where its rule asked one and it
+    /// passed: `auth.certificate`, beside what a method established.
+    pub(crate) certificate: Option<&'f str>,
     /// Where the limits it has no key for are marked, bit `n` for the `n`th of those it is
     /// under, as its keys are made: each lets it through uncounted, and counts it so
     /// (06 §2).
@@ -152,6 +156,7 @@ impl From<Requester> for KeyedBy<'_> {
             client,
             fields: None,
             established: None,
+            certificate: None,
             missing: None,
         }
     }
@@ -178,6 +183,9 @@ impl<F: edgerush_router::Fields + ?Sized> HeaderLookup for LookUp<'_, F> {
 
 impl Context for ByKey<'_> {
     fn text(&self, field: Text) -> Option<&str> {
+        if field == Text::Certificate {
+            return self.certificate;
+        }
         match (field, self.established?) {
             (Text::ApiKey, Established::Key(name)) | (Text::User, Established::User(name)) => {
                 Some(name)
@@ -1058,6 +1066,7 @@ pub(crate) fn with_keys<R, H: Held>(
         client: client.client,
         fields: client.fields,
         established: client.established,
+        certificate: client.certificate,
     };
     let mut used = 0;
     // The keys of limits with no key, bit `n` for the `n`th: first, as the rule orders them.

@@ -10,7 +10,7 @@ use super::{
 use crate::balance::Tried;
 use crate::connections::Kind;
 use crate::downstream::h1::connection::{self as h1, Answered};
-use crate::forwarding::{Client, Requester};
+use crate::forwarding::{Client, Requester, Shown};
 use crate::grpc::answer::{Answered as GrpcAnswered, is_grpc_answer};
 use crate::grpc::call::Call;
 use crate::head::Forwarded;
@@ -577,6 +577,7 @@ impl Worker {
             };
             let slots = directed.limit_slots.as_deref().unwrap_or_default();
             let established = established(rule, directed.verified.as_deref(), directed.caller);
+            let certificate = certified(rule, client);
             let dry = directed.limited & dry_runs(rule);
             let enforced = directed.limited & !dry;
             if enforced != 0 {
@@ -589,6 +590,7 @@ impl Worker {
                         client: requester,
                         fields: Some(&LookUp(head.outgoing())),
                         established,
+                        certificate,
                         missing: Some(&missing),
                     },
                 );
@@ -616,6 +618,7 @@ impl Worker {
                         client: requester,
                         fields: Some(&LookUp(head.outgoing())),
                         established,
+                        certificate,
                         missing: None,
                     };
                     return self.refused(listener, under, by, call, said, told).into();
@@ -634,6 +637,7 @@ impl Worker {
                     client: requester,
                     fields: Some(&LookUp(head.outgoing())),
                     established,
+                    certificate,
                     missing: None,
                 };
                 self.dry_run(under, by);
@@ -1112,6 +1116,7 @@ impl Proxy {
                         redirected.verified.as_deref(),
                         redirected.caller,
                     ));
+                    logging.certified(certified(redirected.rule, client));
                 }
                 return Ok(Directing::Redirect(Redirect {
                     rule: redirected
@@ -1139,6 +1144,7 @@ impl Proxy {
                 forward.verified.as_deref(),
                 forward.caller,
             ));
+            logging.certified(certified(forward.rule, client));
         }
         let endpoints = snapshot.endpoints.get(upstream).ok_or(Answer::NoBackend)?;
         let destinations = snapshot.destinations.of(upstream);
@@ -1576,6 +1582,17 @@ fn established<'r>(
         Some(CompiledMethod::ApiKey { keys, .. }) => keys.name(caller?).map(Established::Key),
         Some(CompiledMethod::Basic { users, .. }) => users.name(caller?).map(Established::User),
         Some(CompiledMethod::Invalid(_)) | None => None,
+    }
+}
+
+/// The name `client`'s certificate gives it, where `rule` asked a client certificate and a
+/// request of its passed: `auth.certificate`, for its limits' keys and its record. None
+/// where the rule asks none, or takes any certificate and took one of no name.
+fn certified<'r>(rule: &CompiledRule, client: &'r Client) -> Option<&'r str> {
+    rule.auth.as_ref()?.client_certificate.as_ref()?;
+    match client.shown()? {
+        Shown::Verified(Some(name)) => Some(name.as_str()),
+        Shown::Verified(None) | Shown::Unverified | Shown::Nothing => None,
     }
 }
 

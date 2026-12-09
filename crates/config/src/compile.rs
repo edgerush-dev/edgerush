@@ -3574,7 +3574,7 @@ pub enum Problem {
     LimitTwice,
     /// A key other than the client's address, what an authentication establishes, or none.
     #[error(
-        "`key`: `{0}` is not a key: `client`; `auth.principal`, a claim, `auth.claims[\"tenant\"]`, `auth.api_key` or `auth.user`; or `none` for one count for every request"
+        "`key`: `{0}` is not a key: `client`; `auth.principal`, a claim, `auth.claims[\"tenant\"]`, `auth.api_key`, `auth.user` or `auth.certificate`; or `none` for one count for every request"
     )]
     LimitKey(String),
     /// A limit keyed by the header its rule's authentication reads the credential from: it
@@ -8582,7 +8582,7 @@ rate_limiting: {{ mode: local{switch} }}
         assert_eq!(
             with(on, "path").unwrap_err(),
             [
-                r#"limit `k`: `key`: `path` is not a key: `client`; `auth.principal`, a claim, `auth.claims["tenant"]`, `auth.api_key` or `auth.user`; or `none` for one count for every request"#
+                r#"limit `k`: `key`: `path` is not a key: `client`; `auth.principal`, a claim, `auth.claims["tenant"]`, `auth.api_key`, `auth.user` or `auth.certificate`; or `none` for one count for every request"#
             ]
         );
     }
@@ -8611,7 +8611,7 @@ rate_limiting: {{ mode: local{switch} }}
         assert_eq!(
             refused(&format!("{{ name: k, key: auth.account, {bucket} }}")),
             [
-                r#"limit `k`: `key`: `auth.account` is not a key: `client`; `auth.principal`, a claim, `auth.claims["tenant"]`, `auth.api_key` or `auth.user`; or `none` for one count for every request"#
+                r#"limit `k`: `key`: `auth.account` is not a key: `client`; `auth.principal`, a claim, `auth.claims["tenant"]`, `auth.api_key`, `auth.user` or `auth.certificate`; or `none` for one count for every request"#
             ]
         );
         for rate in ["10/m", "0/s", "ten/s"] {

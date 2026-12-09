@@ -109,6 +109,9 @@ impl RuleAuth {
     /// names a rule's limits before it is compiled: the control plane.
     #[must_use]
     pub fn establishes(&self, needs: Method) -> bool {
+        if needs == Method::Certificate {
+            return self.client_certificate.is_some();
+        }
         matches!(
             (&self.method, needs),
             (Some(RuleMethod::Jwt(_)), Method::Jwt)
@@ -308,6 +311,9 @@ impl CompiledAuth {
     /// fields a limit's key may read.
     #[must_use]
     pub fn establishes(&self, needs: Method) -> bool {
+        if needs == Method::Certificate {
+            return self.client_certificate.is_some();
+        }
         matches!(
             (&self.method, needs),
             (Some(CompiledMethod::Jwt { .. }), Method::Jwt)

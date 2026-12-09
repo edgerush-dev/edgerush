@@ -31,6 +31,9 @@ pub enum Text {
     ApiKey,
     /// The user a request passed basic authentication as (stage 9).
     User,
+    /// The name a request's client certificate gives its client, where its rule asked one
+    /// and it passed (stage 9): its first URI SAN, else its first DNS SAN.
+    Certificate,
     /// The account behind it (stage 8).
     Account,
 }
@@ -68,6 +71,8 @@ pub enum Method {
     ApiKey,
     /// Basic authentication: its user.
     Basic,
+    /// A client certificate: its client's name.
+    Certificate,
 }
 
 /// What a request holds, as expressions read it: every answer borrowed from the request.

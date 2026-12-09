@@ -450,7 +450,7 @@ fn auth_results_are_keys_and_nothing_else_is() {
     assert_eq!(
         refused("auth.account"),
         [
-            r#"limit `k`: `key`: `auth.account` is not a key: `client`; `auth.principal`, a claim, `auth.claims["tenant"]`, `auth.api_key` or `auth.user`; or `none` for one count for every request"#
+            r#"limit `k`: `key`: `auth.account` is not a key: `client`; `auth.principal`, a claim, `auth.claims["tenant"]`, `auth.api_key`, `auth.user` or `auth.certificate`; or `none` for one count for every request"#
         ]
     );
     assert_eq!(refused(r#"'auth.claims[tenant]'"#).len(), 1);
@@ -1211,4 +1211,54 @@ fn client_certificate_names_that_cannot_be_listed_are_problems() {
             .iter()
             .any(|(_, _, problem)| *problem == Problem::CertificateNamesEmpty)
     );
+}
+
+/// A limit keyed by `auth.certificate` is on the rules asking a client certificate, beside
+/// a method or alone, and left off every other; beside a token, the token's limits too.
+#[test]
+fn a_limit_keyed_by_the_certificates_name_is_only_on_rules_asking_one() {
+    let yaml = format!(
+        r#"
+listeners:
+  web: {{ address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: shop
+    listeners: [web]
+    hostnames: [{{ name: shop.example.com, falls_through: false }}]
+    rules:
+      - matches: [{{ path: {{ prefix: /both }} }}]
+        auth: {{ client_certificate: {{}}, jwt: {{ issuers: [idp] }} }}
+        forward: {{ backends: [{{ upstream: u, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /certificate }} }}]
+        auth: {{ client_certificate: {{}} }}
+        forward: {{ backends: [{{ upstream: u, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /jwt }} }}]
+        auth: {{ jwt: {{ issuers: [idp] }} }}
+        forward: {{ backends: [{{ upstream: u, weight: 1 }}] }}
+      - matches: [{{ path: {{ prefix: /open }} }}]
+        forward: {{ backends: [{{ upstream: u, weight: 1 }}] }}
+upstreams: {{ u: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }} }}
+issuers: {{ idp: {{ issuer: 'https://idp.example.com/', keys: {{ jwks: '{}' }} }} }}
+rate_limiting: {{ mode: local }}
+"#,
+        jwks()
+    );
+    let mut config: Config = serde_saphyr::from_str(&yaml).unwrap();
+    config.limits = Some(
+        serde_saphyr::from_str(
+            r#"
+global: { rate_limits: [per-certificate, per-principal] }
+limits:
+  - { name: per-certificate, key: auth.certificate, model: { bucket: { rate: 100/s, burst: 1 } } }
+  - { name: per-principal, key: auth.principal, model: { bucket: { rate: 100/s, burst: 2 } } }
+"#,
+        )
+        .unwrap(),
+    );
+    let compiled = compile(&config).unwrap();
+    assert_eq!(names(&compiled, 0), ["per-certificate", "per-principal"]);
+    assert_eq!(names(&compiled, 1), ["per-certificate"]);
+    assert_eq!(names(&compiled, 2), ["per-principal"]);
+    assert!(names(&compiled, 3).is_empty());
+    assert!(compiled.unplaced_limits().is_empty());
 }

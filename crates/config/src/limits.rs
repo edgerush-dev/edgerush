@@ -323,7 +323,13 @@ fn rate(text: &str) -> Option<(NonZeroU64, NonZeroU64)> {
 
 /// The keys a limit may have that are what the gateway established, a claim apart: the
 /// client's address, and what an authentication establishes (07 §2).
-const ESTABLISHED_KEYS: [&str; 4] = ["client", "auth.principal", "auth.api_key", "auth.user"];
+const ESTABLISHED_KEYS: [&str; 5] = [
+    "client",
+    "auth.principal",
+    "auth.api_key",
+    "auth.user",
+    "auth.certificate",
+];
 
 /// Compiles the engine's limits, if there are any, the problems found pushed to `errors`.
 pub(crate) fn compile_limits(

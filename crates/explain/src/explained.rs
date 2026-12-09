@@ -7,7 +7,7 @@
 //! the very request routed. The text is made from what that gives and from the config as
 //! written.
 
-use crate::asked::{Asked, Invalid};
+use crate::asked::{Asked, Invalid, Shown};
 use edgerush_config::{
     CertificateName, Compiled, CompiledApiKeys, CompiledLimit, CompiledListener, CompiledMethod,
     CompiledModel, CompiledRule, CompiledUsers, Config, ConfigError, EncodedSlash, Filter,
@@ -527,6 +527,21 @@ fn text(
             if let Some(passed) = passed {
                 field(&mut lines, "passed", vec![passed]);
             }
+            // And the name its client certificate gave it, where its rule asked one.
+            let certified = forward
+                .rule
+                .auth
+                .as_ref()
+                .is_some_and(|auth| auth.client_certificate.is_some());
+            if certified
+                && let Some(Shown::Uri(name) | Shown::Dns(name)) = &asked.client_certificate
+            {
+                field(
+                    &mut lines,
+                    "passed",
+                    vec![format!("client certificate {name}")],
+                );
+            }
         }
         Ok(Decision::Redirect(redirected)) => {
             let location = String::from_utf8_lossy(redirected.location.as_bytes());
@@ -963,7 +978,6 @@ fn version_name(version: Version) -> &'static str {
 mod tests {
     use super::*;
     use crate::asked;
-    use crate::asked::Shown;
 
     /// Every kind of verdict and outcome: precedence by host, path and method; a header
     /// against a regex; a query decoded; a hostname that does not fall through; a redirect,
@@ -2046,6 +2060,10 @@ upstreams:
             "{text}"
         );
         assert!(text.contains("backends  web (weight 1)"), "{text}");
+        assert!(
+            text.ends_with("passed    client certificate spiffe://partners.example/acme/billing\n"),
+            "{text}"
+        );
         for (shown, answer) in [
             (Shown::None, "403 auth_certificate_missing"),
             (Shown::Unverified, "403 auth_certificate_unverified"),
