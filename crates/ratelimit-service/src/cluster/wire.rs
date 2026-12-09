@@ -90,6 +90,14 @@ pub enum Invalid {
     /// A check, or its answer, which the pod's task deals with itself: never the mode's.
     #[error("a check, not the mode's message")]
     Check,
+    /// A data plane's request under no rule, which no data plane sends: counted under none,
+    /// its key would never be forgotten and would be evicted last.
+    #[error("a data plane's request under no rule")]
+    NoRule,
+    /// A data plane's request to gather several keys, which no data plane sends: a request
+    /// gathered by one pod is not a mode the product has.
+    #[error("a data plane's request to gather several keys")]
+    Gather,
 }
 
 /// A mode's value as the wire carries it: a protobuf message of the mode's own.
@@ -1553,7 +1561,10 @@ pub fn mode_from_copy<V: Value>(
 }
 
 /// What a data plane asks, as the mode's message from `client`, the stream's: whoever the
-/// request says asks, it is the stream's client, and its first hop.
+/// request says asks, it is the stream's client, and its first hop. Only what a data plane
+/// sends is taken: a request under a rule. One under none would count a key that is never
+/// forgotten and is evicted last, and a request to gather several keys is the simulation's
+/// alone; a data plane's certificate is no leave to fill the store with either.
 ///
 /// # Errors
 ///
@@ -1561,6 +1572,9 @@ pub fn mode_from_copy<V: Value>(
 pub fn asked_from<V>(asking: Asking, client: NodeId) -> Result<SyncMessage<V>, Invalid> {
     match asking.asked.ok_or(Invalid::Missing)? {
         Asked::Request(request) => {
+            if request.rule.is_none() {
+                return Err(Invalid::NoRule);
+            }
             let mut message = request_from(request)?;
             if let SyncMessage::Request {
                 client: asker,
@@ -1575,11 +1589,7 @@ pub fn asked_from<V>(asking: Asking, client: NodeId) -> Result<SyncMessage<V>, I
             }
             Ok(message)
         }
-        Asked::Gather(gather) => Ok(SyncMessage::Gather {
-            client,
-            id: gather.id,
-            keys: keys_from_wire(gather.keys)?,
-        }),
+        Asked::Gather(_) => Err(Invalid::Gather),
         Asked::Check(_) => Err(Invalid::Check),
     }
 }
@@ -2597,7 +2607,8 @@ mod tests {
         }
 
         /// A data plane's request comes up its stream as it was asked, but for whom it names:
-        /// the stream's client, on its first hop.
+        /// the stream's client, on its first hop. One under no rule, which no data plane
+        /// sends, is refused: counted under none, its key would never be forgotten.
         #[test]
         fn a_data_planes_request_comes_up_its_stream_as_the_streams_client(
             message in mode_message(),
@@ -2609,6 +2620,10 @@ mod tests {
                 return Ok(());
             };
             let decoded = Asking::decode(asked.encode_to_vec().as_slice()).unwrap();
+            if matches!(message, SyncMessage::Request { rule: None, .. }) {
+                prop_assert_eq!(asked_from::<SyncValue>(decoded, client), Err(Invalid::NoRule));
+                return Ok(());
+            }
             let mut expected = message;
             if let SyncMessage::Request { client: asker, hops, via, .. } = &mut expected {
                 *asker = client;
@@ -2639,19 +2654,19 @@ mod tests {
             prop_assert_eq!(told_from(decoded).unwrap(), message);
         }
 
-        /// A request to gather comes up a data plane's stream as the stream's client asked it.
+        /// A request to gather, which no data plane sends (a request under several keys
+        /// gathered by one pod is not yet a mode), is refused on a data plane's stream,
+        /// whatever its keys.
         #[test]
-        fn a_request_to_gather_comes_up_as_the_streams_client(
+        fn a_request_to_gather_is_refused_on_a_data_planes_stream(
             id in any::<u64>(),
             keys in prop::collection::vec(any::<Key>(), 0..5),
             client in any::<u64>(),
         ) {
-            let gather = SyncMessage::Gather { client: 0, id, keys: keys.clone() };
+            let gather = SyncMessage::Gather { client: 0, id, keys };
             let asked = asking(gather).unwrap();
-            prop_assert_eq!(
-                asked_from::<SyncValue>(asked, client).unwrap(),
-                SyncMessage::Gather { client, id, keys }
-            );
+            let decoded = Asking::decode(asked.encode_to_vec().as_slice()).unwrap();
+            prop_assert_eq!(asked_from::<SyncValue>(decoded, client), Err(Invalid::Gather));
         }
 
         /// Every message the synchronous mode's pods send each other comes through the wire as

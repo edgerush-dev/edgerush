@@ -684,6 +684,13 @@ fn key_owned_by(table: &Table, owner: NodeId) -> Key {
         .unwrap()
 }
 
+/// A rule far from its limit, as a data plane's requests on a stream are each under one: a
+/// request under it is admitted and counts one.
+const ROOMY: Rule = Rule::Window {
+    per: 1_000_000,
+    window: ms(3_600_000),
+};
+
 /// A request under `key` from `client`, numbered `id`, its table `stamp`, held to `rule`.
 const fn request<V>(
     client: NodeId,
@@ -1087,8 +1094,11 @@ async fn pods_whose_stores_run_apart_form_and_answer_through_each_other() {
     let seed = cluster.pods[&1].relay.address.to_string();
     let mut plane = DataPlane::from_seed(&seed).await;
     let key = plane.key_of(3);
-    let id = plane.ask(3, |plane, id| plane.request(id, key, None)).await;
-    assert_eq!(plane.answer(3, id).await, Some(Answer::Counted(1)));
+    let id = plane
+        .ask(3, |plane, id| plane.request(id, key, Some(ROOMY)))
+        .await;
+    let answer = plane.answer(3, id).await;
+    assert!(matches!(answer, Some(Answer::Admitted(_))), "{answer:?}");
     cluster.start(4, config(), vec![seed]).await;
     let ids = (1..=4).collect();
     let taken = within(FORMED, || async {
@@ -1284,7 +1294,8 @@ async fn an_owner_cut_off_answers_not_serving() {
 }
 
 /// A data plane's stream is told the pod's table as it opens, and answered by its own numbers:
-/// a request counted at its owner, and one under several keys gathered, each key held once.
+/// a request admitted at its owner. What no data plane sends, a request under no rule or one
+/// to gather several keys, is refused: never answered, and nothing held for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_data_planes_stream_is_told_the_table_and_answered_by_number() {
     let _alone = ALONE.write().await;
@@ -1299,35 +1310,38 @@ async fn a_data_planes_stream_is_told_the_table_and_answered_by_number() {
     assert_eq!(named, (1..=3).collect());
     let key = key_owned_by(&table, 1);
     // Whoever it names, a request is the stream's own.
-    let asked = asking(request(42, 7, key, table.stamp(), None)).unwrap();
+    let asked = asking(request(42, 7, key, table.stamp(), Some(ROOMY))).unwrap();
     stream.up.send(asked).await.unwrap();
-    assert_eq!(
-        told_answer(&mut stream, 7, ANSWERED).await,
-        Some(Answer::Counted(1))
-    );
+    let answer = told_answer(&mut stream, 7, ANSWERED).await;
+    assert!(matches!(answer, Some(Answer::Admitted(_))), "{answer:?}");
     let others: Vec<(NodeId, Key)> = (2..=3)
         .map(|owner| (owner, key_owned_by(&table, owner)))
         .collect();
-    let mut answers = Vec::new();
-    for id in 8..8 + GATHER_TRIES {
-        let gather = ModeMessage::Gather {
-            client: 0,
-            id,
-            keys: others.iter().map(|(_, key)| *key).collect(),
-        };
-        stream.up.send(asking(gather).unwrap()).await.unwrap();
-        let answer = told_answer(&mut stream, id, ANSWERED).await;
-        answers.push(answer.clone());
-        if answer != Some(Answer::NotServing) {
-            break;
+    let unruled = asking(request(0, 8, others[0].1, table.stamp(), None)).unwrap();
+    stream.up.send(unruled).await.unwrap();
+    let gather = ModeMessage::Gather {
+        client: 0,
+        id: 9,
+        keys: others.iter().map(|(_, key)| *key).collect(),
+    };
+    stream.up.send(asking(gather).unwrap()).await.unwrap();
+    // Asked after both: either, had it been taken, would have been answered by the time this
+    // is, or within `GATHERED` after, as any answer from these pods is.
+    let after = asking(request(0, 10, key, table.stamp(), Some(ROOMY))).unwrap();
+    stream.up.send(after).await.unwrap();
+    let mut answered_ids = Vec::new();
+    let until = Instant::now() + ANSWERED;
+    while let Some(message) =
+        told(&mut stream, until.saturating_duration_since(Instant::now())).await
+    {
+        if let ModeMessage::Reply { id, .. } = message {
+            answered_ids.push(id);
         }
     }
-    assert_eq!(
-        answers.last(),
-        Some(&Some(Answer::Counted(0))),
-        "{answers:?}"
-    );
-    held_once(&cluster, 1, &others).await;
+    assert_eq!(answered_ids, [10], "answered {answered_ids:?}");
+    for (owner, key) in &others {
+        assert_eq!(held_at(cluster.pod(*owner), *key).await, None, "key {key}");
+    }
 }
 
 /// A data plane's check is answered on its stream by its number, each in turn, and counts
@@ -1533,9 +1547,10 @@ async fn a_data_plane_learns_the_table_from_a_seed_and_asks_each_key_of_its_owne
         let to = plane.plane.through(key, |_| false).unwrap();
         assert_eq!(to, owner);
         let id = plane
-            .ask(to, |plane, id| plane.request(id, key, None))
+            .ask(to, |plane, id| plane.request(id, key, Some(ROOMY)))
             .await;
-        assert_eq!(plane.answer(to, id).await, Some(Answer::Counted(1)));
+        let answer = plane.answer(to, id).await;
+        assert!(matches!(answer, Some(Answer::Admitted(_))), "{answer:?}");
         assert_eq!(held_at(cluster.pod(owner), key).await, Some(1), "key {key}");
     }
 }
@@ -1560,18 +1575,21 @@ async fn a_data_plane_behind_is_told_elsewhere_and_asks_the_owner_named() {
     assert!(later.learn(table.clone()));
     let key = DataPlane::with(later).key_of(2);
     assert_eq!(plane.plane.owner(key), Some(1));
-    let id = plane.ask(1, |plane, id| plane.request(id, key, None)).await;
+    let id = plane
+        .ask(1, |plane, id| plane.request(id, key, Some(ROOMY)))
+        .await;
     assert_eq!(plane.answer(1, id).await, Some(Answer::Elsewhere(None)));
     assert_eq!(plane.plane.stamp(), table.stamp());
     let to = plane.plane.through(key, |_| false).unwrap();
     assert_eq!(to, 2);
     let id = plane
-        .ask(to, |plane, id| plane.request(id, key, None))
+        .ask(to, |plane, id| plane.request(id, key, Some(ROOMY)))
         .await;
     // Counted once: the owner's answer and what it holds say so, as only an owner counts a key.
     // Pod 1 is not looked at: as one of the shard's replicas, which every pod of three is, it
     // holds the owner's count too once the copy comes.
-    assert_eq!(plane.answer(to, id).await, Some(Answer::Counted(1)));
+    let answer = plane.answer(to, id).await;
+    assert!(matches!(answer, Some(Answer::Admitted(_))), "{answer:?}");
     assert_eq!(held_at(cluster.pod(2), key).await, Some(1));
 }
 
@@ -1590,12 +1608,13 @@ async fn a_key_whose_owner_is_out_of_reach_is_forwarded_and_counted_once() {
     let to = plane.plane.through(key, |member| member == 2).unwrap();
     assert_ne!(to, 2);
     let id = plane
-        .ask(to, |plane, id| plane.request(id, key, None))
+        .ask(to, |plane, id| plane.request(id, key, Some(ROOMY)))
         .await;
     // Counted once: the owner's answer and what it holds say so, as only an owner counts a key.
     // The pod forwarding it is not looked at: as one of the shard's replicas, which every pod of
     // three is, it holds the owner's count too once the copy comes.
-    assert_eq!(plane.answer(to, id).await, Some(Answer::Counted(1)));
+    let answer = plane.answer(to, id).await;
+    assert!(matches!(answer, Some(Answer::Admitted(_))), "{answer:?}");
     assert_eq!(held_at(cluster.pod(2), key).await, Some(1));
 }
 

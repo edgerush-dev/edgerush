@@ -1837,17 +1837,23 @@ mod tests {
             told,
             load: Arc::default(),
         };
-        let gather = wire::asking(ModeMessage::Gather {
+        let request = wire::asking(ModeMessage::Request {
             client: 0,
             id: 1,
-            keys: Vec::new(),
+            key: 7,
+            stamp: (0, 0),
+            hops: 0,
+            via: None,
+            give_back: false,
+            rule: Some(edgerush_cluster_synchronous::Rule::Window { per: 1, window: 1 }),
+            receipt: 0,
         })
         .unwrap();
         let check = Asking {
             asked: Some(wire::Asked::Check(wire::Check { id: 9 })),
         };
         let Received(mut written) =
-            data_plane_stream::<Decide, _>(client, Asks([gather, check].into()));
+            data_plane_stream::<Decide, _>(client, Asks([request, check].into()));
         let wait = Duration::from_secs(1);
         let first = tokio::time::timeout(wait, received.recv()).await.unwrap();
         assert!(matches!(first, Some(Command::Ask(asker, _)) if asker == id));
