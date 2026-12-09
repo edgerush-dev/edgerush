@@ -165,7 +165,7 @@ impl Value {
     /// Counts one, under no rule.
     pub fn count_one(&mut self) {
         if let Self::Count { counted, .. } = self {
-            *counted += 1;
+            *counted = counted.saturating_add(1);
         } else {
             *self = Self::counted(1);
         }
@@ -174,7 +174,7 @@ impl Value {
     /// Gives one back, under no rule.
     pub const fn give_one(&mut self) {
         if let Self::Count { given, .. } = self {
-            *given += 1;
+            *given = given.saturating_add(1);
         }
     }
 
@@ -312,7 +312,24 @@ fn slot_length(window: Time, slots: u64) -> Time {
 /// The number of the window `key` is in at `at`, windows `window` long, counted from 1.
 fn window_number(key: Key, window: Time, at: Time) -> u64 {
     let window = window.max(1);
-    (at + mixed(key) % window) / window + 1
+    let phase = mixed(key) % window;
+    // Past the clock's range only for a window as long as the clock, wider then.
+    let number = at.checked_add(phase).map_or_else(
+        || {
+            u64::try_from((u128::from(at) + u128::from(phase)) / u128::from(window))
+                .unwrap_or(u64::MAX)
+        },
+        |phased| phased / window,
+    );
+    number.saturating_add(1)
+}
+
+/// What stands of a rolling window's slots: each counted less given back, the sum held to
+/// what a number holds.
+fn standing(slots: &BTreeMap<u64, (u64, u64)>) -> u64 {
+    slots.values().fold(0, |sum, (counted, given)| {
+        sum.saturating_add(counted.saturating_sub(*given))
+    })
 }
 
 impl Rule {
@@ -436,13 +453,17 @@ impl Rule {
         }
     }
 
-    /// A bucket's emission interval and tolerance: the time a request takes to drip back, and
-    /// how far ahead of now its next request may be due and still be admitted.
+    /// A bucket's emission interval and tolerance: the time a request takes to drip back, at
+    /// least a nanosecond, as none would admit every request; and how far ahead of now its
+    /// next request may be due and still be admitted, held to what the clock says. Config
+    /// refuses a bucket faster than one a nanosecond, so the interval's floor only holds a
+    /// rule no data plane sends.
     #[must_use]
     pub const fn interval_and_tolerance(per: u64, period: Time, burst: u64) -> (Time, Time) {
         let interval = period / if per == 0 { 1 } else { per };
+        let interval = if interval == 0 { 1 } else { interval };
         let burst = if burst == 0 { 1 } else { burst };
-        (interval, interval * (burst - 1))
+        (interval, interval.saturating_mul(burst - 1))
     }
 
     /// Charges `value`, under `key`, one at `at` if it has room: the receipt — the window or
@@ -473,7 +494,7 @@ impl Rule {
                 if counted.saturating_sub(*given) >= per {
                     return None;
                 }
-                *counted += 1;
+                *counted = counted.saturating_add(1);
                 Some(*window)
             }
             Self::Rolling {
@@ -487,14 +508,11 @@ impl Rule {
                 // before it; any older forgotten.
                 let oldest = slot.saturating_sub(slots_of(count) - 1);
                 slots.retain(|held, _| *held >= oldest);
-                let standing: u64 = slots
-                    .values()
-                    .map(|(counted, given)| counted.saturating_sub(*given))
-                    .sum();
-                if standing >= per {
+                if standing(slots) >= per {
                     return None;
                 }
-                slots.entry(slot).or_insert((0, 0)).0 += 1;
+                let charged = &mut slots.entry(slot).or_insert((0, 0)).0;
+                *charged = charged.saturating_add(1);
                 Some(slot)
             }
             Self::Bucket { per, period, burst } => {
@@ -507,7 +525,7 @@ impl Rule {
                 if next - at > tolerance {
                     return None;
                 }
-                *due = next + interval + credit;
+                *due = next.saturating_add(interval).saturating_add(credit);
                 Some(0)
             }
         }
@@ -536,7 +554,9 @@ impl Rule {
             ) => {
                 let length = slot_length(window, count);
                 slots.keys().next_back().map_or(0, |newest| {
-                    (newest + slots_of(count)).saturating_mul(length)
+                    newest
+                        .saturating_add(slots_of(count))
+                        .saturating_mul(length)
                 })
             }
             (Self::Bucket { .. }, Value::Bucket { due, .. }) => *due,
@@ -568,17 +588,16 @@ impl Rule {
             ) => {
                 let length = slot_length(window, count);
                 let net = |(counted, given): &(u64, u64)| counted.saturating_sub(*given);
-                let standing: u64 = slots.values().map(net).sum();
                 // The oldest slots that must leave the window for one more to fit, the last of
                 // them leaving it once its slot number and the window's have passed.
-                let excess = (standing + 1).saturating_sub(per);
-                let mut freed = 0;
+                let excess = standing(slots).saturating_add(1).saturating_sub(per);
+                let mut freed: u64 = 0;
                 slots
                     .iter()
                     .find_map(|(slot, counts)| {
-                        freed += net(counts);
+                        freed = freed.saturating_add(net(counts));
                         (excess > 0 && freed >= excess)
-                            .then(|| (slot + slots_of(count)).saturating_mul(length))
+                            .then(|| slot.saturating_add(slots_of(count)).saturating_mul(length))
                     })
                     .unwrap_or(0)
             }
@@ -598,13 +617,17 @@ impl Rule {
     /// back up to one request too many if it has refilled since (docs/23 §3).
     pub fn give_back(&self, value: &mut Value, receipt: u64) {
         match value {
-            Value::Count { window, given, .. } if *window == receipt => *given += 1,
+            Value::Count { window, given, .. } if *window == receipt => {
+                *given = given.saturating_add(1);
+            }
             Value::Slots(slots, _) => {
                 if let Some((_, given)) = slots.get_mut(&receipt) {
-                    *given += 1;
+                    *given = given.saturating_add(1);
                 }
             }
-            Value::Bucket { given, .. } if matches!(self, Self::Bucket { .. }) => *given += 1,
+            Value::Bucket { given, .. } if matches!(self, Self::Bucket { .. }) => {
+                *given = given.saturating_add(1);
+            }
             _ => {}
         }
     }
@@ -617,6 +640,7 @@ mod carry_tests;
 mod tests {
     use super::*;
     use edgerush_cluster::ms;
+    use proptest::prelude::*;
 
     fn count(window: u64, counted: u64, given: u64) -> Value {
         Value::Count {
@@ -942,5 +966,139 @@ mod tests {
             rule.admit(1, &mut value, at + ms(100)).is_some(),
             "not given back"
         );
+    }
+
+    /// A bucket whose burst at its rate is longer than the clock can say — one a day, a burst
+    /// of 300,000, 800 years — admits its burst from idle, as a tolerance held to the most
+    /// the clock says, never one wrapped round to a few hours.
+    #[test]
+    fn a_bucket_whose_burst_outlasts_the_clock_admits_it() {
+        let rule = Rule::Bucket {
+            per: 1,
+            period: 24 * ms(3_600_000),
+            burst: 300_000,
+        };
+        let (_, tolerance) = Rule::interval_and_tolerance(1, 24 * ms(3_600_000), 300_000);
+        assert_eq!(tolerance, Time::MAX);
+        let mut value = Value::default();
+        for admitted in 0..1_000 {
+            assert!(
+                rule.admit(1, &mut value, ms(5_000)).is_some(),
+                "refused after {admitted}"
+            );
+        }
+    }
+
+    /// A bucket faster than one request a nanosecond is held to one a nanosecond, its burst
+    /// at once: an emission interval of none would admit every request.
+    #[test]
+    fn a_bucket_faster_than_a_nanosecond_is_held_to_one_a_nanosecond() {
+        let rule = Rule::Bucket {
+            per: 2_000_000_000,
+            period: ms(1_000),
+            burst: 3,
+        };
+        assert_eq!(
+            Rule::interval_and_tolerance(2_000_000_000, ms(1_000), 3),
+            (1, 2)
+        );
+        let mut value = Value::default();
+        let at = ms(5_000);
+        for _ in 0..3 {
+            assert!(rule.admit(1, &mut value, at).is_some());
+        }
+        assert_eq!(rule.admit(1, &mut value, at), None);
+        assert!(rule.admit(1, &mut value, at + 1).is_some());
+    }
+
+    /// A number at the edges as often as anywhere: where arithmetic overflows.
+    fn edgy() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            Just(0),
+            Just(1),
+            Just(u64::MAX),
+            Just(u64::MAX - 1),
+            Just(u64::MAX / 2 + 1),
+            0u64..1_000,
+            any::<u64>(),
+        ]
+    }
+
+    fn any_rule() -> impl Strategy<Value = Rule> {
+        prop_oneof![
+            (edgy(), edgy()).prop_map(|(per, window)| Rule::Window { per, window }),
+            (edgy(), edgy(), edgy()).prop_map(|(per, window, slots)| Rule::Rolling {
+                per,
+                window,
+                slots
+            }),
+            (edgy(), edgy(), edgy()).prop_map(|(per, period, burst)| Rule::Bucket {
+                per,
+                period,
+                burst
+            }),
+        ]
+    }
+
+    fn any_basis() -> impl Strategy<Value = Basis> {
+        (edgy(), edgy()).prop_map(|(length, converted)| Basis { length, converted })
+    }
+
+    fn any_value() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            (edgy(), edgy(), edgy(), any_basis()).prop_map(|(window, counted, given, basis)| {
+                Value::Count {
+                    window,
+                    counted,
+                    given,
+                    basis,
+                }
+            }),
+            (
+                proptest::collection::btree_map(edgy(), (edgy(), edgy()), 0..4),
+                any_basis()
+            )
+                .prop_map(|(slots, basis)| Value::Slots(slots, basis)),
+            (edgy(), edgy(), any_basis()).prop_map(|(due, given, basis)| Value::Bucket {
+                due,
+                given,
+                basis
+            }),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4_096))]
+
+        /// Whatever a rule says and a value holds — from a data plane's request, a peer's
+        /// copy, a clock anywhere — the owner decides without a panic, overflow-checked as
+        /// these tests are built: a release build, which wraps, would decide from a number
+        /// wrapped round instead. A bucket's emission interval is never none.
+        #[test]
+        fn any_rule_decides_any_value_at_any_time(
+            rule in any_rule(),
+            value in any_value(),
+            key in any::<Key>(),
+            at in edgy(),
+            receipt in edgy(),
+        ) {
+            prop_assert!(rule.length() > 0);
+            if let Rule::Bucket { per, period, burst } = rule {
+                prop_assert!(Rule::interval_and_tolerance(per, period, burst).0 > 0);
+            }
+            let _ = rule.window_of(key, at);
+            let _ = rule.forget_at(key, &value);
+            let _ = rule.wait(key, &value, at);
+            let mut admitted = value.clone();
+            let _ = rule.admit(key, &mut admitted, at);
+            let _ = rule.forget_at(key, &admitted);
+            let _ = rule.wait(key, &admitted, at);
+            rule.give_back(&mut admitted, receipt);
+            let mut counted = value.clone();
+            counted.count_one();
+            counted.give_one();
+            let mut merged = value;
+            let _ = merged.merge(&admitted);
+        }
     }
 }
