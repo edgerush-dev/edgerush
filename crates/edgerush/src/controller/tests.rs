@@ -301,6 +301,13 @@ fn cluster_answer(path: &str) -> Answer {
             "discovery.k8s.io/v1",
             r#"{"metadata":{"name":"edgerush-controller-edge-a1","namespace":"edge","labels":{"kubernetes.io/service-name":"edgerush-controller-edge"}},"addressType":"IPv4","endpoints":[{"addresses":["10.244.0.6"],"conditions":{"ready":true}},{"addresses":["10.244.0.5"],"conditions":{"ready":false}}]},{"metadata":{"name":"web-b2","namespace":"edge","labels":{"kubernetes.io/service-name":"web"}},"addressType":"IPv4","endpoints":[{"addresses":["10.244.0.9"]}]}"#,
         ),
+        // The control plane's own Service, by its cluster IP, and another, which is not the
+        // gateway's.
+        "/api/v1/namespaces/edge/services" => list(
+            "Service",
+            "v1",
+            r#"{"metadata":{"name":"edgerush-controller-edge","namespace":"edge"},"spec":{"clusterIP":"10.96.0.20","ports":[{"port":443}]}},{"metadata":{"name":"web","namespace":"edge"},"spec":{"clusterIP":"10.96.0.30","ports":[{"port":80}]}}"#,
+        ),
         _ => answer(500, ""),
     }
 }
@@ -1359,7 +1366,8 @@ async fn each_config_translated_is_sent_to_a_data_plane_and_what_it_says_is_said
             reread: Duration::from_millis(20),
         },
         versions: Versions::new(7),
-        // The gateway's own pods: the control plane's Service's endpoints, ready or not.
+        // The gateway's own pods: the control plane's Service's endpoints, ready or not,
+        // and its cluster IP.
         own: Some(OwnPods {
             api: fake.client(&token("controller-serves-own", "secret"), Timing::default()),
             namespace: "edge".to_owned(),
@@ -1493,7 +1501,8 @@ async fn each_config_translated_is_sent_to_a_data_plane_and_what_it_says_is_said
     assert_eq!(
         gateway,
         [
-            "10.244.0.5".parse::<std::net::IpAddr>().unwrap(),
+            "10.96.0.20".parse::<std::net::IpAddr>().unwrap(),
+            "10.244.0.5".parse().unwrap(),
             "10.244.0.6".parse().unwrap()
         ]
     );
@@ -1630,7 +1639,8 @@ async fn a_data_plane_is_sent_nothing_until_the_gateways_pods_are_listed() {
         what,
         [
             Some(vec![
-                "10.244.0.5".parse::<std::net::IpAddr>().unwrap(),
+                "10.96.0.20".parse::<std::net::IpAddr>().unwrap(),
+                "10.244.0.5".parse().unwrap(),
                 "10.244.0.6".parse().unwrap()
             ]),
             None
@@ -1739,7 +1749,7 @@ async fn no_key_set_is_fetched_until_the_gateways_pods_are_listed() {
         first.map(String::as_str),
         Some(
             "the key set at http://10.244.0.5/keys not fetched: its host gave no address that \
-             may be connected to: 10.244.0.5 (one of the gateway's own pods)"
+             may be connected to: 10.244.0.5 (one of the gateway's own)"
         ),
         "{lines:?}"
     );

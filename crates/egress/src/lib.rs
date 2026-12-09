@@ -5,7 +5,7 @@
 //! reasons. Addresses a config lists are the operator's own, and are not looked at.
 //!
 //! A pure crate: no I/O; the addresses of the pod, the API server and the gateway's other
-//! pods are passed in.
+//! pods and their Services are passed in.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -28,7 +28,7 @@ pub enum Refusal {
     /// The API server's.
     ApiServer,
     /// One of the gateway's other pods: a data plane's, the control plane's or the
-    /// rate-limiting service's.
+    /// rate-limiting service's; or one of their Services' addresses that lead to them.
     Gateway,
 }
 
@@ -42,7 +42,7 @@ impl fmt::Display for Refusal {
             Self::Metadata => "a cloud's metadata service's",
             Self::Own => "one of the pod's own",
             Self::ApiServer => "the API server's",
-            Self::Gateway => "one of the gateway's own pods",
+            Self::Gateway => "one of the gateway's own",
         })
     }
 }
@@ -72,7 +72,7 @@ pub struct Denied {
     pub own: Vec<IpAddr>,
     /// The API server's, as the pod is given it.
     pub api_server: Option<IpAddr>,
-    /// The gateway's other pods', as the control plane names them.
+    /// The gateway's other pods' and their Services', as the control plane names them.
     pub gateway: Vec<IpAddr>,
 }
 
