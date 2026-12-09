@@ -851,7 +851,21 @@ pub(crate) fn config_routes(
                         // as any other, but for a redirect to HTTPS, which the data plane
                         // lets by (03 §5). Its auth first: a limit keyed by what one
                         // establishes is on it only where it asks for that one.
-                        rule.auth = auth.of_rule(&place);
+                        // A plain-HTTP request sent to https is not asked (03 §5); any
+                        // other on a port that validates no clients cannot show a
+                        // certificate.
+                        let to_https = gateway.ports.get(&listener.port)
+                            == Some(&edgerush_config::Protocol::Http)
+                            && rule.redirect.as_ref().is_some_and(|redirect| {
+                                redirect.scheme == Some(edgerush_config::Scheme::Https)
+                            });
+                        let unvalidated: &[u16] =
+                            if to_https || gateway.validated.contains_key(&listener.port) {
+                                &[]
+                            } else {
+                                std::slice::from_ref(&listener.port)
+                            };
+                        rule.auth = auth.of_rule(&place, unvalidated);
                         if rule.forward.is_some() {
                             rate_limits.forwards(&outcome.route);
                             rule.rate_limits = rate_limits.of_rule(&place, rule.auth.as_ref());

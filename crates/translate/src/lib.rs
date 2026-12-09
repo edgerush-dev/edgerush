@@ -1774,7 +1774,28 @@ fn translated(
         // Gateway is not an Ingress's parent (04 §4). Its auth is its own policy's, else the
         // Gateway's, which covers it, on every rule: a redirect to HTTPS is let by in the
         // data plane (03 §5).
-        let asks = auth.of_ingress(&object);
+        // The ports it is asked on that validate no clients: none where it is sent to https.
+        let unvalidated: BTreeSet<u16> = routes
+            .iter()
+            .filter(|route| {
+                !route.rules.iter().all(|rule| {
+                    rule.redirect
+                        .as_ref()
+                        .is_some_and(|redirect| redirect.scheme == Some(Scheme::Https))
+                })
+            })
+            .flat_map(|route| &route.listeners)
+            .filter_map(|name| served_on.get(name))
+            .filter(|listener| {
+                listener
+                    .tls
+                    .as_ref()
+                    .is_none_or(|tls| tls.client_validation.is_none())
+            })
+            .map(|listener| listener.address.port())
+            .collect();
+        let unvalidated: Vec<u16> = unvalidated.into_iter().collect();
+        let asks = auth.of_ingress(&object, &unvalidated);
         let under = rate_limits.of_ingress(&object, asks.as_ref());
         for rule in routes.iter_mut().flat_map(|route| &mut route.rules) {
             if rule.forward.is_some() {

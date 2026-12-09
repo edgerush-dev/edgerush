@@ -39,12 +39,15 @@ use crate::rate_limits::{GATEWAY_GROUP, INGRESS_GROUP, Place, Target, not_there,
 use crate::status::{AuthPolicyStatus, Condition, GatewayStatus, RouteStatus};
 use crate::{Cluster, Finding, GATEWAY_CONTROLLER, Object, Problem, namespace};
 use edgerush_config::{
-    ApiKeyAuth, BasicAuth, Clash, CompiledApiKeys, CompiledUsers, IssuerKeys, JwtAuth, JwtIssuer,
-    MOST_API_KEYS, MOST_ISSUERS, RuleAuth, RuleMethod, is_key_header, is_realm, set_aside_shared,
+    ApiKeyAuth, BasicAuth, CertificateName, Clash, ClientCertificateAuth, CompiledApiKeys,
+    CompiledUsers, IssuerKeys, JwtAuth, JwtIssuer, MOST_API_KEYS, MOST_CERTIFICATE_NAMES,
+    MOST_ISSUERS, RuleAuth, RuleMethod, certificate_name_fault, is_key_header, is_realm,
+    set_aside_shared,
 };
 use edgerush_jwt::KeySet;
 use edgerush_planes::auth_policy::{
-    AuthPolicy, AuthPolicyApiKey, AuthPolicyBasic, AuthPolicyJwtIssuers, AuthPolicySpec,
+    AuthPolicy, AuthPolicyApiKey, AuthPolicyBasic, AuthPolicyClientCertificate, AuthPolicyJwt,
+    AuthPolicyJwtIssuers, AuthPolicySpec,
 };
 use edgerush_planes::credentials;
 use k8s_openapi::api::core::v1::Secret;
@@ -91,6 +94,9 @@ struct Asked {
     /// What its Secret holds, where it asks an API key or a user and its Secret is looked
     /// at: by translation, never by the webhook.
     credentials: Option<Credentials>,
+    /// Whether it asks a client certificate and lists no names, taking any its port
+    /// verifies: said in its status.
+    any_certificate: bool,
 }
 
 /// What a policy's Secret of credentials holds, read.
@@ -176,6 +182,10 @@ pub(crate) struct Auth {
     overridden: RefCell<BTreeMap<usize, BTreeSet<usize>>>,
     /// The policies that apply to some rule, as rules are translated.
     applied: RefCell<BTreeSet<usize>>,
+    /// Of each policy asking a client certificate, the ports it applies to a rule on that
+    /// validate no clients, so that every request there is refused, as rules are
+    /// translated: said in its status.
+    unvalidated: RefCell<BTreeMap<usize, BTreeSet<u16>>>,
     /// What two of the sets of the policies applied both hold, set aside in each, once
     /// [`Auth::sets`] has written them.
     clashes: RefCell<Vec<Clash>>,
@@ -318,8 +328,10 @@ impl Auth {
 
     /// What a rule of a route of the Gateway API, served at `place`, asks: the policy that
     /// holds the rule, else the route, else the data plane's Gateway; none where none does,
-    /// or the one that does says `anonymous`.
-    pub(crate) fn of_rule(&self, place: &Place<'_>) -> Option<RuleAuth> {
+    /// or the one that does says `anonymous`. `unvalidated` is the rule's port where that
+    /// validates no clients and the rule asks its requests: a policy asking a client
+    /// certificate refuses every request there, and says so.
+    pub(crate) fn of_rule(&self, place: &Place<'_>, unvalidated: &[u16]) -> Option<RuleAuth> {
         let route = place.route;
         let on_route = |section: Option<&str>| {
             self.holder(
@@ -331,12 +343,13 @@ impl Auth {
             )
         };
         let rule = place.rule.and_then(|rule| on_route(Some(rule)));
-        self.most_specific(&[rule, on_route(None), self.on_gateway()])
+        self.most_specific(&[rule, on_route(None), self.on_gateway()], unvalidated)
     }
 
     /// What a rule of an Ingress `ingress` asks: the policy that holds the Ingress, else the
-    /// data plane's Gateway, which covers the Ingresses it serves too.
-    pub(crate) fn of_ingress(&self, ingress: &Object) -> Option<RuleAuth> {
+    /// data plane's Gateway, which covers the Ingresses it serves too. `unvalidated` are the
+    /// ports it is served and asked on that validate no clients, as [`Auth::of_rule`]'s.
+    pub(crate) fn of_ingress(&self, ingress: &Object, unvalidated: &[u16]) -> Option<RuleAuth> {
         let own = self.holder(
             INGRESS_GROUP,
             "Ingress",
@@ -344,7 +357,7 @@ impl Auth {
             &ingress.name,
             None,
         );
-        self.most_specific(&[own, self.on_gateway()])
+        self.most_specific(&[own, self.on_gateway()], unvalidated)
     }
 
     /// The issuers the rules translated trust, as the config names them: those of each
@@ -539,7 +552,11 @@ impl Auth {
             .filter(|(_, judged)| !judged.ancestors.is_empty())
             .filter(|(_, judged)| judged.unimplementable.is_none())
             .map(|(at, judged)| {
-                let mut conditions = vec![accepted(judged)];
+                let mut accepted = accepted(judged);
+                if accepted.status {
+                    accepted.message = self.certificate_notes(at, judged).join("; ");
+                }
+                let mut conditions = vec![accepted];
                 if judged.asked.jwt {
                     conditions.push(resolved(&judged.asked));
                 } else if let Some(credentials) = &judged.asked.credentials {
@@ -567,6 +584,26 @@ impl Auth {
                 }
             })
             .collect()
+    }
+
+    /// What the status of `judged`, at `at`, says of the client certificate it asks, if it
+    /// asks one: that it takes any its port verifies, where it lists no names, and each port
+    /// it applies to a rule on that validates no clients, every request there refused.
+    fn certificate_notes(&self, at: usize, judged: &Judged) -> Vec<String> {
+        let mut notes = Vec::new();
+        if judged.asked.any_certificate {
+            notes.push("takes any certificate its port verifies".to_owned());
+        }
+        let on = match &self.gateway {
+            Some(gateway) => format!(" of {gateway}"),
+            None => String::new(),
+        };
+        if let Some(ports) = self.unvalidated.borrow().get(&at) {
+            notes.extend(ports.iter().map(|port| {
+                format!("refuses every request on port {port}{on}, which validates no clients")
+            }));
+        }
+        notes
     }
 
     /// The policy that holds the target of `kind` of `group` named `name` in `namespace`,
@@ -602,10 +639,21 @@ impl Auth {
     }
 
     /// What a rule asks under the policies that hold `levels`, most specific first: the
-    /// first's, each other one said to be replaced by it.
-    fn most_specific(&self, levels: &[Option<usize>]) -> Option<RuleAuth> {
+    /// first's, each other one said to be replaced by it; and, where it asks a client
+    /// certificate, each of `unvalidated`, ports that validate no clients, said of it.
+    fn most_specific(&self, levels: &[Option<usize>], unvalidated: &[u16]) -> Option<RuleAuth> {
         let mut held = levels.iter().flatten().copied();
         let applies = held.next()?;
+        let asks_certificate = self.judged[applies]
+            .rule_auth()
+            .is_some_and(|auth| auth.client_certificate.is_some());
+        if asks_certificate && !unvalidated.is_empty() {
+            self.unvalidated
+                .borrow_mut()
+                .entry(applies)
+                .or_default()
+                .extend(unvalidated);
+        }
         for replaced in held {
             self.overridden
                 .borrow_mut()
@@ -706,20 +754,36 @@ fn asked(
         invalid: Some(why.to_owned()),
         ..Asked::default()
     };
-    // Its CRD has it say exactly one; a policy that says none never opens anything.
-    let says = [
+    // Its CRD has it say `anonymous` alone, or a client certificate, one method, or both; a
+    // policy that says none never opens anything.
+    let methods = [
         ("jwt", spec.jwt.is_some()),
         ("apiKey", spec.api_key.is_some()),
         ("basic", spec.basic.is_some()),
-        ("anonymous", spec.anonymous.is_some()),
     ];
-    let said: Vec<&str> = says
+    let said: Vec<&str> = methods
         .iter()
         .filter(|(_, says)| *says)
         .map(|(name, _)| *name)
         .collect();
-    if said.is_empty() {
-        return invalid("it says none of jwt, apiKey, basic and anonymous");
+    let certificate = spec.client_certificate.as_ref();
+    if spec.anonymous.is_some() {
+        let beside: Vec<&str> = said
+            .iter()
+            .copied()
+            .chain(certificate.map(|_| "clientCertificate"))
+            .collect();
+        if beside.is_empty() {
+            // Anonymous: nothing asked.
+            return Asked::default();
+        }
+        return invalid(&format!(
+            "it says anonymous beside {}, where anonymous stands alone",
+            beside.join(" and ")
+        ));
+    }
+    if said.is_empty() && certificate.is_none() {
+        return invalid("it says none of jwt, apiKey, basic, clientCertificate and anonymous");
     }
     if said.len() > 1 {
         return invalid(&format!(
@@ -727,15 +791,34 @@ fn asked(
             said.join(" and ")
         ));
     }
-    if let Some(api_key) = &spec.api_key {
-        return api_key_asked(object, api_key, secrets);
+    let asked = if let Some(api_key) = &spec.api_key {
+        api_key_asked(object, api_key, secrets)
+    } else if let Some(basic) = &spec.basic {
+        basic_asked(object, basic, secrets)
+    } else if let Some(jwt) = &spec.jwt {
+        jwt_asked(object, jwt, fetched, platform)
+    } else {
+        Asked::default()
+    };
+    match certificate {
+        Some(certificate) => certificate_asked(asked, certificate),
+        None => asked,
     }
-    if let Some(basic) = &spec.basic {
-        return basic_asked(object, basic, secrets);
-    }
-    let Some(jwt) = &spec.jwt else {
-        // Anonymous: nothing asked.
-        return Asked::default();
+}
+
+/// What a policy, `object`, asking a token as `jwt` says asks: its issuers named for the
+/// config as `<namespace>/<name>/<position>`, their keys fetched as `fetched` holds them,
+/// where the platform permits as `platform` says.
+fn jwt_asked(
+    object: &Object,
+    jwt: &AuthPolicyJwt,
+    fetched: &BTreeMap<String, FetchedKeys>,
+    platform: &KeyFetch,
+) -> Asked {
+    let invalid = |why: &str| Asked {
+        auth: Some(RuleAuth::invalid(why.to_owned())),
+        invalid: Some(why.to_owned()),
+        ..Asked::default()
     };
     let mut issuers = Vec::new();
     let mut unusable = Vec::new();
@@ -824,6 +907,66 @@ fn asked(
         invalid: None,
         jwt: true,
         credentials: None,
+        any_certificate: false,
+    }
+}
+
+/// What a policy asking `asked` beside a client certificate, `certificate`, asks: the
+/// certificate, checked first, of a name it lists; nothing that can pass where what it asks
+/// beside cannot be served, or a name it lists cannot be one. Its CRD has each name one; one
+/// that came otherwise would have the data plane refuse the whole config.
+fn certificate_asked(asked: Asked, certificate: &AuthPolicyClientCertificate) -> Asked {
+    if asked.invalid.is_some() {
+        return asked;
+    }
+    let invalid = |why: String| Asked {
+        auth: Some(RuleAuth::invalid(why.clone())),
+        invalid: Some(why),
+        ..Asked::default()
+    };
+    let names = match &certificate.subject_alt_names {
+        None => None,
+        Some(listed) => {
+            if listed.is_empty() || listed.len() > MOST_CERTIFICATE_NAMES {
+                return invalid(format!(
+                    "its client certificate lists {} names, where it lists 1 to                      {MOST_CERTIFICATE_NAMES}, or none for any",
+                    listed.len()
+                ));
+            }
+            let mut names = Vec::with_capacity(listed.len());
+            for entry in listed {
+                let name = match (entry.r#type.as_str(), &entry.hostname, &entry.uri) {
+                    ("Hostname", Some(hostname), None) => {
+                        CertificateName::Hostname(hostname.clone())
+                    }
+                    ("URI", None, Some(uri)) => CertificateName::Uri(uri.clone()),
+                    ("URIPrefix", None, Some(uri)) => CertificateName::UriPrefix(uri.clone()),
+                    (kind, ..) => {
+                        return invalid(format!(
+                            "a name of its client certificate's of type {kind} says other than                              a hostname for a Hostname, or a uri for a URI or a URIPrefix"
+                        ));
+                    }
+                };
+                if let Some(why) = certificate_name_fault(&name) {
+                    let text = entry.hostname.as_deref().or(entry.uri.as_deref());
+                    return invalid(format!(
+                        "its client certificate's name {} cannot be one: {why}",
+                        text.unwrap_or_default()
+                    ));
+                }
+                names.push(name);
+            }
+            Some(names)
+        }
+    };
+    let any_certificate = names.is_none();
+    Asked {
+        auth: Some(RuleAuth {
+            client_certificate: Some(ClientCertificateAuth { names }),
+            method: asked.auth.and_then(|auth| auth.method),
+        }),
+        any_certificate,
+        ..asked
     }
 }
 

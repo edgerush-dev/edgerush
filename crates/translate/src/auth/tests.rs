@@ -506,7 +506,7 @@ fn a_policy_alone_is_refused_where_an_issuer_cannot_be_served() {
             )),
             &KeyFetch::default()
         ),
-        Some("it says jwt and anonymous, where a policy says one of them".to_owned())
+        Some("it says anonymous beside jwt, where anonymous stands alone".to_owned())
     );
     let refused = |asks: &str| auth_policy_refused_alone(&spec(asks), &KeyFetch::default());
     let key = |header: &str| {
@@ -522,8 +522,44 @@ fn a_policy_alone_is_refused_where_an_issuer_cannot_be_served() {
     );
     assert_eq!(
         refused(""),
-        Some("it says none of jwt, apiKey, basic and anonymous".to_owned())
+        Some("it says none of jwt, apiKey, basic, clientCertificate and anonymous".to_owned())
     );
+    // A client certificate stands beside one method, never beside anonymous or two.
+    let any = "clientCertificate: {}";
+    assert_eq!(refused(any), None);
+    assert_eq!(refused(&format!("{any}\n{}", key("x-api-key"))), None);
+    assert_eq!(
+        refused(&format!("{any}\nanonymous: {{}}")),
+        Some("it says anonymous beside clientCertificate, where anonymous stands alone".to_owned())
+    );
+    assert_eq!(
+        refused(&format!("{any}\n{}\n{}", key("x-api-key"), basic("shop"))),
+        Some("it says apiKey and basic, where a policy says one of them".to_owned())
+    );
+    // A name the data plane would not take, refused as the CRD's rules would.
+    for (names, why) in [
+        (
+            "[{ type: Hostname, hostname: UP.example }]",
+            "its client certificate's name UP.example cannot be one",
+        ),
+        (
+            "[{ type: URIPrefix, uri: 'spiffe://td/acme' }]",
+            "its client certificate's name spiffe://td/acme cannot be one",
+        ),
+        (
+            "[{ type: URI, hostname: a.example }]",
+            "a name of its client certificate's of type URI says other than",
+        ),
+        ("[]", "its client certificate lists 0 names"),
+    ] {
+        let said = refused(&format!(
+            "clientCertificate: {{ subjectAltNames: {names} }}"
+        ));
+        assert!(
+            said.as_deref().is_some_and(|said| said.starts_with(why)),
+            "{names}: {said:?}"
+        );
+    }
     for header in ["Authorization", "x api key"] {
         assert_eq!(
             refused(&key(header)),
@@ -1532,4 +1568,160 @@ fn policies_naming_one_secret_share_its_set() {
         Some("acme")
     );
     assert_eq!(report(&translation), Vec::<String>::new());
+}
+
+/// A client certificate beside a token is written beside it on each rule the policy
+/// applies to, its names as the data plane takes them; alone, it asks nothing more. A
+/// policy listing none says it takes any certificate verified; one applying to a rule on a
+/// port that validates no clients names the port, every request there refused, `Accepted`
+/// still.
+#[test]
+fn a_client_certificate_is_written_beside_a_token_and_its_notes_said() {
+    let names = "subjectAltNames: [{ type: URI, uri: 'spiffe://partners.example/acme/billing' }, \
+                 { type: Hostname, hostname: '*.acme.example' }, \
+                 { type: URIPrefix, uri: 'spiffe://partners.example/beta/' }]";
+    let policies = [
+        policy(
+            "partners",
+            1,
+            &on("HTTPRoute", "other", None),
+            &format!(
+                "clientCertificate: {{ {names} }}\n  {}",
+                jwt("https://idp.example/", &good())
+            ),
+        ),
+        policy(
+            "staff",
+            2,
+            &on("HTTPRoute", "web", None),
+            "clientCertificate: {}",
+        ),
+    ]
+    .concat();
+    let translation = translated(&policies);
+    let Some(RuleAuth {
+        client_certificate: Some(certificate),
+        method: Some(RuleMethod::Jwt(_)),
+    }) = &auth_of(&translation, "httproute/shop/other/")[0]
+    else {
+        panic!("{:?}", auth_of(&translation, "httproute/shop/other/"));
+    };
+    assert_eq!(
+        certificate.names,
+        Some(vec![
+            CertificateName::Uri("spiffe://partners.example/acme/billing".to_owned()),
+            CertificateName::Hostname("*.acme.example".to_owned()),
+            CertificateName::UriPrefix("spiffe://partners.example/beta/".to_owned()),
+        ])
+    );
+    let any = Some(RuleAuth {
+        client_certificate: Some(edgerush_config::ClientCertificateAuth { names: None }),
+        method: None,
+    });
+    assert_eq!(
+        auth_of(&translation, "httproute/shop/web/"),
+        [any.clone(), any]
+    );
+    // The Gateway's one listener is plain HTTP on 8080: every request there is refused.
+    let refusing =
+        "refuses every request on port 8080 of Gateway shop/web, which validates no clients";
+    let said = statuses(&translation);
+    assert!(
+        said.iter()
+            .any(|status| status.contains("AuthPolicy shop/partners")
+                && status.contains(&format!("Accepted=True/Accepted ({refusing})"))),
+        "{said:#?}"
+    );
+    assert!(
+        said.iter()
+            .any(|status| status.contains("AuthPolicy shop/staff")
+                && status.contains(&format!(
+                    "Accepted=True/Accepted (takes any certificate its port verifies; {refusing})"
+                ))),
+        "{said:#?}"
+    );
+}
+
+/// A name the data plane would not take cannot be served: 500 on what the policy applies
+/// to, `Accepted` false, never a config the data plane refuses.
+#[test]
+fn a_client_certificate_name_that_cannot_be_one_cannot_be_served() {
+    let translation = translated(&policy(
+        "partners",
+        1,
+        &on("HTTPRoute", "other", None),
+        "clientCertificate: { subjectAltNames: [{ type: URIPrefix, uri: 'spiffe://td/acme/../x/' }] }",
+    ));
+    assert!(
+        matches!(
+            &auth_of(&translation, "httproute/shop/other/")[0],
+            Some(auth) if auth.invalid_why().is_some_and(|why| why.starts_with("its client certificate's name spiffe://td/acme/../x/ cannot be one"))
+        ),
+        "{:?}",
+        auth_of(&translation, "httproute/shop/other/")
+    );
+    assert!(
+        statuses(&translation)
+            .iter()
+            .any(|status| status.contains("Accepted=False/Invalid")),
+        "{:#?}",
+        statuses(&translation)
+    );
+}
+
+/// A RateLimitPolicy's limit keyed by `Certificate` is on the rules whose AuthPolicy asks a
+/// client certificate, beside a token or alone, written as the limits file writes it, and
+/// left off every other; one on no rule says the check it waits for.
+#[test]
+fn a_limit_keyed_by_the_certificates_name_is_on_the_rules_that_ask_one() {
+    let plane = limiting("");
+    let policies = [
+        policy(
+            "partners",
+            1,
+            &on("HTTPRoute", "other", None),
+            &format!(
+                "clientCertificate: {{}}\n  {}",
+                jwt("https://idp.example/", &good())
+            ),
+        ),
+        policy("open", 2, &on("HTTPRoute", "web", None), "anonymous: {}"),
+    ]
+    .concat();
+    let translation = translated_limiting(
+        &plane,
+        &policies,
+        vec![limits_by(&["Certificate", "Principal"])],
+    );
+    assert_eq!(
+        limits_of(&translation, "httproute/shop/other/"),
+        [vec![
+            "per-certificate".to_owned(),
+            "per-principal".to_owned()
+        ]]
+    );
+    assert_eq!(
+        limits_of(&translation, "httproute/shop/web/"),
+        [Vec::<String>::new(), Vec::new()]
+    );
+    let written = translation
+        .config
+        .limits
+        .as_ref()
+        .and_then(|limits| {
+            limits
+                .limits
+                .iter()
+                .find(|limit| limit.name == "per-certificate")
+        })
+        .map(|limit| limit.key.clone());
+    assert_eq!(written.as_deref(), Some("auth.certificate"));
+    let unplaced = translated_limiting(&plane, "", vec![limits_by(&["Certificate"])]);
+    let said = report(&unplaced);
+    let note = on_no_route(
+        "per-certificate",
+        "Certificate",
+        "a client certificate's check",
+    );
+    assert!(said.iter().any(|line| line.contains(&note)), "{said:#?}");
 }

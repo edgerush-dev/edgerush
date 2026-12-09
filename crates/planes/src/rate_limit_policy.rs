@@ -71,11 +71,12 @@ pub struct RateLimitPolicyLimits {
     /// * APIKey: the name of the API key the request passed with.
     /// * User: the user the request passed basic authentication as.
     /// * Principal: the issuer and subject of the JSON Web Token the request passed with, together.
+    /// * Certificate: the name the request's client certificate gives it, its first URI SAN, else its first DNS SAN.
     ///
     /// A limit keyed by what an AuthPolicy establishes is on the rules whose
     /// AuthPolicy asks for it alone, and left off every other.
     ///
-    /// The schema's values: `Client`, `None`, `APIKey`, `User`, `Principal`. Another is read as it is.
+    /// The schema's values: `Client`, `None`, `APIKey`, `User`, `Principal`, `Certificate`. Another is read as it is.
     #[serde(default)]
     pub key: String,
     /// Match is the requests it applies to; every request when left out.

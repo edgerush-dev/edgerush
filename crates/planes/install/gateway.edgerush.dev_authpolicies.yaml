@@ -29,7 +29,8 @@ spec:
         description: |-
           AuthPolicy says who the requests its targets serve must be: a JSON Web Token of an
           issuer it trusts, an API key of a caller its Secret holds, or a user its Secret
-          holds, by basic authentication; or, under a less specific policy, anyone
+          holds, by basic authentication; a client certificate its port verified, of a name
+          it lists, alone or beside one of those; or, under a less specific policy, anyone
           (`anonymous`). The most specific policy applies, whole: a rule's, then its route's
           or Ingress's, then its Gateway's; nothing is merged between them. A Gateway's
           covers the Ingresses its data plane serves too, as their least specific. A policy
@@ -55,8 +56,8 @@ spec:
             type: object
           spec:
             description: |-
-              Spec is where the policy applies and what it asks there: `jwt`, `apiKey`,
-              `basic` or `anonymous`, exactly one of them.
+              Spec is where the policy applies and what it asks there: `anonymous` alone;
+              or `clientCertificate`, one of `jwt`, `apiKey` and `basic`, or both.
             properties:
               anonymous:
                 description: |-
@@ -150,6 +151,67 @@ spec:
                 required:
                 - realm
                 - secretRef
+                type: object
+              clientCertificate:
+                description: |-
+                  ClientCertificate asks a certificate the port's client validation (the
+                  Gateway's spec.tls.frontend) verified at the handshake, of a name it
+                  takes, checked before any jwt, apiKey or basic beside it, both then
+                  needed. A client's name is its certificate's first URI SAN, else its first
+                  DNS SAN, 1 to 2,048 bytes of visible ASCII, or it has none. No
+                  certificate, one that did not verify, or one of a name not taken is
+                  answered 403; on a port that validates no clients, every request is.
+                properties:
+                  subjectAltNames:
+                    description: |-
+                      SubjectAltNames are the names it takes, 1 to 64: a Hostname, exact or
+                      under a leftmost `*.` (one label or more, never the domain itself),
+                      case ignored; a URI, byte for byte; or a URIPrefix ending in `/`, taking
+                      a URI that goes on with one or more segments, none empty, `.` or `..`,
+                      and no `%`, `?` or `#`. Left out, any certificate the port verified
+                      passes, one of no name too.
+                    items:
+                      description: SubjectAltName is one name a client may have.
+                      properties:
+                        hostname:
+                          description: |-
+                            Hostname is a DNS name, as Gateway API writes a hostname: lower
+                            case, a leftmost `*.` at most. With type Hostname alone.
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^(\*\.)?[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                        type:
+                          description: |-
+                            Type is the kind of name: Hostname, URI or URIPrefix.
+                          enum:
+                          - Hostname
+                          - URI
+                          - URIPrefix
+                          type: string
+                        uri:
+                          description: |-
+                            URI is a URI with a scheme and an authority, of visible ASCII;
+                            for URIPrefix, the start of URIs, ending in `/`. With type URI or
+                            URIPrefix alone.
+                          maxLength: 2048
+                          minLength: 1
+                          type: string
+                      required:
+                      - type
+                      type: object
+                      x-kubernetes-validations:
+                      - message: a Hostname says hostname, and a URI or URIPrefix says uri, and nothing else
+                        rule: 'self.type == ''Hostname'' ? (has(self.hostname) && !has(self.uri)) : (has(self.uri) && !has(self.hostname))'
+                      - message: a hostname is no IP address
+                        rule: '!has(self.hostname) || !isIP(self.hostname)'
+                      - message: a uri has a scheme and an authority, and is visible ASCII alone
+                        rule: '!has(self.uri) || (self.uri.matches(''^[!-~]+$'') && self.uri.matches(''^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]+''))'
+                      - message: a URIPrefix ends in `/`, its segments none empty, `.` or `..`, and holds no `%`, `?` or `#`
+                        rule: 'self.type != ''URIPrefix'' || self.uri.matches(''^[A-Za-z][A-Za-z0-9+.-]*://[^/?#%]+/([^/?#%]+/)*$'') && !self.uri.matches(''/[.][.]?/'')'
+                    maxItems: 64
+                    minItems: 1
+                    type: array
                 type: object
               jwt:
                 description: |-
@@ -312,8 +374,8 @@ spec:
             - targetRefs
             type: object
             x-kubernetes-validations:
-            - message: a policy says `jwt`, `apiKey`, `basic` or `anonymous`, exactly one of them
-              rule: '[has(self.jwt), has(self.apiKey), has(self.basic), has(self.anonymous)].filter(says, says).size() == 1'
+            - message: a policy says `anonymous` alone, or `clientCertificate`, one of `jwt`, `apiKey` and `basic`, or both
+              rule: 'has(self.anonymous) ? !(has(self.jwt) || has(self.apiKey) || has(self.basic) || has(self.clientCertificate)) : ([has(self.jwt), has(self.apiKey), has(self.basic)].filter(says, says).size() + (has(self.clientCertificate) ? 1 : 0) >= 1 && [has(self.jwt), has(self.apiKey), has(self.basic)].filter(says, says).size() <= 1)'
           status:
             description: |-
               Status is what each controller reports of the policy, by ancestor, as Gateway
