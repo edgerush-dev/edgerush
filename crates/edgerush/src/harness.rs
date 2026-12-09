@@ -506,12 +506,13 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
         })?;
     let _first = logged.set(Arc::clone(&proxy));
     // Before anything is discovered or resolved, so that nothing is sent to these first.
+    let pod_ips = std::env::var("POD_IPS").ok();
     let mut denied = denied(
-        std::env::var("POD_IPS").ok().as_deref(),
+        pod_ips.as_deref(),
         std::env::var("KUBERNETES_SERVICE_HOST").ok().as_deref(),
     );
     denied.gateway = gateway;
-    if let Some(warning) = own_unknown(&denied, cluster.is_ok()) {
+    for warning in own_unknown(pod_ips.as_deref(), cluster.is_ok()) {
         say(stderr, format_args!("{warning}"));
     }
     if let Some(warning) = unrestricted_from_start {
@@ -1619,7 +1620,7 @@ fn kubernetes(proxy: Arc<Proxy>, api: ApiServer, tell: &Sender<Told>) -> io::Res
 /// What the data plane refuses to send to beside the ranges none sends to (03 §6): the pod's
 /// own addresses, `pod_ips` as the Downward API gives `status.podIPs`, comma-separated; and
 /// the API server's, `api_server` as a pod is given it. What is not an address is passed
-/// over: outside a cluster there are none.
+/// over: outside a cluster there are none, and in `pod_ips` it is said ([`own_unknown`]).
 fn denied(pod_ips: Option<&str>, api_server: Option<&str>) -> edgerush_proxy::egress::Denied {
     edgerush_proxy::egress::Denied {
         own: pod_ips
@@ -1710,13 +1711,36 @@ fn unplaced(config: &Compiled) -> Vec<String> {
         .collect()
 }
 
-/// What is said of a data plane in a cluster that was not given its own addresses: that it
-/// sends to them until something else names them (03 §6). Nothing, outside a cluster, where
-/// there is no pod.
-fn own_unknown(denied: &edgerush_proxy::egress::Denied, in_cluster: bool) -> Option<&'static str> {
-    (in_cluster && denied.own.is_empty()).then_some(
-        "POD_IPS is not set: the pod's own addresses are not refused as upstream endpoints          until the control plane names them; set it from status.podIPs (03 §6)",
-    )
+/// What is said of the pod's own addresses as `pod_ips` gives them (03 §6): each entry that
+/// is not an IP address, which is passed over; and, for a data plane in a cluster that read
+/// none, that it sends to its own until something else names them. Outside a cluster there
+/// is no pod, and nothing in `POD_IPS` is expected.
+fn own_unknown(pod_ips: Option<&str>, in_cluster: bool) -> Vec<String> {
+    let (read, unread): (Vec<&str>, Vec<&str>) = pod_ips
+        .into_iter()
+        .flat_map(|ips| ips.split(','))
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .partition(|entry| entry.parse::<std::net::IpAddr>().is_ok());
+    let mut said: Vec<String> = unread
+        .iter()
+        .map(|entry| {
+            format!(
+                "POD_IPS holds `{entry}`, which is not an IP address: it is passed over (03 §6)"
+            )
+        })
+        .collect();
+    if in_cluster && read.is_empty() {
+        let given = if unread.is_empty() {
+            "is not set"
+        } else {
+            "holds no IP address"
+        };
+        said.push(format!(
+            "POD_IPS {given}: the pod's own addresses are not refused as upstream endpoints until the control plane names them; set it from status.podIPs (03 §6)"
+        ));
+    }
+    said
 }
 
 /// Resolves the names the running config's upstreams resolve, of the nameservers
@@ -2057,13 +2081,32 @@ limits:
 
     #[test]
     fn a_data_plane_in_a_cluster_not_given_its_own_addresses_says_so() {
-        let unset = denied(None, Some("10.96.0.1"));
-        assert!(
-            own_unknown(&unset, true).is_some_and(|said| said.starts_with("POD_IPS is not set"))
+        let unset = [
+            "POD_IPS is not set: the pod's own addresses are not refused as upstream endpoints until the control plane names them; set it from status.podIPs (03 §6)",
+        ];
+        assert_eq!(own_unknown(None, true), unset);
+        assert_eq!(own_unknown(Some(" , "), true), unset);
+        assert!(own_unknown(None, false).is_empty());
+        assert!(own_unknown(Some("10.244.0.5"), true).is_empty());
+    }
+
+    /// An entry of `POD_IPS` that is not an IP address is said and passed over: the others
+    /// are still refused, and with none left the pod's own are said not to be.
+    #[test]
+    fn an_entry_of_pod_ips_that_is_not_an_address_is_said() {
+        let unread =
+            "POD_IPS holds `10.244.0.6/24`, which is not an IP address: it is passed over (03 §6)";
+        let pod_ips = Some("10.244.0.5, 10.244.0.6/24,,fd00:10:244::5");
+        assert_eq!(own_unknown(pod_ips, true), [unread]);
+        assert_eq!(denied(pod_ips, None).own.len(), 2);
+        assert_eq!(
+            own_unknown(Some("10.244.0.6/24"), true),
+            [
+                unread,
+                "POD_IPS holds no IP address: the pod's own addresses are not refused as upstream endpoints until the control plane names them; set it from status.podIPs (03 §6)",
+            ]
         );
-        assert_eq!(own_unknown(&unset, false), None);
-        let given = denied(Some("10.244.0.5"), Some("10.96.0.1"));
-        assert_eq!(own_unknown(&given, true), None);
+        assert_eq!(own_unknown(Some("10.244.0.6/24"), false), [unread]);
     }
 
     #[test]
