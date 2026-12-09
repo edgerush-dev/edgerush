@@ -399,13 +399,13 @@ impl<S: BuildHasher + Clone> DataPlane<S> {
             let after_share =
                 at.others > 0 && at.shared.is_some_and(|shared| now - shared < 2 * cycle);
             at.allowance = Some(if after_share {
-                (refill / (at.others + 1)).max(1) + left
+                (refill / at.others.saturating_add(1)).max(1) + left
             } else {
                 at.shared = Some(now);
                 // Rounded once, the room and the refill together: rounded apart, a refill of
                 // 6.6 a cycle shares out 6, and a client at exactly its rate is refused.
                 let sees = at.bucket.remaining_within(now, cycle, u64::MAX);
-                (sees / (at.others + 1)).max(1) + left.min(1)
+                (sees / at.others.saturating_add(1)).max(1) + left.min(1)
             });
             at.spent = 0;
             let poll_due = at.poll_at.is_some_and(|due| due <= now);

@@ -142,6 +142,8 @@ impl Rate {
     /// The arrival `behind` from full at `now`, as [`TokenBucket::behind`] says it (time
     /// multiplied by the limit, an interval being the window), plus `extra` charges:
     /// [`full`](Self::full) if both are none, as [`TokenBucket::rebase`] leaves no arrival.
+    /// The two together held to the most an arrival can be ahead of `now`, so that no debt,
+    /// however large an owner says it is, wraps round to behind `now`, a full bucket.
     ///
     /// [`TokenBucket::behind`]: crate::reference::TokenBucket::behind
     /// [`TokenBucket::rebase`]: crate::reference::TokenBucket::rebase
@@ -149,11 +151,12 @@ impl Rate {
         if behind == 0 && extra == 0 {
             return Self::full(now);
         }
-        let behind = u64::try_from(behind * u128::from(UNITS) / self.window).unwrap_or(u64::MAX);
-        let behind = behind.min(AHEAD_BELOW - 1);
-        now.wrapping_add(behind)
-            .wrapping_add(extra.saturating_mul(UNITS))
-            & MASK
+        let behind = behind.saturating_mul(u128::from(UNITS)) / self.window;
+        let ahead = behind.saturating_add(u128::from(extra) * u128::from(UNITS));
+        let ahead = u64::try_from(ahead)
+            .unwrap_or(u64::MAX)
+            .min(AHEAD_BELOW - 1);
+        now.wrapping_add(ahead) & MASK
     }
 
     /// Nanoseconds from `now` until the bucket has room for one, if it has none: never
@@ -298,6 +301,56 @@ mod tests {
         let spent = Rate::charge(0, now, full);
         assert!(!bucket.admits(spent, now), "the bucket emptied");
         assert!(bucket.wait(spent, now).is_some());
+    }
+
+    /// A number of units at the edges as often as anywhere: where arithmetic overflows.
+    fn edgy() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            Just(0),
+            Just(1),
+            Just(u64::MAX),
+            Just(u64::MAX / UNITS),
+            0u64..1_000,
+            any::<u64>(),
+        ]
+    }
+
+    fn edgy_wide() -> impl Strategy<Value = u128> {
+        prop_oneof![
+            Just(0),
+            Just(u128::MAX),
+            Just(u128::from(u64::MAX)),
+            any::<u64>().prop_map(u128::from),
+            any::<u128>(),
+        ]
+    }
+
+    proptest! {
+        /// However far from full an owner says a bucket is, and however much is charged on
+        /// top, a rebase never turns debt into room: the arrival is ahead of now by what the
+        /// extra charges, up to the most an arrival can be ahead, and never less for more
+        /// debt — never wrapped round to behind now, a full bucket.
+        #[test]
+        fn a_rebase_never_turns_debt_into_room(
+            limit in 1u64..1_000_000,
+            window in 1u64..86_400_000_000_000,
+            burst in 1u64..1_000,
+            now in any::<u64>(),
+            behind in edgy_wide(),
+            extra in edgy(),
+            more_behind in edgy_wide(),
+            more_extra in edgy(),
+        ) {
+            let bucket = Rate::new(contract(limit, window, burst));
+            let now = bucket.units(now);
+            let ahead = |behind, extra| Rate::ahead(bucket.rebased(now, behind, extra), now);
+            let least = extra.saturating_mul(UNITS).min(AHEAD_BELOW - 1);
+            prop_assert!(ahead(behind, extra) >= least);
+            prop_assert!(
+                ahead(behind.saturating_add(more_behind), extra.saturating_add(more_extra))
+                    >= ahead(behind, extra)
+            );
+        }
     }
 
     proptest! {
