@@ -30,6 +30,14 @@ fn slice_in(
     .unwrap()
 }
 
+/// Service `name` of namespace `namespace`, its spec and its status YAML.
+fn service_in(namespace: &str, name: &str, spec: &str, status: &str) -> Service {
+    serde_saphyr::from_str(&format!(
+        "metadata: {{ name: {name}, namespace: {namespace} }}\nspec: {spec}\nstatus: {status}\n"
+    ))
+    .unwrap()
+}
+
 fn named(names: &[&str]) -> BTreeSet<Named> {
     names
         .iter()
@@ -39,6 +47,17 @@ fn named(names: &[&str]) -> BTreeSet<Named> {
 
 fn ips(addresses: &[&str]) -> Arc<[IpAddr]> {
     addresses.iter().map(|a| a.parse().unwrap()).collect()
+}
+
+/// A ServiceList of `items`, as the API server answers a list.
+fn services_list(items: &[Service]) -> String {
+    serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ServiceList",
+        "metadata": { "resourceVersion": "5" },
+        "items": items,
+    })
+    .to_string()
 }
 
 const OURS: [&str; 2] = ["edgerush-controller-edge", "edgerush-proxy-web"];
@@ -64,7 +83,7 @@ fn every_endpoint_of_both_services_is_the_gateways_ready_or_not() {
         ),
     ];
     assert_eq!(
-        addresses(&slices, &named(&OURS)),
+        addresses(&slices, &[], &named(&OURS)),
         ips(&["10.0.0.2", "10.0.0.3", "10.0.1.2", "10.0.1.3"])
     );
 }
@@ -84,7 +103,7 @@ fn another_services_endpoints_and_an_unlabelled_slice_are_not_the_gateways() {
             &["{ addresses: [10.0.1.2] }"],
         ),
     ];
-    assert_eq!(addresses(&slices, &named(&OURS)), ips(&["10.0.1.2"]));
+    assert_eq!(addresses(&slices, &[], &named(&OURS)), ips(&["10.0.1.2"]));
 }
 
 /// A Service of a data plane's name in another namespace is not its: only the one of its
@@ -104,7 +123,7 @@ fn a_service_of_the_same_name_in_another_namespace_is_not_the_gateways() {
             &["{ addresses: [10.0.1.2] }"],
         ),
     ];
-    assert_eq!(addresses(&slices, &named(&OURS)), ips(&["10.0.1.2"]));
+    assert_eq!(addresses(&slices, &[], &named(&OURS)), ips(&["10.0.1.2"]));
 }
 
 #[test]
@@ -127,7 +146,7 @@ fn an_address_in_several_slices_is_said_once_and_in_order() {
         ),
     ];
     assert_eq!(
-        addresses(&slices, &named(&OURS)),
+        addresses(&slices, &[], &named(&OURS)),
         ips(&["10.0.1.2", "10.0.1.9", "fd00::2"])
     );
 }
@@ -139,7 +158,61 @@ fn a_slice_with_no_endpoints_gives_none() {
         Some("edgerush-controller-edge"),
         &[],
     )];
-    assert!(addresses(&slices, &named(&OURS)).is_empty());
+    assert!(addresses(&slices, &[], &named(&OURS)).is_empty());
+}
+
+/// The addresses that lead to the gateway's Services' pods are the gateway's too, as
+/// kube-proxy carries them there: each cluster IP, of either family, each external IP and
+/// each address of its load balancer. A headless Service has none, a load balancer named by
+/// host none, and another Service's, or one of the same name in another namespace, are not
+/// the gateway's (03 §6).
+#[test]
+fn the_addresses_that_lead_to_the_gateways_services_are_the_gateways() {
+    let slices = [slice(
+        "edgerush-proxy-web-b2",
+        Some("edgerush-proxy-web"),
+        &["{ addresses: [10.0.1.2] }"],
+    )];
+    let listed = [
+        service_in(
+            "edge",
+            "edgerush-controller-edge",
+            "{ clusterIP: 10.96.0.10, clusterIPs: [10.96.0.10, \"fd00:96::10\"] }",
+            "{}",
+        ),
+        service_in(
+            "edge",
+            "edgerush-proxy-web",
+            "{ type: LoadBalancer, clusterIP: 10.96.1.1, externalIPs: [192.0.2.7] }",
+            "{ loadBalancer: { ingress: [{ ip: 203.0.113.5 }, { hostname: lb.example }] } }",
+        ),
+        service_in(
+            "edge",
+            "edgerush-ratelimit-edge-peers",
+            "{ clusterIP: \"None\", clusterIPs: [\"None\"] }",
+            "{}",
+        ),
+        service_in("edge", "web", "{ clusterIP: 10.96.2.2 }", "{}"),
+        service_in(
+            "blog",
+            "edgerush-proxy-web",
+            "{ clusterIP: 10.96.3.3 }",
+            "{}",
+        ),
+    ];
+    let mut ours = named(&OURS);
+    ours.extend(named(&["edgerush-ratelimit-edge-peers"]));
+    assert_eq!(
+        addresses(&slices, &listed, &ours),
+        ips(&[
+            "10.0.1.2",
+            "10.96.0.10",
+            "10.96.1.1",
+            "192.0.2.7",
+            "203.0.113.5",
+            "fd00:96::10"
+        ])
+    );
 }
 
 /// DataPlane `name` of ControlPlane `edge`.
@@ -220,7 +293,7 @@ fn the_rate_limiting_services_pods_are_the_gateways_ready_or_not() {
         ),
     ];
     assert_eq!(
-        addresses(&slices, &services("edge", "edge", &Planes::new())),
+        addresses(&slices, &[], &services("edge", "edge", &Planes::new())),
         ips(&["10.0.5.2", "10.0.5.3", "10.0.5.4"])
     );
 }
@@ -249,7 +322,7 @@ fn a_generated_data_planes_service_is_of_its_gateways_namespace() {
 /// The follow: the control plane's pods and its rate-limiting service's once its namespace
 /// is listed, and the data plane's
 /// too once the settings name its Service, with no restart; a generated one's in its own
-/// namespace, followed once it is named.
+/// namespace, followed once it is named. Each Service's own address comes with its pods'.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
     use edgerush_kubernetes::Timing;
@@ -277,6 +350,26 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
         ],
     })
     .to_string();
+    let edge_services = services_list(&[
+        service_in(
+            "edge",
+            "edgerush-controller-edge",
+            "{ clusterIP: 10.96.0.10 }",
+            "{}",
+        ),
+        service_in(
+            "edge",
+            "edgerush-proxy-web",
+            "{ clusterIP: 10.96.1.1 }",
+            "{}",
+        ),
+    ]);
+    let shop_services = services_list(&[service_in(
+        "shop",
+        "edgerush-proxy-web-edge",
+        "{ clusterIP: 10.96.4.2 }",
+        "{}",
+    )]);
     let fake = Fake::start(&["127.0.0.1"], move |path| {
         if path.contains("watch=true") {
             return Answer {
@@ -289,6 +382,10 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
             answer(200, &slices)
         } else if path.starts_with("/apis/discovery.k8s.io/v1/namespaces/shop/endpointslices?") {
             answer(200, &shop)
+        } else if path.starts_with("/api/v1/namespaces/edge/services?") {
+            answer(200, &edge_services)
+        } else if path.starts_with("/api/v1/namespaces/shop/services?") {
+            answer(200, &shop_services)
         } else {
             answer(500, "")
         }
@@ -340,7 +437,7 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
                 }
             };
             assert!(
-                until(&found, ips(&["10.0.0.2", "10.0.5.2"])).await,
+                until(&found, ips(&["10.0.0.2", "10.0.5.2", "10.96.0.10"])).await,
                 "{:?}",
                 *found.borrow()
             );
@@ -349,7 +446,17 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
                 settings_of(&data_plane("web"), &own()),
             )]));
             assert!(
-                until(&found, ips(&["10.0.0.2", "10.0.1.2", "10.0.5.2"])).await,
+                until(
+                    &found,
+                    ips(&[
+                        "10.0.0.2",
+                        "10.0.1.2",
+                        "10.0.5.2",
+                        "10.96.0.10",
+                        "10.96.1.1"
+                    ])
+                )
+                .await,
                 "{:?}",
                 *found.borrow()
             );
@@ -362,7 +469,15 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
             assert!(
                 until(
                     &found,
-                    ips(&["10.0.0.2", "10.0.1.2", "10.0.4.2", "10.0.5.2"])
+                    ips(&[
+                        "10.0.0.2",
+                        "10.0.1.2",
+                        "10.0.4.2",
+                        "10.0.5.2",
+                        "10.96.0.10",
+                        "10.96.1.1",
+                        "10.96.4.2"
+                    ])
                 )
                 .await,
                 "{:?}",
@@ -413,9 +528,102 @@ async fn nothing_is_published_until_the_namespaces_are_listed() {
         .await;
 }
 
+/// The Services are waited on as their EndpointSlices are: while a namespace's Services
+/// cannot be listed, nothing is published, its slices listed or not, and once they are,
+/// their own addresses come with their pods' (03 §6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_published_until_the_services_are_listed_too() {
+    use edgerush_kubernetes::Timing;
+    use edgerush_kubernetes::testing::{Answer, Fake, answer, token};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let services_listed = Arc::new(AtomicBool::new(false));
+    let listing = Arc::clone(&services_listed);
+    let slices = serde_json::json!({
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSliceList",
+        "metadata": { "resourceVersion": "5" },
+        "items": [slice(
+            "edgerush-controller-edge-a1",
+            Some("edgerush-controller-edge"),
+            &["{ addresses: [10.0.0.2] }"],
+        )],
+    })
+    .to_string();
+    let services = services_list(&[service_in(
+        "edge",
+        "edgerush-controller-edge",
+        "{ clusterIP: 10.96.0.10 }",
+        "{}",
+    )]);
+    let fake = Fake::start(&["127.0.0.1"], move |path| {
+        if path.contains("watch=true") {
+            return Answer {
+                status: 200,
+                chunks: vec![bytes::Bytes::from_static(b"\n")],
+                pause: Duration::from_secs(60),
+            };
+        }
+        if path.starts_with("/apis/discovery.k8s.io/v1/namespaces/edge/endpointslices?") {
+            answer(200, &slices)
+        } else if path.starts_with("/api/v1/namespaces/edge/services?")
+            && listing.load(Ordering::SeqCst)
+        {
+            answer(200, &services)
+        } else {
+            answer(500, "")
+        }
+    })
+    .await;
+    let api = fake.client(
+        &token("controller-own-pods-services", "secret"),
+        Timing::default(),
+    );
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (_settings, planes) = watch::channel(Planes::new());
+            let (out, found) = watch::channel::<Option<Arc<[IpAddr]>>>(None);
+            let (said, mut saying) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let _following = tokio::task::spawn_local(follow_own_pods(
+                api,
+                "edge".to_owned(),
+                "edge".to_owned(),
+                planes,
+                None,
+                out,
+                None,
+                move |line| {
+                    let _ = said.send(line.to_owned());
+                },
+            ));
+            // The Services' list failing, and a while after.
+            loop {
+                let line = tokio::time::timeout(Duration::from_secs(5), saying.recv())
+                    .await
+                    .expect("the Services' list never failed")
+                    .unwrap();
+                if line.contains("services in edge") {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(found.borrow().is_none(), "{:?}", *found.borrow());
+            services_listed.store(true, Ordering::SeqCst);
+            assert!(
+                found_within(&found, &["10.0.0.2", "10.96.0.10"]).await,
+                "{:?}",
+                *found.borrow()
+            );
+        })
+        .await;
+}
+
 /// A fake API server listing the control plane's namespace `edge` at once, its own pod at
 /// 10.0.0.2 and data plane `api`'s at 10.0.1.3, and namespace `shop`, a generated data
-/// plane's pod at 10.0.4.2, only once `shop_listed`; every watch open and quiet.
+/// plane's pod at 10.0.4.2, only once `shop_listed`, the Services of each, none with an
+/// address, as their slices are; every watch open and quiet.
 async fn edge_and_shop(
     shop_listed: Arc<std::sync::atomic::AtomicBool>,
 ) -> edgerush_kubernetes::testing::Fake {
@@ -450,6 +658,7 @@ async fn edge_and_shop(
         Some("edgerush-proxy-web-edge"),
         &["{ addresses: [10.0.4.2] }"],
     )]);
+    let none = services_list(&[]);
     Fake::start(&["127.0.0.1"], move |path| {
         if path.contains("watch=true") {
             return Answer {
@@ -458,12 +667,17 @@ async fn edge_and_shop(
                 pause: Duration::from_secs(60),
             };
         }
+        let shop_listed = shop_listed.load(Ordering::SeqCst);
         if path.starts_with("/apis/discovery.k8s.io/v1/namespaces/edge/endpointslices?") {
             answer(200, &edge)
         } else if path.starts_with("/apis/discovery.k8s.io/v1/namespaces/shop/endpointslices?")
-            && shop_listed.load(Ordering::SeqCst)
+            && shop_listed
         {
             answer(200, &shop)
+        } else if path.starts_with("/api/v1/namespaces/edge/services?")
+            || path.starts_with("/api/v1/namespaces/shop/services?") && shop_listed
+        {
+            answer(200, &none)
         } else {
             answer(500, "")
         }

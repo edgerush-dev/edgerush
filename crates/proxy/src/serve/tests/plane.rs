@@ -426,7 +426,7 @@ fn the_gateways_own_pods_are_refused_as_they_are_named() {
     );
     assert_eq!(
         *told.lock().unwrap(),
-        ["web 10.0.0.1:8080: one of the gateway's own pods"]
+        ["web 10.0.0.1:8080: one of the gateway's own"]
     );
     assert_eq!(refused_of(&proxy, "web"), ["reason=\"gateway\"} 1"]);
     // Named again the same: nothing changes. Named no more: served again.

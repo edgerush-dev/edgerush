@@ -81,8 +81,9 @@ states none, and what each says of it is said on stderr; another is refused, and
 why. The certificate, key and authorities are PEM files, read again every second, so that
 ones replaced serve the next connection. With --control-plane, the
 addresses of the gateway's own pods, every endpoint of its own Service and of each data
-plane's, ready or not, as the EndpointSlices of the pod's own namespace say them, are sent
-on the stream too, for data planes never to send a request to.
+plane's, ready or not, as the EndpointSlices of the pod's own namespace say them, and
+those Services' own addresses, cluster, external and load balancer, are sent on the
+stream too, for data planes never to send a request to.
 Where a data plane is a Gateway, its GatewayClass, the Gateway and each HTTPRoute of it
 say in their status what is served of them, the Gateway programmed once every ready pod of
 that data plane runs its generation, as the data planes say on the stream.
@@ -1032,8 +1033,8 @@ struct Serving {
     own: Option<OwnPods>,
 }
 
-/// Where the gateway's own pods are followed: the EndpointSlices of the pod's own
-/// namespace, for the Services of `control_plane` and its data planes, and of each data
+/// Where the gateway's own pods are followed: the EndpointSlices and Services of the pod's
+/// own namespace, for the Services of `control_plane` and its data planes, and of each data
 /// plane's own namespace, for its Service (03 §6).
 struct OwnPods {
     api: ApiServer,

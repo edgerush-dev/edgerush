@@ -28,7 +28,8 @@ pub enum Resource {
     /// Certificates no longer offered.
     #[prost(message, tag = "3")]
     Removed(Removed),
-    /// The addresses of the gateway's own pods, which no route may send to.
+    /// The addresses of the gateway's own pods and their Services, which no route may send
+    /// to.
     #[prost(message, tag = "4")]
     Gateway(Gateway),
     /// The rate-limiting engine's limits, at a version the data plane does not hold.
@@ -36,8 +37,9 @@ pub enum Resource {
     Limits(Limits),
 }
 
-/// The addresses of the gateway's own pods: the data planes', the control plane's and the
-/// rate-limiting service's, whole, each time they change (03 §6).
+/// The addresses of the gateway's own pods, the data planes', the control plane's and the
+/// rate-limiting service's, and those of their Services that lead to them, whole, each time
+/// they change (03 §6).
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Gateway {
     /// Each address, IPv4 or IPv6, as text.
