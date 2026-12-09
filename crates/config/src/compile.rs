@@ -903,6 +903,16 @@ pub fn asynchronous_most_burst(count: NonZeroU64, window: NonZeroU64, cycle: Dur
     u64::try_from(u128::from(MOST_IN_A_CYCLE).saturating_sub(taken)).unwrap_or(0)
 }
 
+/// `limit`'s bucket, if it is faster than one request a nanosecond, which the synchronous
+/// mode cannot run: its store spaces a bucket's requests by whole nanoseconds, and one faster
+/// is refused rather than held to less.
+fn bucket_past_a_nanosecond(limit: &CompiledLimit) -> Option<Problem> {
+    let CompiledModel::Bucket { rate, .. } = &limit.model else {
+        return None;
+    };
+    (limit.count > limit.window).then(|| Problem::LimitRatePastANanosecond { rate: rate.clone() })
+}
+
 /// `limit`'s bucket, if the asynchronous mode cannot run it at the service's `cycle`: if it
 /// refills in under two cycles, as the copies the data planes decide from run up to a cycle
 /// and a message behind the owner's bucket, and one that refills within about that refuses
@@ -1945,6 +1955,13 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
     if let CompiledRateLimiting::Asynchronous(service) = &rate_limiting {
         for limit in engine.all() {
             if let Some(problem) = bucket_for_cycles(&limit, service.cycle) {
+                errors.push(Place::of(Object::Limit(limit.name.clone())).problem(problem));
+            }
+        }
+    }
+    if let CompiledRateLimiting::Synchronous(_) = &rate_limiting {
+        for limit in engine.all() {
+            if let Some(problem) = bucket_past_a_nanosecond(&limit) {
                 errors.push(Place::of(Object::Limit(limit.name.clone())).problem(problem));
             }
         }
@@ -3640,6 +3657,15 @@ pub enum Problem {
         rate: String,
         /// The service's cycle, in milliseconds.
         cycle_ms: u128,
+    },
+    /// A bucket faster than one request a nanosecond, in the synchronous mode, whose store
+    /// spaces a bucket's requests by whole nanoseconds.
+    #[error(
+        "`model.bucket.rate` is `{rate}`: faster than one a nanosecond, the most the synchronous mode's store spaces a bucket's requests by: at most 1000000000/s"
+    )]
+    LimitRatePastANanosecond {
+        /// The rate as it was written.
+        rate: String,
     },
     /// A limit whose match does not compile.
     #[error("`match`, {field}: {message}")]
@@ -8079,6 +8105,38 @@ rate_limiting: {{ mode: {mode}, service: {{ addresses: ["rl-0:7000"]{tls}, key_s
             refused(1000, "1/s", 1, 2)
         );
         assert_eq!(with(", cycle_ms: 1000", "rate: 1/s, burst: 2"), Ok(()));
+    }
+
+    /// In the synchronous mode a bucket is at most one request a nanosecond, as its store
+    /// spaces a bucket's requests by whole nanoseconds: a faster one is refused, never held to
+    /// less. Local mode, which keeps finer units, asks nothing of it.
+    #[test]
+    fn a_synchronous_bucket_is_at_most_one_a_nanosecond() {
+        let with = |mode: &str, rate: &str| {
+            let yaml = format!("listeners: {{}}\nroutes: []\nupstreams: {{}}\n{mode}\n");
+            let mut config = config(&yaml);
+            let limits = format!(
+                "limits:\n  - {{ name: k, key: client, model: {{ bucket: {{ rate: {rate}, burst: 1 }} }} }}\n"
+            );
+            config.limits = Some(serde_saphyr::from_str(&limits).unwrap());
+            compile(&config)
+                .map(|_| ())
+                .map_err(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        let synchronous = format!(
+            r#"rate_limiting: {{ mode: synchronous, service: {{ addresses: ["rl-0:7000"], key_secret: {SECRET} }}, {WAITS} }}"#
+        );
+        assert_eq!(with(&synchronous, "1000000000/s"), Ok(()));
+        assert_eq!(
+            with(&synchronous, "1000000001/s").unwrap_err(),
+            [
+                "limit `k`: `model.bucket.rate` is `1000000001/s`: faster than one a nanosecond, the most the synchronous mode's store spaces a bucket's requests by: at most 1000000000/s"
+            ]
+        );
+        assert_eq!(
+            with("rate_limiting: { mode: local }", "1000000001/s"),
+            Ok(())
+        );
     }
 
     /// In the asynchronous mode a limit's bucket, with the slack's refill and two of the

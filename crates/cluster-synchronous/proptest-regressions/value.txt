@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d68c00cc44fcae5f5002c581a16256a1882daacbce07a4cce99070770681e324 # shrinks to rule = Bucket { per: 18446744073709551615, period: 0, burst: 0 }, value = Count { window: 0, counted: 0, given: 0, basis: Basis { length: 0, converted: 0 } }, key = 0, at = 0, receipt = 0
