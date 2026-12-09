@@ -732,6 +732,7 @@ impl fmt::Display for OnNoRoute {
             AuthMethod::Jwt => ("Principal", "a JSON Web Token's check"),
             AuthMethod::ApiKey => ("APIKey", "an API key's check"),
             AuthMethod::Basic => ("User", "basic authentication's check"),
+            AuthMethod::Certificate => ("Certificate", "a client certificate's check"),
         };
         write!(
             f,

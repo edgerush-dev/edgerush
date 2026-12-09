@@ -313,7 +313,7 @@ async fn basic_credentials_refused_name_the_realm_and_those_that_pass_are_taken_
 /// served what is open to it: `/partner` takes the certificates of acme's billing and of any
 /// of beta's, `/staff` any certificate the listener verifies, `/keyed` any such certificate
 /// and an API key of `shop`'s beside it, and `/` anyone.
-fn under_certificates(upstream: SocketAddr, authority: &str) -> Config {
+pub(super) fn under_certificates(upstream: SocketAddr, authority: &str) -> Config {
     let yaml = format!(
         r#"
 listeners:
@@ -356,7 +356,7 @@ upstreams:
 
 /// What an HTTP/1.1 GET of `path` with `fields` over a TLS connection to `front`, its
 /// client showing `shown`, is answered: its status line.
-async fn status_showing(
+pub(super) async fn status_showing(
     front: SocketAddr,
     shown: Option<&edgerush_config::Certificate>,
     path: &str,
@@ -376,7 +376,7 @@ async fn status_showing(
 }
 
 /// Sets a TLS client up to show `shown` when asked who it is.
-fn showing(
+pub(super) fn showing(
     shown: &edgerush_config::Certificate,
 ) -> impl Fn(&mut boring::ssl::SslConnectorBuilder) + Copy + '_ {
     move |builder| {
@@ -683,6 +683,57 @@ async fn a_resumed_session_keeps_the_certificate_it_was_made_with() {
             let mut stranger = Client::connect(front, "a.test").await;
             let answer = stranger.get("a.test", "/partner").await;
             assert_eq!(answer.final_status(), Some("403"));
+        })
+        .await;
+}
+
+/// A limit keyed by `auth.certificate` counts each client by the name its certificate gives
+/// it: two certificates of one name are one client, two names two; it is left off a rule
+/// that asks no certificate, where no request has the name.
+#[tokio::test]
+async fn a_limit_keyed_by_a_certificates_name_counts_each_name_once() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let authority = edgerush_certificates::testing::Authority::new("partners");
+            let billing = authority.issue(&["spiffe://partners.example/acme/billing"]);
+            let billing_again = authority.issue(&["spiffe://partners.example/acme/billing"]);
+            let device = authority.issue(&["device.acme.example"]);
+            let (upstream, _heads) = recording_upstream("200 OK");
+            let mut config = under_certificates(upstream, &authority.pem());
+            for rule in &mut config.routes[0].rules {
+                rule.rate_limits = vec!["per-certificate".to_owned()];
+            }
+            config.limits = Some(
+                serde_saphyr::from_str(
+                    "limits:\n  - { name: per-certificate, key: auth.certificate, model: { bucket: { rate: 1/h, burst: 1 } } }\n",
+                )
+                .unwrap(),
+            );
+            config.rate_limiting = Some(edgerush_config::RateLimiting {
+                mode: edgerush_config::RateLimitMode::Local,
+                max_key_bytes: None,
+                synchronous: None,
+                experimental_header_keys: None,
+                service: None,
+            });
+            // As the binary starts them: the local limiter's thread.
+            let proxy = Arc::new(Proxy::new(compile(&config).unwrap(), NonZeroUsize::MIN).unwrap());
+            proxy.start_rate_limits(|| {}).unwrap();
+            let worker = Worker::with_deadlines(proxy, H1Limits::default(), SHORT);
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = socket.local_addr().unwrap();
+            let _serving = serving(&worker, socket);
+            let ok = "HTTP/1.1 200 OK";
+            let over = "HTTP/1.1 429 Too Many Requests";
+            assert_eq!(status_showing(front, Some(&billing), "/staff", "").await, ok);
+            assert_eq!(status_showing(front, Some(&billing), "/staff", "").await, over);
+            assert_eq!(status_showing(front, Some(&billing_again), "/partner", "").await, over);
+            assert_eq!(status_showing(front, Some(&device), "/staff", "").await, ok);
+            // Under no certificate, the rule is under no such limit.
+            for _ in 0..3 {
+                assert_eq!(status_showing(front, Some(&billing), "/", "").await, ok);
+            }
         })
         .await;
 }

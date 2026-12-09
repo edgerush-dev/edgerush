@@ -1709,6 +1709,7 @@ fn unplaced(config: &Compiled) -> Vec<String> {
                 edgerush_config::AuthMethod::Jwt => "a JSON Web Token",
                 edgerush_config::AuthMethod::ApiKey => "an API key",
                 edgerush_config::AuthMethod::Basic => "basic authentication",
+                edgerush_config::AuthMethod::Certificate => "a client certificate",
             };
             format!(
                 "rate limit \"{limit}\" is keyed by what {what} establishes, and no rule it is named for asks for one: it counts nothing"

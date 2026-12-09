@@ -18,6 +18,7 @@ struct Request {
     sni: Option<String>,
     api_key: Option<String>,
     user: Option<String>,
+    certificate: Option<String>,
     principal: Option<(String, String)>,
     account: Option<String>,
     client: IpAddr,
@@ -41,6 +42,7 @@ impl Default for Request {
             sni: None,
             api_key: None,
             user: None,
+            certificate: None,
             principal: None,
             account: None,
             client: "192.0.2.10".parse().unwrap(),
@@ -67,6 +69,7 @@ impl Context for Request {
             Text::TlsVersion | Text::TlsPeerSubject => None,
             Text::ApiKey => self.api_key.as_deref(),
             Text::User => self.user.as_deref(),
+            Text::Certificate => self.certificate.as_deref(),
             Text::Account => self.account.as_deref(),
         }
     }
@@ -1072,6 +1075,7 @@ fn a_key_says_which_authentication_it_needs() {
         ),
         ("auth.api_key", Some(Method::ApiKey)),
         ("auth.user", Some(Method::Basic)),
+        ("auth.certificate", Some(Method::Certificate)),
         (r#"auth.api_key ?? auth.user"#, None),
         (r#"auth.claims["tenant"] ?? "shared""#, None),
         ("auth.account", None),

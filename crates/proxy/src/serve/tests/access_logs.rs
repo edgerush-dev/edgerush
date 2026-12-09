@@ -1724,3 +1724,53 @@ upstreams:
         })
         .await;
 }
+
+/// A request that passed with a client certificate is logged with the name it gives its
+/// client, under the request context's name for it, `auth.certificate`, beside what a
+/// method beside it established; one refused is logged without it, by its reason.
+#[tokio::test]
+async fn a_request_that_passed_with_a_client_certificate_is_logged_with_its_name() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let authority = edgerush_certificates::testing::Authority::new("partners");
+            let billing = authority.issue(&["spiffe://partners.example/acme/billing"]);
+            let device = authority.issue(&["device.acme.example"]);
+            let (upstream, _heads) = recording_upstream("200 OK");
+            let config = super::auth::under_certificates(upstream, &authority.pem());
+            let logged = recording("certificate", config).await;
+            let key = "x-api-key: acme-key-0123456789\r\n";
+            for (shown, path, fields, status) in [
+                (&billing, "/partner", "", "HTTP/1.1 200 OK"),
+                (&device, "/partner", "", "HTTP/1.1 403 Forbidden"),
+                (&device, "/keyed", key, "HTTP/1.1 200 OK"),
+            ] {
+                let answer =
+                    super::auth::status_showing(logged.front, Some(shown), path, fields).await;
+                assert_eq!(answer, status, "{path}");
+            }
+            let records = logged.records(3).await;
+            assert_eq!(
+                records[0]["auth.certificate"], "spiffe://partners.example/acme/billing",
+                "{:?}",
+                records[0]
+            );
+            assert!(
+                records[1].get("auth.certificate").is_none(),
+                "{:?}",
+                records[1]
+            );
+            assert_eq!(
+                records[1]["reason"], "auth_certificate_not_taken",
+                "{:?}",
+                records[1]
+            );
+            assert_eq!(
+                records[2]["auth.certificate"], "device.acme.example",
+                "{:?}",
+                records[2]
+            );
+            assert_eq!(records[2]["auth.api_key"], "acme", "{:?}", records[2]);
+        })
+        .await;
+}

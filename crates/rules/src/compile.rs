@@ -158,6 +158,7 @@ impl TextNode {
         match self {
             Self::Field(Text::ApiKey) => Some(Method::ApiKey),
             Self::Field(Text::User) => Some(Method::Basic),
+            Self::Field(Text::Certificate) => Some(Method::Certificate),
             Self::Named(Named::Claim, _) => Some(Method::Jwt),
             Self::Default(value, default) => {
                 match (value.established_by(), default.established_by()) {
@@ -342,6 +343,7 @@ fn field(path: &str) -> Option<(Typed, Type)> {
         "tls.peer.subject" => text(Text::TlsPeerSubject, true, false),
         "auth.api_key" => text(Text::ApiKey, true, false),
         "auth.user" => text(Text::User, true, false),
+        "auth.certificate" => text(Text::Certificate, true, false),
         "auth.account" => text(Text::Account, true, false),
         "client" => address(Address::Client),
         "peer" => address(Address::Peer),

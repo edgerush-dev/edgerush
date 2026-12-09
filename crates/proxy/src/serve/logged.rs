@@ -66,6 +66,8 @@ pub(super) struct Logging {
     api_key: Cell<Option<Span>>,
     /// The user the request passed basic authentication as.
     user: Cell<Option<Span>>,
+    /// The name its client certificate gives its client, where its rule asked one.
+    certificate: Cell<Option<Span>>,
     upstream: Cell<Option<Span>>,
     endpoint: Cell<Option<SocketAddr>>,
     tries: Cell<u32>,
@@ -148,6 +150,7 @@ impl Logging {
             principal: Cell::new(None),
             api_key: Cell::new(None),
             user: Cell::new(None),
+            certificate: Cell::new(None),
             upstream: Cell::new(None),
             endpoint: Cell::new(None),
             tries: Cell::new(0),
@@ -212,6 +215,18 @@ impl Logging {
             Established::Key(name) => self.api_key.set(Some(keep(&mut texts, name))),
             Established::User(name) => self.user.set(Some(keep(&mut texts, name))),
         }
+    }
+
+    /// Notes the name its client certificate gives its client, where its rule asked one and
+    /// it passed.
+    pub(super) fn certified(&self, name: Option<&str>) {
+        let Some(name) = name else {
+            return;
+        };
+        let Ok(mut texts) = self.texts.try_borrow_mut() else {
+            return;
+        };
+        self.certificate.set(Some(keep(&mut texts, name)));
     }
 
     /// Notes a try, to `endpoint`.
@@ -312,6 +327,7 @@ impl Logging {
                 .and_then(|(issuer, subject)| Some((text(issuer)?, text(subject)?))),
             api_key: self.api_key.get().and_then(text),
             user: self.user.get().and_then(text),
+            certificate: self.certificate.get().and_then(text),
             upstream: self.upstream.get().and_then(text),
             endpoint: self.endpoint.get(),
             tries: Some(self.tries.get()).filter(|tries| *tries > 0),
