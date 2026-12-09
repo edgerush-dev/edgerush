@@ -1639,6 +1639,112 @@ async fn a_data_plane_is_sent_nothing_until_the_gateways_pods_are_listed() {
     );
 }
 
+/// The leader fetches no issuer's key set until it has listed the gateway's own pods: one
+/// at the address of a pod of the control plane's own Service is refused as theirs, never
+/// connected to (03 §6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_key_set_is_fetched_until_the_gateways_pods_are_listed() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const OWN_PODS: &str = "/apis/discovery.k8s.io/v1/namespaces/edge/endpointslices";
+    // Over plain http, which the platform and the issuer both allow, as no authority is
+    // trusted here.
+    const KEYS: &str = "http://10.244.0.5/keys";
+    // The own pods' list fails until `listed`; `asked` counts its tries.
+    let listed = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (listing, asking) = (Arc::clone(&listed), Arc::clone(&asked));
+    let fake = Fake::start(&["127.0.0.1"], move |path| {
+        let list = |kind: &str, item: &str| {
+            answer(
+                200,
+                &format!(
+                    r#"{{"apiVersion":"gateway.edgerush.dev/v1alpha1","kind":"{kind}List","metadata":{{"resourceVersion":"5"}},"items":[{item}]}}"#
+                ),
+            )
+        };
+        if path.contains("watch=true") {
+            return cluster_answer(path);
+        }
+        match path.split('?').next().unwrap_or_default() {
+            OWN_PODS => {
+                asking.fetch_add(1, Ordering::SeqCst);
+                if listing.load(Ordering::SeqCst) {
+                    cluster_answer(path)
+                } else {
+                    answer(500, "")
+                }
+            }
+            "/apis/gateway.edgerush.dev/v1alpha1/authpolicies" => list(
+                "AuthPolicy",
+                &format!(
+                    r#"{{"metadata":{{"name":"shop","namespace":"shop","uid":"shop-uid","generation":1}},"spec":{{"targetRefs":[{{"group":"networking.k8s.io","kind":"Ingress","name":"web"}}],"jwt":{{"issuers":[{{"issuer":"https://idp.example/","jwks":{{"uri":"{KEYS}","plainHttp":"Allow"}}}}]}}}}}}"#
+                ),
+            ),
+            "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults" => list(
+                "PlatformDefaults",
+                r#"{"metadata":{"name":"default"},"spec":{"keyFetch":{"plainHttp":"Allow"}}}"#,
+            ),
+            _ => cluster_answer(path),
+        }
+    })
+    .await;
+    let authority = Authority::new("stream");
+    let files = stream_files("unlisted-keys", &authority, "control.test");
+    let credentials = files.read().await.unwrap();
+    let serving = Serving {
+        listener: std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        credentials: Credentialing::Files {
+            files,
+            credentials,
+            reread: Duration::from_secs(60),
+        },
+        versions: Versions::new(7),
+        own: Some(OwnPods {
+            api: fake.client(
+                &token("controller-unlisted-keys-own", "secret"),
+                Timing::default(),
+            ),
+            namespace: "edge".to_owned(),
+            control_plane: "edge".to_owned(),
+        }),
+    };
+    // The list is let through a while after it was first tried: by then the key set would
+    // long have been fetched.
+    tokio::spawn(async move {
+        while asked.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        listed.store(true, Ordering::SeqCst);
+    });
+    let fetched = format!("the key set at {KEYS} ");
+    let lines = run_until(
+        &fake,
+        "controller-unlisted-keys",
+        &plane(),
+        None,
+        Listeners {
+            stream: Some(serving),
+            webhook: None,
+            metrics: None,
+            health: None,
+            peers: None,
+        },
+        |lines| lines.iter().any(|line| line.starts_with(&fetched)),
+    )
+    .await;
+    let first = lines.iter().find(|line| line.starts_with(&fetched));
+    assert_eq!(
+        first.map(String::as_str),
+        Some(
+            "the key set at http://10.244.0.5/keys not fetched: its host gave no address that \
+             may be connected to: 10.244.0.5 (one of the gateway's own pods)"
+        ),
+        "{lines:?}"
+    );
+}
+
 /// Each translation is offered to the data plane it was made for alone, built on what that
 /// one was offered last, and every other's offer left as it was; the stream serves whom the
 /// settings say, none without them, and lets go of a data plane no longer served.
