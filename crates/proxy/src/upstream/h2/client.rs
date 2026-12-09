@@ -449,6 +449,15 @@ impl Client {
 
     /// Opens connection `id` to `destination`, under `key`, and drives it until it ends.
     async fn dial(self: Rc<Self>, key: u64, id: ConnectionId, destination: Arc<ReuseIdentity>) {
+        // None is made to a destination refused since its requests drew it, as a retry
+        // waiting out its backoff (03 §6): they end with nothing sent. One retired
+        // otherwise serves them (15 §4).
+        if destination.is_refused() {
+            self.event(|pool, now, actions| {
+                pool.failed(key, id, Failure::Unreachable, now, actions);
+            });
+            return;
+        }
         let settings = self.settings;
         let address = destination.address();
         let secure = destination.secure().cloned();

@@ -117,6 +117,11 @@ impl Worker {
                 reused
             }
             None => {
+                // None is made to an endpoint refused since it was drawn, as by a retry
+                // waiting out its backoff (03 §6): the try ends with nothing sent.
+                if identity.is_refused() {
+                    return Err(ExchangeError::Unconnected(Unconnected::Refused));
+                }
                 self.proxy.metrics.socket(Socket::Opened);
                 let secure = identity.secure().cloned();
                 // Whether TCP got through: only a connect that did not is the endpoint set
