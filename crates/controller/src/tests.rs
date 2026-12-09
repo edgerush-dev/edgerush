@@ -2698,6 +2698,7 @@ async fn a_key_set_fetched_is_in_the_first_config_and_the_snapshot() {
     let fetching = keys::Fetching {
         fetcher: edgerush_key_fetch::Fetcher::new(&authority.pem()).unwrap(),
         refusal: Box::new(|_| None),
+        gateway: None,
         clock: || 1_765_033_200,
     };
     let local = tokio::task::LocalSet::new();
@@ -2814,6 +2815,7 @@ async fn a_url_the_platform_does_not_list_is_never_fetched() {
     let fetching = keys::Fetching {
         fetcher: edgerush_key_fetch::Fetcher::new(&authority.pem()).unwrap(),
         refusal: Box::new(|_| None),
+        gateway: None,
         clock: || 1_765_033_200,
     };
     let local = tokio::task::LocalSet::new();
@@ -2925,6 +2927,7 @@ async fn a_list_narrowed_lets_its_url_and_keys_go() {
     let fetching = keys::Fetching {
         fetcher: edgerush_key_fetch::Fetcher::new(&authority.pem()).unwrap(),
         refusal: Box::new(|_| None),
+        gateway: None,
         clock: || 1_765_033_200,
     };
     let not_permitted = |translation: &Translation| {
@@ -3057,6 +3060,7 @@ async fn a_follower_fetches_nothing_and_takes_the_leaders_keys() {
     let fetching = keys::Fetching {
         fetcher: edgerush_key_fetch::Fetcher::new(&authority.pem()).unwrap(),
         refusal: Box::new(|_| None),
+        gateway: None,
         clock: || 1_765_033_200,
     };
     let local = tokio::task::LocalSet::new();
@@ -3104,6 +3108,54 @@ async fn a_follower_fetches_nothing_and_takes_the_leaders_keys() {
         "{:?}",
         heard.lines
     );
+}
+
+/// The leader fetches no key set before the gateway's own pods, which it never connects to,
+/// are first known, however long that takes: once they are, at once (03 §6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_key_set_is_fetched_before_the_gateways_pods_are_known() {
+    let authority = edgerush_certificates::testing::Authority::new("issuers");
+    let (port, asked) = key_issuer(&authority).await;
+    let uri = format!("https://127.0.0.1:{port}/keys");
+    let (knowing, known) = watch::channel(None);
+    let fetching = keys::Fetching {
+        fetcher: edgerush_key_fetch::Fetcher::new(&authority.pem()).unwrap(),
+        refusal: Box::new(|_| None),
+        gateway: Some(known),
+        clock: || 1_765_033_200,
+    };
+    let (_wanting, wanted) = watch::channel(BTreeSet::from([uri.clone()]));
+    let (holding, held) = watch::channel(BTreeMap::new());
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let fetches = tokio::task::spawn_local(keys::fetch(
+                Rc::new(fetching),
+                wanted,
+                None,
+                None,
+                holding,
+                Rc::new(|_| {}),
+            ));
+            // Long enough for a fetch from here to have been made many times over.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                asked.load(Ordering::SeqCst),
+                0,
+                "fetched before the gateway's pods were known"
+            );
+            assert!(held.borrow().is_empty());
+            knowing.send_replace(Some(Arc::from([])));
+            until("the keys fetched", || {
+                held.borrow()
+                    .get(&uri)
+                    .is_some_and(|held: &keys::HeldKeys| held.keys.is_some())
+            })
+            .await;
+            fetches.abort();
+        })
+        .await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "fetched once");
 }
 
 /// The data plane's Service not to be read: translation goes on all the same, and no status,

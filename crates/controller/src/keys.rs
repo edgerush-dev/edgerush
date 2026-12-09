@@ -102,6 +102,10 @@ pub struct Fetching {
     pub fetcher: Fetcher,
     /// Why an address is never connected to, if it is not (03 §6).
     pub refusal: Box<dyn Fn(IpAddr) -> Option<Refusal> + Sync>,
+    /// The addresses of the gateway's own pods, which `refusal` refuses, where they are
+    /// followed: none until they are first known, and nothing is fetched before then,
+    /// however long that takes (03 §6).
+    pub gateway: Option<watch::Receiver<Option<Arc<[IpAddr]>>>>,
     /// The time now, in seconds since the Unix epoch.
     pub clock: fn() -> i64,
 }
@@ -192,7 +196,8 @@ pub(crate) fn record(
 /// The leader's fetching, run for as long as it is polled: every URL of `wanted` fetched on
 /// its schedule while this replica leads, as `leading` says (always, without it), what it
 /// read held in `held`, each fetch said. Coming to lead, it starts from `snapshot`'s keys,
-/// where there is one; while it follows, nothing is fetched.
+/// where there is one; while it follows, nothing is fetched, nor before the gateway's own
+/// pods are first known, where they are followed.
 pub(crate) async fn fetch(
     fetching: Rc<Fetching>,
     mut wanted: watch::Receiver<BTreeSet<String>>,
@@ -204,8 +209,12 @@ pub(crate) async fn fetch(
     let mut schedule = Schedule::default();
     let mut running: JoinSet<(String, Result<Fetched, Failure>)> = JoinSet::new();
     let mut led = false;
+    let mut gateway = fetching.gateway.clone();
     loop {
         let leads = leading.as_ref().is_none_or(|leads| *leads.borrow());
+        let known = gateway
+            .as_ref()
+            .is_none_or(|gateway| gateway.borrow().is_some());
         if leads && !led {
             // Every URL afresh, from the keys the newest snapshot holds.
             schedule = Schedule::default();
@@ -229,7 +238,12 @@ pub(crate) async fn fetch(
                 held.retain(|url, _| urls.contains(url));
                 held.len() != before
             });
-            for url in schedule.take(Instant::now()) {
+            let taken = if known {
+                schedule.take(Instant::now())
+            } else {
+                Vec::new()
+            };
+            for url in taken {
                 let fetching = Rc::clone(&fetching);
                 running.spawn_local(async move {
                     // Every URL wanted is one the platform and its issuer permit, plain
@@ -239,7 +253,7 @@ pub(crate) async fn fetch(
                 });
             }
         }
-        let wake = schedule.wake().filter(|_| leads);
+        let wake = schedule.wake().filter(|_| leads && known);
         tokio::select! {
             Some(ended) = running.join_next(), if !running.is_empty() => {
                 // A fetch aborted as this replica stopped leading says nothing.
@@ -261,9 +275,20 @@ pub(crate) async fn fetch(
                 }
             }
             () = changed(&mut leading) => {}
+            () = first_known(&mut gateway), if !known => {}
             () = sleep_until(wake) => {}
         }
     }
+}
+
+/// Done once `gateway` holds addresses; never without it, nor once its sender is gone.
+async fn first_known(gateway: &mut Option<watch::Receiver<Option<Arc<[IpAddr]>>>>) {
+    if let Some(gateway) = gateway
+        && gateway.wait_for(Option::is_some).await.is_ok()
+    {
+        return;
+    }
+    pending::<()>().await;
 }
 
 /// Done once `leading` changes; never without it, nor once its sender is gone.

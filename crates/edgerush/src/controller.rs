@@ -1571,14 +1571,16 @@ async fn control_until(
     }
     // The key sets AuthPolicies' issuers are fetched from (04 §4), by the leader: over
     // https, trusting the system's authorities, never from an address the gateway never
-    // sends to, the gateway's own pods' among them (03 §6).
+    // sends to, the gateway's own pods' among them, nor before those are known (03 §6).
     let fetching = match fetcher {
         Ok(fetcher) => {
             let api_server = std::env::var("KUBERNETES_SERVICE_HOST")
                 .ok()
                 .and_then(|host| host.parse().ok());
+            let gateway = gateway_addresses.clone();
             Some(Fetching {
                 fetcher,
+                gateway,
                 refusal: Box::new(move |address| {
                     let denied = edgerush_proxy::egress::Denied {
                         own: Vec::new(),
