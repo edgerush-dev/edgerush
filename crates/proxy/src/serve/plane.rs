@@ -402,8 +402,14 @@ impl Snapshot {
         let nothing_yet = Destinations::default();
         let previous_destinations =
             previous.map_or(&nothing_yet, |previous| &previous.destinations);
-        let (destinations, retiring) =
-            Destinations::prepare(&config, &resolved, previous_destinations, keys, &secure);
+        let (destinations, retiring) = Destinations::prepare(
+            &config,
+            &resolved,
+            &refused,
+            previous_destinations,
+            keys,
+            &secure,
+        );
         let (pods, protected) = crate::upstream::protected::protected(
             &config,
             &resolved,

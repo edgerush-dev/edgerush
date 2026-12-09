@@ -222,7 +222,9 @@ async fn connect_by<S>(
 /// ([13 §7](../../docs/13-http1-upstream.md)).
 fn why_stopped(error: &ExchangeError) -> Option<Stopped> {
     Some(match error {
-        ExchangeError::TooLong { .. } => return None,
+        ExchangeError::TooLong { .. } | ExchangeError::Unconnected(Unconnected::Refused) => {
+            return None;
+        }
         ExchangeError::Codec(_) => Stopped::Codec,
         ExchangeError::Unconnected(Unconnected::Short(_)) => Stopped::Exhausted,
         ExchangeError::Unconnected(_) | ExchangeError::Io(_) => Stopped::Io,

@@ -60,7 +60,7 @@ pub(crate) async fn passes(destination: &ReuseIdentity, check: &HealthCheck) -> 
 
 async fn probe(destination: &ReuseIdentity, probe: &Probe) -> Probed {
     let whose = |unconnected: Unconnected| match unconnected {
-        Unconnected::Short(_) => Probed::Unknown,
+        Unconnected::Short(_) | Unconnected::Refused => Probed::Unknown,
         Unconnected::NoPort(_) | Unconnected::Endpoint(_) => Probed::Failed,
     };
     // Connecting is all a plain TCP probe asks, and the backend need never see it.

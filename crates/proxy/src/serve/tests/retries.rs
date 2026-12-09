@@ -151,6 +151,145 @@ async fn a_stated_retry_sends_a_try_that_could_not_connect_elsewhere() {
         .await;
 }
 
+/// A listener that closes each connection as it takes it; and how many it took.
+async fn closing_at_once() -> (SocketAddr, Rc<Cell<usize>>) {
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let taken = Rc::new(Cell::new(0));
+    let counting = Rc::clone(&taken);
+    let _accepting = tokio::task::spawn_local(async move {
+        while let Ok((stream, _)) = socket.accept().await {
+            counting.set(counting.get() + 1);
+            drop(stream);
+        }
+    });
+    (address, taken)
+}
+
+/// What becomes of the endpoint a retry drew while the retry waits out its backoff.
+#[derive(Debug, Clone, Copy)]
+enum Meanwhile {
+    /// Its address is refused, as the gateway's own pod's.
+    Refused,
+    /// A reload drops it from its upstream.
+    Gone,
+    /// A reload keeps it, its upstream spoken to in the other protocol.
+    Changed,
+}
+
+/// What a request to `up` in `protocol` comes to, and how many connections the endpoint
+/// its retry drew took: `up` at two endpoints that close each connection as they take it,
+/// its one rule retrying once for a `502` after 300 ms or more, and the retry's endpoint
+/// becoming as `meanwhile` says while the retry waits.
+async fn retried_while(protocol: UpstreamProtocol, meanwhile: Meanwhile) -> (String, usize) {
+    let (one, taken_one) = closing_at_once().await;
+    let (two, taken_two) = closing_at_once().await;
+    let at = |protocol: UpstreamProtocol, endpoints: Vec<SocketAddr>| {
+        let mut config = everything_config(endpoints[0]);
+        let up = config.upstreams.get_mut("up").unwrap();
+        up.protocol = protocol;
+        up.endpoints = edgerush_config::Endpoints::Listed(endpoints);
+        config.routes[0].rules[0]
+            .forward
+            .as_mut()
+            .expect("the rule forwards")
+            .retry = Some(retrying(1, &[502], &[], 300));
+        config
+    };
+    let (front, worker) = serving_config(&at(protocol, vec![one, two])).await;
+    let asking = tokio::task::spawn_local(h1_answer(front, CLOSING_GET));
+    // The first try's endpoint is the one that takes a connection; the retry goes to the
+    // other, once its backoff is over.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while taken_one.get() + taken_two.get() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first try connected");
+    let (first, retry, taken) = if taken_one.get() > 0 {
+        (one, two, taken_two)
+    } else {
+        (two, one, taken_one)
+    };
+    let proxy = worker.proxy();
+    match meanwhile {
+        Meanwhile::Refused => {
+            let current = proxy.current.load();
+            let up = current
+                .config
+                .upstreams()
+                .iter()
+                .position(|upstream| upstream.name == "up")
+                .unwrap();
+            (0..current.destinations.endpoints(up))
+                .filter_map(|endpoint| current.destinations.at(up, endpoint))
+                .find(|destination| destination.address() == retry)
+                .expect("the retry's destination")
+                .refuse();
+        }
+        Meanwhile::Gone => proxy
+            .reload(compile(&at(protocol, vec![first])).unwrap())
+            .unwrap(),
+        Meanwhile::Changed => {
+            let other = match protocol {
+                UpstreamProtocol::Http1 => UpstreamProtocol::Http2,
+                _ => UpstreamProtocol::Http1,
+            };
+            proxy
+                .reload(compile(&at(other, vec![first, retry])).unwrap())
+                .unwrap();
+        }
+    }
+    let answer = asking.await.unwrap();
+    (answer, taken.get())
+}
+
+/// An endpoint whose address is refused while a retry to it waits out its backoff gets no
+/// connection: the try ends with nothing sent, as one that could not connect does, and
+/// with no tries left is answered `502` (03 §6). In either protocol.
+#[tokio::test]
+async fn a_retry_makes_no_connection_to_an_endpoint_refused_while_it_waits() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for protocol in [UpstreamProtocol::Http1, UpstreamProtocol::Http2] {
+                let (answer, taken) = retried_while(protocol, Meanwhile::Refused).await;
+                assert!(
+                    answer.starts_with("HTTP/1.1 502 "),
+                    "{protocol:?}: {answer}"
+                );
+                assert_eq!(taken, 0, "{protocol:?}: connected to a refused endpoint");
+            }
+        })
+        .await;
+}
+
+/// An endpoint a reload drops, or keeps under other settings, while a retry to it waits,
+/// still takes the retry's connection, made as it was drawn: only a refused one gets none,
+/// so that a reload drops nothing (03 §6). In either protocol.
+#[tokio::test]
+async fn a_retry_still_connects_to_an_endpoint_gone_or_changed_while_it_waits() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for protocol in [UpstreamProtocol::Http1, UpstreamProtocol::Http2] {
+                for meanwhile in [Meanwhile::Gone, Meanwhile::Changed] {
+                    let (answer, taken) = retried_while(protocol, meanwhile).await;
+                    assert!(
+                        answer.starts_with("HTTP/1.1 502 "),
+                        "{protocol:?}, {meanwhile:?}: {answer}"
+                    );
+                    assert_eq!(
+                        taken, 1,
+                        "{protocol:?}, {meanwhile:?}: the retry made no connection"
+                    );
+                }
+            }
+        })
+        .await;
+}
+
 /// A request with a body is sent on as well when its try could not connect: none of
 /// the body went, so all of it is still there to send, whole, to the next endpoint.
 #[tokio::test]

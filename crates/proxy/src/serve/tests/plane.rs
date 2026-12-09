@@ -415,6 +415,10 @@ fn the_gateways_own_pods_are_refused_as_they_are_named() {
     assert!(proxy.gateway(vec!["10.0.0.1".parse().unwrap()]).unwrap());
     assert_eq!(addresses_of(&proxy, 1), ["10.0.0.2:8080"]);
     assert!(gone.is_retired(), "an endpoint now refused was left live");
+    assert!(
+        gone.is_refused() && !kept.is_refused(),
+        "no connection is to be made to it again (03 §6)"
+    );
     assert_eq!(
         destinations_of(&proxy, 1)[0].1,
         kept.key(),
@@ -429,6 +433,7 @@ fn the_gateways_own_pods_are_refused_as_they_are_named() {
     assert!(!proxy.gateway(vec!["10.0.0.1".parse().unwrap()]).unwrap());
     assert!(proxy.gateway(Vec::new()).unwrap());
     assert_eq!(addresses_of(&proxy, 1), ["10.0.0.1:8080", "10.0.0.2:8080"]);
+    let first = Arc::clone(proxy.current.load().destinations.at(1, 0).unwrap());
     // Still named across a rediscovery: the list is kept.
     assert!(proxy.gateway(vec!["10.0.0.2".parse().unwrap()]).unwrap());
     assert!(
@@ -437,6 +442,8 @@ fn the_gateways_own_pods_are_refused_as_they_are_named() {
             .unwrap()
     );
     assert_eq!(addresses_of(&proxy, 1), ["10.0.0.3:8080"]);
+    // One gone is retired, not refused: what drew it before still connects to it.
+    assert!(first.is_retired() && !first.is_refused());
 }
 
 /// A slice of Service `service` in `namespace`, its port `http` on 8080, of these

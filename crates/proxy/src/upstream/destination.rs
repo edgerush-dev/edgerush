@@ -12,13 +12,14 @@
 //! reload keeps that key only where the destination really is the same one.
 
 use crate::balance::Share;
+use crate::egress::Refusal;
 use crate::proxy_protocol::Version;
 use crate::upstream::secure::Secure;
 use crate::upstream::tickets::Tickets;
 use edgerush_config::{
     Compiled, CompiledUpstreamTls, HealthCheck, Keepalive, ProxyProtocolVersion, UpstreamProtocol,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -104,6 +105,10 @@ pub struct ReuseIdentity {
     /// Set when a config without this destination is published. Nothing retired is ever
     /// kept or taken out again; an exchange already under way finishes as it is.
     retired: AtomicBool,
+    /// Set, before `retired`, where that config refuses its address, the gateway's own
+    /// pod's, say: no connection is made to it again, for whatever drew it before (03 §6).
+    /// One gone, or retired for settings that changed, serves what already drew it.
+    refused: AtomicBool,
     /// When its slow start began, as [`now`] tells it; 0 when it is not ramping. Set when
     /// it is added beside an endpoint its upstream keeps, when it passes its checks again
     /// after failing them, and when a connect probe brings it back from being set aside
@@ -244,8 +249,25 @@ impl ReuseIdentity {
         self.retired.load(Ordering::Acquire)
     }
 
-    fn retire(&self) {
+    /// Whether a config refuses its address now: checked before each connection is made to
+    /// it (03 §6).
+    pub fn is_refused(&self) -> bool {
+        self.refused.load(Ordering::Acquire)
+    }
+
+    /// Retires it, its address `refused` or not.
+    fn retire(&self, refused: bool) {
+        if refused {
+            self.refused.store(true, Ordering::Release);
+        }
         self.retired.store(true, Ordering::Release);
+    }
+
+    /// Retires it as a config that refuses its address does: for the tests of what is made
+    /// of a try that drew it before.
+    #[cfg(test)]
+    pub(crate) fn refuse(&self) {
+        self.retire(true);
     }
 
     /// Starts its slow start now.
@@ -289,7 +311,8 @@ impl ReuseIdentity {
 #[must_use = "they are retired only by `retire`"]
 #[derive(Debug)]
 pub(crate) struct Retiring {
-    gone: Vec<Arc<ReuseIdentity>>,
+    /// Each with whether its address is refused now.
+    gone: Vec<(Arc<ReuseIdentity>, bool)>,
     bounds: Vec<(Arc<Tickets>, Option<Duration>)>,
 }
 
@@ -300,8 +323,8 @@ impl Retiring {
         for (tickets, resume_for) in self.bounds {
             tickets.bound(resume_for);
         }
-        for gone in self.gone {
-            gone.retire();
+        for (gone, refused) in self.gone {
+            gone.retire(refused);
         }
     }
 }
@@ -346,7 +369,7 @@ impl Destinations {
             .iter()
             .map(|upstream| upstream.endpoints.clone())
             .collect();
-        let (destinations, retiring) = Self::prepare(config, &listed, previous, keys, secure);
+        let (destinations, retiring) = Self::prepare(config, &listed, &[], previous, keys, secure);
         retiring.retire();
         destinations
     }
@@ -354,10 +377,12 @@ impl Destinations {
     /// [`Destinations::reconcile`] with those of `previous` that `config` does not have
     /// handed back to be retired, not retired yet: for a config that may still be refused,
     /// which must leave the running one's connections as they are. `endpoints` are each
-    /// upstream's, by position: those the config lists, or those discovered for it.
+    /// upstream's, by position: those the config lists, or those discovered for it; and
+    /// `refused` the addresses refused it, one of `previous` among them retired as refused.
     pub(crate) fn prepare(
         config: &Compiled,
         endpoints: &[Vec<SocketAddr>],
+        refused: &[Vec<(SocketAddr, Refusal)>],
         previous: &Self,
         keys: &Keys,
         secure: &[Option<Arc<Secure>>],
@@ -432,6 +457,7 @@ impl Destinations {
                                         proxy_protocol: upstream.proxy_protocol.map(version_of),
                                         standing: AtomicU64::new(0),
                                         retired: AtomicBool::new(false),
+                                        refused: AtomicBool::new(false),
                                         ramping_since: AtomicU64::new(0),
                                     });
                                     added.push(Arc::clone(&made));
@@ -461,7 +487,23 @@ impl Destinations {
             })
             .collect();
 
-        let gone = known.into_values().map(Arc::clone).collect();
+        let refusing: HashSet<(&str, SocketAddr)> = config
+            .upstreams()
+            .iter()
+            .zip(refused)
+            .flat_map(|(upstream, refused)| {
+                refused
+                    .iter()
+                    .map(|(address, _)| (upstream.name.as_str(), *address))
+            })
+            .collect();
+        let gone = known
+            .into_values()
+            .map(|was| {
+                let refused = refusing.contains(&(was.upstream(), was.address));
+                (Arc::clone(was), refused)
+            })
+            .collect();
         (Self(destinations), Retiring { gone, bounds })
     }
 
@@ -822,7 +864,8 @@ mod tests {
 
         let (second, secure) = secured(Some(60));
         let listed = vec![second.upstreams()[0].endpoints.clone()];
-        let (after, retiring) = Destinations::prepare(&second, &listed, &before, &keys, &secure);
+        let (after, retiring) =
+            Destinations::prepare(&second, &listed, &[], &before, &keys, &secure);
         assert_eq!(
             after.at(0, 0).unwrap().key(),
             identity.key(),
@@ -857,8 +900,36 @@ mod tests {
             dropped.is_retired(),
             "an endpoint that is gone was left live"
         );
+        assert!(!dropped.is_refused(), "gone, not refused");
         assert_eq!(after.at(0, 0).unwrap().key(), kept.key());
         assert_eq!(after.endpoints(0), 1);
+    }
+
+    /// One of `previous` whose address the config refuses is retired as refused, and one
+    /// gone beside it is not: no connection is made to the refused one again, for whatever
+    /// drew it before (03 §6).
+    #[test]
+    fn a_destination_whose_address_is_refused_is_retired_as_refused() {
+        let keys = Keys::default();
+        let three = &["127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"];
+        let before = Destinations::reconcile(
+            &config(&[("web", three)]),
+            &Destinations::default(),
+            &keys,
+            &[],
+        );
+        let at = |endpoint| Arc::clone(before.at(0, endpoint).unwrap());
+        let (refused, gone, kept) = (at(0), at(1), at(2));
+        let next = config(&[("web", &["127.0.0.1:3"])]);
+        let listed = vec![vec![kept.address()]];
+        let refusing = vec![vec![(refused.address(), Refusal::Gateway)]];
+        let (_after, retiring) =
+            Destinations::prepare(&next, &listed, &refusing, &before, &keys, &[]);
+        assert!(!refused.is_refused(), "not before it is taken in");
+        retiring.retire();
+        assert!(refused.is_retired() && refused.is_refused());
+        assert!(gone.is_retired() && !gone.is_refused());
+        assert!(!kept.is_retired() && !kept.is_refused());
     }
 
     #[test]

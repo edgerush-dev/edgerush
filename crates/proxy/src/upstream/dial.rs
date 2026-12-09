@@ -32,6 +32,10 @@ pub enum Unconnected {
     /// over the connection.
     #[error("the endpoint could not be connected to: {0}")]
     Endpoint(#[source] io::Error),
+    /// The endpoint's address is refused now, and none is made to it again, whatever drew
+    /// it before ([03 §6](../../../../docs/03-data-plane.md)): nothing was tried.
+    #[error("the endpoint's address is refused")]
+    Refused,
 }
 
 impl Unconnected {
@@ -39,7 +43,7 @@ impl Unconnected {
     /// that got through and failed after, in a handshake, is not, whatever this says.
     pub fn aside(&self) -> Option<Aside> {
         match self {
-            Self::Short(_) => None,
+            Self::Short(_) | Self::Refused => None,
             Self::NoPort(_) => Some(Aside::NoPort),
             Self::Endpoint(_) => Some(Aside::Connect),
         }
