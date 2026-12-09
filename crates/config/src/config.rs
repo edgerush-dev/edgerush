@@ -238,7 +238,10 @@ pub struct RateLimitService {
     /// fit 65,535, what a key's cycle holds: at 10 ms, a burst of at most 63,521 at
     /// `100000/s`.
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(range(min = 1, max = crate::compile::MOST_MILLISECONDS))
+    )]
     pub cycle_ms: Option<u64>,
     /// Whether each cycle the process visits only the keys that need it — those its workers
     /// signal, and those with work outstanding — rather than every key it holds, so that

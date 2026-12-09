@@ -740,6 +740,9 @@ pub const MOST_ATTEMPTS: u32 = 5;
 /// overflow; this one fits however long the process has run.
 pub(crate) const MOST_SECONDS: u64 = 99_999 * 3_600;
 
+/// [`MOST_SECONDS`] in milliseconds, for a bound said in them.
+pub(crate) const MOST_MILLISECONDS: u64 = MOST_SECONDS * 1_000;
+
 /// `field` and its `seconds`, if they are more than [`MOST_SECONDS`].
 fn too_long(field: &'static str, seconds: u64) -> Option<Problem> {
     (seconds > MOST_SECONDS).then_some(Problem::TooLong { field, seconds })
@@ -924,8 +927,12 @@ fn bucket_for_cycles(limit: &CompiledLimit, cycle: Duration) -> Option<Problem> 
     };
     let window = u128::from(limit.window.get());
     // Two cycles' worth of the rate, in requests times the window: the burst times the window
-    // is to be no less.
-    let needed = 2 * cycle.as_nanos() * u128::from(limit.count.get());
+    // is to be no less. Held to the most 128 bits hold, it is more than any bucket fits, and
+    // the rate is refused as too fast; a cycle that long is refused besides.
+    let needed = cycle
+        .as_nanos()
+        .saturating_mul(2)
+        .saturating_mul(u128::from(limit.count.get()));
     let least = needed.div_ceil(window).max(1);
     let most = asynchronous_most_burst(limit.count, limit.window, cycle);
     if u128::from(most) < least {
@@ -999,8 +1006,12 @@ fn rate_limiting(config: &Config, errors: &mut Vec<ConfigError>) -> CompiledRate
                 errors.push(place.problem(Problem::RateLimitServiceAddress(address.clone())));
             }
         }
-        if service.cycle_ms == Some(0) {
-            errors.push(place.problem(Problem::RateLimitServiceCycleNever));
+        match service.cycle_ms {
+            Some(0) => errors.push(place.problem(Problem::RateLimitServiceCycleNever)),
+            Some(cycle_ms) if cycle_ms > MOST_MILLISECONDS => {
+                errors.push(place.problem(Problem::RateLimitServiceCycleTooLong(cycle_ms)));
+            }
+            _ => {}
         }
         if let Some(tls) = &service.tls {
             if tls.authorities.is_empty() {
@@ -3684,6 +3695,9 @@ pub enum Problem {
     /// A rate-limiting service whose cycle never comes.
     #[error("`rate_limiting.service`: `cycle_ms` is 0: at least 1")]
     RateLimitServiceCycleNever,
+    /// A rate-limiting service's cycle longer than the config's durations may be.
+    #[error("`rate_limiting.service`: `cycle_ms` is {0}: at most 359996400000, 99,999 hours")]
+    RateLimitServiceCycleTooLong(u64),
     /// The pods' ID, to check them by, that is not a SPIFFE ID.
     #[error("`rate_limiting.service.tls`: `pod_id` `{0}` is no SPIFFE ID (`spiffe://…`)")]
     RateLimitServicePodId(String),
@@ -8137,6 +8151,48 @@ rate_limiting: {{ mode: {mode}, service: {{ addresses: ["rl-0:7000"]{tls}, key_s
             with("rate_limiting: { mode: local }", "1000000001/s"),
             Ok(())
         );
+    }
+
+    /// The service's cycle is at most 99,999 hours, as the config's other durations: one
+    /// longer is refused, saying so, and a limit's bucket is still judged against it, without
+    /// a panic, however fast its rate.
+    #[test]
+    fn a_cycle_is_at_most_99_999_hours() {
+        let with = |cycle_ms: u64, rate: &str| {
+            let yaml = format!(
+                "listeners: {{}}\nroutes: []\nupstreams: {{}}\nrate_limiting: {{ mode: asynchronous, service: {{ addresses: [\"rl-0:7000\"], key_secret: {SECRET}, cycle_ms: {cycle_ms} }} }}\n"
+            );
+            let mut config = config(&yaml);
+            let limits = format!(
+                "limits:\n  - {{ name: k, key: client, model: {{ bucket: {{ rate: {rate}, burst: 10000 }} }} }}\n"
+            );
+            config.limits = Some(serde_saphyr::from_str(&limits).unwrap());
+            compile(&config)
+                .map(|_| ())
+                .map_err(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        let most = MOST_SECONDS * 1_000;
+        let too_long = |cycle_ms: u64| {
+            format!(
+                "`rate_limiting.service`: `cycle_ms` is {cycle_ms}: at most 359996400000, 99,999 hours"
+            )
+        };
+        assert_eq!(with(most, "1/d"), Ok(()), "a slow enough rate at the most");
+        for cycle_ms in [most + 1, u64::MAX] {
+            // Two such cycles of 10^14 a day pass what 128 bits hold: judged all the same.
+            let refused = with(cycle_ms, "100000000000000/d").unwrap_err();
+            assert!(
+                refused
+                    .iter()
+                    .any(|said| said.ends_with(&too_long(cycle_ms))),
+                "{refused:?}"
+            );
+            assert!(
+                refused.iter().any(|said| said
+                    .contains("`model.bucket.rate` is `100000000000000/d`: no bucket holds")),
+                "{refused:?}"
+            );
+        }
     }
 
     /// In the asynchronous mode a limit's bucket, with the slack's refill and two of the
