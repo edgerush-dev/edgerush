@@ -19,6 +19,7 @@
 mod api_keys;
 mod auth;
 mod backends;
+mod client_certificate;
 mod compile;
 mod config;
 mod dns;
@@ -32,10 +33,14 @@ mod users;
 
 pub use api_keys::{ApiKeysError, Caller, CompiledApiKeys, MOST_API_KEYS};
 pub use auth::{
-    ApiKeyAuth, BasicAuth, Clash, CompiledAuth, IssuerKeys, JwtAuth, JwtIssuer, MOST_ISSUERS,
-    RuleAuth, is_key_header, is_realm, set_aside_shared,
+    ApiKeyAuth, BasicAuth, Clash, CompiledAuth, CompiledMethod, IssuerKeys, JwtAuth, JwtIssuer,
+    MOST_ISSUERS, RuleAuth, RuleMethod, is_key_header, is_realm, set_aside_shared,
 };
 pub use backends::{Destination, UpstreamId, WeightedBackends};
+pub use client_certificate::{
+    CertificateName, ClientCertificateAuth, ClientName, CompiledClientCertificate,
+    LONGEST_CLIENT_NAME, MOST_CERTIFICATE_NAMES, certificate_name_fault,
+};
 pub use compile::{
     Compiled, CompiledDataPlane, CompiledForwarding, CompiledListener, CompiledMirror,
     CompiledProtection, CompiledRateLimitService, CompiledRateLimiting, CompiledRetry,

@@ -3,7 +3,7 @@
 //! first on its own, then against the config, where each request is made what it will be
 //! run as.
 
-use crate::asked::{self, Asked, Invalid};
+use crate::asked::{self, Asked, Invalid, Shown};
 use crate::explained::Snapshot;
 use edgerush_config::{CompiledListener, Protocol};
 use edgerush_proxy::Decision;
@@ -80,6 +80,43 @@ pub struct Request {
     /// times against. A request that reaches one without it fails, saying so.
     #[serde(default)]
     pub at: Option<u64>,
+    /// What its connection's client showed at the handshake, on a listener that validates
+    /// clients: `none`, `unverified`, `nameless`, `{ uri }` or `{ dns }`. A request that
+    /// reaches a rule asking a client certificate without it fails, saying so.
+    #[serde(default)]
+    pub client_certificate: Option<ClientCertificate>,
+}
+
+/// What a client showed at its handshake, as a test says it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum ClientCertificate {
+    /// `none`, `unverified` or `nameless`.
+    Word(CertificateWord),
+    /// `{ uri }` or `{ dns }`: a certificate that verified, giving its client that name.
+    Named(CertificateNamed),
+}
+
+/// What a client showed, said in a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertificateWord {
+    /// No certificate.
+    None,
+    /// A certificate its listener's validation does not vouch for.
+    Unverified,
+    /// A certificate that verified, giving its client no name.
+    Nameless,
+}
+
+/// A certificate that verified, by the name it gives its client.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CertificateNamed {
+    /// Its first URI SAN.
+    Uri(String),
+    /// Its first DNS SAN, with no URI SAN before it.
+    Dns(String),
 }
 
 /// What a ClientHello asks for: `none`, or `{ name }`.
@@ -246,7 +283,7 @@ pub struct HeaderExpected {
 }
 
 /// The reasons the request core answers a request itself for, as the metrics name them.
-const ANSWERS: [&str; 35] = [
+const ANSWERS: [&str; 38] = [
     "bad_host",
     "bad_path",
     "bad_connection",
@@ -282,6 +319,9 @@ const ANSWERS: [&str; 35] = [
     "auth_basic_too_long",
     "auth_basic_unknown_user",
     "auth_basic_wrong_password",
+    "auth_certificate_missing",
+    "auth_certificate_unverified",
+    "auth_certificate_not_taken",
 ];
 
 /// The reasons a `tcp` or `tls` connection is refused for, as the metrics name them.
@@ -420,7 +460,7 @@ pub struct Prepared {
 #[derive(Debug, Clone)]
 pub enum Asking {
     /// A request, to an `http` or `https` listener.
-    Request(Asked),
+    Request(Box<Asked>),
     /// A connection, to a `tcp` or `tls` listener or one an `https` listener passes
     /// through, with the name its ClientHello asks for:
     /// always `None` for `tcp`.
@@ -708,6 +748,7 @@ fn asked(request: &Request, snapshot: &Snapshot) -> Result<Asking, Problem> {
         ("headers", request.headers.is_some()),
         ("connect_protocol", request.connect_protocol.is_some()),
         ("at", request.at.is_some()),
+        ("client_certificate", request.client_certificate.is_some()),
     ];
     let unwanted = |given: &[(&'static str, bool)]| {
         given
@@ -770,18 +811,27 @@ fn asked(request: &Request, snapshot: &Snapshot) -> Result<Asking, Problem> {
             Sni::Name(SniName { name }) => Some(name.clone()),
         }),
         at: request.at,
+        client_certificate: request.client_certificate.as_ref().map(|said| match said {
+            ClientCertificate::Word(CertificateWord::None) => Shown::None,
+            ClientCertificate::Word(CertificateWord::Unverified) => Shown::Unverified,
+            ClientCertificate::Word(CertificateWord::Nameless) => Shown::Nameless,
+            ClientCertificate::Named(CertificateNamed::Uri(name)) => Shown::Uri(name.clone()),
+            ClientCertificate::Named(CertificateNamed::Dns(name)) => Shown::Dns(name.clone()),
+        }),
     };
     // What only the listener can say of the request: its scheme, HTTP/3, a connect
     // protocol, an SNI.
     asked.head(listener)?;
-    Ok(Asking::Request(asked))
+    Ok(Asking::Request(Box::new(asked)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use edgerush_jwt::Refusal;
-    use edgerush_proxy::{ApiKeyRefusal, BasicRefusal, ConnectionError, HostError, Rejection};
+    use edgerush_proxy::{
+        ApiKeyRefusal, BasicRefusal, CertificateRefusal, ConnectionError, HostError, Rejection,
+    };
     use edgerush_router::NormaliseError;
     use http::{Method, Version};
 
@@ -955,6 +1005,14 @@ tls_routes:
             ]
             .map(Rejection::Basic),
         );
+        every.extend(
+            [
+                CertificateRefusal::Missing,
+                CertificateRefusal::Unverified,
+                CertificateRefusal::NotTaken,
+            ]
+            .map(Rejection::Certificate),
+        );
         // A rejection added fails to build here: list it above as well.
         for rejection in &every {
             match rejection {
@@ -972,6 +1030,7 @@ tls_routes:
                 | Rejection::Auth(_)
                 | Rejection::ApiKey(_)
                 | Rejection::Basic(_)
+                | Rejection::Certificate(_)
                 | Rejection::InvalidAuth => {}
             }
         }

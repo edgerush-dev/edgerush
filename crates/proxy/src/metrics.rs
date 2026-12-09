@@ -12,6 +12,7 @@
 
 use crate::api_key::ApiKeyRefusal;
 use crate::basic::BasicRefusal;
+use crate::client_name::CertificateRefusal;
 use crate::downstream::h1::codec::RequestError;
 use crate::forwarding::Cut;
 use crate::grpc::status::{Code, NAMES};
@@ -552,10 +553,18 @@ pub(crate) enum Answer {
     AuthBasicUnknownUser,
     /// A password that is not the user's.
     AuthBasicWrongPassword,
+    /// Under a rule asking for a client certificate, its connection showed none, or came on
+    /// a listener that validates no clients. This and the two after it are a client
+    /// certificate refused, 403, with no challenge: none is answered over a connection.
+    AuthCertificateMissing,
+    /// Its certificate did not verify against its listener's validation.
+    AuthCertificateUnverified,
+    /// Its certificate verified, of a name the rule does not take, or of none.
+    AuthCertificateNotTaken,
 }
 
 impl Answer {
-    const ALL: [Self; 58] = [
+    const ALL: [Self; 61] = [
         Self::BadHost,
         Self::BadPath,
         Self::BadConnection,
@@ -614,6 +623,9 @@ impl Answer {
         Self::AuthBasicTooLong,
         Self::AuthBasicUnknownUser,
         Self::AuthBasicWrongPassword,
+        Self::AuthCertificateMissing,
+        Self::AuthCertificateUnverified,
+        Self::AuthCertificateNotTaken,
     ];
 
     /// The status that is answered with.
@@ -673,7 +685,10 @@ impl Answer {
             | Self::AuthBasicTooLong
             | Self::AuthBasicUnknownUser
             | Self::AuthBasicWrongPassword => StatusCode::UNAUTHORIZED,
-            Self::AuthAudience => StatusCode::FORBIDDEN,
+            Self::AuthAudience
+            | Self::AuthCertificateMissing
+            | Self::AuthCertificateUnverified
+            | Self::AuthCertificateNotTaken => StatusCode::FORBIDDEN,
             Self::AuthInvalid => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -762,6 +777,9 @@ impl Answer {
             Self::AuthBasicTooLong => "auth_basic_too_long",
             Self::AuthBasicUnknownUser => "auth_basic_unknown_user",
             Self::AuthBasicWrongPassword => "auth_basic_wrong_password",
+            Self::AuthCertificateMissing => "auth_certificate_missing",
+            Self::AuthCertificateUnverified => "auth_certificate_unverified",
+            Self::AuthCertificateNotTaken => "auth_certificate_not_taken",
         }
     }
 
@@ -877,6 +895,15 @@ impl Answer {
                 Code::Unauthenticated,
                 "the call's basic credentials are not taken",
             ),
+            Self::AuthCertificateMissing => (
+                Code::PermissionDenied,
+                "the call's connection showed no client certificate",
+            ),
+            // Told apart in the gateway's own records alone.
+            Self::AuthCertificateUnverified | Self::AuthCertificateNotTaken => (
+                Code::PermissionDenied,
+                "the call's client certificate is not taken",
+            ),
         }
     }
 }
@@ -916,6 +943,11 @@ impl From<Rejection> for Answer {
                 ApiKeyRefusal::Repeated => Self::AuthApiKeyRepeated,
                 ApiKeyRefusal::TooLong => Self::AuthApiKeyTooLong,
                 ApiKeyRefusal::Unknown => Self::AuthApiKeyUnknown,
+            },
+            Rejection::Certificate(refusal) => match refusal {
+                CertificateRefusal::Missing => Self::AuthCertificateMissing,
+                CertificateRefusal::Unverified => Self::AuthCertificateUnverified,
+                CertificateRefusal::NotTaken => Self::AuthCertificateNotTaken,
             },
             Rejection::Basic(refusal) => match refusal {
                 BasicRefusal::Missing => Self::AuthBasicMissing,

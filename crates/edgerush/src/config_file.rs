@@ -919,8 +919,12 @@ api_keys: {{ shop: {{ file: '{file}' }} }}
 
     /// How many keys `compiled`'s one rule takes.
     fn keys_taken(compiled: &Compiled) -> usize {
-        match &compiled.rules_of(0)[0].auth {
-            Some(edgerush_config::CompiledAuth::ApiKey { keys, .. }) => keys.len(),
+        match compiled.rules_of(0)[0]
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.method.as_ref())
+        {
+            Some(edgerush_config::CompiledMethod::ApiKey { keys, .. }) => keys.len(),
             other => panic!("{other:?}"),
         }
     }
@@ -959,8 +963,12 @@ api_keys: {{ shop: {{ file: '{file}' }} }}
 
     /// How many users `compiled`'s one rule takes.
     fn users_taken(compiled: &Compiled) -> usize {
-        match &compiled.rules_of(0)[0].auth {
-            Some(edgerush_config::CompiledAuth::Basic { users, .. }) => users.len(),
+        match compiled.rules_of(0)[0]
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.method.as_ref())
+        {
+            Some(edgerush_config::CompiledMethod::Basic { users, .. }) => users.len(),
             other => panic!("{other:?}"),
         }
     }

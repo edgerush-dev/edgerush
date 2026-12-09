@@ -6,6 +6,9 @@
 //! a token, and no key that can sign, which a set holding one is refused for. A new key set
 //! is a new config.
 
+use crate::client_certificate::{
+    ClientCertificateAuth, CompiledClientCertificate, NameFault, compile_names,
+};
 use crate::compile::{Object, Place, Problem};
 use crate::{CompiledApiKeys, CompiledUsers, ConfigError};
 use edgerush_jwt::{Issuer, KeySet};
@@ -47,11 +50,22 @@ pub enum IssuerKeys {
     Unknown,
 }
 
-/// What a rule asks of its requests before they go on.
+/// What a rule asks of its requests before they go on: a client certificate, a method of
+/// authentication, or both, the certificate checked first; or that it cannot be served.
+/// Written as one mapping (`auth: { client_certificate: {...}, jwt: {...} }`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum RuleAuth {
+#[serde(try_from = "AuthFields", into = "AuthFields")]
+pub struct RuleAuth {
+    /// The client certificate its requests' connections must have shown, if any.
+    pub client_certificate: Option<ClientCertificateAuth>,
+    /// The method its requests must pass beside it, if any.
+    pub method: Option<RuleMethod>,
+}
+
+/// A rule's method of authentication, or that its auth cannot be served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleMethod {
     /// A JSON Web Token of an issuer it trusts.
     Jwt(JwtAuth),
     /// An API key of a set it names.
@@ -60,22 +74,137 @@ pub enum RuleAuth {
     Basic(BasicAuth),
     /// Nothing can pass: the policy that would say what cannot be served, and every request
     /// is answered 500 (a gRPC call `UNAVAILABLE`), as a backend the control plane could not
-    /// follow is. Why, for `explain` and `test` to show; nothing acts on it.
+    /// follow is. Why, for `explain` and `test` to show; nothing acts on it. Alone, never
+    /// beside a client certificate.
     Invalid(String),
 }
 
 impl RuleAuth {
-    /// The authentication its requests pass, which establishes the fields a limit's key may
-    /// read; none where nothing passes. As it compiles to ([`CompiledAuth::establishes`]),
-    /// for whoever names a rule's limits before it is compiled: the control plane.
+    /// A rule asking `method` alone.
     #[must_use]
-    pub fn establishes(&self) -> Option<Method> {
-        match self {
-            Self::Jwt(_) => Some(Method::Jwt),
-            Self::ApiKey(_) => Some(Method::ApiKey),
-            Self::Basic(_) => Some(Method::Basic),
-            Self::Invalid(_) => None,
+    pub fn method(method: RuleMethod) -> Self {
+        Self {
+            client_certificate: None,
+            method: Some(method),
         }
+    }
+
+    /// A rule whose auth cannot be served, for `why`.
+    #[must_use]
+    pub fn invalid(why: impl Into<String>) -> Self {
+        Self::method(RuleMethod::Invalid(why.into()))
+    }
+
+    /// Why it cannot be served, if it cannot.
+    #[must_use]
+    pub fn invalid_why(&self) -> Option<&str> {
+        match &self.method {
+            Some(RuleMethod::Invalid(why)) => Some(why),
+            _ => None,
+        }
+    }
+
+    /// Whether its requests pass `needs`, the authentication that establishes the fields a
+    /// limit's key may read. As it compiles ([`CompiledAuth::establishes`]), for whoever
+    /// names a rule's limits before it is compiled: the control plane.
+    #[must_use]
+    pub fn establishes(&self, needs: Method) -> bool {
+        matches!(
+            (&self.method, needs),
+            (Some(RuleMethod::Jwt(_)), Method::Jwt)
+                | (Some(RuleMethod::ApiKey(_)), Method::ApiKey)
+                | (Some(RuleMethod::Basic(_)), Method::Basic)
+        )
+    }
+}
+
+/// A rule's `auth` as it is written: a client certificate, one method, or both; or
+/// `invalid` alone.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+struct AuthFields {
+    /// A client certificate its port verified, of a name it takes, checked before any
+    /// method beside it: on a port that validates no clients, every request is refused.
+    /// No certificate, one that did not verify, or a name not taken is answered 403 (a gRPC
+    /// call `PERMISSION_DENIED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_certificate: Option<ClientCertificateAuth>,
+    /// A JSON Web Token of an issuer it trusts. At most one of `jwt`, `api_key` and
+    /// `basic`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jwt: Option<JwtAuth>,
+    /// An API key of a set it names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_key: Option<ApiKeyAuth>,
+    /// A user of a set it names, by basic authentication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    basic: Option<BasicAuth>,
+    /// Nothing can pass: the policy that would say what cannot be served, and every request
+    /// is answered 500 (a gRPC call `UNAVAILABLE`), as a backend the control plane could not
+    /// follow is. Why, for `explain` and `test` to show; nothing acts on it. Alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invalid: Option<String>,
+}
+
+impl TryFrom<AuthFields> for RuleAuth {
+    type Error = String;
+
+    fn try_from(fields: AuthFields) -> Result<Self, String> {
+        let AuthFields {
+            client_certificate,
+            jwt,
+            api_key,
+            basic,
+            invalid,
+        } = fields;
+        let mut methods = [
+            jwt.map(RuleMethod::Jwt),
+            api_key.map(RuleMethod::ApiKey),
+            basic.map(RuleMethod::Basic),
+            invalid.map(RuleMethod::Invalid),
+        ]
+        .into_iter()
+        .flatten();
+        let method = methods.next();
+        if methods.next().is_some() {
+            return Err(
+                "`auth` says more than one of `jwt`, `api_key`, `basic` and `invalid`".to_owned(),
+            );
+        }
+        if matches!(method, Some(RuleMethod::Invalid(_))) && client_certificate.is_some() {
+            return Err(
+                "`auth.invalid` stands alone, never beside `client_certificate`".to_owned(),
+            );
+        }
+        if method.is_none() && client_certificate.is_none() {
+            return Err(
+                "`auth` asks nothing: say `client_certificate`, one of `jwt`, `api_key` and \
+                 `basic`, or both; left out, anyone passes"
+                    .to_owned(),
+            );
+        }
+        Ok(Self {
+            client_certificate,
+            method,
+        })
+    }
+}
+
+impl From<RuleAuth> for AuthFields {
+    fn from(auth: RuleAuth) -> Self {
+        let mut fields = Self {
+            client_certificate: auth.client_certificate,
+            ..Self::default()
+        };
+        match auth.method {
+            Some(RuleMethod::Jwt(jwt)) => fields.jwt = Some(jwt),
+            Some(RuleMethod::ApiKey(api_key)) => fields.api_key = Some(api_key),
+            Some(RuleMethod::Basic(basic)) => fields.basic = Some(basic),
+            Some(RuleMethod::Invalid(why)) => fields.invalid = Some(why),
+            None => {}
+        }
+        fields
     }
 }
 
@@ -130,9 +259,18 @@ pub struct JwtAuth {
     pub forward_token: bool,
 }
 
-/// What a rule asks of its requests, checked.
+/// What a rule asks of its requests, checked: a client certificate, a method, or both.
 #[derive(Debug, Clone)]
-pub enum CompiledAuth {
+pub struct CompiledAuth {
+    /// The client certificate its requests' connections must have shown, checked first.
+    pub client_certificate: Option<CompiledClientCertificate>,
+    /// The method its requests must pass beside it.
+    pub method: Option<CompiledMethod>,
+}
+
+/// A rule's method of authentication, checked.
+#[derive(Debug, Clone)]
+pub enum CompiledMethod {
     /// A JSON Web Token of one of these issuers.
     Jwt {
         /// The issuers, as the config names them.
@@ -166,30 +304,39 @@ pub enum CompiledAuth {
 }
 
 impl CompiledAuth {
-    /// The authentication a rule's requests pass, which establishes the fields a limit's
-    /// key may read; none where nothing passes.
+    /// Whether a rule's requests pass `needs`, the authentication that establishes the
+    /// fields a limit's key may read.
     #[must_use]
-    pub fn establishes(&self) -> Option<Method> {
-        match self {
-            Self::Jwt { .. } => Some(Method::Jwt),
-            Self::ApiKey { .. } => Some(Method::ApiKey),
-            Self::Basic { .. } => Some(Method::Basic),
-            Self::Invalid(_) => None,
-        }
+    pub fn establishes(&self, needs: Method) -> bool {
+        matches!(
+            (&self.method, needs),
+            (Some(CompiledMethod::Jwt { .. }), Method::Jwt)
+                | (Some(CompiledMethod::ApiKey { .. }), Method::ApiKey)
+                | (Some(CompiledMethod::Basic { .. }), Method::Basic)
+        )
     }
 
-    /// The header its credential is read from, by its lower-case name, and what a limit is
-    /// keyed by instead of it.
+    /// The header its method's credential is read from, by its lower-case name, and what a
+    /// limit is keyed by instead of it.
     #[must_use]
     pub fn credential(&self) -> Option<(&str, &'static str)> {
-        match self {
-            Self::Jwt { .. } => Some((
+        match self.method.as_ref()? {
+            CompiledMethod::Jwt { .. } => Some((
                 "authorization",
                 "`auth.principal`, or a claim, `auth.claims[\"sub\"]`",
             )),
-            Self::ApiKey { header, .. } => Some((header.as_str(), "`auth.api_key`")),
-            Self::Basic { .. } => Some(("authorization", "`auth.user`")),
-            Self::Invalid(_) => None,
+            CompiledMethod::ApiKey { header, .. } => Some((header.as_str(), "`auth.api_key`")),
+            CompiledMethod::Basic { .. } => Some(("authorization", "`auth.user`")),
+            CompiledMethod::Invalid(_) => None,
+        }
+    }
+
+    /// Why nothing passes, where it cannot be served.
+    #[must_use]
+    pub fn invalid(&self) -> Option<&str> {
+        match &self.method {
+            Some(CompiledMethod::Invalid(why)) => Some(why),
+            _ => None,
         }
     }
 }
@@ -536,9 +683,52 @@ pub(crate) fn rule_auth(
     place: &Place,
     errors: &mut Vec<ConfigError>,
 ) -> Option<CompiledAuth> {
-    match auth? {
-        RuleAuth::Invalid(why) => Some(CompiledAuth::Invalid(why.as_str().into())),
-        RuleAuth::Basic(basic) => {
+    let auth = auth?;
+    let method = auth
+        .method
+        .as_ref()
+        .map(|method| rule_method(method, issuers, api_keys, users, place, errors));
+    let Some(certificate) = &auth.client_certificate else {
+        return Some(CompiledAuth {
+            client_certificate: None,
+            method,
+        });
+    };
+    let mut faults = Vec::new();
+    let compiled = compile_names(certificate.names.as_deref(), &mut faults);
+    if faults.is_empty() {
+        return Some(CompiledAuth {
+            client_certificate: Some(compiled),
+            method,
+        });
+    }
+    errors.extend(faults.into_iter().map(|fault| {
+        place.problem(match fault {
+            NameFault::Empty => Problem::CertificateNamesEmpty,
+            NameFault::TooMany(count) => Problem::CertificateNamesTooMany(count),
+            NameFault::Name { name, why } => Problem::CertificateName { name, why },
+        })
+    }));
+    Some(CompiledAuth {
+        client_certificate: None,
+        method: Some(CompiledMethod::Invalid(
+            "client certificate names that cannot be listed".into(),
+        )),
+    })
+}
+
+/// What `method` asks of a rule's requests, checked as [`rule_auth`] has it.
+fn rule_method(
+    method: &RuleMethod,
+    issuers: &CompiledIssuers,
+    api_keys: &CompiledApiKeySets,
+    users: &CompiledUserSets,
+    place: &Place,
+    errors: &mut Vec<ConfigError>,
+) -> CompiledMethod {
+    match method {
+        RuleMethod::Invalid(why) => CompiledMethod::Invalid(why.as_str().into()),
+        RuleMethod::Basic(basic) => {
             let realm = &basic.realm;
             let challenge = is_realm(realm)
                 .then(|| {
@@ -548,26 +738,26 @@ pub(crate) fn rule_auth(
                 .flatten();
             let Some(challenge) = challenge else {
                 errors.push(place.problem(Problem::AuthRealm));
-                return Some(CompiledAuth::Invalid("no realm".into()));
+                return CompiledMethod::Invalid("no realm".into());
             };
             let Some(set) = users.by_name.get(&basic.users) else {
                 // A set refused is said once, of the set.
                 if !users.refused.contains(&basic.users) {
                     errors.push(place.problem(Problem::UnknownUsers(basic.users.clone())));
                 }
-                return Some(CompiledAuth::Invalid("no users".into()));
+                return CompiledMethod::Invalid("no users".into());
             };
-            Some(CompiledAuth::Basic {
+            CompiledMethod::Basic {
                 users: Arc::clone(set),
                 challenge,
                 forward_credentials: basic.forward_credentials,
-            })
+            }
         }
-        RuleAuth::ApiKey(api_key) => {
+        RuleMethod::ApiKey(api_key) => {
             let header = HeaderName::from_bytes(api_key.header.as_bytes());
             let Ok(header) = header else {
                 errors.push(place.problem(Problem::AuthKeyHeader(api_key.header.clone())));
-                return Some(CompiledAuth::Invalid("no header".into()));
+                return CompiledMethod::Invalid("no header".into());
             };
             if header == http::header::AUTHORIZATION {
                 errors.push(place.problem(Problem::AuthKeyAuthorization));
@@ -577,15 +767,15 @@ pub(crate) fn rule_auth(
                 if !api_keys.refused.contains(&api_key.keys) {
                     errors.push(place.problem(Problem::UnknownApiKeys(api_key.keys.clone())));
                 }
-                return Some(CompiledAuth::Invalid("no keys".into()));
+                return CompiledMethod::Invalid("no keys".into());
             };
-            Some(CompiledAuth::ApiKey {
+            CompiledMethod::ApiKey {
                 keys: Arc::clone(keys),
                 header,
                 forward_key: api_key.forward_key,
-            })
+            }
         }
-        RuleAuth::Jwt(jwt) => {
+        RuleMethod::Jwt(jwt) => {
             if jwt.issuers.is_empty() {
                 errors.push(place.problem(Problem::AuthNoIssuers));
             }
@@ -610,12 +800,12 @@ pub(crate) fn rule_auth(
                 }
                 trusted.push(Arc::clone(issuer));
             }
-            Some(CompiledAuth::Jwt {
+            CompiledMethod::Jwt {
                 issuers: trusted.into(),
                 forward_token: jwt.forward_token,
                 // Its rule's limits are known only once they are gathered.
                 claims: Box::default(),
-            })
+            }
         }
     }
 }

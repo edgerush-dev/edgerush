@@ -90,6 +90,16 @@ fn request(
                 explanation: String::new(),
             });
         }
+        // Nor without what its client showed, where a rule asks a client certificate.
+        Err(Unexplained::Uncertified) => {
+            return Ok(Ran {
+                differences: vec![
+                    "client_certificate: none said, and the request reaches a rule asking a client certificate, which decides by it"
+                        .to_owned(),
+                ],
+                explanation: String::new(),
+            });
+        }
         explained => explained?,
     };
     let mut differences = Differences::default();
@@ -964,6 +974,80 @@ issuers:
             ran(&snapshot, &request(""), None, forwarded),
             [
                 "at: none, and the request reaches a rule with auth, which checks a token's times against it"
+            ]
+        );
+    }
+
+    /// A test of a request reaching a rule asking a client certificate states what its
+    /// client showed, as a word or by its name, and is decided by it; one that states
+    /// nothing fails, saying so.
+    #[test]
+    fn a_test_under_a_client_certificate_states_what_its_client_showed() {
+        let config = r#"
+listeners:
+  web: { address: "[::]:8443", protocol: https, proxy_protocol: off, tls: { certificates: [site], without_sni: site, client_validation: { authorities: [ca], mode: allow_insecure_fallback } }, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: pass }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: api.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /partner } }]
+        auth: { client_certificate: { names: [{ hostname: "*.acme.example" }] } }
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+upstreams:
+  orders: { load_balancer: p2c, endpoints: { listed: [] } }
+"#;
+        let mut config: edgerush_config::Config = serde_saphyr::from_str(config).unwrap();
+        config.certificates.insert(
+            "site".to_owned(),
+            edgerush_config::Certificate {
+                chain: String::new(),
+                key: String::new(),
+            },
+        );
+        let snapshot = Snapshot::new(config).unwrap();
+        let request = |shown: &str| {
+            format!(
+                "{{ listener: web, client: 203.0.113.7, protocol: \"1.1\", method: GET, url: \"https://api.example.com/partner\", headers: []{shown} }}"
+            )
+        };
+        let forwarded =
+            "{ route: api, rule: 0, forward: { backends: [{ upstream: orders, weight: 1 }] } }";
+        assert_eq!(
+            ran(
+                &snapshot,
+                &request(", client_certificate: { dns: billing.acme.example }"),
+                None,
+                forwarded
+            ),
+            Vec::<String>::new()
+        );
+        for (shown, answer) in [
+            ("none", "auth_certificate_missing"),
+            ("unverified", "auth_certificate_unverified"),
+            ("nameless", "auth_certificate_not_taken"),
+            (
+                "{ uri: \"spiffe://acme.example/billing\" }",
+                "auth_certificate_not_taken",
+            ),
+        ] {
+            let refused =
+                format!("{{ route: api, rule: 0, answer: {answer}, response: {{ status: 403 }} }}");
+            assert_eq!(
+                ran(
+                    &snapshot,
+                    &request(&format!(", client_certificate: {shown}")),
+                    None,
+                    &refused
+                ),
+                Vec::<String>::new(),
+                "{shown}"
+            );
+        }
+        assert_eq!(
+            ran(&snapshot, &request(""), None, forwarded),
+            [
+                "client_certificate: none said, and the request reaches a rule asking a client certificate, which decides by it"
             ]
         );
     }

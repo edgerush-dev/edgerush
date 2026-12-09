@@ -34,7 +34,7 @@ use crate::way_back;
 use crate::websocket::{self, Key};
 use arc_swap::Guard;
 use edgerush_config::{
-    Caller, CompiledAuth, CompiledRateLimiting, CompiledRule, RequestId, UpstreamProtocol,
+    Caller, CompiledMethod, CompiledRateLimiting, CompiledRule, RequestId, UpstreamProtocol,
 };
 use edgerush_filters::request_id;
 use edgerush_jwt::Verified;
@@ -1568,22 +1568,22 @@ fn established<'r>(
     verified: Option<&'r Verified>,
     caller: Option<Caller>,
 ) -> Option<Established<'r>> {
-    match &rule.auth {
-        Some(CompiledAuth::Jwt { claims, .. }) => Some(Established::Token {
+    match rule.auth.as_ref().and_then(|auth| auth.method.as_ref()) {
+        Some(CompiledMethod::Jwt { claims, .. }) => Some(Established::Token {
             verified: verified?,
             claims,
         }),
-        Some(CompiledAuth::ApiKey { keys, .. }) => keys.name(caller?).map(Established::Key),
-        Some(CompiledAuth::Basic { users, .. }) => users.name(caller?).map(Established::User),
-        Some(CompiledAuth::Invalid(_)) | None => None,
+        Some(CompiledMethod::ApiKey { keys, .. }) => keys.name(caller?).map(Established::Key),
+        Some(CompiledMethod::Basic { users, .. }) => users.name(caller?).map(Established::User),
+        Some(CompiledMethod::Invalid(_)) | None => None,
     }
 }
 
 /// The realm `rule` says a request without basic credentials it takes is to give, as its
 /// 401's `WWW-Authenticate`.
 fn challenge_of(rule: &CompiledRule) -> Option<HeaderValue> {
-    match &rule.auth {
-        Some(CompiledAuth::Basic { challenge, .. }) => Some(challenge.clone()),
+    match rule.auth.as_ref().and_then(|auth| auth.method.as_ref()) {
+        Some(CompiledMethod::Basic { challenge, .. }) => Some(challenge.clone()),
         _ => None,
     }
 }

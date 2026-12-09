@@ -2851,7 +2851,10 @@ async fn a_url_the_platform_does_not_list_is_never_fetched() {
     assert!(translation.config.issuers.is_empty());
     let rule = &translation.config.routes[0].rules[0];
     assert!(
-        matches!(&rule.auth, Some(edgerush_config::RuleAuth::Invalid(why)) if why.contains("is not one of the hosts the platform lists")),
+        rule.auth
+            .as_ref()
+            .and_then(edgerush_config::RuleAuth::invalid_why)
+            .is_some_and(|why| why.contains("is not one of the hosts the platform lists")),
         "{:?}",
         rule.auth
     );
@@ -2997,7 +3000,11 @@ async fn a_list_narrowed_lets_its_url_and_keys_go() {
     let last = heard.translations.last().unwrap();
     assert!(last.config.issuers.is_empty(), "{:?}", last.config.issuers);
     assert!(
-        matches!(&last.config.routes[0].rules[0].auth, Some(edgerush_config::RuleAuth::Invalid(why)) if why.contains("idp.example")),
+        last.config.routes[0].rules[0]
+            .auth
+            .as_ref()
+            .and_then(edgerush_config::RuleAuth::invalid_why)
+            .is_some_and(|why| why.contains("idp.example")),
         "{:?}",
         last.config.routes[0].rules[0].auth
     );

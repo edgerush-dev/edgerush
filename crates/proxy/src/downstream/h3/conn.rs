@@ -11,11 +11,11 @@ use crate::connections::Held;
 use crate::downstream::h3::head::Refused;
 use crate::downstream::h3::listener::Common;
 use crate::drain::Drain;
-use crate::forwarding::{Asked, Client, Cut};
+use crate::forwarding::{Asked, Client, Cut, Showed};
 use crate::storage::{Charge, Storage};
 use crate::tls::Tls;
 use edgerush_config::SharedListeners;
-use http::{HeaderMap, HeaderValue};
+use http::HeaderMap;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -91,12 +91,12 @@ pub(crate) struct State {
     /// The one its handshake's name is for, once the handshake is done: every client made
     /// for its requests carries it (03 §3).
     pub(crate) asked: Option<Asked>,
-    /// Its listener's TLS, where that forwards client certificates, until the handshake
-    /// is done and tells what its client showed.
+    /// Its listener's TLS, where that validates clients, until the handshake is done and
+    /// tells what its client showed.
     pub(crate) certifying: Option<Arc<Tls>>,
-    /// What upstreams are told of that certificate, once the handshake is done, where it
-    /// verified: every client made for its requests carries it (03 §3).
-    pub(crate) certificate: Option<HeaderValue>,
+    /// What its client showed, once the handshake is done, where its listener validates
+    /// clients: every client made for its requests carries it (03 §3, §5).
+    pub(crate) showed: Option<Arc<Showed>>,
 }
 
 impl State {
@@ -153,8 +153,8 @@ impl Slot {
 
 impl Conn {
     /// A connection quiche has accepted, which drains with `drain` and counts as `held`
-    /// among its worker's connections; `certifying`, its listener's TLS where that forwards
-    /// client certificates.
+    /// among its worker's connections; `certifying`, its listener's TLS where that validates
+    /// clients.
     pub(crate) fn new(
         quic: quiche::Connection,
         sharing: Option<Arc<SharedListeners>>,
@@ -174,7 +174,7 @@ impl Conn {
                 sharing,
                 asked: None,
                 certifying,
-                certificate: None,
+                showed: None,
             }),
             driver: RefCell::new(None),
             stirred: Cell::new(true),

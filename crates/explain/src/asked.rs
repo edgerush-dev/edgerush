@@ -4,12 +4,14 @@
 //! over HTTP/1.x an origin-form target and a `Host` field, over HTTP/2 and 3 the URL's
 //! scheme, host and path as `:scheme`, `:authority` and `:path`.
 
-use edgerush_config::{CompiledListener, Protocol};
+use edgerush_config::{ClientName, ClientValidationMode, CompiledListener, Protocol};
+use edgerush_proxy::Showed;
 use edgerush_proxy::head::set_protocol;
 use http::header::{HOST, HeaderName, HeaderValue};
 use http::request::Parts;
 use http::uri::{Authority, PathAndQuery, Scheme};
 use http::{Method, Request, Uri, Version};
+use std::fmt;
 use std::net::IpAddr;
 
 /// A request to a listener of `http` or `https`.
@@ -39,6 +41,66 @@ pub struct Asked {
     /// times against (03 §5). Said only where a rule with auth is reached, which cannot be
     /// explained without it.
     pub at: Option<u64>,
+    /// What its connection's client showed at the handshake (03 §5): said only where it
+    /// reaches a rule asking a client certificate, which cannot be explained without it,
+    /// and only to a listener that validates clients.
+    pub client_certificate: Option<Shown>,
+}
+
+/// What a request's client showed at its handshake, as a test says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shown {
+    /// No certificate.
+    None,
+    /// A certificate its listener's validation does not vouch for.
+    Unverified,
+    /// A certificate that verified, giving its client no name.
+    Nameless,
+    /// A certificate that verified, giving its client this URI.
+    Uri(String),
+    /// A certificate that verified, giving its client this DNS name.
+    Dns(String),
+}
+
+impl Shown {
+    /// The record a connection's handshake would have made of it.
+    #[must_use]
+    pub fn showed(&self) -> Showed {
+        match self {
+            Self::None => Showed::nothing(),
+            Self::Unverified => Showed::unverified(),
+            Self::Nameless => Showed::verified(None, None),
+            Self::Uri(name) => Showed::verified(Some(ClientName::Uri(name.as_str().into())), None),
+            Self::Dns(name) => Showed::verified(Some(ClientName::Dns(name.as_str().into())), None),
+        }
+    }
+}
+
+impl fmt::Display for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("no client certificate"),
+            Self::Unverified => f.write_str("a client certificate that does not verify"),
+            Self::Nameless => f.write_str("a client certificate of no name"),
+            Self::Uri(name) => write!(f, "client certificate {name}"),
+            Self::Dns(name) => write!(f, "client certificate {name}"),
+        }
+    }
+}
+
+/// What a client certificate is said as, `none`, `unverified`, `nameless`, `uri:NAME` or
+/// `dns:NAME`, as a flag gives it.
+pub fn client_certificate(text: &str) -> Result<Shown, Invalid> {
+    match text {
+        "none" => Ok(Shown::None),
+        "unverified" => Ok(Shown::Unverified),
+        "nameless" => Ok(Shown::Nameless),
+        _ => match text.split_once(':') {
+            Some(("uri", name)) => Ok(Shown::Uri(name.to_owned())),
+            Some(("dns", name)) => Ok(Shown::Dns(name.to_owned())),
+            _ => Err(Invalid::ClientCertificate(text.to_owned())),
+        },
+    }
 }
 
 /// Why a request cannot be made of what was said.
@@ -99,6 +161,24 @@ pub enum Invalid {
         "no listeners share the port of listener {0}: the name a ClientHello asks for decides nothing there"
     )]
     SniUnwanted(String),
+    /// A client certificate said in no form it takes.
+    #[error("'{0}' is not a client certificate: none, unverified, nameless, uri:NAME or dns:NAME")]
+    ClientCertificate(String),
+    /// A client certificate said for a listener that validates no clients, which asks for
+    /// none and reads none.
+    #[error(
+        "listener {0} validates no clients: it asks for no certificate, and a rule asking one refuses every request there"
+    )]
+    ClientCertificateUnwanted(String),
+    /// No certificate, or one that does not verify, said for a listener that lets only
+    /// clients it vouches for through its handshake.
+    #[error(
+        "listener {0} validates clients in allow_valid_only: a client of no certificate, or of one that does not verify, is refused at the handshake"
+    )]
+    ClientCertificateRefused(String),
+    /// A client's name that no certificate can give it.
+    #[error("'{0}' is no client's name: 1 to 2,048 bytes of visible ASCII")]
+    ClientCertificateName(String),
 }
 
 /// The HTTP version `text` names.
@@ -210,6 +290,28 @@ impl Asked {
             (false, Some(_)) => return Err(Invalid::SniUnwanted(listener.name.clone())),
             _ => {}
         }
+        if let Some(shown) = &self.client_certificate {
+            let validation = listener
+                .tls
+                .as_ref()
+                .and_then(|tls| tls.client_validation.as_ref());
+            let Some(validation) = validation else {
+                return Err(Invalid::ClientCertificateUnwanted(listener.name.clone()));
+            };
+            match shown {
+                Shown::None | Shown::Unverified
+                    if validation.mode == ClientValidationMode::AllowValidOnly =>
+                {
+                    return Err(Invalid::ClientCertificateRefused(listener.name.clone()));
+                }
+                Shown::Uri(name) | Shown::Dns(name)
+                    if !ClientName::is_readable(name.as_bytes()) =>
+                {
+                    return Err(Invalid::ClientCertificateName(name.clone()));
+                }
+                _ => {}
+            }
+        }
 
         let mut request = Request::builder()
             .method(self.method.clone())
@@ -287,6 +389,7 @@ upstreams: {}
             connect_protocol: None,
             sni: None,
             at: None,
+            client_certificate: None,
         }
     }
 

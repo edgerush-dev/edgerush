@@ -15,7 +15,7 @@ mod fixtures;
 pub mod runner;
 pub mod test_file;
 
-pub use asked::{Asked, Invalid};
+pub use asked::{Asked, Invalid, Shown};
 pub use connected::Connected;
 pub use datagrams::Datagrams;
 pub use explained::{Explained, STAND_IN_ID, Snapshot, Unexplained, protocol_name};

@@ -40,7 +40,7 @@ use crate::status::{AuthPolicyStatus, Condition, GatewayStatus, RouteStatus};
 use crate::{Cluster, Finding, GATEWAY_CONTROLLER, Object, Problem, namespace};
 use edgerush_config::{
     ApiKeyAuth, BasicAuth, Clash, CompiledApiKeys, CompiledUsers, IssuerKeys, JwtAuth, JwtIssuer,
-    MOST_API_KEYS, MOST_ISSUERS, RuleAuth, is_key_header, is_realm, set_aside_shared,
+    MOST_API_KEYS, MOST_ISSUERS, RuleAuth, RuleMethod, is_key_header, is_realm, set_aside_shared,
 };
 use edgerush_jwt::KeySet;
 use edgerush_planes::auth_policy::{
@@ -153,7 +153,7 @@ impl Judged {
     /// What a rule it applies to carries.
     fn rule_auth(&self) -> Option<RuleAuth> {
         match &self.unimplementable {
-            Some(why) => Some(RuleAuth::Invalid(why.clone())),
+            Some(why) => Some(RuleAuth::invalid(why.clone())),
             None => self.asked.auth.clone(),
         }
     }
@@ -702,7 +702,7 @@ fn asked(
     secrets: Option<&[Secret]>,
 ) -> Asked {
     let invalid = |why: &str| Asked {
-        auth: Some(RuleAuth::Invalid(why.to_owned())),
+        auth: Some(RuleAuth::invalid(why.to_owned())),
         invalid: Some(why.to_owned()),
         ..Asked::default()
     };
@@ -812,10 +812,10 @@ fn asked(
         };
     }
     Asked {
-        auth: Some(RuleAuth::Jwt(JwtAuth {
+        auth: Some(RuleAuth::method(RuleMethod::Jwt(JwtAuth {
             issuers: issuers.iter().map(|(name, _)| name.clone()).collect(),
             forward_token: jwt.forward_token.unwrap_or(false),
-        })),
+        }))),
         issuers,
         unusable,
         unavailable,
@@ -845,11 +845,11 @@ fn api_key_asked(object: &Object, api_key: &AuthPolicyApiKey, secrets: Option<&[
         )
     });
     credentials_asked(
-        RuleAuth::ApiKey(ApiKeyAuth {
+        RuleAuth::method(RuleMethod::ApiKey(ApiKeyAuth {
             keys: format!("{}/{name}", object.namespace),
             header: api_key.header.to_ascii_lowercase(),
             forward_key: api_key.forward_key.unwrap_or(false),
-        }),
+        })),
         refused,
         credentials,
     )
@@ -871,11 +871,11 @@ fn basic_asked(object: &Object, basic: &AuthPolicyBasic, secrets: Option<&[Secre
             .to_owned()
     });
     credentials_asked(
-        RuleAuth::Basic(BasicAuth {
+        RuleAuth::method(RuleMethod::Basic(BasicAuth {
             users: format!("{}/{name}", object.namespace),
             realm: basic.realm.clone(),
             forward_credentials: basic.forward_credentials.unwrap_or(false),
-        }),
+        })),
         refused,
         credentials,
     )
@@ -893,7 +893,7 @@ fn credentials_asked(
         .and_then(|credentials| credentials.read.as_ref().err().cloned());
     match refused.or(unusable) {
         Some(why) => Asked {
-            auth: Some(RuleAuth::Invalid(why.clone())),
+            auth: Some(RuleAuth::invalid(why.clone())),
             invalid: Some(why),
             credentials,
             ..Asked::default()

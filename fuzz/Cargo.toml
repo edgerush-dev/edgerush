@@ -283,6 +283,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "client_name"
+path = "fuzz_targets/client_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "jwt_key_set"
 path = "fuzz_targets/jwt_key_set.rs"
 test = false

@@ -150,6 +150,14 @@ impl Client {
         client
     }
 
+    /// A client of `server` asking for `name` that resumes `session`, showing no
+    /// certificate of its own, through its handshake, speaking HTTP/3.
+    pub(crate) async fn resumed(server: SocketAddr, name: &str, session: &[u8]) -> Self {
+        let mut client = Self::new(server, name).await;
+        client.quic.set_session(session).unwrap();
+        client.speaking_h3().await
+    }
+
     /// A client of `server` asking for `name`, through its handshake, speaking HTTP/3.
     pub(crate) async fn connect(server: SocketAddr, name: &str) -> Self {
         Self::connect_with(server, name, |_| {}).await

@@ -3,7 +3,8 @@
 //! the first.
 
 use crate::auth::{
-    Clash, CompiledAuth, MOST_ISSUERS, compile_api_keys, compile_issuers, compile_users, rule_auth,
+    Clash, CompiledAuth, CompiledMethod, MOST_ISSUERS, compile_api_keys, compile_issuers,
+    compile_users, rule_auth,
 };
 #[cfg(test)]
 use crate::backends::Destination;
@@ -770,7 +771,6 @@ fn rule_limits(
         }
         return Box::default();
     }
-    let established = auth.and_then(CompiledAuth::establishes);
     let limits: Box<[Arc<CompiledLimit>]> = engine
         .for_rule(
             &route.rate_limits,
@@ -785,7 +785,7 @@ fn rule_limits(
             limit
                 .rule
                 .established_by()
-                .is_none_or(|needs| Some(needs) == established)
+                .is_none_or(|needs| auth.is_some_and(|auth| auth.establishes(needs)))
         })
         .collect();
     // Keyed by the credential's header, a limit would count by the credential itself, held
@@ -2071,7 +2071,11 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
             );
             let limits = rule_limits(&engine, route, rule, auth.as_ref(), &place, &mut errors);
             placed.extend(limits.iter().map(|limit| limit.name.clone()));
-            if let Some(CompiledAuth::Jwt { claims, .. }) = &mut auth {
+            if let Some(CompiledAuth {
+                method: Some(CompiledMethod::Jwt { claims, .. }),
+                ..
+            }) = &mut auth
+            {
                 *claims = claims_read(&limits);
             }
             compiled_rules.push(Arc::new(CompiledRule {
@@ -3929,6 +3933,26 @@ pub enum Problem {
         "`auth.api_key.header` is `Authorization`, a token's: an API key comes in a header of its own"
     )]
     AuthKeyAuthorization,
+    /// A rule's client certificate lists no name: left out, its names take any certificate
+    /// the port verified, never an empty list.
+    #[error(
+        "`auth.client_certificate.names` lists no name: leave it out to take any certificate the port verified"
+    )]
+    CertificateNamesEmpty,
+    /// A rule's client certificate lists more names than it may.
+    #[error(
+        "`auth.client_certificate.names` lists {0} names, at most {most}",
+        most = crate::client_certificate::MOST_CERTIFICATE_NAMES
+    )]
+    CertificateNamesTooMany(usize),
+    /// A rule's client certificate lists a name that cannot be one, and why.
+    #[error("`auth.client_certificate.names`: `{name}`: {why}")]
+    CertificateName {
+        /// The name as written.
+        name: String,
+        /// Why it cannot be listed.
+        why: &'static str,
+    },
 }
 
 #[cfg(test)]
