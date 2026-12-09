@@ -57,12 +57,17 @@ pub const AFFECTED: &str = "gateway.edgerush.dev/RateLimitPolicyAffected";
 /// Each `key` a DataPlane's or a RateLimitPolicy's limit may have, the key the limits file
 /// writes for it, and the authentication that establishes it, where one does: a limit so
 /// keyed is on the rules whose requests pass that authentication alone (07 §2, 04 §4).
-const KEYS: [(&str, &str, Option<AuthMethod>); 5] = [
+const KEYS: [(&str, &str, Option<AuthMethod>); 6] = [
     ("Client", "client", None),
     ("None", "none", None),
     ("APIKey", "auth.api_key", Some(AuthMethod::ApiKey)),
     ("User", "auth.user", Some(AuthMethod::Basic)),
     ("Principal", "auth.principal", Some(AuthMethod::Jwt)),
+    (
+        "Certificate",
+        "auth.certificate",
+        Some(AuthMethod::Certificate),
+    ),
 ];
 
 /// The authentication that establishes what a limit is keyed by, as the limits file writes
@@ -83,7 +88,7 @@ macro_rules! limit_of {
             return Err((
                 "key".to_owned(),
                 format!(
-                    "`{}` is not Client, None, APIKey, User or Principal",
+                    "`{}` is not Client, None, APIKey, User, Principal or Certificate",
                     limit.key
                 ),
             ));
@@ -1822,7 +1827,7 @@ spec:
             [
                 "RateLimitPolicy shop/moved, generation 2, of Ingress shop/web: \
                  Accepted=False/Invalid (the data plane would refuse it: limits[moved-0].key: \
-                 `Header` is not Client, None, APIKey, User or Principal; generation 1 applies \
+                 `Header` is not Client, None, APIKey, User, Principal or Certificate; generation 1 applies \
                  instead)"
             ]
         );
@@ -1955,7 +1960,7 @@ spec:
             (
                 "limits: [{ name: bad, key: Header, model: { bucket: { rate: 1/s, burst: 1 } } }]",
                 "the data plane would refuse it: limits[bad].key: `Header` is not Client, None, \
-                 APIKey, User or Principal",
+                 APIKey, User, Principal or Certificate",
             ),
             // What the CRD's rule refuses, refused here as well.
             (
@@ -2024,7 +2029,8 @@ spec:
                 "none",
                 "auth.api_key",
                 "auth.user",
-                "auth.principal"
+                "auth.principal",
+                "auth.certificate"
             ]
         );
         let mut plane: Plane =
@@ -2104,7 +2110,7 @@ spec:
             data_plane_limit(&bogus).unwrap_err(),
             (
                 "key".to_owned(),
-                "`Caller` is not Client, None, APIKey, User or Principal".to_owned()
+                "`Caller` is not Client, None, APIKey, User, Principal or Certificate".to_owned()
             )
         );
     }

@@ -422,7 +422,7 @@ fn a_rate_limiting_value_the_data_plane_cannot_take_is_said_by_its_field() {
     assert_eq!(
         limit("key: Header, model: { bucket: { rate: 1/s, burst: 1 } }"),
         "DataPlane edge/web: rateLimiting.global[per-client].key: `Header` is not Client, None, \
-         APIKey, User or Principal"
+         APIKey, User, Principal or Certificate"
     );
     assert_eq!(
         limit("key: Client, model: { bucket: { rate: 1/s, burst: 0 } }"),

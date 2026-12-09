@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 /// AuthPolicy says who the requests its targets serve must be: a JSON Web Token of an
 /// issuer it trusts, an API key of a caller its Secret holds, or a user its Secret
-/// holds, by basic authentication; or, under a less specific policy, anyone
+/// holds, by basic authentication; a client certificate its port verified, of a name
+/// it lists, alone or beside one of those; or, under a less specific policy, anyone
 /// (`anonymous`). The most specific policy applies, whole: a rule's, then its route's
 /// or Ingress's, then its Gateway's; nothing is merged between them. A Gateway's
 /// covers the Ingresses its data plane serves too, as their least specific. A policy
@@ -17,8 +18,8 @@ pub struct AuthPolicy {
     /// The object's metadata.
     #[serde(default)]
     pub metadata: ObjectMeta,
-    /// Spec is where the policy applies and what it asks there: `jwt`, `apiKey`,
-    /// `basic` or `anonymous`, exactly one of them.
+    /// Spec is where the policy applies and what it asks there: `anonymous` alone;
+    /// or `clientCertificate`, one of `jwt`, `apiKey` and `basic`, or both.
     #[serde(default)]
     pub spec: AuthPolicySpec,
     /// Status is what each controller reports of the policy, by ancestor, as Gateway
@@ -28,8 +29,8 @@ pub struct AuthPolicy {
     pub status: Option<AuthPolicyStatus>,
 }
 
-/// Spec is where the policy applies and what it asks there: `jwt`, `apiKey`,
-/// `basic` or `anonymous`, exactly one of them.
+/// Spec is where the policy applies and what it asks there: `anonymous` alone;
+/// or `clientCertificate`, one of `jwt`, `apiKey` and `basic`, or both.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct AuthPolicySpec {
     /// Anonymous asks nothing: every request goes on, as it came, under a less
@@ -48,6 +49,16 @@ pub struct AuthPolicySpec {
     /// realm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basic: Option<AuthPolicyBasic>,
+    /// ClientCertificate asks a certificate the port's client validation (the
+    /// Gateway's spec.tls.frontend) verified at the handshake, of a name it
+    /// takes, checked before any jwt, apiKey or basic beside it, both then
+    /// needed. A client's name is its certificate's first URI SAN, else its first
+    /// DNS SAN, 1 to 2,048 bytes of visible ASCII, or it has none. No
+    /// certificate, one that did not verify, or one of a name not taken is
+    /// answered 403; on a port that validates no clients, every request is.
+    #[serde(rename = "clientCertificate")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_certificate: Option<AuthPolicyClientCertificate>,
     /// JWT asks a bearer token of one of the issuers it trusts, in the request's
     /// one Authorization field: signed with a key pair by a key of its issuer, of
     /// RS256/384/512, PS256/384/512, ES256/384 or EdDSA; stating an expiry not
@@ -149,6 +160,45 @@ pub struct AuthPolicyBasicSecretRef {
     /// Name is the Secret's name.
     #[serde(default)]
     pub name: String,
+}
+
+/// ClientCertificate asks a certificate the port's client validation (the
+/// Gateway's spec.tls.frontend) verified at the handshake, of a name it
+/// takes, checked before any jwt, apiKey or basic beside it, both then
+/// needed. A client's name is its certificate's first URI SAN, else its first
+/// DNS SAN, 1 to 2,048 bytes of visible ASCII, or it has none. No
+/// certificate, one that did not verify, or one of a name not taken is
+/// answered 403; on a port that validates no clients, every request is.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct AuthPolicyClientCertificate {
+    /// SubjectAltNames are the names it takes, 1 to 64: a Hostname, exact or
+    /// under a leftmost `*.` (one label or more, never the domain itself),
+    /// case ignored; a URI, byte for byte; or a URIPrefix ending in `/`, taking
+    /// a URI that goes on with one or more segments, none empty, `.` or `..`,
+    /// and no `%`, `?` or `#`. Left out, any certificate the port verified
+    /// passes, one of no name too.
+    #[serde(rename = "subjectAltNames")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_alt_names: Option<Vec<AuthPolicyClientCertificateSubjectAltNames>>,
+}
+
+/// SubjectAltName is one name a client may have.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct AuthPolicyClientCertificateSubjectAltNames {
+    /// Hostname is a DNS name, as Gateway API writes a hostname: lower
+    /// case, a leftmost `*.` at most. With type Hostname alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// Type is the kind of name: Hostname, URI or URIPrefix.
+    ///
+    /// The schema's values: `Hostname`, `URI`, `URIPrefix`. Another is read as it is.
+    #[serde(default)]
+    pub r#type: String,
+    /// URI is a URI with a scheme and an authority, of visible ASCII;
+    /// for URIPrefix, the start of URIs, ending in `/`. With type URI or
+    /// URIPrefix alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
 }
 
 /// JWT asks a bearer token of one of the issuers it trusts, in the request's

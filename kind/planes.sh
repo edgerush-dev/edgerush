@@ -564,10 +564,49 @@ refused "an AuthPolicy on a Gateway's listener" "only a route's rule is a sectio
 $jwt")"
 refused "an AuthPolicy naming an Ingress's section" "only a route's rule is a section to name" "$(auth "  targetRefs: [$(target Ingress shop rule)]
 $jwt")"
-refused "an AuthPolicy of none of jwt, apiKey, basic and anonymous" "exactly one of them" "$(auth "  targetRefs: [$(target Gateway web)]")"
-refused "an AuthPolicy of jwt and anonymous" "exactly one of them" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+refused "an AuthPolicy of none of jwt, apiKey, basic, clientCertificate and anonymous" "says \`anonymous\` alone" "$(auth "  targetRefs: [$(target Gateway web)]")"
+refused "an AuthPolicy of jwt and anonymous" "says \`anonymous\` alone" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
 $jwt
   anonymous: {}")"
+# A client certificate, alone or beside one method (#742): `names <list>` asks one of the
+# names `list`.
+names() {
+    printf '  clientCertificate: { subjectAltNames: [%s] }' "$1"
+}
+admitted "an AuthPolicy asking a client certificate of each kind of name" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+$(names "{ type: URI, uri: 'spiffe://partners.example/acme/billing' }, { type: Hostname, hostname: '*.acme.example' }, { type: URIPrefix, uri: 'spiffe://partners.example/beta/' }")")"
+admitted "an AuthPolicy asking any client certificate beside a token" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+  clientCertificate: {}
+$jwt")"
+refused "an AuthPolicy asking a client certificate beside anonymous" "says \`anonymous\` alone" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+  clientCertificate: {}
+  anonymous: {}")"
+refused "an AuthPolicy asking a client certificate beside two methods" "says \`anonymous\` alone" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+  clientCertificate: {}
+$jwt
+  basic: { realm: shop, secretRef: { name: users } }")"
+refused "an AuthPolicy listing no name" "spec.clientCertificate.subjectAltNames" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+$(names "")")"
+refused "a Hostname saying a uri" "a Hostname says hostname" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+$(names "{ type: Hostname, uri: 'spiffe://a/b' }")")"
+refused "a URI saying a hostname" "a Hostname says hostname" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+$(names "{ type: URI, hostname: a.example }")")"
+refused "a hostname in capitals" "spec.clientCertificate.subjectAltNames[0].hostname" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+$(names "{ type: Hostname, hostname: A.example }")")"
+refused "a hostname that is an address" "no IP address" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+$(names "{ type: Hostname, hostname: 10.0.0.1 }")")"
+refused "a URI of no authority" "a scheme and an authority" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+$(names "{ type: URI, uri: 'urn:acme:billing' }")")"
+refused "a URI holding a space" "a scheme and an authority" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+$(names "{ type: URI, uri: 'spiffe://a/b c' }")")"
+refused "a URIPrefix not ending in /" "a URIPrefix ends in" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+$(names "{ type: URIPrefix, uri: 'spiffe://a/b' }")")"
+refused "a URIPrefix of a .. segment" "a URIPrefix ends in" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+$(names "{ type: URIPrefix, uri: 'spiffe://a/b/../' }")")"
+refused "a URIPrefix of an empty segment" "a URIPrefix ends in" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+$(names "{ type: URIPrefix, uri: 'spiffe://a//' }")")"
+refused "a URIPrefix holding %" "a URIPrefix ends in" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+$(names "{ type: URIPrefix, uri: 'spiffe://a/%2e/' }")")"
 refused "an AuthPolicy's anonymous holding a field" "unknown field" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
   anonymous: { issuers: [] }")"
 # `key <fields>`: an AuthPolicy on a Gateway asking an API key of `fields`; `user <fields>`,
@@ -584,10 +623,10 @@ admitted "an AuthPolicy asking an API key" "$(key "header: X-Api-Key, secretRef:
 admitted "an AuthPolicy asking an API key, keeping it" "$(key "header: x-api-key, secretRef: { name: shop.keys }, forwardKey: true")"
 admitted "an AuthPolicy asking a user" "$(user "realm: shop admin, secretRef: { name: shop-users }")"
 admitted "an AuthPolicy asking a user, keeping the credentials, of a realm of 128 characters" "$(user "realm: '$(printf 'r%.0s' $(seq 127))!', secretRef: { name: shop-users }, forwardCredentials: true")"
-refused "an AuthPolicy of an API key and a user" "exactly one of them" "$(auth "  targetRefs: [$(target Gateway web)]
+refused "an AuthPolicy of an API key and a user" "says \`anonymous\` alone" "$(auth "  targetRefs: [$(target Gateway web)]
   apiKey: { header: x-api-key, secretRef: { name: shop-keys } }
   basic: { realm: shop, secretRef: { name: shop-users } }")"
-refused "an AuthPolicy of jwt and an API key" "exactly one of them" "$(auth "  targetRefs: [$(target Gateway web)]
+refused "an AuthPolicy of jwt and an API key" "says \`anonymous\` alone" "$(auth "  targetRefs: [$(target Gateway web)]
 $jwt
   apiKey: { header: x-api-key, secretRef: { name: shop-keys } }")"
 refused "an AuthPolicy's API key of no header" "spec.apiKey.header" "$(key "secretRef: { name: shop-keys }")"
