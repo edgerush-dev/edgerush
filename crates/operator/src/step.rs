@@ -18,7 +18,11 @@
 //! asked for, its webhook turned off or its ControlPlane not accepted, a DataPlane's
 //! IngressClass or Gateway once its `ingress` or `gateway` is taken away, its
 //! HorizontalPodAutoscaler once it no longer autoscales, and every object of a
-//! ControlPlane's rate-limiting service once it no longer declares one. One being deleted
+//! ControlPlane's rate-limiting service once it no longer declares one and no DataPlane
+//! shares counts through it. A ControlPlane refused for taking away a service that
+//! DataPlanes still share counts through is held whole: nothing of it is applied or deleted
+//! until it is accepted. Its DataPlanes are applied as usual meanwhile, but nothing of
+//! theirs is deleted. One being deleted
 //! has what no owner reference reaches deleted by its labels, then its finalizer taken
 //! away. Then each GatewayClass naming EdgeRush's controller that no ControlPlane made has
 //! its refusal written, where its status does not say it yet ([`classes`](crate::classes)).
@@ -240,6 +244,17 @@ fn withdrawable(kind: &str, labels: &BTreeMap<String, String>) -> bool {
         || labels.get(COMPONENT_LABEL).map(String::as_str) == Some(RATE_LIMITING_COMPONENT)
 }
 
+/// Every object of the rate-limiting service of ControlPlane `name` of `namespace` that
+/// `seen` holds.
+fn service_children(seen: &Seen, namespace: &str, name: &str) -> BTreeSet<Withdrawn> {
+    let labels = rate_limiting_labels(namespace, name);
+    seen.children
+        .iter()
+        .filter(|child| carries(&child.labels, &labels))
+        .map(|child| (child.kind, child.namespace.clone(), child.name.clone()))
+        .collect()
+}
+
 /// Those of `objects` deleted once no longer asked for.
 fn withdrawable_of(objects: &[Object]) -> BTreeSet<Withdrawn> {
     objects
@@ -354,12 +369,24 @@ impl Operator {
         now: &Time,
         say: &dyn Fn(&str),
     ) -> bool {
+        // The ControlPlanes with an object of their rate-limiting service made.
+        let services: BTreeSet<(String, String)> = seen
+            .control_planes
+            .iter()
+            .filter_map(|control_plane| {
+                let namespace = control_plane.metadata.namespace.clone()?;
+                let name = control_plane.metadata.name.clone()?;
+                let made = !service_children(seen, &namespace, &name).is_empty();
+                made.then_some((namespace, name))
+            })
+            .collect();
         let judged = judge(
             &seen.control_planes,
             &seen.data_planes,
             seen.platform_defaults.as_ref(),
             &seen.namespaces,
             &seen.gateways,
+            &services,
         );
         let accepted: Vec<(&ControlPlane, bool)> = judged
             .control_planes
@@ -389,11 +416,24 @@ impl Operator {
                         keep,
                     )
                 }
+                // Held whole while DataPlanes share counts through the service it takes away:
+                // nothing withdrawn, nothing applied (05 §1).
+                Err(Refused::RateLimitingServiceInUse { .. }) => {
+                    (Err(Made::Pending(String::new())), None)
+                }
                 Err(_) => {
                     let own = own_namespace_only(control_plane);
-                    let keep = objects::for_control_plane(&own, &selected, &self.install)
+                    let mut keep = objects::for_control_plane(&own, &selected, &self.install)
                         .ok()
                         .map(|objects| withdrawable_of(&objects));
+                    // Its service, no longer declared, kept for those sharing counts through it.
+                    if let Some(keep) = keep.as_mut()
+                        && judged
+                            .services_kept
+                            .contains(&(namespace.to_owned(), name.to_owned()))
+                    {
+                        keep.extend(service_children(seen, namespace, name));
+                    }
                     (Err(Made::Pending(String::new())), keep)
                 }
             };
@@ -425,18 +465,35 @@ impl Operator {
             let of = &data_plane.spec.control_plane_ref.name;
             let (objects, keep, selected) = match verdict {
                 Ok(control_plane) => {
-                    let accepted = judged.control_planes.iter().any(|(judged, verdict)| {
-                        std::ptr::eq(*judged, *control_plane) && verdict.is_ok()
-                    });
-                    let selected = selected(control_plane, accepted, seen);
-                    if accepted {
+                    let of_it = judged
+                        .control_planes
+                        .iter()
+                        .find(|(judged, _)| std::ptr::eq(*judged, *control_plane))
+                        .map(|(_, verdict)| verdict);
+                    let accepted = of_it.is_some_and(Result::is_ok);
+                    // Its ControlPlane held, past every check but the service it takes away:
+                    // applied as usual, of it as it now stands, but nothing withdrawn until it
+                    // is accepted (05 §1).
+                    let held = matches!(of_it, Some(Err(Refused::RateLimitingServiceInUse { .. })));
+                    let selected = selected(control_plane, accepted || held, seen);
+                    let pending = || {
+                        Made::Pending(format!(
+                            "ControlPlane {of} is not accepted: nothing of this generation is \
+                             made until it is."
+                        ))
+                    };
+                    if accepted || held {
                         let objects = objects::for_data_plane(
                             data_plane,
                             control_plane,
                             &selected,
                             &self.install,
                         );
-                        let keep = objects.as_deref().ok().map(withdrawable_of);
+                        let keep = objects
+                            .as_deref()
+                            .ok()
+                            .filter(|_| !held)
+                            .map(withdrawable_of);
                         let objects = objects.map_err(|error| Made::Refused(error.to_string()));
                         (objects, keep, selected)
                     } else {
@@ -445,11 +502,7 @@ impl Operator {
                             objects::for_data_plane(data_plane, &own, &selected, &self.install)
                                 .ok()
                                 .map(|objects| withdrawable_of(&objects));
-                        let pending = Made::Pending(format!(
-                            "ControlPlane {of} is not accepted: nothing of this generation is \
-                             made until it is."
-                        ));
-                        (Err(pending), keep, selected)
+                        (Err(pending()), keep, selected)
                     }
                 }
                 Err(_) => (Err(Made::Pending(String::new())), None, BTreeSet::new()),

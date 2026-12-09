@@ -62,6 +62,11 @@ until_true() {
 condition() {
     k -n "$2" get "$1" -o jsonpath="{.status.conditions[?(@.type==\"$3\")].status} {.status.conditions[?(@.type==\"$3\")].reason}" 2>/dev/null
 }
+# Whether condition $3 of resource $1 in namespace $2 is of the resource's latest generation.
+latest() {
+    k -n "$2" get "$1" -o jsonpath="{.metadata.generation} {.status.conditions[?(@.type==\"$3\")].observedGeneration}" 2>/dev/null |
+        awk '{ exit !($1 != "" && $1 == $2) }'
+}
 # Waits up to $5 seconds for condition $3 of $1 in $2 to be "$4".
 condition_is() {
     for _ in $(seq 1 $(($5 * 5))); do
@@ -214,8 +219,9 @@ naming() {
 # The member ids named, for telling one naming from another.
 members() { k -n edge get controlplane edge -o jsonpath='{.status.rateLimiting.naming.named[*].member}' 2>/dev/null; }
 service_ready() { [ "$(k -n edge get deploy $rl -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" = 3 ]; }
-# Waits for the service named and Ready, the ControlPlane programmed and both DataPlanes
-# served as $1 says ("Served" or "ServedAsLocal") by pods all of their latest template.
+# Waits for the service named and Ready, and the ControlPlane programmed. `served` waits
+# for both DataPlanes served as of their latest generation, their `Served` reason $1, and
+# programmed, by pods all of their latest template.
 formed() {
     # The first naming names the pods answering when it is made; any not yet listening
     # join the cluster after (06 §4), and are Ready once they do.
@@ -229,6 +235,8 @@ formed() {
 served() {
     local plane
     for plane in sync async; do
+        until_true "latest dataplane/$plane edge Served && latest dataplane/$plane edge Programmed" 120 ||
+            fail "DataPlane $plane is not served or programmed as of its latest generation: $(k -n edge get dataplane "$plane" -o jsonpath='{.metadata.generation} {.status.conditions}')"
         condition_is "dataplane/$plane" edge Served "True $1" 120 ||
             fail "DataPlane $plane is not served as $1: $(condition "dataplane/$plane" edge Served)"
         condition_is "dataplane/$plane" edge Programmed "True Programmed" 180 ||

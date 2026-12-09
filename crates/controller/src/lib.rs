@@ -135,30 +135,6 @@ pub struct DataPlaneOf {
 /// (05 §1): whether the generation the operator accepted is the one served.
 const SERVED: &str = "Served";
 
-/// The reason of `Served` where a DataPlane of a mode that shares counts is served as
-/// Local, as its ControlPlane declares no rate-limiting service (05 §2).
-const SERVED_AS_LOCAL: &str = "ServedAsLocal";
-
-/// Whether `settings` are of a DataPlane of a mode that shares counts served as Local, as
-/// its ControlPlane declares no rate-limiting service ([`data_plane::share`]).
-fn served_as_local(settings: &Settings) -> bool {
-    let shares = settings.data_plane.as_ref().is_some_and(|of| {
-        of.object
-            .spec
-            .rate_limiting
-            .as_ref()
-            .is_some_and(|limiting| {
-                matches!(limiting.mode.as_str(), "Synchronous" | "Asynchronous")
-            })
-    });
-    shares
-        && settings
-            .plane
-            .rate_limiting
-            .as_ref()
-            .is_some_and(|limiting| limiting.mode == edgerush_translate::PlaneRateLimitMode::Local)
-}
-
 /// The data planes a control plane serves, each by its DataPlane as it is said,
 /// `DataPlane <namespace>/<name>`; the development harness's one by no name.
 pub type Planes = BTreeMap<String, Settings>;
@@ -1448,15 +1424,6 @@ async fn write_served(api: &ApiServer, served: &mut Serving, said: &dyn Fn(Said<
         .map(|on| format!("; its global limit {on}"))
         .collect();
     let (generation, status, reason, message) = match (&served.wanted, &served.said_held) {
-        (None, _) if served_as_local(&served.settings) => (
-            of.generation,
-            "True",
-            SERVED_AS_LOCAL,
-            format!(
-                "generation {} is what its data planes are given, as Local: its ControlPlane declares no rate-limiting service, so its limits are counted by each pod alone{on_no_route}",
-                of.generation
-            ),
-        ),
         (None, _) => (
             of.generation,
             "True",
