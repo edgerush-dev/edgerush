@@ -1236,11 +1236,16 @@ async fn the_webhook_answers_reviews_and_its_certificate_replaced_serves_the_nex
             health: None,
             peers: None,
         },
-        move |_| {
+        move |lines| {
             if hold.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(1500));
             }
+            // The line comes from the webhook's thread through a channel, so it can be heard
+            // after the replaced certificate has already served a connection.
             done.load(std::sync::atomic::Ordering::SeqCst)
+                && lines
+                    .iter()
+                    .any(|line| line == "the webhook's certificate is replaced")
         },
     )
     .await;
