@@ -136,6 +136,11 @@ impl Process {
     /// marked down or up as its checks last said, whatever else changed, and the process's
     /// own keys while `when_unreachable` stays `local`, within the new cap; so that tuning a
     /// setting mid-outage neither asks a pod down again nor hands out fresh buckets.
+    ///
+    /// # Errors
+    ///
+    /// When the thread cannot be started, or cannot build the runtime its checks run on: a
+    /// process with no checks would mark no pod down, and sweep none of its own keys.
     pub(crate) fn start(
         config: CompiledSynchronous,
         max_key_bytes: u64,
@@ -144,11 +149,51 @@ impl Process {
         running: Option<&Self>,
         tls: Option<SslConnector>,
     ) -> std::io::Result<Arc<Self>> {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+        };
+        Self::start_on(
+            config,
+            max_key_bytes,
+            workers,
+            failed,
+            running,
+            tls,
+            runtime,
+        )
+    }
+
+    /// As [`start`](Self::start), its checks on the runtime `runtime` builds on their thread.
+    fn start_on(
+        config: CompiledSynchronous,
+        max_key_bytes: u64,
+        workers: NonZeroUsize,
+        failed: Option<Failed>,
+        running: Option<&Self>,
+        tls: Option<SslConnector>,
+        runtime: fn() -> std::io::Result<tokio::runtime::Runtime>,
+    ) -> std::io::Result<Arc<Self>> {
         let process = Self::new(config, max_key_bytes, workers, running, tls);
         let checked = Arc::downgrade(&process);
+        // The runtime is built on the thread that runs it, which says how that went before
+        // the process is handed out. Built here and moved there, a thread that could not be
+        // started would drop it here, and a runtime may not be dropped where another runs.
+        let (built, building) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("edgerush-rate-limit-check".to_owned())
-            .spawn(move || check(&checked, failed))?;
+            .spawn(move || match runtime() {
+                Ok(runtime) => {
+                    let _started = built.send(Ok(()));
+                    check(&runtime, &checked, failed);
+                }
+                Err(error) => {
+                    let _refused = built.send(Err(error));
+                }
+            })?;
+        // A thread gone without a word panicked building it.
+        building.recv().map_err(std::io::Error::other)??;
         Ok(process)
     }
 
@@ -424,13 +469,17 @@ impl Misses {
     }
 }
 
-/// Checks every seed and member `process`'s workers have met, each on a task and a stream of
-/// its own, for as long as the process is kept and the member is not gone
+/// Checks every seed and member `process`'s workers have met on `runtime`, each on a task and
+/// a stream of its own, for as long as the process is kept and the member is not gone
 /// ([`Process::drop_gone`], by the newest table the checks' streams were told); tells `failed`
 /// if it panics, as the other rate-limiting threads do (03 §2). With `when_unreachable: local`, it takes the process's
 /// own keys' turn at every look too ([`LocalKeys::turn`]), sweeping and evicting as local
 /// mode's thread does.
-fn check(process: &std::sync::Weak<Process>, failed: Option<Failed>) {
+fn check(
+    runtime: &tokio::runtime::Runtime,
+    process: &std::sync::Weak<Process>,
+    failed: Option<Failed>,
+) {
     struct Watch(Option<Failed>);
     impl Drop for Watch {
         fn drop(&mut self) {
@@ -442,12 +491,6 @@ fn check(process: &std::sync::Weak<Process>, failed: Option<Failed>) {
         }
     }
     let _watch = Watch(failed);
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return;
-    };
     runtime.block_on(async {
         let mut look = tokio::time::interval(LOOK);
         look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1803,6 +1846,18 @@ mod tests {
         let after = Process::new(config(30), 1 << 20, one, Some(&before), None);
         assert!(after.member_at("rl-0:7000", Some(7)).health.is_down());
         assert!(!after.member_at("rl-1:7000", Some(8)).health.is_down());
+    }
+
+    /// A process whose checking thread cannot build its runtime is not started: with no
+    /// checks, no pod would ever be marked down, and nothing would sweep its own keys.
+    #[test]
+    fn a_process_whose_checks_cannot_run_is_not_started() {
+        let one = NonZeroUsize::MIN;
+        let no_runtime = || Err(std::io::Error::other("no runtime"));
+        let refused = Process::start_on(config(20), 1 << 20, one, None, None, None, no_runtime);
+        assert_eq!(refused.unwrap_err().to_string(), "no runtime");
+        let started = Process::start(config(20), 1 << 20, one, None, None, None);
+        assert!(started.is_ok());
     }
 
     /// A member met is the same handle for every worker, and its metrics are labelled by its
