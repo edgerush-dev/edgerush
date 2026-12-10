@@ -1714,6 +1714,122 @@ async fn a_request_waiting_on_its_owner_holds_no_slot_of_its_backend() {
         .await;
 }
 
+/// `config` with its first route's first rule under one limit, the dry run `trial`: a bucket
+/// of a thousand keyed by the client.
+fn under_a_dry_run(mut config: Config) -> Config {
+    config.routes[0].rules[0].rate_limits = vec!["trial".to_owned()];
+    config.limits = Some(
+        serde_saphyr::from_str(
+            "limits:\n  - { name: trial, key: client, model: { bucket: { rate: 10/h, burst: 1000 } }, dry_run: true }\n",
+        )
+        .unwrap(),
+    );
+    config
+}
+
+/// How many requests under the dry run `trial` came to `outcome`, as `proxy` counts them.
+fn trial(proxy: &Proxy, outcome: &str) -> Option<u64> {
+    let name =
+        format!(r#"edgerush_rate_limit_decisions_total{{limit="trial",outcome="{outcome}"}}"#);
+    metric(&proxy.metrics(), &name)
+}
+
+/// Dry runs wait on their owners in places of their own, so many a worker (06 §2): with an
+/// owner that says nothing, every request goes on at once, its dry run waiting, and past
+/// the places a dry run is not asked at all, counted `dry_run_uncounted` there and then.
+/// Those asked are counted when the owner answers. Nothing else bounds them: a dry run holds
+/// up no request, and they are asked on the streams the limits that refuse ask on.
+#[tokio::test]
+async fn a_dry_run_with_no_place_to_wait_in_is_not_asked() {
+    use crate::ratelimit::MOST_DRY_RUNS_WAITING;
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (_store, relay) = behind_a_relay(None).await;
+            let (upstream, _) = counting_upstream().await;
+            let config = synchronous_in(
+                everything_config(upstream),
+                &[("trial", 1)],
+                std::slice::from_ref(&relay.address),
+                10_000,
+                "deny",
+            );
+            // Checks slow to miss: the pod stays up while it says nothing.
+            let config = with_checks(under_a_dry_run(config), 100, 5_000, 3);
+            let (proxy, mut sends) = serving(&config, 1).await;
+            // One answered first: the worker's stream is open, and the pod's table told.
+            assert_eq!(statuses(&send_round(&mut sends, 1).await), [200]);
+            until(|| trial(&proxy, "admitted") == Some(1)).await;
+            relay.shut_all();
+            let answers = send_round(&mut sends, MOST_DRY_RUNS_WAITING + 40).await;
+            assert!(statuses(&answers).iter().all(|status| *status == 200));
+            assert_eq!(trial(&proxy, "dry_run_uncounted"), Some(40));
+            assert_eq!(trial(&proxy, "admitted"), Some(1), "none answered yet");
+            relay.open_all();
+            let asked = 1 + u64::try_from(MOST_DRY_RUNS_WAITING).unwrap();
+            until(|| trial(&proxy, "admitted") == Some(asked)).await;
+            assert_eq!(trial(&proxy, "dry_run_uncounted"), Some(40));
+            assert_eq!(trial(&proxy, "dry_run_refused"), Some(0));
+        })
+        .await;
+}
+
+/// A dry run's place is its own, with the bytes its keys carry: a limit that refuses is
+/// asked however many dry runs wait, and a dry run whose bytes do not fit is not asked
+/// though a place is free. The place comes back when the dry run is let go of.
+#[tokio::test]
+async fn a_synchronous_dry_runs_place_is_its_own_and_comes_back() {
+    use crate::ratelimit::synchronous::SyncLimiter;
+    use crate::ratelimit::{Limited, Undecided};
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (_store, relay) = behind_a_relay(None).await;
+            let (upstream, _) = counting_upstream().await;
+            let config = synchronous_in(
+                everything_config(upstream),
+                &[("trial", 1)],
+                std::slice::from_ref(&relay.address),
+                10_000,
+                "deny",
+            );
+            let config = with_checks(under_a_dry_run(config), 100, 5_000, 3);
+            let proxy = started(&config, 1);
+            let (snapshot, process) = proxy.sync_limits();
+            let limiter = SyncLimiter::new(process.unwrap(), 0);
+            let rule = Arc::clone(&snapshot.config.rules_of(0)[0]);
+            relay.shut_all();
+            let client = |last: u8| crate::forwarding::Requester {
+                address: Ipv4Addr::new(203, 0, 113, last).into(),
+                peer: Some(Ipv4Addr::new(203, 0, 113, last).into()),
+            };
+            let dry_run = |last: u8| limiter.decide_dry_run(&rule.limits, 0b1, client(last));
+            limiter.set_most_dry_runs_waiting(1);
+            let Limited::Later(first) = dry_run(1) else {
+                panic!("not asked about");
+            };
+            assert!(matches!(dry_run(2), Limited::Undecided(Undecided::Full)));
+            assert!(
+                matches!(
+                    limiter.decide_all(&rule.limits, 0b1, client(3)),
+                    Limited::Later(_)
+                ),
+                "a limit that refuses waits in no dry run's place"
+            );
+            drop(first);
+            let Limited::Later(_again) = dry_run(4) else {
+                panic!("its place not given back");
+            };
+            // A place free, and room for no key.
+            limiter.set_most_dry_runs_waiting(2);
+            limiter.set_most_dry_runs_waiting_bytes(1);
+            assert!(matches!(dry_run(5), Limited::Undecided(Undecided::Full)));
+        })
+        .await;
+}
+
 /// The pod a look chose fills while the request's owner decides it: admitted, the request
 /// takes another pod with room, as its pick would have (25 §4). With every pod full by
 /// then, it is refused `backend_full` — charged, the rare refusal a look cannot rule out

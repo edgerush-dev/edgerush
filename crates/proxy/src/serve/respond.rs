@@ -247,9 +247,10 @@ impl Worker {
                 Some(Limiting::Local(limiter)) => {
                     limiter.decide_all(&under.rule.limits, one, client)
                 }
-                // Asked of its owner alone, as any request is.
+                // Asked of its owner alone, as any request is, in a place dry runs have of
+                // their own.
                 Some(Limiting::Synchronous(limiter)) => {
-                    limiter.decide_all(&under.rule.limits, one, client)
+                    limiter.decide_dry_run(&under.rule.limits, one, client)
                 }
                 None => Limited::Undecided(Undecided::Unavailable),
             };
