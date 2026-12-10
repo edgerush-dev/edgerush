@@ -369,6 +369,9 @@ crates/edgerush    the binary, one subcommand for each part: `edgerush operator`
                    (`--config file.yaml`) or from a control plane (`--control-plane`),
                    `edgerush controller`, a control plane for its data planes, `edgerush explain`,
                    where a request would go and why, and `edgerush test`
+crates/allocator   what the binaries ask of their allocator, mimalloc, beyond allocating
+                   (`edgerush-allocator`): a thread that has it hand back, once a second, what a
+                   quiet process freed
 crates/certificates
                    a certificate and its key read and checked to belong together
                    (`edgerush-certificates`), by BoringSSL: what the data plane presents and what

@@ -53,7 +53,9 @@ const EXIT_USAGE: u8 = 2;
 /// service's (02 §). Against glibc a data plane hands back what a burst took (after large
 /// HTTP/3 answers, 40-50 MiB held where glibc kept 268), evicts a flood of new rate-limit
 /// keys in half the time, and serves HTTP/3 2-5% faster, for 2.5% more CPU a plain HTTP/1
-/// request and about 0.5 KB more an idle connection. It marks none of its memory for
+/// request and about 0.5 KB more an idle connection. What it frees once the process has
+/// gone quiet it hands back only when asked, and the process asks once a second from a
+/// thread of its own (`edgerush_allocator`, #814). It marks none of its memory for
 /// transparent huge pages (the crate's `no_thp`), and the process turns them off for itself
 /// as it starts, on Linux (`huge_pages_off`).
 #[global_allocator]
@@ -87,6 +89,14 @@ fn run(
     #[cfg(target_os = "linux")]
     if let Err(error) = huge_pages_off() {
         let _nobody_reads = writeln!(stderr, "warning: transparent huge pages left on: {error}");
+    }
+    // Before any role frees what it took. A thread that could not be made leaves what the
+    // process frees to mimalloc's own purges: said, not refused.
+    if let Err(error) = edgerush_allocator::hand_back_freed_memory(&ALLOCATOR) {
+        let _nobody_reads = writeln!(
+            stderr,
+            "warning: memory freed is kept while the process is quiet: {error}"
+        );
     }
     let written = match args.next().as_deref() {
         None | Some("-h" | "--help") => write!(stdout, "{USAGE}").map(|()| 0),
@@ -166,6 +176,33 @@ mod tests {
         let (status, _, stderr) = run_with(&["--version"]);
         assert_eq!(status, 0, "{stderr}");
         assert_eq!(transparent_huge_pages_are_disabled(), Ok(true));
+    }
+
+    /// It starts the thread that has the allocator hand back what was freed as it starts,
+    /// whatever the command (#814).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn it_starts_handing_freed_memory_back_as_it_starts() {
+        let (status, _, stderr) = run_with(&["--version"]);
+        assert_eq!(status, 0, "{stderr}");
+        // The thread names itself as it starts, which may come after `run` has returned.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while threads_named("allocator") == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(threads_named("allocator"), 1);
+    }
+
+    /// How many of the process's threads have this name.
+    #[cfg(target_os = "linux")]
+    fn threads_named(name: &str) -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter(|task| {
+                let comm = task.as_ref().unwrap().path().join("comm");
+                std::fs::read_to_string(comm).is_ok_and(|named| named.trim_end() == name)
+            })
+            .count()
     }
 
     #[test]
