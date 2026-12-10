@@ -38,7 +38,8 @@
 
 use super::local::{LocalLimiter, Process as LocalKeys};
 use super::{
-    Awaited, Failed, KeyedBy, Later, Limited, Refusal, Undecided, Usage, answering, with_keys,
+    Awaited, Failed, KeyedBy, Later, Limited, MOST_DRY_RUNS_WAITING, MOST_DRY_RUNS_WAITING_BYTES,
+    Places, Refusal, Reservation, Undecided, Usage, answering, with_keys,
 };
 use boring::ssl::SslConnector;
 use edgerush_cluster::{Key, Table};
@@ -1074,6 +1075,9 @@ pub(crate) struct SyncLimiter {
     contracts: RefCell<Vec<HeldTo>>,
     /// Its handles on the process's own keys, with `when_unreachable: local`.
     local: Option<Rc<LocalLimiter>>,
+    /// The places its dry runs wait on their owners in, apart: however many are asked, they
+    /// take only so much of its streams, which the limits that refuse ask on too (06 §2).
+    dry_runs: Places,
 }
 
 impl std::fmt::Debug for SyncLimiter {
@@ -1106,6 +1110,7 @@ impl SyncLimiter {
             keys: RefCell::new(Vec::new()),
             contracts: RefCell::new(Vec::new()),
             local,
+            dry_runs: Places::new(MOST_DRY_RUNS_WAITING, MOST_DRY_RUNS_WAITING_BYTES),
         });
         for seed in &limiter.process.config.addresses {
             let stream = limiter.stream(seed);
@@ -1278,24 +1283,83 @@ impl SyncLimiter {
         limited: u64,
         client: impl Into<KeyedBy<'f>>,
     ) -> Limited {
+        self.decide_in(limits, limited, client.into(), None)
+    }
+
+    /// Asks the owners about a request from `client` under the dry runs of `limits` that
+    /// `limited` marks, as [`decide_all`](Self::decide_all) does, in one of the places dry
+    /// runs have of their own, held until its owners answer or its time is up: with none
+    /// left, or no room for its keys, it is not asked ([`Undecided::Full`]). A dry run holds
+    /// up no request, so nothing else bounds how many are out at once, on the streams the
+    /// limits that refuse ask on too.
+    pub(crate) fn decide_dry_run<'f>(
+        self: &Rc<Self>,
+        limits: &[Arc<CompiledLimit>],
+        limited: u64,
+        client: impl Into<KeyedBy<'f>>,
+    ) -> Limited {
+        self.decide_in(limits, limited, client.into(), Some(&self.dry_runs))
+    }
+
+    /// Asks as [`decide_all`](Self::decide_all) does, in one of `places` if any are given.
+    fn decide_in(
+        self: &Rc<Self>,
+        limits: &[Arc<CompiledLimit>],
+        limited: u64,
+        client: KeyedBy<'_>,
+        places: Option<&Places>,
+    ) -> Limited {
         let until = tokio::time::Instant::now() + self.process.config.timeout;
         with_keys(
             &self.keys,
             &self.contracts,
             limits,
             limited,
-            client.into(),
+            client,
             |keys, _| {
                 if keys.is_empty() {
                     return Limited::Admit;
                 }
-                Limited::Later(Later(Awaited::Owners(self.ask(keys, until))))
+                let place = match places {
+                    // What it carries while it waits: its keys, each in its part.
+                    Some(places) => {
+                        let carried = keys
+                            .iter()
+                            .map(|(key, _)| (key.len() + size_of::<Part>()) as u64)
+                            .sum::<u64>()
+                            + size_of::<Asked>() as u64;
+                        let Some(place) = places.take_for(carried) else {
+                            return Limited::Undecided(Undecided::Full);
+                        };
+                        Some(place)
+                    }
+                    None => None,
+                };
+                Limited::Later(Later(Awaited::Owners(self.ask(keys, until, place))))
             },
         )
     }
 
-    /// Sends each of `keys` to its owner, to be answered by `until`.
-    fn ask(self: &Rc<Self>, keys: &[(&[u8], HeldTo)], until: tokio::time::Instant) -> Asked {
+    /// The most dry runs it may have waiting, for a test to fill.
+    #[cfg(test)]
+    pub(crate) fn set_most_dry_runs_waiting(&self, most: usize) {
+        self.dry_runs.most.set(most);
+    }
+
+    /// The most bytes the dry runs it has waiting may carry, for a test to fill.
+    #[cfg(test)]
+    pub(crate) fn set_most_dry_runs_waiting_bytes(&self, most: u64) {
+        self.dry_runs.most_bytes.set(most);
+    }
+
+    /// Sends each of `keys` to its owner, to be answered by `until`, waiting in `place` if it
+    /// is a dry run.
+    fn ask(
+        self: &Rc<Self>,
+        keys: &[(&[u8], HeldTo)],
+        until: tokio::time::Instant,
+        place: Option<Reservation>,
+    ) -> Asked {
         let parts = keys
             .iter()
             .enumerate()
@@ -1320,6 +1384,7 @@ impl SyncLimiter {
             until,
             admitted: Vec::new(),
             given_up: Vec::new(),
+            _place: place,
         }
     }
 
@@ -1571,6 +1636,8 @@ pub(crate) struct Asked {
     admitted: Vec<(Key, Rule, u64)>,
     /// The asks given up on: their answers may come yet.
     given_up: Vec<(Sent, Key, Rule)>,
+    /// The place a dry run waits in, given back once it is decided or dropped.
+    _place: Option<Reservation>,
 }
 
 impl Asked {

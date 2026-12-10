@@ -295,7 +295,9 @@ pub(crate) const MOST_WAITING_BYTES: u64 = 1 << 20;
 
 /// The most dry runs a worker has waiting on its rate limits at once, in places of their
 /// own, held as [`MOST_WAITING`]'s are: however many wait, the limits that refuse keep all
-/// of theirs. Past it, a dry run is not counted.
+/// of theirs. Past it, a dry run is not counted. In the synchronous mode too, where a dry
+/// run's place is held until its owners answer or its time is up
+/// ([`synchronous::SyncLimiter::decide_dry_run`]).
 pub(crate) const MOST_DRY_RUNS_WAITING: usize = 256;
 
 /// The most bytes the dry runs in a worker's [`MOST_DRY_RUNS_WAITING`] places carry at
@@ -446,6 +448,12 @@ impl Places {
             .map(|(key, _)| (key.len() + size_of::<(Box<[u8]>, Contract)>()) as u64)
             .sum::<u64>()
             + size_of::<ToHub>() as u64;
+        self.take_for(bytes)
+    }
+
+    /// A place for a request that carries `bytes` to wait in, if there is one left and room
+    /// for them.
+    fn take_for(&self, bytes: u64) -> Option<Reservation> {
         let (held, carried) = (self.held.get(), self.bytes.get());
         (held < self.most.get() && carried.saturating_add(bytes) <= self.most_bytes.get()).then(
             || {
