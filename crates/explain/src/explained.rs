@@ -663,7 +663,11 @@ fn external_said(external: &ExternalAuth, answered: Option<&Said>) -> Vec<String
             .iter()
             .map(|name| name.to_ascii_lowercase()),
     );
-    said.push(format!("  sends {}", sent.join(", ")));
+    let body = match external.forward_body.map_or(0, |body| body.max_size) {
+        0 => String::new(),
+        most => format!(", and the body up to {most} bytes (a longer one 413)"),
+    };
+    said.push(format!("  sends {}{body}", sent.join(", ")));
     if !http.allowed_response_headers.is_empty() {
         let copied: Vec<String> = http
             .allowed_response_headers
@@ -2198,7 +2202,8 @@ upstreams:
     }
 
     /// A config of an `http` listener `web` whose `/orders` asks the service `authz`, its
-    /// path after `/check`, copying `x-account` from its allow.
+    /// path after `/check`, sending it the body up to 8 KiB, copying `x-account` from its
+    /// allow.
     fn under_a_service() -> Snapshot {
         let yaml = r#"
 listeners:
@@ -2209,7 +2214,7 @@ routes:
     hostnames: [{ name: "*", falls_through: true }]
     rules:
       - matches: [{ path: { prefix: /orders } }]
-        auth: { external: { upstream: authz, protocol: http, http: { path: /check, allowed_response_headers: [x-account] } } }
+        auth: { external: { upstream: authz, protocol: http, http: { path: /check, allowed_response_headers: [x-account] }, forward_body: { max_size: 8192 } } }
         forward: { backends: [{ upstream: orders, weight: 1 }] }
       - matches: [{ path: { prefix: / } }]
         forward: { backends: [{ upstream: orders, weight: 1 }] }
@@ -2249,6 +2254,13 @@ upstreams:
         assert!(
             text.contains(
                 "external, asked last: authz over http within 200 ms, its path after /check
+"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  sends host, authorization, and the body up to 8192 bytes (a longer one 413)
 "
             ),
             "{text}"

@@ -210,16 +210,18 @@ routes:
         auth: { jwt: { issuers: [example_idp] } }
         forward:
           backends: [{ upstream: web_backend, weight: 1 }]
-      # Asks the service `authz` whether each request may go on, at its path after /check:
-      # allowed, the request goes on with the `X-Account` the service gave, the client's own
-      # taken off; denied, the client gets the service's answer; a service that cannot say
-      # within 200 ms refuses it 503.
+      # Asks the service `authz` whether each request may go on, at its path after /check,
+      # sending it the request's body: allowed, the request goes on with the `X-Account`
+      # the service gave, the client's own taken off; denied, the client gets the service's
+      # answer; a service that cannot say within 200 ms refuses it 503. A body over 8 KiB is
+      # refused 413.
       - matches: [{ path: { prefix: /reports } }]
         auth:
           external:
             upstream: authz
             protocol: http
             http: { path: /check, allowed_response_headers: [x-account] }
+            forward_body: { max_size: 8192 }
         forward:
           backends: [{ upstream: web_backend, weight: 1 }]
 

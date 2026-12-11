@@ -13,8 +13,9 @@ use std::time::Duration;
 /// closed after them.
 type Answering = Rc<dyn Fn(&str) -> (Duration, Vec<u8>)>;
 
-/// An HTTP/1 authorization service answering each check as `answer` says of its head, in
-/// lower case, one check to a connection; and every head it was sent.
+/// An HTTP/1 authorization service answering each check as `answer` says of it, in lower
+/// case, one check to a connection; and every check it was sent, its head and the body its
+/// length says.
 fn auth_service(answer: Answering) -> (SocketAddr, Rc<RefCell<Vec<String>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -30,7 +31,17 @@ fn auth_service(answer: Answering) -> (SocketAddr, Rc<RefCell<Vec<String>>>) {
             let _answering = tokio::task::spawn_local(async move {
                 let mut read = Vec::new();
                 let mut chunk = [0; 4096];
-                while !read.windows(4).any(|four| four == b"\r\n\r\n") {
+                let head_end = loop {
+                    if let Some(at) = read.windows(4).position(|four| four == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => read.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                let length = length_of(&String::from_utf8_lossy(&read[..head_end]));
+                while read.len() < head_end + length {
                     match stream.read(&mut chunk).await {
                         Ok(0) | Err(_) => return,
                         Ok(n) => read.extend_from_slice(&chunk[..n]),
@@ -45,6 +56,103 @@ fn auth_service(answer: Answering) -> (SocketAddr, Rc<RefCell<Vec<String>>>) {
         }
     });
     (address, heads)
+}
+
+/// The length a head says its body is: none said, nothing.
+fn length_of(head: &str) -> usize {
+    head.to_lowercase()
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .map_or(0, |length| length.trim().parse().unwrap())
+}
+
+/// The body `rest` holds in chunks, once it holds them all to the last.
+fn dechunked(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line = rest.windows(2).position(|two| two == b"\r\n")?;
+        let size = std::str::from_utf8(&rest[..line]).ok()?;
+        let size = usize::from_str_radix(size.trim(), 16).ok()?;
+        rest = &rest[line + 2..];
+        if size == 0 {
+            return rest.starts_with(b"\r\n").then_some(body);
+        }
+        if rest.len() < size + 2 {
+            return None;
+        }
+        body.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+}
+
+/// Every request an upstream was sent: its head in lower case, and its body.
+type Sent = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
+
+/// An HTTP/1 upstream answering every request 200, one to a connection; and every request
+/// it was sent, its head in lower case and its body read whole, by its length or in chunks.
+fn bodies_upstream() -> (SocketAddr, Sent) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let address = socket.local_addr().unwrap();
+    let socket = TcpListener::from_std(socket).unwrap();
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&sent);
+    let _accepting = tokio::task::spawn_local(async move {
+        while let Ok((mut stream, _)) = socket.accept().await {
+            let seen = Rc::clone(&seen);
+            let _answering = tokio::task::spawn_local(async move {
+                let mut read = Vec::new();
+                let mut chunk = [0; 4096];
+                let body = loop {
+                    if let Some(at) = read.windows(4).position(|four| four == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&read[..at + 4]).to_lowercase();
+                        let rest = &read[at + 4..];
+                        let body = if head.contains("\r\ntransfer-encoding: chunked\r\n") {
+                            dechunked(rest)
+                        } else {
+                            let length = length_of(&head);
+                            (rest.len() >= length).then(|| rest[..length].to_vec())
+                        };
+                        if let Some(body) = body {
+                            break (head, body);
+                        }
+                    }
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => read.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                seen.borrow_mut().push(body);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    (address, sent)
+}
+
+/// An allow, which closes its connection.
+const ALLOWS: &str = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+/// A POST of `body` to `/orders`, its length said, with `fields`, closing its connection.
+fn post(body: &str, fields: &str) -> Vec<u8> {
+    format!(
+        "POST /orders HTTP/1.1\r\nhost: api.example.com\r\nconnection: close\r\ncontent-length: {}\r\n{fields}\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// A POST of `chunks` to `/orders`, in chunks, no length said, closing its connection.
+fn post_in_chunks(chunks: &[&str]) -> Vec<u8> {
+    let mut request = b"POST /orders HTTP/1.1\r\nhost: api.example.com\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+    for chunk in chunks {
+        request.extend_from_slice(format!("{:x}\r\n{chunk}\r\n", chunk.len()).as_bytes());
+    }
+    request.extend_from_slice(b"0\r\n\r\n");
+    request
 }
 
 /// A service answering every check at once with `answer`, which closes its connection.
@@ -427,6 +535,276 @@ async fn a_denied_grpc_call_ends_with_the_status_read_from_the_services() {
                     "{method}"
                 );
             }
+        })
+        .await;
+}
+
+/// A rule that forwards the body has it read whole and sent to the service with its length,
+/// whether the client said one or sent it in chunks, up to its most; then to the backend as
+/// it came. A rule whose most is 0 sends the service none, and the backend all of it.
+#[tokio::test]
+async fn a_forwarded_body_goes_to_the_service_and_then_to_the_backend() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, sent) = bodies_upstream();
+            let (service, asked) = auth_service(answering(ALLOWS));
+            let config = asking(upstream, service, "forward_body: { max_size: 11 }", "");
+            let (front, _worker) = serving_config(&config).await;
+            let answer = h1_answer(front, &post("hello world", "")).await;
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+            let answer = h1_answer(front, &post_in_chunks(&["hello", " ", "world"])).await;
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+
+            {
+                let asked = asked.borrow();
+                assert_eq!(asked.len(), 2);
+                for check in asked.iter() {
+                    assert!(check.starts_with("post /orders http/1.1\r\n"), "{check}");
+                    assert!(check.contains("\r\ncontent-length: 11\r\n"), "{check}");
+                    assert!(!check.contains("transfer-encoding"), "{check}");
+                    assert!(check.ends_with("\r\n\r\nhello world"), "{check}");
+                }
+                let sent = sent.borrow();
+                assert_eq!(sent.len(), 2);
+                assert!(
+                    sent[0].0.contains("\r\ncontent-length: 11\r\n"),
+                    "{}",
+                    sent[0].0
+                );
+                assert!(
+                    sent[1].0.contains("\r\ntransfer-encoding: chunked\r\n"),
+                    "{}",
+                    sent[1].0
+                );
+                for (_, body) in sent.iter() {
+                    assert_eq!(body, b"hello world");
+                }
+            }
+
+            let (upstream, sent) = bodies_upstream();
+            let (service, asked) = auth_service(answering(ALLOWS));
+            let config = asking(upstream, service, "forward_body: { max_size: 0 }", "");
+            let (front, _worker) = serving_config(&config).await;
+            let answer = h1_answer(front, &post("hello world", "")).await;
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+            let check = asked.borrow()[0].clone();
+            assert!(
+                check.contains("\r\ncontent-length: 0\r\n") && check.ends_with("\r\n\r\n"),
+                "{check}"
+            );
+            assert_eq!(sent.borrow()[0].1, b"hello world");
+        })
+        .await;
+}
+
+/// A body longer than its rule sends the service is refused 413, the service never asked
+/// and nothing sent on: at once and unread where its length says so, a client waiting for
+/// leave to send it never given it; once a byte past the most has come, where it comes in
+/// chunks. A body of exactly the most goes.
+#[tokio::test]
+async fn a_body_longer_than_the_service_is_sent_is_refused() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, sent) = bodies_upstream();
+            let (service, asked) = auth_service(answering(ALLOWS));
+            let config = asking(upstream, service, "forward_body: { max_size: 10 }", "");
+            let (front, worker) = serving_config(&config).await;
+            let waiting = b"POST /orders HTTP/1.1\r\nhost: api.example.com\r\nconnection: close\r\nexpect: 100-continue\r\ncontent-length: 11\r\n\r\n";
+            let answer = h1_answer(front, waiting).await;
+            assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+            let answer = h1_answer(front, &post_in_chunks(&["hello", " ", "world"])).await;
+            assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+            assert!(asked.borrow().is_empty(), "the service was asked");
+            assert!(sent.borrow().is_empty(), "the backend was sent it");
+            assert_eq!(answered_for(&worker, "auth_external_body_too_large"), 2);
+
+            let answer = h1_answer(front, &post_in_chunks(&["hello", " ", "worl"])).await;
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+            assert!(asked.borrow()[0].ends_with("\r\n\r\nhello worl"));
+            assert_eq!(sent.borrow()[0].1, b"hello worl");
+        })
+        .await;
+}
+
+/// A client waiting for leave to send its body is given it once the rest of its rule's
+/// auth has passed, as the body is read for the service, which is asked only once it has
+/// come; the backend is not asked for leave again. One the rest refuses is answered
+/// without it, and its body is never read.
+#[tokio::test]
+async fn a_client_waiting_to_send_its_body_is_told_to_once_the_rest_has_passed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, sent) = bodies_upstream();
+            let (service, asked) = auth_service(answering(ALLOWS));
+            let mut config = asking(upstream, service, "forward_body: { max_size: 64 }", "");
+            let (front, _worker) = serving_config(&config).await;
+            let mut stream = TcpStream::connect(front).await.unwrap();
+            stream
+                .write_all(b"POST /orders HTTP/1.1\r\nhost: api.example.com\r\nconnection: close\r\nexpect: 100-continue\r\ncontent-length: 5\r\n\r\n")
+                .await
+                .unwrap();
+            let mut told = Vec::new();
+            let mut byte = [0; 1];
+            while !told.ends_with(b"\r\n\r\n") {
+                let read = within(stream.read(&mut byte)).await.unwrap();
+                assert_ne!(read, 0, "closed: {}", String::from_utf8_lossy(&told));
+                told.push(byte[0]);
+            }
+            let told = String::from_utf8(told).unwrap();
+            assert!(told.starts_with("HTTP/1.1 100 "), "{told}");
+            assert!(asked.borrow().is_empty(), "asked before the body came");
+            stream.write_all(b"hello").await.unwrap();
+            let mut answer = Vec::new();
+            let _ended = within(stream.read_to_end(&mut answer)).await;
+            let answer = String::from_utf8_lossy(&answer);
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+            assert!(asked.borrow()[0].ends_with("\r\n\r\nhello"));
+            let (head, body) = sent.borrow()[0].clone();
+            assert_eq!(body, b"hello");
+            assert!(!head.contains("expect"), "{head}");
+
+            // Its token refused: no leave to send, and nothing read.
+            let issuing = crate::jwt::testing::Issuing::new("k1");
+            config.issuers = serde_saphyr::from_str(&format!(
+                "idp: {{ issuer: \"https://idp.example.com/\", keys: {{ jwks: '{}' }} }}",
+                issuing.jwks()
+            ))
+            .unwrap();
+            if let Some(auth) = &mut config.routes[0].rules[0].auth {
+                auth.method = serde_saphyr::from_str::<edgerush_config::RuleAuth>(
+                    "{ jwt: { issuers: [idp] } }",
+                )
+                .unwrap()
+                .method;
+            }
+            let (front, worker) = serving_config(&config).await;
+            let answer = h1_answer(
+                front,
+                b"POST /orders HTTP/1.1\r\nhost: api.example.com\r\nconnection: close\r\nauthorization: Bearer nonsense\r\nexpect: 100-continue\r\ncontent-length: 5\r\n\r\n",
+            )
+            .await;
+            assert!(
+                answer.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                "{answer}"
+            );
+            assert_eq!(asked.borrow().len(), 1, "the service was asked");
+            assert_eq!(answered_for(&worker, "auth_malformed"), 1);
+        })
+        .await;
+}
+
+/// A rule that sends a request again sends the body read for the service, from what was
+/// kept of it then: the service is asked once.
+#[tokio::test]
+async fn a_retry_sends_again_the_body_read_for_the_service() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, bodies) = statuses_upstream(vec![503, 200]).await;
+            let (service, asked) = auth_service(answering(ALLOWS));
+            let mut config = asking(upstream, service, "forward_body: { max_size: 64 }", "");
+            if let Some(forward) = &mut config.routes[0].rules[0].forward {
+                forward.retry = Some(retrying(1, &[503], &[], 1));
+            }
+            let (front, worker) = serving_config(&config).await;
+            let answer = h1_answer(front, &post("hello", "")).await;
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+            assert_eq!(*bodies.borrow(), vec![b"hello".to_vec(), b"hello".to_vec()]);
+            assert_eq!(asked.borrow().len(), 1);
+            let scrape = worker.proxy().metrics();
+            assert!(
+                scrape.contains("edgerush_upstream_retries_total{upstream=\"up\"} 1\n"),
+                "{scrape}"
+            );
+        })
+        .await;
+}
+
+/// A body the worker cannot pay to hold for the service refuses the request 503, as a
+/// service unable to decide would: the service is never asked, and nothing is sent on. The
+/// worker's storage is room for the block the request is read into and none for a copy of
+/// its body's small chunks.
+#[tokio::test]
+async fn a_body_the_worker_cannot_pay_to_hold_refuses_the_request() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, sent) = bodies_upstream();
+            let (service, asked) = auth_service(answering(ALLOWS));
+            let config = asking(upstream, service, "forward_body: { max_size: 64 }", "");
+            let proxy = Arc::new(Proxy::new(compile(&config).unwrap(), NonZeroUsize::MIN).unwrap());
+            let limits = H1Limits {
+                storage: crate::upstream::h1::blocks::SMALL,
+                ..H1Limits::default()
+            };
+            let worker = Worker::with_limits(proxy, limits);
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = socket.local_addr().unwrap();
+            let _serving = serving(&worker, socket);
+            let answer = h1_answer(front, &post_in_chunks(&["a", "b", "c"])).await;
+            assert!(
+                answer.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                "{answer}"
+            );
+            assert_eq!(answered_for(&worker, "auth_external_unavailable"), 1);
+            assert!(asked.borrow().is_empty(), "the service was asked");
+            assert!(sent.borrow().is_empty(), "the backend was sent it");
+        })
+        .await;
+}
+
+/// Over HTTP/2, a body with no length said is sent the service with its length; a gRPC
+/// call longer than the most ends `RESOURCE_EXHAUSTED`, trailers-only; and one whose
+/// messages have not ended is waited for until its deadline, as any call is.
+#[tokio::test]
+async fn an_http2_body_is_held_to_the_most_and_to_its_deadline() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, sent) = bodies_upstream();
+            let (service, asked) = auth_service(answering(ALLOWS));
+            let config = asking(upstream, service, "forward_body: { max_size: 11 }", "");
+            let (front, worker) = serving_config(&config).await;
+            let mut send = h2_library_client(front, &::h2::client::Builder::new()).await;
+
+            let posted = Request::post("http://api.example.com/orders")
+                .body(())
+                .unwrap();
+            let (answer, mut body) = send.send_request(posted, false).unwrap();
+            body.send_data(Bytes::from_static(b"hello world"), true)
+                .unwrap();
+            assert_eq!(within(answer).await.unwrap().status(), StatusCode::OK);
+            let check = asked.borrow()[0].clone();
+            assert!(check.contains("\r\ncontent-length: 11\r\n"), "{check}");
+            assert!(check.ends_with("\r\n\r\nhello world"), "{check}");
+            assert_eq!(sent.borrow()[0].1, b"hello world");
+
+            let (answer, mut body) = send
+                .send_request(grpc_call("/shop.Orders/Put", None), false)
+                .unwrap();
+            body.send_data(Bytes::from_static(b"\0\0\0\0\x07message"), true)
+                .unwrap();
+            assert_eq!(
+                grpc_outcome(answer).await,
+                (StatusCode::OK, "8".to_owned(), true)
+            );
+            let (answer, mut body) = send
+                .send_request(grpc_call("/shop.Orders/Put", Some("200m")), false)
+                .unwrap();
+            body.send_data(Bytes::from_static(b"\0\0\0\0\x01x"), false)
+                .unwrap();
+            assert_eq!(
+                grpc_outcome(answer).await,
+                (StatusCode::OK, "4".to_owned(), true)
+            );
+            assert_eq!(asked.borrow().len(), 1);
+            assert_eq!(answered_for(&worker, "auth_external_body_too_large"), 1);
+            assert_eq!(answered_for(&worker, "deadline_exceeded"), 1);
+            drop(body);
         })
         .await;
 }

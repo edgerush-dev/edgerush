@@ -3947,6 +3947,12 @@ pub enum Problem {
     /// A rule's external check would wait no time at all for its service.
     #[error("`auth.external.timeout_ms` is 0: at least 1, and 200 left out")]
     AuthExternalTimeout,
+    /// A rule's external check would be sent more of a request's body than may be held.
+    #[error(
+        "`auth.external.forward_body.max_size` is {0}: at most {most} (64 KiB)",
+        most = crate::auth::MOST_FORWARDED_BODY
+    )]
+    AuthExternalBodyTooLarge(u32),
     /// A rule's external check gives its path a prefix that cannot be one.
     #[error(
         "`auth.external.http.path`: `{0}` is not a path's prefix: it starts with `/`, does not end with one, and holds at most 1,024 bytes of what a path may"

@@ -576,8 +576,10 @@ impl Worker {
                 // Boxed: a future is as big as its biggest state, and every request would
                 // otherwise carry room for the wait on the service.
                 Ok(Directing::Check(asking)) => {
-                    match Box::pin(self.ask(listener, client, &mut head, asking, &nominated, call))
-                        .await
+                    match Box::pin(self.ask(
+                        listener, client, &mut head, &mut body, sending, asking, &nominated, call,
+                    ))
+                    .await
                     {
                         Asked::Allowed {
                             directed,

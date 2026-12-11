@@ -575,10 +575,13 @@ pub(crate) enum Answer {
     /// Its rule's external authorization service answered what cannot be read: a status
     /// that neither allows nor denies, or an answer longer than is read of one.
     AuthExternalInvalid,
+    /// Its body is longer than its rule's external check is sent of one: 413, the service
+    /// never asked ([03 §5](../../docs/03-data-plane.md)).
+    AuthExternalBodyTooLarge,
 }
 
 impl Answer {
-    const ALL: [Self; 65] = [
+    const ALL: [Self; 66] = [
         Self::BadHost,
         Self::BadPath,
         Self::BadConnection,
@@ -644,6 +647,7 @@ impl Answer {
         Self::AuthExternalTimeout,
         Self::AuthExternalUnavailable,
         Self::AuthExternalInvalid,
+        Self::AuthExternalBodyTooLarge,
     ];
 
     /// The status that is answered with.
@@ -678,6 +682,7 @@ impl Answer {
             Self::DeadlineExceeded | Self::UpstreamTimedOut => StatusCode::GATEWAY_TIMEOUT,
             Self::Unreachable | Self::UpstreamFailed => StatusCode::BAD_GATEWAY,
             Self::BodyTimedOut => StatusCode::REQUEST_TIMEOUT,
+            Self::AuthExternalBodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             // A redirect's own status, one of five, takes its place.
             Self::Redirected => StatusCode::FOUND,
             // OPTIONS is answered 200 in its place.
@@ -807,6 +812,7 @@ impl Answer {
             Self::AuthExternalTimeout => "auth_external_timeout",
             Self::AuthExternalUnavailable => "auth_external_unavailable",
             Self::AuthExternalInvalid => "auth_external_invalid",
+            Self::AuthExternalBodyTooLarge => "auth_external_body_too_large",
         }
     }
 
@@ -948,6 +954,10 @@ impl Answer {
             Self::AuthExternalInvalid => (
                 Code::Unavailable,
                 "the authorization service's answer could not be read",
+            ),
+            Self::AuthExternalBodyTooLarge => (
+                Code::ResourceExhausted,
+                "the call's messages are longer than its authorization service is sent",
             ),
         }
     }

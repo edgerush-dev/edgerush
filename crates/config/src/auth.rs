@@ -33,6 +33,10 @@ pub const LONGEST_EXTERNAL_PATH: usize = 1024;
 /// default, well inside what a service answering from memory takes (03 §5).
 pub const EXTERNAL_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// The most of a request's body an external check may be sent, 64 KiB: held whole until
+/// the service answers, as a retry's copy is held, and so to the same bound (03 §5, §6).
+pub const MOST_FORWARDED_BODY: u32 = 64 * 1024;
+
 /// An issuer of JSON Web Tokens that rules may trust ([03 §5](../../../docs/03-data-plane.md)).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -261,6 +265,22 @@ pub struct ExternalAuth {
     /// How an HTTP service is asked, and what of its allow goes on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<ExternalHttp>,
+    /// The request's body, sent to the service with the check. Left out, none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_body: Option<ForwardBody>,
+}
+
+/// A request's body sent to its external authorization service, as GEP-1494's
+/// `forwardBody`: read whole once the rest of the rule's auth has passed, and sent to the
+/// service and then, once it allows, to the backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ForwardBody {
+    /// The most of it, in bytes, the service is sent, at most 65,536: a request whose body
+    /// is longer is refused 413, never sent in part. 0, none is.
+    #[cfg_attr(feature = "schema", schemars(range(max = MOST_FORWARDED_BODY)))]
+    pub max_size: u32,
 }
 
 /// How an external authorization service is asked.
@@ -268,7 +288,8 @@ pub struct ExternalAuth {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalProtocol {
-    /// A request of the client's method and path, with no body, which a 200 allows.
+    /// A request of the client's method and path, with no body unless its rule forwards
+    /// the request's, which a 200 allows.
     Http,
 }
 
@@ -377,6 +398,8 @@ pub struct CompiledExternal {
     /// Those of them its rule's limits read, by lower-case name, each once: all that is
     /// kept of the allow for a request ([07 §2](../../../docs/07-config-and-dsl.md)).
     pub read: Box<[Box<str>]>,
+    /// The most of the request's body it is sent, in bytes: 0, none.
+    pub forward_body: usize,
 }
 
 /// A rule's method of authentication, checked.
@@ -875,6 +898,10 @@ fn rule_external(
     if external.timeout_ms == Some(0) {
         errors.push(place.problem(Problem::AuthExternalTimeout));
     }
+    let forward_body = external.forward_body.unwrap_or_default().max_size;
+    if forward_body > MOST_FORWARDED_BODY {
+        errors.push(place.problem(Problem::AuthExternalBodyTooLarge(forward_body)));
+    }
     let http = external.http.clone().unwrap_or_default();
     if let Some(path) = &http.path
         && !is_external_path(path)
@@ -908,6 +935,8 @@ fn rule_external(
         allowed_response_headers,
         // Its rule's limits are known only once they are gathered.
         read: Box::default(),
+        // At most 64 KiB, checked above, which any `usize` holds.
+        forward_body: usize::try_from(forward_body).unwrap_or(usize::MAX),
     })
 }
 

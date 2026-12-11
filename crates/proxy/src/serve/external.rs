@@ -1,6 +1,8 @@
 //! A request's rule's external authorization service, asked whether the request may go on
 //! once the rest of its auth has passed ([03 §5](../../docs/03-data-plane.md)): over HTTP,
-//! a request of the client's method and path, with no body, which a 200 allows.
+//! a request of the client's method and path, which a 200 allows. It is sent no body unless
+//! its rule forwards the request's: then the body is read whole first, up to the rule's
+//! most, kept as a retry's copy is, and sent to the service and then to the backend.
 //!
 //! The service is an upstream of the config, asked as any request to it is: its balancer
 //! picks the endpoint, a place on it is taken, and the check is one exchange, held to the
@@ -17,9 +19,11 @@ use crate::grpc::call::Call;
 use crate::head::Forwarded;
 use crate::metrics::Answer;
 use crate::request::{Checking, check_target, resume};
-use crate::request_body::RequestBody;
+use crate::request_body::{RequestBody, RequestBodyError};
+use crate::retry::replay::Tee;
 use crate::upstream::balancing::Unpicked;
 use crate::upstream::h1::codec::Sending;
+use crate::upstream::h1::exchange::expects_continue;
 use crate::way_back;
 use bytes::{Bytes, BytesMut};
 use edgerush_config::CompiledExternal;
@@ -84,12 +88,20 @@ impl Worker {
     /// the service gave made on `head` before the rule's own changes. Answers it instead if
     /// the service denies it — the service's own answer, passed on — or cannot decide in
     /// time: 503, by why. `nominated` is what the request's own `Connection` named, which
-    /// the service is not sent; `call`, the gRPC call it is, if it is one.
+    /// the service is not sent; `call`, the gRPC call it is, if it is one. A rule that
+    /// forwards the body has it read whole first, `body` sent as `sending` says, and made
+    /// what was kept of it, for the backend.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is a different thing the check needs, as for `respond_to`"
+    )]
     pub(super) async fn ask<'c, H: Forwarded>(
         &self,
         listener: usize,
         client: &'c Client,
         head: &mut H,
+        body: &mut RequestBody,
+        sending: Sending,
         asking: Box<Asking>,
         nominated: &[HeaderName],
         call: Option<Call>,
@@ -107,14 +119,44 @@ impl Worker {
                     .into(),
             );
         };
+        let deadline = Timing::of(call, Some(rule)).deadline;
+        // The body, if the service is sent it: read before its clock starts, and held to
+        // the request's own.
+        let mut forwarded = None;
+        if external.forward_body > 0 && !(sending == Sending::None || body.is_end_stream()) {
+            match self
+                .held(body, sending, external.forward_body, deadline)
+                .await
+            {
+                Ok(held) => forwarded = Some(held),
+                Err(answer) => {
+                    note(&snapshot, &checking, client, logging.as_deref());
+                    return Asked::Answered(self.proxy.answer_to(listener, answer, call).into());
+                }
+            }
+            // The client has sent it all, told it may as it was first asked for if it
+            // waited to be (14 §5): what goes upstream asks the backend no leave to send a
+            // body the gateway holds whole.
+            if expects_continue(head.outgoing())
+                && let Err(rejection) =
+                    head.remove_where(|name| name.eq_ignore_ascii_case(b"expect"))
+            {
+                note(&snapshot, &checking, client, logging.as_deref());
+                return Asked::Answered(
+                    self.proxy
+                        .answer_to(listener, rejection.into(), call)
+                        .into(),
+                );
+            }
+        }
         // Its own clock, and never past the request's: whichever is first refuses it, by
         // its own reason.
         let ends = Instant::now() + external.timeout;
-        let (until, own) = match Timing::of(call, Some(rule)).deadline {
+        let (until, own) = match deadline {
             Some(deadline) if deadline < ends => (deadline, false),
             _ => (ends, true),
         };
-        let asked = self.check(&snapshot, external, head, nominated, &checking);
+        let asked = self.check(&snapshot, external, head, forwarded, nominated, &checking);
         let heard = match tokio::time::timeout_at(until, asked).await {
             Ok(heard) => heard,
             Err(_) if own => Err(Answer::AuthExternalTimeout),
@@ -196,13 +238,74 @@ impl Worker {
         Asked::Answered(self.proxy.answer_to(listener, refused, call).into())
     }
 
+    /// The request's body, read whole for its rule's service before the service is asked,
+    /// `most` bytes at most and held to the request's own `deadline`: kept as a retry's copy
+    /// is, paid for in the worker's storage (14 §8), and `body` made what was kept of it, for
+    /// the backend. What the service is sent of it, and how long that is.
+    ///
+    /// # Errors
+    ///
+    /// 413 for a body longer than `most`, refused unread where its length says so; the
+    /// service unavailable where the worker cannot pay to keep it; and as anywhere for a
+    /// body that stops, or a deadline that passes.
+    async fn held(
+        &self,
+        body: &mut RequestBody,
+        sending: Sending,
+        most: usize,
+        deadline: Option<Instant>,
+    ) -> Result<(RequestBody, usize), Answer> {
+        // Said to be longer: nothing of it is read, and a client waiting for leave to send
+        // it is never given it.
+        if let Sending::Length(length) = sending
+            && u64::try_from(most).is_ok_and(|most| length > most)
+        {
+            return Err(Answer::AuthExternalBodyTooLarge);
+        }
+        let read = std::mem::replace(body, RequestBody::None);
+        let (mut tee, kept) = Tee::new(read, self.blocks.borrow().storage());
+        // Its first asking is what tells a client waiting to send it that it may (14 §5).
+        let reading = async {
+            let mut size = 0;
+            while let Some(frame) =
+                std::future::poll_fn(|cx| Pin::new(&mut tee).poll_frame(cx)).await
+            {
+                let frame = frame.map_err(|error| match error {
+                    RequestBodyError::TimedOut => Answer::BodyTimedOut,
+                    _ => Answer::BadBody,
+                })?;
+                if let Some(data) = frame.data_ref() {
+                    size += data.len();
+                    if size > most {
+                        return Err(Answer::AuthExternalBodyTooLarge);
+                    }
+                }
+            }
+            Ok(size)
+        };
+        let size = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, reading)
+                .await
+                .unwrap_or(Err(Answer::DeadlineExceeded)),
+            None => reading.await,
+        }?;
+        drop(tee);
+        // Kept whole, unless the worker could not pay to keep it.
+        let unpaid = Answer::AuthExternalUnavailable;
+        let sent = kept.replay().ok_or(unpaid)?;
+        *body = kept.again().ok_or(unpaid)?;
+        Ok((RequestBody::Replayed(sent), size))
+    }
+
     /// The check itself: an endpoint of the service's upstream, a place on it, one exchange
-    /// and its answer read, as [`Heard`] or the reason there is none.
+    /// and its answer read, as [`Heard`] or the reason there is none. `forwarded` is the
+    /// request's body, and its length, where the service is sent it.
     async fn check<H: Forwarded>(
         &self,
         snapshot: &Snapshot,
         external: &CompiledExternal,
         head: &H,
+        forwarded: Option<(RequestBody, usize)>,
         nominated: &[HeaderName],
         checking: &Checking,
     ) -> Result<Heard, Answer> {
@@ -226,7 +329,8 @@ impl Worker {
             .admit(&balance, alone)
             .map_err(|_| unavailable)?
             .counting(counted);
-        let parts = asked(head, external, authority, nominated, checking)
+        let (body, length) = forwarded.unwrap_or((RequestBody::None, 0));
+        let parts = asked(head, external, authority, length, nominated, checking)
             .map_err(|_| Answer::AuthExternalInvalid)?;
         if let Some(counters) = self.proxy.metrics.upstream(balance.slot()) {
             counters.requests.inc();
@@ -238,8 +342,8 @@ impl Worker {
                 endpoint,
                 &parts,
                 &[],
-                Sending::Length(0),
-                RequestBody::None,
+                Sending::Length(length as u64),
+                body,
                 admitted,
                 None,
                 Timing::FIXED,
@@ -339,11 +443,12 @@ fn note(snapshot: &Snapshot, checking: &Checking, client: &Client, logging: Opti
 /// The check sent about a request: its method — a WebSocket's extended CONNECT as the GET
 /// it replaces — its normalised path after the rule's prefix, with its query; its host,
 /// its `Authorization` and the headers the rule names but those its `Connection` named;
-/// and no body.
+/// and the `length` of the body it is sent, nothing where it is sent none.
 fn asked<H: Forwarded>(
     head: &H,
     external: &CompiledExternal,
     authority: &http::uri::Authority,
+    length: usize,
     nominated: &[HeaderName],
     checking: &Checking,
 ) -> Result<http::request::Parts, crate::request::Rejection> {
@@ -384,7 +489,7 @@ fn asked<H: Forwarded>(
     }
     parts
         .headers
-        .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+        .insert(CONTENT_LENGTH, HeaderValue::from(length));
     Ok(parts)
 }
 

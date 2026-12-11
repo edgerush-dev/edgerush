@@ -13,6 +13,10 @@
 //!
 //! A body none of which went is whole as it is: a try that lets go of it untouched — one
 //! that could not connect never reads it — gives it back, for the next try to send.
+//!
+//! A body read whole before any of it is sent — one its rule's external authorization
+//! service is sent first (03 §5) — is kept the same way, and sent on from what was kept,
+//! by the one recording: a retry sends it again from there, and it is paid for once.
 
 use crate::request_body::{RequestBody, RequestBodyError};
 use crate::runs;
@@ -238,6 +242,18 @@ impl Recorded {
         })
     }
 
+    /// The body again, if all of it was kept, to be sent on as though for the first time:
+    /// still kept by this recording, which keeps nothing more of it and goes on paying for
+    /// what it kept, for as long as anything may send it again.
+    pub(crate) fn again(&self) -> Option<RequestBody> {
+        let replayed = self.replay()?;
+        Some(RequestBody::Recorded(Box::new(Tee {
+            inner: RequestBody::Replayed(replayed),
+            recording: Rc::clone(&self.0),
+            touched: false,
+        })))
+    }
+
     /// The body itself, if a try let go of it with none of it gone: once, and kept as it
     /// goes this time.
     pub(crate) fn given_back(&self) -> Option<RequestBody> {
@@ -268,7 +284,8 @@ impl Body for Tee {
             recording.cap();
         }
         match &polled {
-            Poll::Ready(Some(Ok(frame))) if !recording.capped => {
+            // A body kept whole already is what it hands on: nothing more to keep.
+            Poll::Ready(Some(Ok(frame))) if !recording.capped && !recording.ended => {
                 if let Some(data) = frame.data_ref() {
                     recording.size += data.len();
                     if recording.size > MOST
@@ -351,6 +368,19 @@ impl Body for Replayed {
         // Trailers may follow: the length is the head's to say, as for the body kept.
         SizeHint::default()
     }
+}
+
+/// `body` as a rule's retry sends it, and what is kept of it to send again: the recording
+/// that already keeps it, where its rule's external check read it whole
+/// ([`Recorded::again`]), so that it is kept and paid for once; and otherwise a recording
+/// made here, the small frames it copies paid for in `storage`.
+pub(crate) fn keeping(body: RequestBody, storage: &Rc<Storage>) -> (RequestBody, Recorded) {
+    if let RequestBody::Recorded(tee) = body {
+        let kept = tee.recorded();
+        return (RequestBody::Recorded(tee), kept);
+    }
+    let (tee, kept) = Tee::new(body, storage);
+    (RequestBody::Recorded(Box::new(tee)), kept)
 }
 
 /// `body` as it is to be sent, and what is kept of it to send again: nothing where there is
@@ -448,6 +478,85 @@ mod tests {
         let (tee, recorded) = Tee::new(RequestBody::Replayed(inner), &ample());
         let _sent = read(tee).await;
         assert!(recorded.replay().is_some());
+    }
+
+    /// A body read whole before any of it is sent is sent on from what was kept, by the same
+    /// recording: which keeps nothing more of it, pays for what it kept while a retry may
+    /// still send it again, and sends it again for that retry; a body not yet whole is not
+    /// sent on so.
+    #[tokio::test]
+    async fn a_body_read_whole_first_is_sent_on_and_again_from_one_keeping() {
+        let storage = Storage::new(crate::storage::LIMIT);
+        let inner = Replayed::of(vec![data(b"ab"), data(b"cd")]);
+        let (mut tee, recorded) = Tee::new(RequestBody::Replayed(inner), &storage);
+        let _first = tee.frame().await;
+        assert!(recorded.again().is_none(), "not read whole yet");
+        let _rest = read(tee).await;
+        let paid = storage.used();
+        assert!(
+            paid > 0,
+            "the run its two small frames were copied onto is paid for"
+        );
+        let kept = |recorded: &Recorded| {
+            let recording = recorded.0.borrow();
+            (recording.kept.len(), recording.size)
+        };
+        let before = kept(&recorded);
+
+        let on = recorded.again().expect("read whole");
+        assert_eq!(read(on).await, (b"abcd".to_vec(), None));
+        assert_eq!(kept(&recorded), before, "nothing more kept");
+        assert_eq!(
+            storage.used(),
+            paid,
+            "still paid for, while it may be sent again"
+        );
+        let again = recorded.replay().expect("still whole");
+        assert_eq!(read(again).await, (b"abcd".to_vec(), None));
+        drop(recorded);
+        assert_eq!(storage.used(), 0);
+    }
+
+    /// A retry keeps a body read whole first by the recording that read it, paying nothing
+    /// more for it, and a body read for nothing else by a recording of its own.
+    #[tokio::test]
+    async fn a_retry_keeps_a_body_read_whole_first_by_the_recording_that_read_it() {
+        let storage = Storage::new(crate::storage::LIMIT);
+        let inner = Replayed::of(vec![data(b"ab"), data(b"cd")]);
+        let (tee, recorded) = Tee::new(RequestBody::Replayed(inner), &storage);
+        let _read = read(tee).await;
+        let paid = storage.used();
+        let on = recorded.again().expect("read whole");
+        let (body, kept) = keeping(on, &storage);
+        assert!(Rc::ptr_eq(&kept.0, &recorded.0), "kept twice");
+        drop(recorded);
+        assert_eq!(read(body).await, (b"abcd".to_vec(), None));
+        assert_eq!(storage.used(), paid, "paid for twice, or no longer");
+        assert_eq!(
+            read(kept.replay().expect("kept whole")).await,
+            (b"abcd".to_vec(), None)
+        );
+
+        let inner = Replayed::of(vec![data(b"ab"), data(b"cd")]);
+        let (body, kept) = keeping(RequestBody::Replayed(inner), &storage);
+        assert!(kept.replay().is_none(), "kept whole before it went");
+        assert_eq!(read(body).await, (b"abcd".to_vec(), None));
+        assert!(kept.replay().is_some());
+    }
+
+    /// A body read whole first and sent on with nothing left to send it again is kept no
+    /// more once it starts to go, and what was kept goes; it is still sent whole.
+    #[tokio::test]
+    async fn a_body_read_whole_first_and_never_sent_again_lets_go_of_what_was_kept() {
+        let storage = Storage::new(crate::storage::LIMIT);
+        let inner = Replayed::of(vec![data(b"ab"), data(b"cd")]);
+        let (tee, recorded) = Tee::new(RequestBody::Replayed(inner), &storage);
+        let _read = read(tee).await;
+        assert!(storage.used() > 0);
+        let on = recorded.again().expect("read whole");
+        drop(recorded);
+        assert_eq!(read(on).await, (b"abcd".to_vec(), None));
+        assert_eq!(storage.used(), 0);
     }
 
     /// Small frames are kept copied together and large ones as they are, the same buffer as

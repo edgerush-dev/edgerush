@@ -451,6 +451,17 @@
       "description": "A rule's external authorization: a service asked\nwhether each request may go on, once the rest of its rule's auth has passed, spelled as\nGateway API's `ExternalAuth` filter (GEP-1494). The service allows with a 200, and the\nrequest goes on; denies with a 3xx or 4xx, which its client is answered with; and one\nthat cannot answer in time, or answers what cannot be read, refuses the request 503: it\nfails closed, never open.",
       "type": "object",
       "properties": {
+        "forward_body": {
+          "description": "The request's body, sent to the service with the check. Left out, none is.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ForwardBody"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "http": {
           "description": "How an HTTP service is asked, and what of its allow goes on.",
           "anyOf": [
@@ -520,7 +531,7 @@
       "description": "How an external authorization service is asked.",
       "oneOf": [
         {
-          "description": "A request of the client's method and path, with no body, which a 200 allows.",
+          "description": "A request of the client's method and path, with no body unless its rule forwards\nthe request's, which a 200 allows.",
           "type": "string",
           "const": "http"
         }
@@ -711,6 +722,23 @@
       "additionalProperties": false,
       "required": [
         "backends"
+      ]
+    },
+    "ForwardBody": {
+      "description": "A request's body sent to its external authorization service, as GEP-1494's\n`forwardBody`: read whole once the rest of the rule's auth has passed, and sent to the\nservice and then, once it allows, to the backend.",
+      "type": "object",
+      "properties": {
+        "max_size": {
+          "description": "The most of it, in bytes, the service is sent, at most 65,536: a request whose body\nis longer is refused 413, never sent in part. 0, none is.",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 65536,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "max_size"
       ]
     },
     "Forwarding": {

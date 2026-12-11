@@ -1309,6 +1309,7 @@ fn a_rule_asks_an_external_service_alone_or_beside_the_rest_of_its_auth() {
     assert_eq!(external.timeout, std::time::Duration::from_millis(200));
     assert!(external.path.is_none());
     assert!(external.allowed_headers.is_empty() && external.allowed_response_headers.is_empty());
+    assert_eq!(external.forward_body, 0, "no body sent unless said");
     assert!(auth.establishes(Method::External) && !auth.establishes(Method::Jwt));
 
     let beside = external_config(
@@ -1346,10 +1347,36 @@ fn a_rule_asks_an_external_service_alone_or_beside_the_rest_of_its_auth() {
     assert_eq!(read, beside, "{written}");
 }
 
+/// A rule sends its service the request's body up to the most it says, 64 KiB at most; 0
+/// sends none, as GEP-1494's `maxSize` of 0 does. Written and read back the same.
+#[test]
+fn an_external_check_is_sent_the_body_up_to_its_most() {
+    let forward_body = |max_size: &str| {
+        let config = external_config(&format!(
+            "auth: {{ external: {{ upstream: authz, protocol: http, forward_body: {{ max_size: {max_size} }} }} }}"
+        ));
+        let written = serde_saphyr::to_string(&config).unwrap();
+        let read: Config = serde_saphyr::from_str(&written).unwrap();
+        assert_eq!(read, config, "{written}");
+        let compiled = compile(&config).unwrap();
+        let Some(auth) = &compiled.rules_of(0)[0].auth else {
+            panic!("no auth");
+        };
+        auth.external
+            .as_deref()
+            .expect("a service asked")
+            .forward_body
+    };
+    assert_eq!(forward_body("8192"), 8192);
+    assert_eq!(forward_body("65536"), 64 * 1024);
+    assert_eq!(forward_body("0"), 0);
+    assert_eq!(crate::MOST_FORWARDED_BODY, 65_536);
+}
+
 /// An external check that cannot be served is refused, each problem with what it is: an
-/// upstream there is not, or one no HTTP request can go to; a timeout of nothing; a path
-/// that is no prefix; headers that are no headers, the gateway's own, named twice or too
-/// many.
+/// upstream there is not, or one no HTTP request can go to; a timeout of nothing; more of
+/// the body than may be held; a path that is no prefix; headers that are no headers, the
+/// gateway's own, named twice or too many.
 #[test]
 fn external_auth_that_cannot_be_served_is_refused() {
     let problems_of = |external: &str| {
@@ -1377,6 +1404,13 @@ fn external_auth_that_cannot_be_served_is_refused() {
         problems_of("{ upstream: authz, protocol: http, timeout_ms: 0 }"),
         at_rule(Problem::AuthExternalTimeout)
     );
+    assert_eq!(
+        problems_of("{ upstream: authz, protocol: http, forward_body: { max_size: 65537 } }"),
+        at_rule(Problem::AuthExternalBodyTooLarge(65_537))
+    );
+    // A size of less than nothing is no size at all: refused as the file is read.
+    assert!(serde_saphyr::from_str::<crate::ForwardBody>("max_size: -1").is_err());
+    assert!(serde_saphyr::from_str::<crate::ForwardBody>("max_size: 1").is_ok());
     for path in ["check", "/check/", "/", "/a b", "/%zz", "/a?b"] {
         assert_eq!(
             problems_of(&format!(

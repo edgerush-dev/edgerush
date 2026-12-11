@@ -10,7 +10,7 @@ use crate::metrics::Answer;
 use crate::mirror;
 use crate::random::random;
 use crate::request_body::RequestBody;
-use crate::retry::replay::Tee;
+use crate::retry::replay;
 use crate::upstream::balancing::Unpicked;
 use crate::upstream::h1::codec::{OutgoingFields, Sending};
 use edgerush_config::CompiledRetry;
@@ -48,8 +48,7 @@ impl Worker {
         retry: &CompiledRetry,
     ) -> Result<Answered<Body>, Answer> {
         let deadline = timing.deadline;
-        let (tee, recorded) = Tee::new(body, self.blocks.borrow().storage());
-        let mut body = RequestBody::Recorded(Box::new(tee));
+        let (mut body, recorded) = replay::keeping(body, self.blocks.borrow().storage());
         let mut admitted = admitted;
         // The first try's, and a later one's only where the first let go of the body
         // untouched (below).
