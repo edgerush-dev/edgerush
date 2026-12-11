@@ -907,6 +907,18 @@ pub fn is_gateways_own(name: &HeaderName) -> bool {
     edgerush_filters::RESERVED.contains(name) || *name == edgerush_filters::request_id::HEADER
 }
 
+/// What the compiler refuses of `external` of itself, whatever its upstream: what a control
+/// plane checks of an AuthPolicy's `external` before it writes it into a config
+/// ([04 §4](../../../docs/04-control-plane.md)), so that a policy the data plane would
+/// refuse fails closed on its own rules alone.
+#[must_use]
+pub fn external_problems(external: &ExternalAuth) -> Vec<Problem> {
+    let upstreams = BTreeMap::from([(external.upstream.as_str(), UpstreamId(0))]);
+    let mut errors = Vec::new();
+    let _compiled = rule_external(external, &upstreams, &Place::route(""), &mut errors);
+    errors.into_iter().map(|error| error.problem).collect()
+}
+
 /// `external` checked against the config's upstreams, `upstream_ids`; every problem pushed to
 /// `errors` at `place`, and none compiled if there was one.
 fn rule_external(

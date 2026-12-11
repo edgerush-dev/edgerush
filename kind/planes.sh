@@ -62,10 +62,16 @@
 #     twice, of an empty issuer, of no key set or an empty one, naming an audience twice,
 #     or of more than 64 audiences, of a key set both inline and fetched or neither, or
 #     fetched from a URL neither https nor http, over http without plainHttp Allow, naming
-#     a user or a fragment, or that is no URL, or plainHttp of a value other than Allow;
+#     a user or a fragment, or that is no URL, or plainHttp of a value other than Allow, or
+#     asking an external service beside anonymous, over gRPC of no grpc or over HTTP of no
+#     http or of grpc, over another protocol, of no backendRef or a Service of no port, sent
+#     more than 65,536 bytes of a body or less than none, waited for no time, of a path not
+#     starting with / or ending with one or holding what a path may not, sent a header that is
+#     no field name, one twice or 65, or holding a field it does not know;
 #     and AuthPolicies on each level it takes, whole and by section, asking a token of 16
 #     issuers, of a key set fetched, over https and over http allowed, asking an API key or a
-#     user, kept or taken off, a realm of 128 characters, and asking none, are
+#     user, kept or taken off, a realm of 128 characters, asking a service over HTTP, over
+#     gRPC of another namespace, or beside a token and a client certificate, and asking none, are
 #     admitted, and PlatformDefaults of a key fetch's list, exact and wildcard, and plain
 #     http allowed;
 #   - a naming of the rate-limiting service's pods in a ControlPlane's status is read back
@@ -684,6 +690,37 @@ refused "an AuthPolicy naming an audience twice" "Duplicate value" "$(auth "  ta
   jwt: { issuers: [{ issuer: 'https://idp.example/', audiences: [shop, shop], jwks: { inline: '{}' } }] }")"
 refused "an AuthPolicy of 65 audiences" "spec.jwt.issuers[0].audiences" "$(auth "  targetRefs: [$(target Gateway web)]
   jwt: { issuers: [{ issuer: 'https://idp.example/', audiences: [$(seq -s, -f 'a%g' 1 65)], jwks: { inline: '{}' } }] }")"
+# An external service, alone or beside the rest (#743): `external <fields>`, an AuthPolicy
+# on an HTTPRoute asking a service of `fields`.
+external() {
+    auth "  targetRefs: [$(target HTTPRoute shop)]
+  external: { $1 }"
+}
+admitted "an AuthPolicy asking a service over HTTP" "$(external "protocol: HTTP, backendRef: { name: authz, port: 9001 }, timeoutMs: 500, http: { path: /check, allowedHeaders: [X-Tenant], allowedResponseHeaders: [x-account] }, forwardBody: { maxSize: 65536 }")"
+admitted "an AuthPolicy asking a service of another namespace over gRPC" "$(external "protocol: GRPC, backendRef: { name: authz, namespace: auth, port: 9001 }, grpc: { allowedHeaders: [authorization] }")"
+admitted "an AuthPolicy asking a service beside a token and a client certificate" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+  clientCertificate: {}
+$jwt
+  external: { protocol: GRPC, backendRef: { name: authz, port: 9001 }, grpc: {} }")"
+refused "an AuthPolicy asking a service beside anonymous" "says \`anonymous\` alone" "$(auth "  targetRefs: [$(target HTTPRoute shop)]
+  anonymous: {}
+  external: { protocol: HTTP, backendRef: { name: authz, port: 9001 }, http: {} }")"
+refused "a service over gRPC of no grpc" "grpc must be specified" "$(external "protocol: GRPC, backendRef: { name: authz, port: 9001 }")"
+refused "a service over HTTP of no http" "http must be specified" "$(external "protocol: HTTP, backendRef: { name: authz, port: 9001 }")"
+refused "a service over HTTP of grpc" "protocol must be 'GRPC' when grpc is set" "$(external "protocol: HTTP, backendRef: { name: authz, port: 9001 }, http: {}, grpc: {}")"
+refused "a service over another protocol" "spec.external.protocol" "$(external "protocol: LDAP, backendRef: { name: authz, port: 9001 }")"
+refused "a service of no backendRef" "spec.external.backendRef" "$(external "protocol: HTTP, http: {}")"
+refused "a service's Service of no port" "Must have port for Service reference" "$(external "protocol: HTTP, backendRef: { name: authz }, http: {}")"
+refused "a service sent more of a body than may be held" "spec.external.forwardBody.maxSize" "$(external "protocol: HTTP, backendRef: { name: authz, port: 9001 }, http: {}, forwardBody: { maxSize: 65537 }")"
+refused "a service sent less than no body" "spec.external.forwardBody.maxSize" "$(external "protocol: HTTP, backendRef: { name: authz, port: 9001 }, http: {}, forwardBody: { maxSize: -1 }")"
+refused "a service waited for no time" "spec.external.timeoutMs" "$(external "protocol: HTTP, backendRef: { name: authz, port: 9001 }, http: {}, timeoutMs: 0")"
+refused "a service's path of no leading /" "a path starts with /" "$(external "protocol: HTTP, backendRef: { name: authz, port: 9001 }, http: { path: check }")"
+refused "a service's path ending in /" "a path starts with /" "$(external "protocol: HTTP, backendRef: { name: authz, port: 9001 }, http: { path: /check/ }")"
+refused "a service's path holding a space" "spec.external.http.path" "$(external "protocol: HTTP, backendRef: { name: authz, port: 9001 }, http: { path: '/a b' }")"
+refused "a service sent a header that is no field name" "spec.external.http.allowedHeaders[0]" "$(external "protocol: HTTP, backendRef: { name: authz, port: 9001 }, http: { allowedHeaders: ['x y'] }")"
+refused "a service sent a header twice" "Duplicate value" "$(external "protocol: HTTP, backendRef: { name: authz, port: 9001 }, http: { allowedHeaders: [x-a, x-a] }")"
+refused "a service sent 65 headers" "spec.external.grpc.allowedHeaders" "$(external "protocol: GRPC, backendRef: { name: authz, port: 9001 }, grpc: { allowedHeaders: [$(seq -s, -f 'x-%g' 1 65)] } ")"
+refused "a service holding a field it does not know" "unknown field" "$(external "protocol: HTTP, backendRef: { name: authz, port: 9001 }, http: {}, failOpen: true")"
 
 # A rule on a change: made, then changed.
 k apply -f - <<<"$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }

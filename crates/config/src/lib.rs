@@ -36,8 +36,8 @@ pub use auth::{
     ApiKeyAuth, BasicAuth, Clash, CompiledAuth, CompiledExternal, CompiledMethod, EXTERNAL_TIMEOUT,
     ExternalAuth, ExternalGrpc, ExternalHttp, ExternalProtocol, ForwardBody, IssuerKeys, JwtAuth,
     JwtIssuer, LONGEST_EXTERNAL_PATH, MOST_EXTERNAL_HEADERS, MOST_FORWARDED_BODY, MOST_ISSUERS,
-    RuleAuth, RuleMethod, is_external_path, is_gateways_own, is_key_header, is_realm,
-    set_aside_shared,
+    RuleAuth, RuleMethod, external_problems, is_external_path, is_gateways_own, is_key_header,
+    is_realm, set_aside_shared,
 };
 pub use backends::{Destination, UpstreamId, WeightedBackends};
 pub use client_certificate::{

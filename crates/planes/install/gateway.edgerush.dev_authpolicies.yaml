@@ -30,7 +30,8 @@ spec:
           AuthPolicy says who the requests its targets serve must be: a JSON Web Token of an
           issuer it trusts, an API key of a caller its Secret holds, or a user its Secret
           holds, by basic authentication; a client certificate its port verified, of a name
-          it lists, alone or beside one of those; or, under a less specific policy, anyone
+          it lists, alone or beside one of those; what an external service says of each,
+          asked last, beside them or alone; or, under a less specific policy, anyone
           (`anonymous`). The most specific policy applies, whole: a rule's, then its route's
           or Ingress's, then its Gateway's; nothing is merged between them. A Gateway's
           covers the Ingresses its data plane serves too, as their least specific. A policy
@@ -57,7 +58,8 @@ spec:
           spec:
             description: |-
               Spec is where the policy applies and what it asks there: `anonymous` alone;
-              or `clientCertificate`, one of `jwt`, `apiKey` and `basic`, or both.
+              or any of `clientCertificate`, one of `jwt`, `apiKey` and `basic`, and
+              `external`, all needed, the service asked last.
             properties:
               anonymous:
                 description: |-
@@ -213,6 +215,173 @@ spec:
                     minItems: 1
                     type: array
                 type: object
+              external:
+                description: |-
+                  External asks a service whether each request may go on, last, once the
+                  rest of the policy has passed, spelled as Gateway API's ExternalAuth filter
+                  (GEP-1494): over HTTP, a request of the client's method and path, which a
+                  200 allows; over gRPC, Envoy's ext_authz protocol, which an OK allows. A
+                  denial is passed to the client as the service gave it. A service that
+                  cannot answer in time, cannot be reached or answers what cannot be read
+                  refuses the request 503: it fails closed, never open.
+                properties:
+                  backendRef:
+                    description: |-
+                      BackendRef is the service: a Service and its port, as a route's backend
+                      is reached, its endpoints, TLS (BackendTLSPolicy) and protection a
+                      route's backend's. One in another namespace needs a ReferenceGrant there
+                      from AuthPolicies of gateway.edgerush.dev. Over gRPC it is spoken to in
+                      HTTP/2, whatever its port's appProtocol says. One not there, not
+                      permitted or not a Service answers 500 on what the policy applies to.
+                    properties:
+                      group:
+                        default: ""
+                        description: Group is the referent's API group, empty for core.
+                        maxLength: 253
+                        pattern: ^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                      kind:
+                        default: Service
+                        description: Kind is the referent's kind, Service unless said.
+                        maxLength: 63
+                        minLength: 1
+                        pattern: ^[a-zA-Z]([-a-zA-Z0-9]*[a-zA-Z0-9])?$
+                        type: string
+                      name:
+                        description: Name is the referent's name.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      namespace:
+                        description: |-
+                          Namespace is the referent's namespace, the policy's left out; another
+                          needs a ReferenceGrant there.
+                        maxLength: 63
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                      port:
+                        description: Port is the Service's port, not its target port.
+                        format: int32
+                        maximum: 65535
+                        minimum: 1
+                        type: integer
+                    required:
+                    - name
+                    type: object
+                    x-kubernetes-validations:
+                    - message: Must have port for Service reference
+                      rule: '(size(self.group) == 0 && self.kind == ''Service'') ? has(self.port) : true'
+                  forwardBody:
+                    description: |-
+                      ForwardBody sends the service the request's body: read whole once the
+                      rest of the policy has passed, then sent to the service and, once it
+                      allows, to the backend. Left out, none is sent.
+                    properties:
+                      maxSize:
+                        description: |-
+                          MaxSize is the most of the body sent, in bytes, at most 65,536: a
+                          request whose body is longer is refused 413, never sent in part. 0,
+                          none is.
+                        format: int32
+                        maximum: 65536
+                        minimum: 0
+                        type: integer
+                    type: object
+                  grpc:
+                    description: |-
+                      GRPC is how a service asked over gRPC is asked; required with protocol
+                      GRPC, and only then.
+                    properties:
+                      allowedHeaders:
+                        description: |-
+                          AllowedHeaders are the request's headers the service is sent. Empty,
+                          all but those of hop and framing. None of the gateway's own
+                          (Content-Length, Connection, ...).
+                        items:
+                          maxLength: 256
+                          minLength: 1
+                          pattern: ^[A-Za-z0-9!#$%&'*+\-.^_\x60|~]+$
+                          type: string
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-type: set
+                    type: object
+                  http:
+                    description: |-
+                      HTTP is how a service asked over HTTP is asked, and what of its allow
+                      goes on; required with protocol HTTP, and only then.
+                    properties:
+                      allowedHeaders:
+                        description: |-
+                          AllowedHeaders are the request's headers the service is sent beside
+                          Host and Authorization, which it always is. None of the gateway's own
+                          (Content-Length, Connection, ...).
+                        items:
+                          maxLength: 256
+                          minLength: 1
+                          pattern: ^[A-Za-z0-9!#$%&'*+\-.^_\x60|~]+$
+                          type: string
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-type: set
+                      allowedResponseHeaders:
+                        description: |-
+                          AllowedResponseHeaders are the allow's headers copied onto the
+                          request to the backend, each in place of the client's of its name,
+                          which is taken off whether or not the allow has one. Each is also
+                          what the request establishes for rate limits' keys. Empty, none is
+                          copied (not all, as GEP-1494 says: a backend would be given the
+                          service's Content-Type, Date and Server). None of the gateway's own
+                          (Host, Content-Length, X-Request-ID, ...).
+                        items:
+                          maxLength: 256
+                          minLength: 1
+                          pattern: ^[A-Za-z0-9!#$%&'*+\-.^_\x60|~]+$
+                          type: string
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-type: set
+                      path:
+                        description: |-
+                          Path is a prefix the check's path is given before the request's own
+                          (/auth asks /auth/orders/7 of /orders/7): starting with / and not
+                          ending with one. Left out, the request's path as it is.
+                        maxLength: 1024
+                        pattern: ^(?:[-A-Za-z0-9/._~!$&'()*+,;=:@]|[%][0-9a-fA-F]{2})+$
+                        type: string
+                    type: object
+                  protocol:
+                    description: |-
+                      Protocol is how the service is asked: HTTP, or GRPC, Envoy's
+                      envoy.service.auth.v3.Authorization.
+                    enum:
+                    - HTTP
+                    - GRPC
+                    type: string
+                  timeoutMs:
+                    description: |-
+                      TimeoutMs is milliseconds the service is waited for, from the check's
+                      sending, a place on its upstream and a connection included, to its
+                      answer's end; never past the request's own deadline. 200 left out.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                required:
+                - backendRef
+                - protocol
+                type: object
+                x-kubernetes-validations:
+                - message: grpc must be specified when protocol is set to 'GRPC'
+                  rule: 'self.protocol == ''GRPC'' ? has(self.grpc) : true'
+                - message: protocol must be 'GRPC' when grpc is set
+                  rule: 'has(self.grpc) ? self.protocol == ''GRPC'' : true'
+                - message: http must be specified when protocol is set to 'HTTP'
+                  rule: 'self.protocol == ''HTTP'' ? has(self.http) : true'
+                - message: protocol must be 'HTTP' when http is set
+                  rule: 'has(self.http) ? self.protocol == ''HTTP'' : true'
+                - message: a path starts with / and does not end with one
+                  rule: '!has(self.http) || !has(self.http.path) || (self.http.path.startsWith(''/'') && !self.http.path.endsWith(''/''))'
               jwt:
                 description: |-
                   JWT asks a bearer token of one of the issuers it trusts, in the request's
@@ -374,8 +543,8 @@ spec:
             - targetRefs
             type: object
             x-kubernetes-validations:
-            - message: a policy says `anonymous` alone, or `clientCertificate`, one of `jwt`, `apiKey` and `basic`, or both
-              rule: 'has(self.anonymous) ? !(has(self.jwt) || has(self.apiKey) || has(self.basic) || has(self.clientCertificate)) : ([has(self.jwt), has(self.apiKey), has(self.basic)].filter(says, says).size() + (has(self.clientCertificate) ? 1 : 0) >= 1 && [has(self.jwt), has(self.apiKey), has(self.basic)].filter(says, says).size() <= 1)'
+            - message: a policy says `anonymous` alone, or any of `clientCertificate`, one of `jwt`, `apiKey` and `basic`, and `external`
+              rule: 'has(self.anonymous) ? !(has(self.jwt) || has(self.apiKey) || has(self.basic) || has(self.clientCertificate) || has(self.external)) : ([has(self.jwt), has(self.apiKey), has(self.basic)].filter(says, says).size() + (has(self.clientCertificate) ? 1 : 0) + (has(self.external) ? 1 : 0) >= 1 && [has(self.jwt), has(self.apiKey), has(self.basic)].filter(says, says).size() <= 1)'
           status:
             description: |-
               Status is what each controller reports of the policy, by ancestor, as Gateway

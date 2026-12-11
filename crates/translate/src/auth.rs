@@ -32,22 +32,28 @@
 //! policies applied both hold, a caller's name, a key or a user, is set aside in each, as
 //! the data plane would set it aside, and said in their status.
 
+use crate::backend_tls::Policies;
 use crate::gateway::GatewayOutcome;
-use crate::http_route::RouteOutcome;
+use crate::http_route::{Reference, RouteOutcome, service_backend};
 use crate::key_fetch::KeyFetch;
+use crate::protection::Unprotected;
 use crate::rate_limits::{GATEWAY_GROUP, INGRESS_GROUP, Place, Target, not_there, sections_of};
 use crate::status::{AuthPolicyStatus, Condition, GatewayStatus, RouteStatus};
-use crate::{Cluster, Finding, GATEWAY_CONTROLLER, Object, Problem, namespace};
+use crate::{
+    Calls, Cluster, Finding, GATEWAY_CONTROLLER, Object, Plane, Problem, RefProblem, RefReason,
+    namespace,
+};
 use edgerush_config::{
     ApiKeyAuth, BasicAuth, CertificateName, Clash, ClientCertificateAuth, CompiledApiKeys,
-    CompiledUsers, IssuerKeys, JwtAuth, JwtIssuer, MOST_API_KEYS, MOST_CERTIFICATE_NAMES,
-    MOST_ISSUERS, RuleAuth, RuleMethod, certificate_name_fault, is_key_header, is_realm,
+    CompiledUsers, ExternalAuth, ExternalGrpc, ExternalHttp, ExternalProtocol, ForwardBody,
+    IssuerKeys, JwtAuth, JwtIssuer, MOST_API_KEYS, MOST_CERTIFICATE_NAMES, MOST_ISSUERS, RuleAuth,
+    RuleMethod, Upstream, certificate_name_fault, external_problems, is_key_header, is_realm,
     set_aside_shared,
 };
 use edgerush_jwt::KeySet;
 use edgerush_planes::auth_policy::{
-    AuthPolicy, AuthPolicyApiKey, AuthPolicyBasic, AuthPolicyClientCertificate, AuthPolicyJwt,
-    AuthPolicyJwtIssuers, AuthPolicySpec,
+    AuthPolicy, AuthPolicyApiKey, AuthPolicyBasic, AuthPolicyClientCertificate, AuthPolicyExternal,
+    AuthPolicyJwt, AuthPolicyJwtIssuers, AuthPolicySpec,
 };
 use edgerush_planes::credentials;
 use k8s_openapi::api::core::v1::Secret;
@@ -97,6 +103,24 @@ struct Asked {
     /// Whether it asks a client certificate and lists no names, taking any its port
     /// verifies: said in its status.
     any_certificate: bool,
+    /// Whether it asks an external service, so that its status says whether the service's
+    /// `backendRef` resolves.
+    external: bool,
+    /// The upstream its external service is, by name, where its `backendRef` resolves:
+    /// written into the config where the policy applies.
+    upstream: Option<(String, Upstream)>,
+    /// Why its external service's `backendRef` does not resolve, where it does not.
+    unresolved: Option<RefProblem>,
+}
+
+/// What an AuthPolicy's external service is reached through, as a route's backend is: the
+/// cluster, the data plane's settings, the BackendTLSPolicies chosen, and what keeps a
+/// Service's protection from being read. The webhook, judging a policy alone, has none.
+pub(crate) struct Reaching<'a> {
+    pub(crate) cluster: &'a Cluster,
+    pub(crate) plane: &'a Plane,
+    pub(crate) policies: &'a Policies<'a>,
+    pub(crate) unprotected: &'a Unprotected,
 }
 
 /// What a policy's Secret of credentials holds, read.
@@ -198,12 +222,13 @@ impl Auth {
     /// attached to it, or a rule of one, and each Ingress of `claimed`, those of the data
     /// plane's class, that it targets. What keeps one from applying is said in `report`.
     pub(crate) fn of(
-        cluster: &Cluster,
+        reaching: &Reaching<'_>,
         gateway: Option<&GatewayOutcome>,
         routes: &[&RouteOutcome],
         claimed: &[Object],
         report: &mut Vec<Finding>,
     ) -> Self {
+        let cluster = reaching.cluster;
         let mut policies: Vec<&AuthPolicy> = cluster.auth_policies.iter().collect();
         policies.sort_by_key(|policy| {
             let metadata = &policy.metadata;
@@ -282,6 +307,7 @@ impl Auth {
                 &cluster.fetched,
                 &cluster.key_fetch,
                 Some(&cluster.secrets),
+                Some(reaching),
             );
             let unimplementable = unimplementable(policy, &ancestors);
             if let Some(why) = &unimplementable {
@@ -369,6 +395,18 @@ impl Auth {
             .map(|&at| &self.judged[at])
             .filter(|judged| judged.unimplementable.is_none() && judged.asked.invalid.is_none())
             .flat_map(|judged| judged.asked.issuers.iter().cloned())
+            .collect()
+    }
+
+    /// The upstreams of the external services of the policies that apply to some rule and
+    /// can be served, by name: written into the config beside the routes' (04 §4).
+    pub(crate) fn upstreams(&self) -> BTreeMap<String, Upstream> {
+        self.applied
+            .borrow()
+            .iter()
+            .map(|&at| &self.judged[at])
+            .filter(|judged| judged.unimplementable.is_none() && judged.asked.invalid.is_none())
+            .filter_map(|judged| judged.asked.upstream.clone())
             .collect()
     }
 
@@ -557,12 +595,21 @@ impl Auth {
                     accepted.message = self.certificate_notes(at, judged).join("; ");
                 }
                 let mut conditions = vec![accepted];
-                if judged.asked.jwt {
+                if let Some(problem) = &judged.asked.unresolved {
+                    conditions.push(unresolved_service(problem));
+                } else if judged.asked.jwt {
                     conditions.push(resolved(&judged.asked));
                 } else if let Some(credentials) = &judged.asked.credentials {
                     let set_aside =
                         self.set_aside_from(&self.clashes.borrow(), &credentials.secret);
                     conditions.push(resolved_credentials(credentials, set_aside));
+                } else if judged.asked.external {
+                    conditions.push(Condition::new(
+                        "ResolvedRefs",
+                        true,
+                        "ResolvedRefs",
+                        String::new(),
+                    ));
                 }
                 if let Some(by) = overridden.get(&at) {
                     let names: Vec<String> = by
@@ -748,14 +795,15 @@ fn asked(
     fetched: &BTreeMap<String, FetchedKeys>,
     platform: &KeyFetch,
     secrets: Option<&[Secret]>,
+    reaching: Option<&Reaching<'_>>,
 ) -> Asked {
     let invalid = |why: &str| Asked {
         auth: Some(RuleAuth::invalid(why.to_owned())),
         invalid: Some(why.to_owned()),
         ..Asked::default()
     };
-    // Its CRD has it say `anonymous` alone, or a client certificate, one method, or both; a
-    // policy that says none never opens anything.
+    // Its CRD has it say `anonymous` alone, or any of a client certificate, one method and an
+    // external service; a policy that says none never opens anything.
     let methods = [
         ("jwt", spec.jwt.is_some()),
         ("apiKey", spec.api_key.is_some()),
@@ -772,6 +820,7 @@ fn asked(
             .iter()
             .copied()
             .chain(certificate.map(|_| "clientCertificate"))
+            .chain(spec.external.as_ref().map(|_| "external"))
             .collect();
         if beside.is_empty() {
             // Anonymous: nothing asked.
@@ -782,8 +831,10 @@ fn asked(
             beside.join(" and ")
         ));
     }
-    if said.is_empty() && certificate.is_none() {
-        return invalid("it says none of jwt, apiKey, basic, clientCertificate and anonymous");
+    if said.is_empty() && certificate.is_none() && spec.external.is_none() {
+        return invalid(
+            "it says none of jwt, apiKey, basic, clientCertificate, external and anonymous",
+        );
     }
     if said.len() > 1 {
         return invalid(&format!(
@@ -800,10 +851,145 @@ fn asked(
     } else {
         Asked::default()
     };
-    match certificate {
+    let asked = match certificate {
         Some(certificate) => certificate_asked(asked, certificate),
         None => asked,
+    };
+    match &spec.external {
+        Some(external) => external_asked(object, asked, external, reaching),
+        None => asked,
     }
+}
+
+/// What a policy, `object`, asking `external` beside what `asked` holds, asks: its service
+/// asked last, as its rules' `external` (07 §1), the upstream reached from its
+/// `backendRef` as a route's backend is, through `reaching` (none for the webhook, which
+/// judges the fields alone), a ReferenceGrant from AuthPolicies letting it reach another
+/// namespace's Service; over gRPC, spoken to in HTTP/2. What the data plane would refuse
+/// of its fields, or a `backendRef` that does not resolve, makes it one that cannot be
+/// served, failing closed.
+fn external_asked(
+    object: &Object,
+    mut asked: Asked,
+    external: &AuthPolicyExternal,
+    reaching: Option<&Reaching<'_>>,
+) -> Asked {
+    asked.external = true;
+    if asked.invalid.is_some() {
+        return asked;
+    }
+    let fail = |mut asked: Asked, why: String| {
+        asked.auth = Some(RuleAuth::invalid(why.clone()));
+        asked.invalid = Some(why);
+        asked
+    };
+    let protocol = match external.protocol.as_str() {
+        "HTTP" => ExternalProtocol::Http,
+        "GRPC" => ExternalProtocol::Grpc,
+        other => {
+            return fail(
+                asked,
+                format!("its external protocol is {other}, neither HTTP nor GRPC"),
+            );
+        }
+    };
+    let Ok(max_size) = u32::try_from(
+        external
+            .forward_body
+            .as_ref()
+            .and_then(|body| body.max_size)
+            .unwrap_or_default(),
+    ) else {
+        return fail(
+            asked,
+            "its external forwardBody.maxSize is below 0".to_owned(),
+        );
+    };
+    let Ok(timeout_ms) = external.timeout_ms.map(u64::try_from).transpose() else {
+        return fail(asked, "its external timeoutMs is below 0".to_owned());
+    };
+    let http = external.http.clone().unwrap_or_default();
+    let grpc = external.grpc.clone().unwrap_or_default();
+    // The settings of the protocol it is asked over, as the CRD's rules have them given.
+    let mut written = ExternalAuth {
+        upstream: String::new(),
+        protocol,
+        timeout_ms,
+        http: (protocol == ExternalProtocol::Http).then(|| ExternalHttp {
+            path: http.path,
+            allowed_headers: http.allowed_headers.unwrap_or_default(),
+            allowed_response_headers: http.allowed_response_headers.unwrap_or_default(),
+        }),
+        grpc: (protocol == ExternalProtocol::Grpc).then(|| ExternalGrpc {
+            allowed_headers: grpc.allowed_headers.unwrap_or_default(),
+        }),
+        forward_body: (max_size > 0).then_some(ForwardBody { max_size }),
+    };
+    if let Some(problem) = external_problems(&written).first() {
+        return fail(asked, format!("its external service: {problem}"));
+    }
+    if let Some(reaching) = reaching {
+        let backend = &external.backend_ref;
+        let reference = Reference {
+            group: &backend.group,
+            kind: &backend.kind,
+            name: &backend.name,
+            namespace: backend.namespace.as_deref(),
+            port: backend.port,
+        };
+        let calls = match protocol {
+            ExternalProtocol::Http => Calls::Http,
+            ExternalProtocol::Grpc => Calls::Grpc,
+        };
+        match service_backend(
+            &reference,
+            (EDGERUSH_GROUP, object.kind, &object.namespace),
+            calls,
+            reaching.plane,
+            reaching.cluster,
+            reaching.policies,
+            reaching.unprotected,
+        ) {
+            Ok((name, upstream)) => {
+                written.upstream.clone_from(&name);
+                asked.upstream = Some((name, upstream));
+            }
+            Err(problem) => {
+                let why = format!("its external service cannot be reached: {}", problem.why);
+                // A BackendTLSPolicy whose TLS cannot be had resolves, and fails closed: its
+                // own status says why.
+                if problem.reason != RefReason::FailedClosed {
+                    asked.unresolved = Some(problem);
+                }
+                return fail(asked, why);
+            }
+        }
+    }
+    let mut auth = asked.auth.take().unwrap_or(RuleAuth {
+        client_certificate: None,
+        method: None,
+        external: None,
+    });
+    auth.external = Some(written);
+    asked.auth = Some(auth);
+    asked
+}
+
+/// The group of EdgeRush's own kinds: what a ReferenceGrant names to let an AuthPolicy
+/// reach another namespace's Service.
+const EDGERUSH_GROUP: &str = "gateway.edgerush.dev";
+
+/// A policy's `ResolvedRefs` where its external service's `backendRef` does not resolve:
+/// false, with Gateway API's reason for why, as a route's backend says it.
+fn unresolved_service(problem: &RefProblem) -> Condition {
+    let reason = match problem.reason {
+        RefReason::NotPermitted => "RefNotPermitted",
+        RefReason::InvalidKind => "InvalidKind",
+        RefReason::NotFound | RefReason::FailedClosed => "BackendNotFound",
+        RefReason::UnsupportedProtocol => "UnsupportedProtocol",
+        RefReason::Unsupported => "UnsupportedValue",
+    };
+    Condition::new("ResolvedRefs", false, reason, problem.why.clone())
 }
 
 /// What a policy, `object`, asking a token as `jwt` says asks: its issuers named for the
@@ -906,8 +1092,7 @@ fn jwt_asked(
         stale,
         invalid: None,
         jwt: true,
-        credentials: None,
-        any_certificate: false,
+        ..Asked::default()
     }
 }
 
@@ -1332,7 +1517,7 @@ pub fn auth_policy_refused_alone(spec: &AuthPolicySpec, platform: &KeyFetch) -> 
         namespace: String::new(),
         name: String::new(),
     };
-    let asked = asked(&object, spec, &BTreeMap::new(), platform, None);
+    let asked = asked(&object, spec, &BTreeMap::new(), platform, None, None);
     if let Some(why) = asked.invalid {
         return Some(why);
     }

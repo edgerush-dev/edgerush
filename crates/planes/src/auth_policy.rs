@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 /// AuthPolicy says who the requests its targets serve must be: a JSON Web Token of an
 /// issuer it trusts, an API key of a caller its Secret holds, or a user its Secret
 /// holds, by basic authentication; a client certificate its port verified, of a name
-/// it lists, alone or beside one of those; or, under a less specific policy, anyone
+/// it lists, alone or beside one of those; what an external service says of each,
+/// asked last, beside them or alone; or, under a less specific policy, anyone
 /// (`anonymous`). The most specific policy applies, whole: a rule's, then its route's
 /// or Ingress's, then its Gateway's; nothing is merged between them. A Gateway's
 /// covers the Ingresses its data plane serves too, as their least specific. A policy
@@ -19,7 +20,8 @@ pub struct AuthPolicy {
     #[serde(default)]
     pub metadata: ObjectMeta,
     /// Spec is where the policy applies and what it asks there: `anonymous` alone;
-    /// or `clientCertificate`, one of `jwt`, `apiKey` and `basic`, or both.
+    /// or any of `clientCertificate`, one of `jwt`, `apiKey` and `basic`, and
+    /// `external`, all needed, the service asked last.
     #[serde(default)]
     pub spec: AuthPolicySpec,
     /// Status is what each controller reports of the policy, by ancestor, as Gateway
@@ -30,7 +32,8 @@ pub struct AuthPolicy {
 }
 
 /// Spec is where the policy applies and what it asks there: `anonymous` alone;
-/// or `clientCertificate`, one of `jwt`, `apiKey` and `basic`, or both.
+/// or any of `clientCertificate`, one of `jwt`, `apiKey` and `basic`, and
+/// `external`, all needed, the service asked last.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct AuthPolicySpec {
     /// Anonymous asks nothing: every request goes on, as it came, under a less
@@ -59,6 +62,15 @@ pub struct AuthPolicySpec {
     #[serde(rename = "clientCertificate")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_certificate: Option<AuthPolicyClientCertificate>,
+    /// External asks a service whether each request may go on, last, once the
+    /// rest of the policy has passed, spelled as Gateway API's ExternalAuth filter
+    /// (GEP-1494): over HTTP, a request of the client's method and path, which a
+    /// 200 allows; over gRPC, Envoy's ext_authz protocol, which an OK allows. A
+    /// denial is passed to the client as the service gave it. A service that
+    /// cannot answer in time, cannot be reached or answers what cannot be read
+    /// refuses the request 503: it fails closed, never open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<AuthPolicyExternal>,
     /// JWT asks a bearer token of one of the issuers it trusts, in the request's
     /// one Authorization field: signed with a key pair by a key of its issuer, of
     /// RS256/384/512, PS256/384/512, ES256/384 or EdDSA; stating an expiry not
@@ -199,6 +211,130 @@ pub struct AuthPolicyClientCertificateSubjectAltNames {
     /// URIPrefix alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
+}
+
+/// External asks a service whether each request may go on, last, once the
+/// rest of the policy has passed, spelled as Gateway API's ExternalAuth filter
+/// (GEP-1494): over HTTP, a request of the client's method and path, which a
+/// 200 allows; over gRPC, Envoy's ext_authz protocol, which an OK allows. A
+/// denial is passed to the client as the service gave it. A service that
+/// cannot answer in time, cannot be reached or answers what cannot be read
+/// refuses the request 503: it fails closed, never open.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct AuthPolicyExternal {
+    /// BackendRef is the service: a Service and its port, as a route's backend
+    /// is reached, its endpoints, TLS (BackendTLSPolicy) and protection a
+    /// route's backend's. One in another namespace needs a ReferenceGrant there
+    /// from AuthPolicies of gateway.edgerush.dev. Over gRPC it is spoken to in
+    /// HTTP/2, whatever its port's appProtocol says. One not there, not
+    /// permitted or not a Service answers 500 on what the policy applies to.
+    #[serde(rename = "backendRef")]
+    #[serde(default)]
+    pub backend_ref: AuthPolicyExternalBackendRef,
+    /// ForwardBody sends the service the request's body: read whole once the
+    /// rest of the policy has passed, then sent to the service and, once it
+    /// allows, to the backend. Left out, none is sent.
+    #[serde(rename = "forwardBody")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_body: Option<AuthPolicyExternalForwardBody>,
+    /// GRPC is how a service asked over gRPC is asked; required with protocol
+    /// GRPC, and only then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc: Option<AuthPolicyExternalGrpc>,
+    /// HTTP is how a service asked over HTTP is asked, and what of its allow
+    /// goes on; required with protocol HTTP, and only then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<AuthPolicyExternalHttp>,
+    /// Protocol is how the service is asked: HTTP, or GRPC, Envoy's
+    /// envoy.service.auth.v3.Authorization.
+    ///
+    /// The schema's values: `HTTP`, `GRPC`. Another is read as it is.
+    #[serde(default)]
+    pub protocol: String,
+    /// TimeoutMs is milliseconds the service is waited for, from the check's
+    /// sending, a place on its upstream and a connection included, to its
+    /// answer's end; never past the request's own deadline. 200 left out.
+    #[serde(rename = "timeoutMs")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<i64>,
+}
+
+/// BackendRef is the service: a Service and its port, as a route's backend
+/// is reached, its endpoints, TLS (BackendTLSPolicy) and protection a
+/// route's backend's. One in another namespace needs a ReferenceGrant there
+/// from AuthPolicies of gateway.edgerush.dev. Over gRPC it is spoken to in
+/// HTTP/2, whatever its port's appProtocol says. One not there, not
+/// permitted or not a Service answers 500 on what the policy applies to.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct AuthPolicyExternalBackendRef {
+    /// Group is the referent's API group, empty for core.
+    #[serde(default = "default_auth_policy_external_backend_ref_group")]
+    pub group: String,
+    /// Kind is the referent's kind, Service unless said.
+    #[serde(default = "default_auth_policy_external_backend_ref_kind")]
+    pub kind: String,
+    /// Name is the referent's name.
+    #[serde(default)]
+    pub name: String,
+    /// Namespace is the referent's namespace, the policy's left out; another
+    /// needs a ReferenceGrant there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// Port is the Service's port, not its target port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<i32>,
+}
+
+/// ForwardBody sends the service the request's body: read whole once the
+/// rest of the policy has passed, then sent to the service and, once it
+/// allows, to the backend. Left out, none is sent.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct AuthPolicyExternalForwardBody {
+    /// MaxSize is the most of the body sent, in bytes, at most 65,536: a
+    /// request whose body is longer is refused 413, never sent in part. 0,
+    /// none is.
+    #[serde(rename = "maxSize")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<i32>,
+}
+
+/// GRPC is how a service asked over gRPC is asked; required with protocol
+/// GRPC, and only then.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct AuthPolicyExternalGrpc {
+    /// AllowedHeaders are the request's headers the service is sent. Empty,
+    /// all but those of hop and framing. None of the gateway's own
+    /// (Content-Length, Connection, ...).
+    #[serde(rename = "allowedHeaders")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_headers: Option<Vec<String>>,
+}
+
+/// HTTP is how a service asked over HTTP is asked, and what of its allow
+/// goes on; required with protocol HTTP, and only then.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct AuthPolicyExternalHttp {
+    /// AllowedHeaders are the request's headers the service is sent beside
+    /// Host and Authorization, which it always is. None of the gateway's own
+    /// (Content-Length, Connection, ...).
+    #[serde(rename = "allowedHeaders")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_headers: Option<Vec<String>>,
+    /// AllowedResponseHeaders are the allow's headers copied onto the
+    /// request to the backend, each in place of the client's of its name,
+    /// which is taken off whether or not the allow has one. Each is also
+    /// what the request establishes for rate limits' keys. Empty, none is
+    /// copied (not all, as GEP-1494 says: a backend would be given the
+    /// service's Content-Type, Date and Server). None of the gateway's own
+    /// (Host, Content-Length, X-Request-ID, ...).
+    #[serde(rename = "allowedResponseHeaders")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_response_headers: Option<Vec<String>>,
+    /// Path is a prefix the check's path is given before the request's own
+    /// (/auth asks /auth/orders/7 of /orders/7): starting with / and not
+    /// ending with one. Left out, the request's path as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// JWT asks a bearer token of one of the issuers it trusts, in the request's
@@ -481,6 +617,18 @@ pub struct AuthPolicyStatusAncestorsAncestorRef {
     #[serde(rename = "sectionName")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_name: Option<String>,
+}
+
+/// The schema's default.
+#[rustfmt::skip]
+fn default_auth_policy_external_backend_ref_group() -> String {
+    String::from("")
+}
+
+/// The schema's default.
+#[rustfmt::skip]
+fn default_auth_policy_external_backend_ref_kind() -> String {
+    String::from("Service")
 }
 
 impl k8s_openapi::Resource for AuthPolicy {

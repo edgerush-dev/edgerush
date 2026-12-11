@@ -1541,8 +1541,14 @@ fn translated(
     // the most specific applies to each rule as its route is (04 §4).
     let auth = {
         let routed: Vec<&RouteOutcome> = http_routes.iter().chain(&grpc_routes).collect();
-        auth::Auth::of(
+        let reaching = auth::Reaching {
             cluster,
+            plane,
+            policies: &policies,
+            unprotected: &unprotected,
+        };
+        auth::Auth::of(
+            &reaching,
             gateway.as_ref(),
             &routed,
             &of_the_class,
@@ -2284,6 +2290,9 @@ fn translated(
             false
         });
     }
+    // The external services of the AuthPolicies applied, beside the routes' backends: a
+    // Service's port a route reaches too is one upstream, made the same way (04 §4).
+    upstreams.extend(auth.upstreams());
     // Every limit is named on the rules it applies to, the DataPlane's own included, so the
     // limits' `global` is empty (07 §2).
     let limits = (!rate_limits.limits.is_empty()).then(|| Limits {

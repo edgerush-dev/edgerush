@@ -522,7 +522,10 @@ fn a_policy_alone_is_refused_where_an_issuer_cannot_be_served() {
     );
     assert_eq!(
         refused(""),
-        Some("it says none of jwt, apiKey, basic, clientCertificate and anonymous".to_owned())
+        Some(
+            "it says none of jwt, apiKey, basic, clientCertificate, external and anonymous"
+                .to_owned()
+        )
     );
     // A client certificate stands beside one method, never beside anonymous or two.
     let any = "clientCertificate: {}";
@@ -1730,4 +1733,253 @@ fn a_limit_keyed_by_the_certificates_name_is_on_the_rules_that_ask_one() {
         "a client certificate's check",
     );
     assert!(said.iter().any(|line| line.contains(&note)), "{said:#?}");
+}
+
+/// The cluster of `policies`, with the Services `authz` of `shop` (port 9001, of no
+/// `appProtocol`) and `authz` of `auth` (port 9002), and `grants`, ReferenceGrants written
+/// as YAML.
+fn translated_reaching(policies: &str, grants: &str) -> Translation {
+    let plane: Plane = serde_saphyr::from_str(PLANE).unwrap();
+    let mut cluster = cluster(policies);
+    cluster.services.extend([
+        serde_saphyr::from_str(
+            "{ metadata: { name: authz, namespace: shop }, spec: { ports: [{ name: check, port: 9001 }] } }",
+        )
+        .unwrap(),
+        serde_saphyr::from_str(
+            "{ metadata: { name: authz, namespace: auth }, spec: { ports: [{ name: check, port: 9002 }] } }",
+        )
+        .unwrap(),
+    ]);
+    cluster.reference_grants = serde_saphyr::from_multiple(grants).unwrap();
+    let translation = translate(&plane, &cluster);
+    let compiled = edgerush_config::compile(&translation.config);
+    assert!(
+        compiled.is_ok(),
+        "the data plane takes the config: {:?}",
+        compiled.err()
+    );
+    translation
+}
+
+/// `external:` asking over `protocol` the Service `name` of `namespace`, if some, on port
+/// `port`, with `more` (YAML, beginning `, `).
+fn external(protocol: &str, name: &str, namespace: Option<&str>, port: u16, more: &str) -> String {
+    let namespace = namespace
+        .map(|namespace| format!(", namespace: {namespace}"))
+        .unwrap_or_default();
+    format!(
+        "external: {{ protocol: {protocol}, backendRef: {{ name: {name}{namespace}, port: {port} }}{more} }}"
+    )
+}
+
+/// The rule's external service as the config writes it, of the route whose name starts
+/// `route`, at `at`.
+fn external_of(translation: &Translation, route: &str, at: usize) -> Option<ExternalAuth> {
+    auth_of(translation, route)[at]
+        .as_ref()
+        .and_then(|auth| auth.external.clone())
+}
+
+/// A policy asking a service over HTTP has its rules ask it: the service an upstream made
+/// from its `backendRef` as a route's backend is, written into the config, with what the
+/// policy says of the check; its status resolves. Over gRPC, the same Service's port is
+/// spoken to in HTTP/2, an upstream of its own; its settings are gRPC's.
+#[test]
+fn a_policy_asking_a_service_has_its_rules_ask_it() {
+    let asks = external(
+        "HTTP",
+        "authz",
+        None,
+        9001,
+        ", timeoutMs: 50, http: { path: /check, allowedHeaders: [X-Tenant], allowedResponseHeaders: [x-account] }, forwardBody: { maxSize: 8192 }",
+    );
+    let translation = translated_reaching(
+        &policy("checked", 1, &on("HTTPRoute", "web", None), &asks),
+        "",
+    );
+    let asked = external_of(&translation, "httproute/shop/web/", 0).expect("a service asked");
+    assert_eq!(asked.protocol, ExternalProtocol::Http);
+    assert_eq!(asked.timeout_ms, Some(50));
+    let http = asked.http.clone().unwrap();
+    assert_eq!(http.path.as_deref(), Some("/check"));
+    assert_eq!(http.allowed_headers, ["X-Tenant"]);
+    assert_eq!(http.allowed_response_headers, ["x-account"]);
+    assert_eq!(asked.forward_body.map(|body| body.max_size), Some(8192));
+    assert!(asked.grpc.is_none());
+    let upstream = &translation.config.upstreams[&asked.upstream];
+    assert_eq!(upstream.protocol, edgerush_config::UpstreamProtocol::Http1);
+    // Both rules of the route, and no other route's.
+    assert_eq!(
+        external_of(&translation, "httproute/shop/web/", 1),
+        Some(asked)
+    );
+    assert!(auth_of(&translation, "httproute/shop/other/")[0].is_none());
+    let said = statuses(&translation).join("\n");
+    assert!(said.contains("ResolvedRefs=True/ResolvedRefs"), "{said}");
+    assert!(said.contains("Accepted=True/Accepted"), "{said}");
+
+    let asks = external(
+        "GRPC",
+        "authz",
+        None,
+        9001,
+        ", grpc: { allowedHeaders: [authorization] }",
+    );
+    let translation = translated_reaching(
+        &policy("checked", 1, &on("HTTPRoute", "web", None), &asks),
+        "",
+    );
+    let asked = external_of(&translation, "httproute/shop/web/", 0).expect("a service asked");
+    assert_eq!(asked.protocol, ExternalProtocol::Grpc);
+    assert_eq!(
+        asked.grpc.as_ref().map(|grpc| grpc.allowed_headers.clone()),
+        Some(vec!["authorization".to_owned()])
+    );
+    assert!(asked.http.is_none());
+    let upstream = &translation.config.upstreams[&asked.upstream];
+    assert_eq!(upstream.protocol, edgerush_config::UpstreamProtocol::Http2);
+}
+
+/// A service beside a token asks both, the token first; one beside `anonymous` cannot be
+/// served; one alone stands as a policy of its own.
+#[test]
+fn a_service_stands_beside_a_method_or_alone_and_never_beside_anonymous() {
+    let asks = format!(
+        "{}\n  {}",
+        jwt("https://idp.example/", &good()),
+        external("HTTP", "authz", None, 9001, ", http: {}")
+    );
+    let translation =
+        translated_reaching(&policy("both", 1, &on("HTTPRoute", "web", None), &asks), "");
+    let auth = auth_of(&translation, "httproute/shop/web/")[0]
+        .clone()
+        .unwrap();
+    assert!(matches!(auth.method, Some(RuleMethod::Jwt(_))));
+    assert!(auth.external.is_some());
+
+    let asks = format!(
+        "anonymous: {{}}\n  {}",
+        external("HTTP", "authz", None, 9001, ", http: {}")
+    );
+    let translation =
+        translated_reaching(&policy("open", 1, &on("HTTPRoute", "web", None), &asks), "");
+    let auth = auth_of(&translation, "httproute/shop/web/")[0]
+        .clone()
+        .unwrap();
+    assert_eq!(
+        auth.invalid_why(),
+        Some("it says anonymous beside external, where anonymous stands alone")
+    );
+}
+
+/// A service that cannot be reached — no such Service, another namespace's that no
+/// ReferenceGrant lets AuthPolicies reach, or not a Service — makes the policy one that
+/// cannot be served: 500 on its rules, its status saying why as a route's backend's. A
+/// grant from AuthPolicies of gateway.edgerush.dev lets it reach; one from HTTPRoutes does
+/// not. Its upstream is written only where it can be served.
+#[test]
+fn a_service_that_cannot_be_reached_fails_the_policy_closed() {
+    let refused = |asks: &str, grants: &str| {
+        let translation = translated_reaching(
+            &policy("checked", 1, &on("HTTPRoute", "web", None), asks),
+            grants,
+        );
+        let auth = auth_of(&translation, "httproute/shop/web/")[0]
+            .clone()
+            .unwrap();
+        assert!(auth.external.is_none());
+        let why = auth.invalid_why().map(str::to_owned);
+        (why, statuses(&translation).join("\n"), translation)
+    };
+    let (why, said, translation) =
+        refused(&external("HTTP", "nowhere", None, 9001, ", http: {}"), "");
+    assert!(
+        why.unwrap()
+            .starts_with("its external service cannot be reached")
+    );
+    assert!(
+        said.contains("ResolvedRefs=False/BackendNotFound"),
+        "{said}"
+    );
+    assert!(said.contains("Accepted=False/Invalid"), "{said}");
+    assert!(
+        !translation
+            .config
+            .upstreams
+            .keys()
+            .any(|name| name.contains("nowhere"))
+    );
+
+    let elsewhere = external("HTTP", "authz", Some("auth"), 9002, ", http: {}");
+    let (_, said, _) = refused(&elsewhere, "");
+    assert!(
+        said.contains("ResolvedRefs=False/RefNotPermitted"),
+        "{said}"
+    );
+    let routes_only = "metadata: { name: routes, namespace: auth }
+spec:
+  from: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: shop }]
+  to: [{ group: \"\", kind: Service }]
+---
+";
+    let (_, said, _) = refused(&elsewhere, routes_only);
+    assert!(
+        said.contains("ResolvedRefs=False/RefNotPermitted"),
+        "{said}"
+    );
+    let policies = "metadata: { name: policies, namespace: auth }
+spec:
+  from: [{ group: gateway.edgerush.dev, kind: AuthPolicy, namespace: shop }]
+  to: [{ group: \"\", kind: Service, name: authz }]
+---
+";
+    let translation = translated_reaching(
+        &policy("checked", 1, &on("HTTPRoute", "web", None), &elsewhere),
+        policies,
+    );
+    assert!(external_of(&translation, "httproute/shop/web/", 0).is_some());
+
+    let (_, said, _) = refused(
+        "external: { protocol: HTTP, backendRef: { group: example.com, kind: Thing, name: authz }, http: {} }",
+        "",
+    );
+    assert!(said.contains("ResolvedRefs=False/InvalidKind"), "{said}");
+}
+
+/// What the data plane would refuse of a service's settings makes the policy one that
+/// cannot be served, on its rules alone, the config served; and the webhook refuses it as
+/// it is applied: a header that is the gateway's own, named twice, a path that is no
+/// prefix.
+#[test]
+fn settings_the_data_plane_would_refuse_fail_the_policy_closed() {
+    for (more, problem) in [
+        (
+            ", http: { allowedResponseHeaders: [X-Request-ID] }",
+            "`X-Request-ID` is the gateway's own",
+        ),
+        (
+            ", http: { allowedHeaders: [x-a, X-A] }",
+            "names `X-A` twice",
+        ),
+        (", http: { path: /check/ }", "is not a path's prefix"),
+    ] {
+        let asks = external("HTTP", "authz", None, 9001, more);
+        let translation = translated_reaching(
+            &policy("checked", 1, &on("HTTPRoute", "web", None), &asks),
+            "",
+        );
+        let auth = auth_of(&translation, "httproute/shop/web/")[0]
+            .clone()
+            .unwrap();
+        let why = auth.invalid_why().unwrap_or_default().to_owned();
+        assert!(why.contains(problem), "{why}");
+        let spec: AuthPolicySpec = serde_saphyr::from_str(&format!(
+            "targetRefs: {}\n{asks}",
+            on("HTTPRoute", "web", None)
+        ))
+        .unwrap();
+        let refused = auth_policy_refused_alone(&spec, &KeyFetch::default());
+        assert!(refused.is_some_and(|why| why.contains(problem)), "{more}");
+    }
 }

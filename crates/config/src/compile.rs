@@ -3275,7 +3275,7 @@ pub struct Place {
 }
 
 impl Place {
-    fn route(name: &str) -> Self {
+    pub(crate) fn route(name: &str) -> Self {
         Self::of(Object::Route(name.to_owned()))
     }
 

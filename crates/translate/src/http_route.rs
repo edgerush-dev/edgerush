@@ -1458,6 +1458,36 @@ fn backend(
     policies: &Policies<'_>,
     unprotected: &Unprotected,
 ) -> Result<(String, Upstream), RefProblem> {
+    let calls = match route_kind {
+        "GRPCRoute" => Calls::Grpc,
+        "TLSRoute" | "TCPRoute" => Calls::Tunnel,
+        "UDPRoute" => Calls::Datagrams,
+        _ => Calls::Http,
+    };
+    service_backend(
+        written,
+        (GROUP, route_kind, route_namespace),
+        calls,
+        plane,
+        cluster,
+        policies,
+        unprotected,
+    )
+}
+
+/// The upstream a Service and its port lead to, by name, for an object of the kind and
+/// namespace `from` says that names it, spoken to as `calls`; or why it is invalid. One of
+/// another namespace is reached only where a ReferenceGrant there allows objects of that
+/// group and kind: a route's backend's, or an AuthPolicy's service's (04 §4).
+pub(crate) fn service_backend(
+    written: &Reference<'_>,
+    (from_group, route_kind, route_namespace): (&str, &str, &str),
+    calls: Calls,
+    plane: &Plane,
+    cluster: &Cluster,
+    policies: &Policies<'_>,
+    unprotected: &Unprotected,
+) -> Result<(String, Upstream), RefProblem> {
     if !(written.group.is_empty() && written.kind == "Service") {
         return Err(RefProblem {
             reason: RefReason::InvalidKind,
@@ -1468,9 +1498,9 @@ fn backend(
         });
     }
     let namespace = written.namespace.unwrap_or(route_namespace);
-    reachable(
+    reachable_from(
         cluster,
-        (route_kind, route_namespace),
+        (from_group, route_kind, route_namespace),
         ("Service", namespace, written.name),
     )
     .map_err(|why| RefProblem {
@@ -1492,12 +1522,6 @@ fn backend(
             }),
         }),
         resource: None,
-    };
-    let calls = match route_kind {
-        "GRPCRoute" => Calls::Grpc,
-        "TLSRoute" | "TCPRoute" => Calls::Tunnel,
-        "UDPRoute" => Calls::Datagrams,
-        _ => Calls::Http,
     };
     // A port a policy may cover, which its status then says of the Gateway: none covers a
     // TLSRoute's, a TCPRoute's or a UDPRoute's backend (04 §2).
@@ -1535,6 +1559,15 @@ pub(crate) fn reachable(
     (from_kind, from): (&str, &str),
     (kind, namespace, name): (&str, &str, &str),
 ) -> Result<(), String> {
+    reachable_from(cluster, (GROUP, from_kind, from), (kind, namespace, name))
+}
+
+/// [`reachable`], for an object of `from_group`'s kind `from_kind`.
+fn reachable_from(
+    cluster: &Cluster,
+    (from_group, from_kind, from): (&str, &str, &str),
+    (kind, namespace, name): (&str, &str, &str),
+) -> Result<(), String> {
     if namespace == from {
         return Ok(());
     }
@@ -1548,7 +1581,11 @@ pub(crate) fn reachable(
              watch, so no ReferenceGrant there can be seen"
         ));
     }
-    if granted(cluster, (from_kind, from), (kind, namespace, name)) {
+    if granted(
+        cluster,
+        (from_group, from_kind, from),
+        (kind, namespace, name),
+    ) {
         Ok(())
     } else {
         Err(format!(
@@ -1564,7 +1601,7 @@ pub(crate) fn reachable(
 /// Entries of each list are either-or, as the spec has it.
 fn granted(
     cluster: &Cluster,
-    (from_kind, from): (&str, &str),
+    (from_group, from_kind, from): (&str, &str, &str),
     (kind, namespace, name): (&str, &str, &str),
 ) -> bool {
     cluster
@@ -1573,7 +1610,7 @@ fn granted(
         .filter(|grant| grant.metadata.namespace.as_deref() == Some(namespace))
         .any(|grant| {
             grant.spec.from.iter().any(|theirs| {
-                theirs.group == GROUP && theirs.kind == from_kind && theirs.namespace == from
+                theirs.group == from_group && theirs.kind == from_kind && theirs.namespace == from
             }) && grant.spec.to.iter().any(|ours| {
                 ours.group.is_empty()
                     && ours.kind == kind
