@@ -167,10 +167,18 @@ fn option(key: &str, value: &str, append: Option<bool>) -> HeaderValueOption {
     }
 }
 
+/// The status OK, said.
+fn ok() -> Option<Status> {
+    Some(Status {
+        code: 0,
+        message: String::new(),
+    })
+}
+
 /// An allow changing the request so.
 fn allowing(headers: Vec<HeaderValueOption>, removed: &[&str]) -> Ends {
     Ends::With(CheckResponse {
-        status: None,
+        status: ok(),
         http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
             headers,
             headers_to_remove: removed.iter().map(|name| (*name).to_owned()).collect(),
@@ -352,8 +360,8 @@ async fn a_grpc_service_is_sent_the_headers_listed_alone() {
 /// where it gives none, its headers and its body. A denial's 5xx, an error, a call that
 /// fails, or an answer of another HTTP status is the service unavailable; a call that ends
 /// OK with no message, a message that is not one, a compressed one, one not of gRPC, one
-/// with no status, or a change no header can be, cannot be read. An answer with no status
-/// in its message allows, as protobuf reads it.
+/// with no status, or a change no header can be, cannot be read; so cannot a message that
+/// gives no verdict, which protobuf would read as OK. An OK with nothing to change allows.
 #[tokio::test]
 async fn a_grpc_denial_is_passed_on_and_what_cannot_decide_refused() {
     let local = tokio::task::LocalSet::new();
@@ -368,7 +376,11 @@ async fn a_grpc_denial_is_passed_on_and_what_cannot_decide_refused() {
                         body: body.into(),
                     }))
                 };
-                let allowed = framed(&CheckResponse::default()).unwrap();
+                let allowed = framed(&CheckResponse {
+                    status: ok(),
+                    http_response: None,
+                })
+                .unwrap();
                 let ends = match request.path.as_str() {
                     "/denied" => denying(
                         16,
@@ -439,7 +451,12 @@ async fn a_grpc_denial_is_passed_on_and_what_cannot_decide_refused() {
                         status_after: None,
                     },
                     "/bad-header" => allowing(vec![option("x-a", "two\r\nlines", None)], &[]),
-                    _ => Ends::With(CheckResponse::default()),
+                    // A message of no verdict at all.
+                    "/empty" => Ends::With(CheckResponse::default()),
+                    _ => Ends::With(CheckResponse {
+                        status: ok(),
+                        http_response: None,
+                    }),
                 };
                 (Duration::ZERO, ends)
             }))
@@ -482,15 +499,16 @@ async fn a_grpc_denial_is_passed_on_and_what_cannot_decide_refused() {
                 "/no-status",
                 "/status-in-head",
                 "/bad-header",
+                "/empty",
             ] {
                 let answer = h1_answer(front, &get(path, "")).await;
                 assert!(answer.starts_with("HTTP/1.1 503 "), "{path}: {answer}");
             }
-            assert_eq!(answered_for(&worker, "auth_external_invalid"), 7);
+            assert_eq!(answered_for(&worker, "auth_external_invalid"), 8);
 
-            let answer = h1_answer(front, &get("/empty", "")).await;
+            let answer = h1_answer(front, &get("/ok", "")).await;
             assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
-            assert_eq!(calls.borrow().len(), 15);
+            assert_eq!(calls.borrow().len(), 16);
         })
         .await;
 }

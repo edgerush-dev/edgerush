@@ -6,9 +6,10 @@
 //! A pure crate: no I/O. The call itself, over the data plane's own HTTP/2 upstream, is the
 //! proxy's, which never names protobuf: what is written and read goes through here.
 //!
-//! The answer is read as Envoy reads it (`ext_authz_grpc_impl.cc`). An OK status allows,
-//! and a status not given is OK, as protobuf reads any field missing; otherwise an
-//! `error_response` is the service failing, and anything else denies, with the
+//! The answer is read as Envoy reads it (`ext_authz_grpc_impl.cc`), but for one thing. An
+//! OK status allows; an answer that gives no status at all cannot be read, where Envoy
+//! takes protobuf's default, OK, for it: a service that says nothing has not allowed, and
+//! fails closed. Otherwise an `error_response` is the service failing, and anything else denies, with the
 //! `denied_response`'s status, 403 where it gives none. A denial's status is read as an
 //! HTTP check's answer is: a 3xx or 4xx passed on, a 5xx the service failing, any other
 //! unreadable. An allow's header changes are each set, in place of the request's of its
@@ -82,6 +83,9 @@ pub enum Unreadable {
     /// Its message was not a `CheckResponse`.
     #[error("the answer's message was not a CheckResponse")]
     Message,
+    /// Its message gave no status, which would read as OK: no verdict at all.
+    #[error("the answer gave no status")]
+    NoStatus,
     /// A header it named was no header's name, or its value no header's value.
     #[error("the answer named a header that cannot be one")]
     Header,
@@ -150,10 +154,8 @@ pub fn text(bytes: &[u8]) -> String {
 /// request may go on by.
 pub fn read(message: &[u8], kept: impl Fn(&HeaderName) -> bool) -> Result<Verdict, Unreadable> {
     let response: CheckResponse = decoded(message)?;
-    let ok = response
-        .status
-        .as_ref()
-        .is_none_or(|status| status.code == 0);
+    // A verdict must be said: protobuf would read one left out as OK.
+    let ok = response.status.as_ref().ok_or(Unreadable::NoStatus)?.code == 0;
     match (ok, response.http_response) {
         (true, Some(HttpResponse::OkResponse(changes))) => allow(&changes, &kept),
         (true, _) => Ok(Verdict::Allowed(Allow::default())),

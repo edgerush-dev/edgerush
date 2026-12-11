@@ -6,8 +6,8 @@ use crate::wire::{CheckResponse, DeniedHttpResponse, HttpResponse};
 use crate::{Allow, Denial, Unreadable, Verdict};
 use http::{HeaderName, HeaderValue, StatusCode};
 
-/// `response` read plainly: OK, or no status at all, allows with what its `ok_response`
-/// says; otherwise an `error_response` is the service failing, and anything else denies,
+/// `response` read plainly: no status at all cannot be read; OK allows with what its
+/// `ok_response` says; otherwise an `error_response` is the service failing, and anything else denies,
 /// with the `denied_response`'s status, 403 for none, a 5xx the service failing and any
 /// other but a 3xx or 4xx unreadable. `kept` says which names the gateway keeps.
 ///
@@ -18,8 +18,10 @@ pub fn read(
     response: &CheckResponse,
     kept: impl Fn(&HeaderName) -> bool,
 ) -> Result<Verdict, Unreadable> {
-    let code = response.status.as_ref().map_or(0, |status| status.code);
-    if code == 0 {
+    let Some(status) = &response.status else {
+        return Err(Unreadable::NoStatus);
+    };
+    if status.code == 0 {
         let mut allow = Allow::default();
         if let Some(HttpResponse::OkResponse(ok)) = &response.http_response {
             for option in &ok.headers {

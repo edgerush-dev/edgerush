@@ -109,7 +109,8 @@ pub struct HttpRequest {
 /// What a service answers: `CheckResponse`.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct CheckResponse {
-    /// Its verdict: OK allows. Not given, it is OK, as for any message missing.
+    /// Its verdict: OK allows. Not given, which protobuf would read as OK, there is none,
+    /// and the answer cannot be read.
     #[prost(message, optional, tag = "1")]
     pub status: Option<Status>,
     /// What goes with it.

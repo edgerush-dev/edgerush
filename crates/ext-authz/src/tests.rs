@@ -136,12 +136,11 @@ fn text_not_utf8_is_sent_with_a_mark_for_each_byte_that_is_not() {
     assert_eq!(text(b"\xe2\x82"), "!!");
 }
 
-/// An answer with no status allows, as protobuf reads a field missing and as Envoy does;
-/// so does an OK one with nothing to change, or with a denial beside it.
+/// An OK status allows, with nothing to change, or with a denial beside it, which it does
+/// not read.
 #[test]
-fn an_ok_status_or_none_allows() {
+fn an_ok_status_allows() {
     let nothing = Verdict::Allowed(Allow::default());
-    assert_eq!(read(&[], kept), Ok(nothing.clone()));
     for http_response in [
         None,
         Some(HttpResponse::DeniedResponse(DeniedHttpResponse::default())),
@@ -153,6 +152,30 @@ fn an_ok_status_or_none_allows() {
         };
         assert_eq!(read_back(&response), Ok(nothing.clone()));
     }
+    // Code 0 written out is the same OK.
+    assert_eq!(read(&[0x0a, 2, 0x08, 0], kept), Ok(nothing));
+}
+
+/// An answer that gives no status at all cannot be read, whatever goes with it: protobuf
+/// would read the status left out as OK, as Envoy does, but a service that says nothing
+/// has not allowed.
+#[test]
+fn an_answer_of_no_status_cannot_be_read() {
+    assert_eq!(read(&[], kept), Err(Unreadable::NoStatus));
+    for http_response in [
+        None,
+        Some(HttpResponse::OkResponse(OkHttpResponse {
+            headers: vec![option("x-account", "7", None)],
+            headers_to_remove: Vec::new(),
+        })),
+        Some(HttpResponse::DeniedResponse(DeniedHttpResponse::default())),
+    ] {
+        let response = CheckResponse {
+            status: None,
+            http_response,
+        };
+        assert_eq!(read_back(&response), Err(Unreadable::NoStatus));
+    }
 }
 
 /// An allow's headers are set, or appended where `append` says, and its removals taken, each
@@ -161,7 +184,7 @@ fn an_ok_status_or_none_allows() {
 #[test]
 fn an_allow_s_changes_are_read_and_the_gateway_s_own_headers_skipped() {
     let response = CheckResponse {
-        status: None,
+        status: ok(0),
         http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
             headers: vec![
                 option("X-Account", "7", None),
