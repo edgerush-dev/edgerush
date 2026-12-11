@@ -489,6 +489,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "edgerush-ext-authz"
+version = "0.0.0"
+dependencies = [
+ "http",
+ "proptest",
+ "prost",
+ "thiserror",
+]
+
+[[package]]
 name = "edgerush-filters"
 version = "0.0.0"
 dependencies = [
@@ -619,6 +629,7 @@ dependencies = [
  "edgerush-config",
  "edgerush-discovery",
  "edgerush-egress",
+ "edgerush-ext-authz",
  "edgerush-filters",
  "edgerush-jwt",
  "edgerush-kubernetes",

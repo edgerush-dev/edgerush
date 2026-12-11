@@ -1223,6 +1223,9 @@ pub(crate) struct UpstreamCounters {
     pub(crate) set_asides: Counter,
     /// The same, for want of a local port to them.
     pub(crate) set_asides_no_port: Counter,
+    /// Headers an external authorization service's answer named that the gateway keeps for
+    /// itself, or pseudo-headers, and skipped (03 §5).
+    pub(crate) external_auth_headers_skipped: Counter,
 }
 
 impl UpstreamCounters {
@@ -2089,6 +2092,15 @@ impl Metrics {
             ] {
                 scrape.sample(name, &[("upstream", upstream), ("reason", reason)], count);
             }
+        }
+
+        let name = "edgerush_upstream_external_auth_headers_skipped_total";
+        let help = "Headers an external authorization service's gRPC answers named that are \
+                    the gateway's own, or pseudo-headers: skipped, never changed.";
+        scrape.family(name, Kind::Counter, help);
+        for (upstream, series) in upstreams() {
+            let count = series.sum(|shard| shard.external_auth_headers_skipped.get());
+            scrape.sample(name, &[("upstream", upstream)], count);
         }
 
         let name = "edgerush_upstream_healthy_endpoints";

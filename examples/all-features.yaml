@@ -224,6 +224,17 @@ routes:
             forward_body: { max_size: 8192 }
         forward:
           backends: [{ upstream: web_backend, weight: 1 }]
+      # The same over gRPC, Envoy's ext_authz protocol: the service `authz_grpc` is told of
+      # the request, with its `Authorization` and `X-Tenant` alone of its headers, and its
+      # allow sets, appends and removes headers as it says, but none of the gateway's own.
+      - matches: [{ path: { prefix: /ledger } }]
+        auth:
+          external:
+            upstream: authz_grpc
+            protocol: grpc
+            grpc: { allowed_headers: [authorization, x-tenant] }
+        forward:
+          backends: [{ upstream: web_backend, weight: 1 }]
 
 tcp_routes:
   - name: raw_forward
@@ -272,6 +283,12 @@ upstreams:
   # An external authorization service, asked as any upstream is.
   authz:
     endpoints: { listed: ["127.0.0.1:9100"] }
+    load_balancer: round_robin
+
+  # One asked over gRPC, spoken to in HTTP/2 as gRPC is.
+  authz_grpc:
+    endpoints: { listed: ["127.0.0.1:9101"] }
+    protocol: http2
     load_balancer: round_robin
 
   grpc_backend:

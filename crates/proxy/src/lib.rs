@@ -171,7 +171,7 @@ pub use host::HostError;
 pub use jwt::{JwtKeys, KeyRefused};
 pub use metrics::AcceptPause;
 pub use request::{
-    Checking, Copied, Decision, Forward, Mirroring, Opening, Redirected, Rejection, decide,
+    Change, Checking, Copied, Decision, Forward, Mirroring, Opening, Redirected, Rejection, decide,
     decide_routed, resume,
 };
 pub use serve::{Changes, Forwarding, KeyCap, Opened, Proxy, ProxyError, Slotted, Unkeyed, Worker};

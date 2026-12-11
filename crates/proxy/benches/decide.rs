@@ -29,7 +29,7 @@ use edgerush_config::{Compiled, Config, compile};
 use edgerush_proxy::map_head::MapHead;
 use edgerush_proxy::storage::{LIMIT, Storage};
 use edgerush_proxy::upstream::h1::blocks::{Blocks, Sizes};
-use edgerush_proxy::{Asked, Client, Decision, JwtKeys, Showed, decide, resume};
+use edgerush_proxy::{Asked, Change, Client, Decision, JwtKeys, Showed, decide, resume};
 use http::request::Parts;
 use http::{HeaderName, HeaderValue, Request};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
@@ -467,12 +467,14 @@ fn request_core(
     (snapshot, client, head, forwarded)
 }
 
-/// What the service's allow gives, made beforehand.
-fn given() -> Vec<(HeaderName, HeaderValue)> {
-    vec![(
-        HeaderName::from_static("x-account"),
-        HeaderValue::from_static("acme"),
-    )]
+/// What the service's allow changes, made beforehand: as the HTTP check's allow giving
+/// `x-account`, which the rule copies, changes the request ([`Change::of_allow`]).
+fn given() -> Vec<Change> {
+    let name = HeaderName::from_static("x-account");
+    vec![
+        Change::Remove(name.clone()),
+        Change::Add(name, HeaderValue::from_static("acme")),
+    ]
 }
 
 // A request to a rule asking a service: deciding up to the check, and, where the service
@@ -505,7 +507,7 @@ fn asked_core(
     snapshot: Compiled,
     client: Client,
     mut head: MapHead,
-    given: Option<Vec<(HeaderName, HeaderValue)>>,
+    given: Option<Vec<Change>>,
 ) -> (Compiled, Client, MapHead, bool) {
     let Some(listener) = snapshot.listeners().first() else {
         return (snapshot, client, head, false);

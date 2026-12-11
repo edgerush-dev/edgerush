@@ -3,8 +3,8 @@
 //! the first.
 
 use crate::auth::{
-    Clash, CompiledAuth, CompiledMethod, MOST_ISSUERS, compile_api_keys, compile_issuers,
-    compile_users, rule_auth,
+    Clash, CompiledAuth, CompiledMethod, ExternalProtocol, MOST_ISSUERS, compile_api_keys,
+    compile_issuers, compile_users, rule_auth,
 };
 #[cfg(test)]
 use crate::backends::Destination;
@@ -2268,7 +2268,8 @@ fn senders_of(senders: &[String]) -> Result<TrustedProxies, ForwardingError> {
 /// spoken to over UDP, which takes
 /// datagrams (24 §2), and one that sends a PROXY header: its backends expect a header first
 /// on every connection, and a connection to an HTTP upstream carries many clients'
-/// requests, on which the spec forbids one (20 §2).
+/// requests, on which the spec forbids one (20 §2). A service asked over gRPC must also be
+/// spoken to in HTTP/2, which gRPC is carried over.
 fn http_route_upstreams(config: &Config, errors: &mut Vec<ConfigError>) {
     let refused = |name: &str| {
         let upstream = config.upstreams.get(name)?;
@@ -2309,7 +2310,12 @@ fn http_route_upstreams(config: &Config, errors: &mut Vec<ConfigError>) {
             }
             // An external authorization service is asked as a backend is.
             if let Some(external) = rule.auth.as_ref().and_then(|auth| auth.external.as_ref())
-                && let Some(problem) = refused(&external.upstream)
+                && let Some(problem) = refused(&external.upstream).or_else(|| {
+                    let upstream = config.upstreams.get(&external.upstream)?;
+                    (external.protocol == ExternalProtocol::Grpc
+                        && upstream.protocol != UpstreamProtocol::Http2)
+                        .then(|| Problem::AuthExternalGrpcNeedsHttp2(external.upstream.clone()))
+                })
             {
                 errors.push(place.problem(problem));
             }
@@ -3958,8 +3964,24 @@ pub enum Problem {
         "`auth.external.http.path`: `{0}` is not a path's prefix: it starts with `/`, does not end with one, and holds at most 1,024 bytes of what a path may"
     )]
     AuthExternalPath(String),
+    /// A rule's external check says how its service is asked over the protocol it is not
+    /// asked over.
+    #[error(
+        "`auth.external.{given}` is for a service asked over {given}: this one is asked over {asked}"
+    )]
+    AuthExternalOtherProtocol {
+        /// The settings given, `http` or `grpc`.
+        given: &'static str,
+        /// The protocol it is asked over.
+        asked: &'static str,
+    },
+    /// A rule's external check asks over gRPC an upstream not spoken to in HTTP/2.
+    #[error(
+        "`auth.external.upstream`: a service asked over gRPC is spoken to in HTTP/2, and `{0}` is not"
+    )]
+    AuthExternalGrpcNeedsHttp2(String),
     /// A rule's external check names more headers in a list than it may.
-    #[error("`auth.external.http.{list}` names {count} headers, at most {most}", most = crate::auth::MOST_EXTERNAL_HEADERS)]
+    #[error("`auth.external.{list}` names {count} headers, at most {most}", most = crate::auth::MOST_EXTERNAL_HEADERS)]
     AuthExternalHeadersTooMany {
         /// The list.
         list: &'static str,
@@ -3967,7 +3989,7 @@ pub enum Problem {
         count: usize,
     },
     /// A rule's external check names, in a list of headers, what cannot be a header's name.
-    #[error("`auth.external.http.{list}`: `{name}` is not a header's name")]
+    #[error("`auth.external.{list}`: `{name}` is not a header's name")]
     AuthExternalHeader {
         /// The list.
         list: &'static str,
@@ -3975,7 +3997,7 @@ pub enum Problem {
         name: String,
     },
     /// A rule's external check names one of the gateway's own headers in a list.
-    #[error("`auth.external.http.{list}`: `{name}` is the gateway's own")]
+    #[error("`auth.external.{list}`: `{name}` is the gateway's own")]
     AuthExternalHeaderReserved {
         /// The list.
         list: &'static str,
@@ -3983,7 +4005,7 @@ pub enum Problem {
         name: String,
     },
     /// A rule's external check names a header twice in a list.
-    #[error("`auth.external.http.{list}` names `{name}` twice")]
+    #[error("`auth.external.{list}` names `{name}` twice")]
     AuthExternalHeaderTwice {
         /// The list.
         list: &'static str,

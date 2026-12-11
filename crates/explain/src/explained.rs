@@ -11,12 +11,13 @@ use crate::asked::{Asked, Invalid, Said, Shown};
 use edgerush_config::{
     CertificateName, Compiled, CompiledApiKeys, CompiledLimit, CompiledListener, CompiledMethod,
     CompiledModel, CompiledRule, CompiledUsers, Config, ConfigError, EXTERNAL_TIMEOUT,
-    EncodedSlash, ExternalAuth, Filter, HeaderChanges, MatchId, Matches, PathChange, Protocol,
-    RequestId, Rule, RuleAuth, RuleMethod, Scheme, compile_with_matches,
+    EncodedSlash, ExternalAuth, ExternalProtocol, Filter, HeaderChanges, MatchId, Matches,
+    PathChange, Protocol, RequestId, Rule, RuleAuth, RuleMethod, Scheme, compile_with_matches,
 };
 use edgerush_proxy::Asked as Handshake;
 use edgerush_proxy::{
-    CertificateRefusal, Client, Decision, JwtKeys, KeyRefused, Rejection, decide_routed, resume,
+    CertificateRefusal, Change, Client, Decision, JwtKeys, KeyRefused, Rejection, decide_routed,
+    resume,
 };
 use edgerush_router::{Explanation, Failure, Key, Seen, Verdict, Wanted, explain};
 use http::header::{HeaderMap, HeaderValue};
@@ -219,16 +220,14 @@ impl Snapshot {
             Ok(Decision::Check(checking)) => match &asked.external {
                 None => return Err(Unexplained::Unasked),
                 Some(Said::Allow(given)) => {
-                    let copied = checking
+                    // What the allow changes, as the data plane reads it of the service.
+                    let changes = checking
                         .rule(compiled)
-                        .map(|(_, external)| &*external.allowed_response_headers)
+                        .map(|(_, external)| Change::of_allow(external, given))
                         .unwrap_or_default();
-                    let given: Vec<_> = given
-                        .iter()
-                        .filter(|(name, _)| copied.contains(name))
-                        .cloned()
-                        .collect();
-                    resume(compiled, listener, &mut head, &mut draw, *checking, &given)
+                    resume(
+                        compiled, listener, &mut head, &mut draw, *checking, &changes,
+                    )
                 }
                 Some(Said::Deny(_)) => Ok(Decision::Check(checking)),
             },
@@ -649,25 +648,54 @@ fn external_said(external: &ExternalAuth, answered: Option<&Said>) -> Vec<String
     let timeout = external
         .timeout_ms
         .unwrap_or(u64::try_from(EXTERNAL_TIMEOUT.as_millis()).unwrap_or(u64::MAX));
-    let path = http
-        .path
-        .map_or(String::new(), |prefix| format!(", its path after {prefix}"));
+    let (over, path) = match external.protocol {
+        ExternalProtocol::Http => (
+            "http",
+            http.path
+                .clone()
+                .map_or(String::new(), |prefix| format!(", its path after {prefix}")),
+        ),
+        ExternalProtocol::Grpc => ("grpc (envoy.service.auth.v3)", String::new()),
+    };
     let mut said = vec![format!(
-        "external, asked last: {} over http within {}{path}",
+        "external, asked last: {} over {over} within {}{path}",
         external.upstream,
         millis(timeout)
     )];
-    let mut sent = vec!["host".to_owned(), "authorization".to_owned()];
-    sent.extend(
-        http.allowed_headers
-            .iter()
-            .map(|name| name.to_ascii_lowercase()),
-    );
+    let lower = |names: &[String]| -> Vec<String> {
+        names.iter().map(|name| name.to_ascii_lowercase()).collect()
+    };
+    let sent = match external.protocol {
+        ExternalProtocol::Http => {
+            let mut sent = vec!["host".to_owned(), "authorization".to_owned()];
+            sent.extend(lower(&http.allowed_headers));
+            sent.join(", ")
+        }
+        ExternalProtocol::Grpc => {
+            let listed = external
+                .grpc
+                .as_ref()
+                .map_or(&[][..], |grpc| &grpc.allowed_headers[..]);
+            if listed.is_empty() {
+                "the request described, all its headers".to_owned()
+            } else {
+                format!(
+                    "the request described, its headers {}",
+                    lower(listed).join(", ")
+                )
+            }
+        }
+    };
     let body = match external.forward_body.map_or(0, |body| body.max_size) {
         0 => String::new(),
         most => format!(", and the body up to {most} bytes (a longer one 413)"),
     };
-    said.push(format!("  sends {}{body}", sent.join(", ")));
+    said.push(format!("  sends {sent}{body}"));
+    if external.protocol == ExternalProtocol::Grpc {
+        said.push(
+            "  makes the changes its allow says, but to the gateway's own headers".to_owned(),
+        );
+    }
     if !http.allowed_response_headers.is_empty() {
         let copied: Vec<String> = http
             .allowed_response_headers
@@ -2299,6 +2327,76 @@ upstreams:
                 .explain(web, &saying(None, "http://a.example.com/open"))
                 .is_ok()
         );
+    }
+
+    /// A rule asking a service over gRPC is said so, with the headers it is sent; an allow
+    /// said of it sets each header it gives, but the gateway's own, as the data plane makes
+    /// a gRPC allow's.
+    #[test]
+    fn a_grpc_service_s_allow_sets_what_it_gives() {
+        let yaml = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: pass }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: "*", falls_through: true }]
+    rules:
+      - matches: [{ path: { prefix: /orders } }]
+        auth: { external: { upstream: authz, protocol: grpc, grpc: { allowed_headers: [x-tenant] } } }
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+      - matches: [{ path: { prefix: / } }]
+        auth: { external: { upstream: authz, protocol: grpc, timeout_ms: 50 } }
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+upstreams:
+  orders: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9000"] } }
+  authz: { protocol: http2, load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9001"] } }
+"#;
+        let snapshot = Snapshot::new(serde_saphyr::from_str(yaml).unwrap()).unwrap();
+        let web = snapshot.listener("web").unwrap();
+        let allowed = Said::Allow(vec![
+            (
+                http::HeaderName::from_static("x-account"),
+                HeaderValue::from_static("acme"),
+            ),
+            (
+                http::HeaderName::from_static("host"),
+                HeaderValue::from_static("evil.example.com"),
+            ),
+        ]);
+        let saying = |url: &str| Asked {
+            external: Some(allowed.clone()),
+            ..asked("1.1", "GET", url, &["X-Account: forged"])
+        };
+        let explained = snapshot
+            .explain(web, &saying("http://a.example.com/orders/1"))
+            .unwrap();
+        let text = explained.text();
+        for said in [
+            "external, asked last: authz over grpc (envoy.service.auth.v3) within 200 ms\n",
+            "  sends the request described, its headers x-tenant\n",
+            "  makes the changes its allow says, but to the gateway's own headers\n",
+        ] {
+            assert!(text.contains(said), "{said} not in {text}");
+        }
+        let upstream = &explained.upstream().headers;
+        assert_eq!(upstream["x-account"], "acme");
+        assert_eq!(upstream.get_all("x-account").iter().count(), 1);
+        assert!(
+            upstream
+                .get_all("host")
+                .iter()
+                .all(|host| host != "evil.example.com")
+        );
+        let text = snapshot
+            .explain(web, &saying("http://a.example.com/open"))
+            .unwrap()
+            .text();
+        assert!(
+            text.contains("  sends the request described, all its headers\n"),
+            "{text}"
+        );
+        assert!(text.contains("within 50 ms\n"), "{text}");
     }
 
     /// What a client showed is said only to a listener that validates clients, and never as

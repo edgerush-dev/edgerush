@@ -337,8 +337,9 @@ cargo +nightly fuzz run normalise fuzz/corpus/normalise fuzz/seeds/normalise -- 
 The first directory is the corpus the fuzzer grows (not kept in git); `fuzz/seeds/` holds a
 few hand-written inputs per target that show it the input format.
 
-Most targets compare the real code with the slow reference implementations in the router's
-and the filters' `reference` modules, the same ones the property tests use. The others:
+Most targets compare the real code with the slow reference implementations in the router's,
+the filters' and `edgerush-ext-authz`'s `reference` modules, the same ones the property tests
+use. The others:
 
 | Target | What it holds to |
 |---|---|
@@ -427,6 +428,9 @@ crates/dns         DNS's wire (`edgerush-dns`): A and AAAA queries written and a
 crates/explain     where a request would go and why (`edgerush-explain`): what `edgerush explain`
                    prints and `edgerush test` checks, worked out by the request core without a
                    data plane; no I/O
+crates/ext-authz   Envoy's external authorization protocol over gRPC (`edgerush-ext-authz`):
+                   the check a data plane sends a service, written, and the service's answer
+                   read into what the data plane does with it; pure, no I/O
 crates/filters     built-in filters (`edgerush-filters`): pure, on plain `http` types
 crates/gateway-api the Gateway API kinds EdgeRush follows (`edgerush-gateway-api`), their types
                    written by `edgerush-crdgen` from the CRDs in its `crds/`, fetched from a

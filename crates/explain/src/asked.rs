@@ -54,7 +54,8 @@ pub struct Asked {
 /// What an external authorization service answers a request, as a test or a flag says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Said {
-    /// It allows, giving these headers: those its rule copies go on to the backend.
+    /// It allows, giving these headers: over HTTP, those its rule copies go on to the
+    /// backend; over gRPC, each is set on the request, but the gateway's own.
     Allow(Vec<(HeaderName, HeaderValue)>),
     /// It denies, with this status, a 3xx or a 4xx, which its client is answered with.
     Deny(StatusCode),

@@ -170,6 +170,22 @@ tests:
       answer: auth_external_denied
       response:
         status: 403
+  - name: what a gRPC authorization service's allow sets goes on, but the gateway's own
+    request:
+      listener: internal
+      client: 127.0.0.1
+      protocol: "1.1"
+      method: GET
+      url: http://localhost:8081/ledger/2026
+      headers: [{ name: X-Account, value: forged }]
+      external: { allow: [{ name: X-Account, value: acme }, { name: Host, value: elsewhere }] }
+    expect:
+      route: internal_status
+      rule: 3
+      forward:
+        backends: [{ upstream: web_backend, weight: 1 }]
+      upstream_request:
+        headers: [{ name: X-Account, value: acme }, { name: Host, value: localhost:8081 }]
   - name: no token is answered 401, saying how to authenticate
     request: { listener: internal, client: 127.0.0.1, protocol: "1.1", method: GET, url: "http://localhost:8081/admin/users", headers: [], at: 1800000000 }
     expect:

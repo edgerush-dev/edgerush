@@ -243,10 +243,10 @@ impl From<RuleAuth> for AuthFields {
 
 /// A rule's external authorization ([03 §5](../../../docs/03-data-plane.md)): a service asked
 /// whether each request may go on, once the rest of its rule's auth has passed, spelled as
-/// Gateway API's `ExternalAuth` filter (GEP-1494). The service allows with a 200, and the
-/// request goes on; denies with a 3xx or 4xx, which its client is answered with; and one
-/// that cannot answer in time, or answers what cannot be read, refuses the request 503: it
-/// fails closed, never open.
+/// Gateway API's `ExternalAuth` filter (GEP-1494). The service allows, and the request goes
+/// on; denies with a 3xx or 4xx, which its client is answered with; and one that cannot
+/// answer in time, or answers what cannot be read, refuses the request 503: it fails closed,
+/// never open.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -254,7 +254,7 @@ pub struct ExternalAuth {
     /// The service, by the name of one of the config's upstreams: its endpoints, balancing,
     /// connections, TLS and protection are that upstream's, as any request to it has them.
     pub upstream: String,
-    /// How it is asked: `http`.
+    /// How it is asked: `http` or `grpc`.
     pub protocol: ExternalProtocol,
     /// Milliseconds it is waited for, from the check's sending, a place on its upstream and
     /// a connection included, to its answer's end; never past the request's own deadline.
@@ -262,9 +262,12 @@ pub struct ExternalAuth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
     pub timeout_ms: Option<u64>,
-    /// How an HTTP service is asked, and what of its allow goes on.
+    /// How an HTTP service is asked, and what of its allow goes on: for `http` alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<ExternalHttp>,
+    /// How a gRPC service is asked: for `grpc` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc: Option<ExternalGrpc>,
     /// The request's body, sent to the service with the check. Left out, none is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_body: Option<ForwardBody>,
@@ -291,6 +294,23 @@ pub enum ExternalProtocol {
     /// A request of the client's method and path, with no body unless its rule forwards
     /// the request's, which a 200 allows.
     Http,
+    /// Envoy's external authorization protocol (`envoy.service.auth.v3.Authorization`),
+    /// to an upstream spoken to in HTTP/2: the request described in a `CheckRequest`, which
+    /// an OK status allows, the request changed as its `ok_response` says.
+    Grpc,
+}
+
+/// How a gRPC external authorization service is asked.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ExternalGrpc {
+    /// The request's headers the service is sent. Left out, all but those of hop and
+    /// framing, and the pseudo-headers an HTTP/2 request has: at most 64, each once, none of
+    /// the gateway's own (`Content-Length`, `Connection`, …).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(length(max = MOST_EXTERNAL_HEADERS)))]
+    pub allowed_headers: Vec<String>,
 }
 
 /// How an HTTP external authorization service is asked, and what of its allow goes on.
@@ -387,13 +407,16 @@ pub struct CompiledAuth {
 pub struct CompiledExternal {
     /// The service's upstream.
     pub upstream: UpstreamId,
+    /// How it is asked.
+    pub protocol: ExternalProtocol,
     /// How long it is waited for.
     pub timeout: Duration,
     /// The prefix its check's path is given, if any.
     pub path: Option<Box<str>>,
-    /// The request's headers it is sent beside `Host` and `Authorization`.
+    /// The request's headers it is sent: over HTTP beside `Host` and `Authorization`; over
+    /// gRPC these alone, or all where there are none.
     pub allowed_headers: Box<[HeaderName]>,
-    /// The allow's headers copied onto the request in place of the client's.
+    /// The allow's headers copied onto the request in place of the client's, over HTTP.
     pub allowed_response_headers: Box<[HeaderName]>,
     /// Those of them its rule's limits read, by lower-case name, each once: all that is
     /// kept of the allow for a request ([07 §2](../../../docs/07-config-and-dsl.md)).
@@ -875,10 +898,12 @@ pub(crate) fn rule_auth(
     })
 }
 
-/// The headers no external check may name in its list of the allow's headers to copy: the
-/// ones no rule may change ([`edgerush_filters::RESERVED`]), and the request's ID, which is
-/// the gateway's to give (03 §5).
-fn reserved_from_the_allow(name: &HeaderName) -> bool {
+/// Whether `name` is one of the gateway's own headers, which no external service's allow
+/// may change ([03 §5](../../../docs/03-data-plane.md)): the ones no rule may change
+/// ([`edgerush_filters::RESERVED`]), and the request's ID, which is the gateway's to give.
+/// An HTTP check may not copy one; a gRPC allow's change to one is skipped.
+#[must_use]
+pub fn is_gateways_own(name: &HeaderName) -> bool {
     edgerush_filters::RESERVED.contains(name) || *name == edgerush_filters::request_id::HEADER
 }
 
@@ -902,23 +927,36 @@ fn rule_external(
     if forward_body > MOST_FORWARDED_BODY {
         errors.push(place.problem(Problem::AuthExternalBodyTooLarge(forward_body)));
     }
+    // Settings for the protocol it is not asked over would say what is never done.
+    let other = match external.protocol {
+        ExternalProtocol::Http => external.grpc.is_some().then_some(("grpc", "http")),
+        ExternalProtocol::Grpc => external.http.is_some().then_some(("http", "grpc")),
+    };
+    if let Some((given, asked)) = other {
+        errors.push(place.problem(Problem::AuthExternalOtherProtocol { given, asked }));
+    }
     let http = external.http.clone().unwrap_or_default();
     if let Some(path) = &http.path
         && !is_external_path(path)
     {
         errors.push(place.problem(Problem::AuthExternalPath(path.clone())));
     }
+    let grpc = external.grpc.clone().unwrap_or_default();
+    let (sent, list) = match external.protocol {
+        ExternalProtocol::Http => (&http.allowed_headers, "http.allowed_headers"),
+        ExternalProtocol::Grpc => (&grpc.allowed_headers, "grpc.allowed_headers"),
+    };
     let allowed_headers = external_headers(
-        &http.allowed_headers,
-        "allowed_headers",
+        sent,
+        list,
         |name| edgerush_filters::RESERVED.contains(name),
         place,
         errors,
     );
     let allowed_response_headers = external_headers(
         &http.allowed_response_headers,
-        "allowed_response_headers",
-        reserved_from_the_allow,
+        "http.allowed_response_headers",
+        is_gateways_own,
         place,
         errors,
     );
@@ -927,6 +965,7 @@ fn rule_external(
     }
     Some(CompiledExternal {
         upstream: upstream?,
+        protocol: external.protocol,
         timeout: external
             .timeout_ms
             .map_or(EXTERNAL_TIMEOUT, Duration::from_millis),

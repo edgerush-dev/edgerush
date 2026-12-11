@@ -448,7 +448,7 @@
       ]
     },
     "ExternalAuth": {
-      "description": "A rule's external authorization: a service asked\nwhether each request may go on, once the rest of its rule's auth has passed, spelled as\nGateway API's `ExternalAuth` filter (GEP-1494). The service allows with a 200, and the\nrequest goes on; denies with a 3xx or 4xx, which its client is answered with; and one\nthat cannot answer in time, or answers what cannot be read, refuses the request 503: it\nfails closed, never open.",
+      "description": "A rule's external authorization: a service asked\nwhether each request may go on, once the rest of its rule's auth has passed, spelled as\nGateway API's `ExternalAuth` filter (GEP-1494). The service allows, and the request goes\non; denies with a 3xx or 4xx, which its client is answered with; and one that cannot\nanswer in time, or answers what cannot be read, refuses the request 503: it fails closed,\nnever open.",
       "type": "object",
       "properties": {
         "forward_body": {
@@ -462,8 +462,19 @@
             }
           ]
         },
+        "grpc": {
+          "description": "How a gRPC service is asked: for `grpc` alone.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalGrpc"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "http": {
-          "description": "How an HTTP service is asked, and what of its allow goes on.",
+          "description": "How an HTTP service is asked, and what of its allow goes on: for `http` alone.",
           "anyOf": [
             {
               "$ref": "#/$defs/ExternalHttp"
@@ -474,7 +485,7 @@
           ]
         },
         "protocol": {
-          "description": "How it is asked: `http`.",
+          "description": "How it is asked: `http` or `grpc`.",
           "$ref": "#/$defs/ExternalProtocol"
         },
         "timeout_ms": {
@@ -496,6 +507,21 @@
         "upstream",
         "protocol"
       ]
+    },
+    "ExternalGrpc": {
+      "description": "How a gRPC external authorization service is asked.",
+      "type": "object",
+      "properties": {
+        "allowed_headers": {
+          "description": "The request's headers the service is sent. Left out, all but those of hop and\nframing, and the pseudo-headers an HTTP/2 request has: at most 64, each once, none of\nthe gateway's own (`Content-Length`, `Connection`, …).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64
+        }
+      },
+      "additionalProperties": false
     },
     "ExternalHttp": {
       "description": "How an HTTP external authorization service is asked, and what of its allow goes on.",
@@ -534,6 +560,11 @@
           "description": "A request of the client's method and path, with no body unless its rule forwards\nthe request's, which a 200 allows.",
           "type": "string",
           "const": "http"
+        },
+        {
+          "description": "Envoy's external authorization protocol (`envoy.service.auth.v3.Authorization`),\nto an upstream spoken to in HTTP/2: the request described in a `CheckRequest`, which\nan OK status allows, the request changed as its `ok_response` says.",
+          "type": "string",
+          "const": "grpc"
         }
       ]
     },

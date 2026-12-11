@@ -1,8 +1,11 @@
 //! A request's rule's external authorization service, asked whether the request may go on
 //! once the rest of its auth has passed ([03 §5](../../docs/03-data-plane.md)): over HTTP,
-//! a request of the client's method and path, which a 200 allows. It is sent no body unless
-//! its rule forwards the request's: then the body is read whole first, up to the rule's
-//! most, kept as a retry's copy is, and sent to the service and then to the backend.
+//! a request of the client's method and path, which a 200 allows; over gRPC, Envoy's
+//! protocol, the request described in a `CheckRequest`, which an OK allows, the request
+//! changed as the allow says (`edgerush-ext-authz` writes the one and reads the other). It
+//! is sent no body unless its rule forwards the request's: then the body is read whole
+//! first, up to the rule's most, kept as a retry's copy is, and sent to the service and
+//! then to the backend.
 //!
 //! The service is an upstream of the config, asked as any request to it is: its balancer
 //! picks the endpoint, a place on it is taken, and the check is one exchange, held to the
@@ -15,22 +18,32 @@ use super::respond::{certified, established};
 use super::{Body, Directed, Directing, Snapshot, Timing, Worker, at_endpoint, balance_of};
 use crate::downstream::h1::connection::Answered;
 use crate::forwarding::Client;
+use crate::grpc::answer::is_grpc_answer;
 use crate::grpc::call::Call;
+use crate::grpc::status::code_of;
 use crate::head::Forwarded;
+use crate::hop_by_hop::is_hop_by_hop;
 use crate::metrics::Answer;
-use crate::request::{Checking, check_target, resume};
+use crate::request::{Change, Checking, Rejection, check_target, resume};
 use crate::request_body::{RequestBody, RequestBodyError};
-use crate::retry::replay::Tee;
+use crate::retry::replay::{Replayed, Tee};
 use crate::upstream::balancing::Unpicked;
-use crate::upstream::h1::codec::Sending;
+use crate::upstream::h1::codec::{OutgoingFields, Sending};
 use crate::upstream::h1::exchange::expects_continue;
 use crate::way_back;
 use bytes::{Bytes, BytesMut};
-use edgerush_config::CompiledExternal;
+use edgerush_config::{CompiledExternal, CompiledListener, ExternalProtocol, Protocol};
+use edgerush_ext_authz::wire::{
+    Address, AttributeContext, CheckRequest, HttpRequest, Peer, Request as Described,
+    SocketAddress, TCP, UDP,
+};
+use edgerush_ext_authz::{PATH, Verdict, framed, text, unframed};
 use edgerush_router::Fields;
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, HOST};
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, Version};
 use http_body::Body as HttpBody;
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -71,9 +84,8 @@ pub(super) enum Asked<'c> {
 
 /// What the service said, read whole.
 enum Heard {
-    /// Its allow: the values of the headers the rule copies, each of each name in the order
-    /// the service gave them.
-    Allowed(Vec<(HeaderName, HeaderValue)>),
+    /// Its allow: what it changes on the request.
+    Allowed(Vec<Change>),
     /// Its denial, to be passed on: its status, its headers, its body.
     Denied {
         status: StatusCode,
@@ -119,6 +131,17 @@ impl Worker {
                     .into(),
             );
         };
+        // The listener it was routed on, in the config it was decided on, which holds it.
+        let Some(routed_on) = snapshot
+            .listeners
+            .get(came_on)
+            .copied()
+            .flatten()
+            .and_then(|position| snapshot.config.listeners().get(position))
+        else {
+            note(&snapshot, &checking, client, logging.as_deref());
+            return Asked::Answered(self.proxy.answer_to(listener, Answer::NoRoute, call).into());
+        };
         let deadline = Timing::of(call, Some(rule)).deadline;
         // The body, if the service is sent it: read before its clock starts, and held to
         // the request's own.
@@ -156,14 +179,21 @@ impl Worker {
             Some(deadline) if deadline < ends => (deadline, false),
             _ => (ends, true),
         };
-        let asked = self.check(&snapshot, external, head, forwarded, nominated, &checking);
+        let about = About {
+            nominated,
+            checking: &checking,
+            client,
+            routed_on,
+            sending,
+        };
+        let asked = self.check(&snapshot, external, head, forwarded, &about, until);
         let heard = match tokio::time::timeout_at(until, asked).await {
             Ok(heard) => heard,
             Err(_) if own => Err(Answer::AuthExternalTimeout),
             Err(_) => Err(Answer::DeadlineExceeded),
         };
-        let given = match heard {
-            Ok(Heard::Allowed(given)) => given,
+        let changes = match heard {
+            Ok(Heard::Allowed(changes)) => changes,
             Ok(Heard::Denied {
                 status,
                 headers,
@@ -178,37 +208,28 @@ impl Worker {
             }
         };
         // What the rule's limits read of what the service gave, kept for them.
-        let kept = kept(external, &given);
+        let kept = kept(external, &changes);
         let id = checking.id;
-        let decided = snapshot
-            .listeners
-            .get(came_on)
-            .copied()
-            .flatten()
-            .and_then(|position| snapshot.config.listeners().get(position))
-            .ok_or(Answer::NoRoute)
-            .and_then(|routed_on| {
-                resume(
-                    &snapshot.config,
-                    routed_on,
-                    head,
-                    &mut crate::random::random,
-                    checking,
-                    &given,
-                )
-                .map_err(Answer::from)
-            })
-            .and_then(|decided| {
-                self.proxy.directed(
-                    &snapshot,
-                    came_on,
-                    client,
-                    head,
-                    decided,
-                    &self.balancing,
-                    logging.clone(),
-                )
-            });
+        let decided = resume(
+            &snapshot.config,
+            routed_on,
+            head,
+            &mut crate::random::random,
+            checking,
+            &changes,
+        )
+        .map_err(Answer::from)
+        .and_then(|decided| {
+            self.proxy.directed(
+                &snapshot,
+                came_on,
+                client,
+                head,
+                decided,
+                &self.balancing,
+                logging.clone(),
+            )
+        });
         let refused = match decided {
             Ok(Directing::Upstream(directed)) => {
                 let kept = kept.filter(|_| directed.limited != 0);
@@ -254,7 +275,7 @@ impl Worker {
         sending: Sending,
         most: usize,
         deadline: Option<Instant>,
-    ) -> Result<(RequestBody, usize), Answer> {
+    ) -> Result<(Replayed, usize), Answer> {
         // Said to be longer: nothing of it is read, and a client waiting for leave to send
         // it is never given it.
         if let Sending::Length(length) = sending
@@ -294,20 +315,22 @@ impl Worker {
         let unpaid = Answer::AuthExternalUnavailable;
         let sent = kept.replay().ok_or(unpaid)?;
         *body = kept.again().ok_or(unpaid)?;
-        Ok((RequestBody::Replayed(sent), size))
+        Ok((sent, size))
     }
 
     /// The check itself: an endpoint of the service's upstream, a place on it, one exchange
     /// and its answer read, as [`Heard`] or the reason there is none. `forwarded` is the
-    /// request's body, and its length, where the service is sent it.
+    /// request's body, and its length, where the service is sent it; `about`, what the check
+    /// says of the request beside its head; `until`, when the check is given up, of which a
+    /// gRPC service is told.
     async fn check<H: Forwarded>(
         &self,
         snapshot: &Snapshot,
         external: &CompiledExternal,
         head: &H,
-        forwarded: Option<(RequestBody, usize)>,
-        nominated: &[HeaderName],
-        checking: &Checking,
+        forwarded: Option<(Replayed, usize)>,
+        about: &About<'_>,
+        until: Instant,
     ) -> Result<Heard, Answer> {
         let unavailable = Answer::AuthExternalUnavailable;
         let upstream = external.upstream.0;
@@ -329,10 +352,32 @@ impl Worker {
             .admit(&balance, alone)
             .map_err(|_| unavailable)?
             .counting(counted);
-        let (body, length) = forwarded.unwrap_or((RequestBody::None, 0));
-        let parts = asked(head, external, authority, length, nominated, checking)
-            .map_err(|_| Answer::AuthExternalInvalid)?;
-        if let Some(counters) = self.proxy.metrics.upstream(balance.slot()) {
+        let counters = self.proxy.metrics.upstream(balance.slot());
+        let (parts, body, length, timing) = match external.protocol {
+            ExternalProtocol::Http => {
+                let (body, length) = forwarded.map_or((RequestBody::None, 0), |(body, length)| {
+                    (RequestBody::Replayed(body), length)
+                });
+                let parts = asked(head, external, authority, length, about)
+                    .map_err(|_| Answer::AuthExternalInvalid)?;
+                (parts, body, length, Timing::FIXED)
+            }
+            ExternalProtocol::Grpc => {
+                let described = described(head, external, forwarded, about)
+                    .map_err(|_| Answer::AuthExternalInvalid)?;
+                let message = framed(&described).ok_or(Answer::AuthExternalInvalid)?;
+                let length = message.len();
+                let parts = called(authority).map_err(|_| Answer::AuthExternalInvalid)?;
+                let body = RequestBody::Replayed(Replayed::given(Bytes::from(message)));
+                // The service is told how long it is waited for.
+                let timing = Timing {
+                    told: Some(until),
+                    ..Timing::FIXED
+                };
+                (parts, body, length, timing)
+            }
+        };
+        if let Some(counters) = counters {
             counters.requests.inc();
         }
         let directed = Directed::to(balance, Arc::clone(endpoint), alone);
@@ -346,7 +391,7 @@ impl Worker {
                 body,
                 admitted,
                 None,
-                Timing::FIXED,
+                timing,
             )
             .await
             .map_err(|_| unavailable)?;
@@ -360,21 +405,27 @@ impl Worker {
                 (parts.status, parts.headers, body)
             }
         };
+        if external.protocol == ExternalProtocol::Grpc {
+            let verdict = verdict(status, &headers, &mut body).await?;
+            return heard(verdict, counters);
+        }
         match status.as_u16() {
             200 => {
                 // Read only so that its connection can carry another check: one longer, or
                 // one that fails, is let go of, and its connection with it.
-                let _read = read(&mut body).await;
+                let _read = read(&mut body, MOST_ANSWER_BODY).await;
                 let mut given = Vec::new();
                 for name in &external.allowed_response_headers {
                     for value in headers.get_all(name) {
                         given.push((name.clone(), value.clone()));
                     }
                 }
-                Ok(Heard::Allowed(given))
+                Ok(Heard::Allowed(Change::of_allow(external, &given)))
             }
             300..=499 => {
-                let body = read(&mut body).await.ok_or(Answer::AuthExternalInvalid)?;
+                let (body, _) = read(&mut body, MOST_ANSWER_BODY)
+                    .await
+                    .ok_or(Answer::AuthExternalInvalid)?;
                 Ok(Heard::Denied {
                     status,
                     headers,
@@ -440,39 +491,43 @@ fn note(snapshot: &Snapshot, checking: &Checking, client: &Client, logging: Opti
     logging.certified(certified(rule, client));
 }
 
-/// The check sent about a request: its method — a WebSocket's extended CONNECT as the GET
-/// it replaces — its normalised path after the rule's prefix, with its query; its host,
-/// its `Authorization` and the headers the rule names but those its `Connection` named;
-/// and the `length` of the body it is sent, nothing where it is sent none.
+/// What a check says of its request beside its head.
+pub(super) struct About<'a> {
+    /// What the request's own `Connection` named, which the service is not sent.
+    pub(super) nominated: &'a [HeaderName],
+    /// Where deciding stopped to ask.
+    pub(super) checking: &'a Checking,
+    /// Its client.
+    pub(super) client: &'a Client,
+    /// The listener it was routed on.
+    pub(super) routed_on: &'a CompiledListener,
+    /// How its body comes, as it came.
+    pub(super) sending: Sending,
+}
+
+/// The check sent about a request over HTTP: its method — a WebSocket's extended CONNECT as
+/// the GET it replaces — its normalised path after the rule's prefix, with its query; its
+/// host, its `Authorization` and the headers the rule names but those its `Connection`
+/// named; and the `length` of the body it is sent, nothing where it is sent none.
 fn asked<H: Forwarded>(
     head: &H,
     external: &CompiledExternal,
     authority: &http::uri::Authority,
     length: usize,
-    nominated: &[HeaderName],
-    checking: &Checking,
-) -> Result<http::request::Parts, crate::request::Rejection> {
+    about: &About<'_>,
+) -> Result<http::request::Parts, Rejection> {
     let target = check_target(head, external.path.as_deref())?;
     let target = Uri::from(target);
     let (mut parts, ()) = Request::new(()).into_parts();
-    parts.method = if checking.websocket().is_some() {
-        Method::GET
-    } else {
-        head.method().clone()
-    };
-    parts.uri = at_endpoint(&target, authority).ok_or(crate::request::Rejection::Target)?;
+    parts.method = method_of(head, about.checking);
+    parts.uri = at_endpoint(&target, authority).ok_or(Rejection::Target)?;
     parts.version = Version::HTTP_11;
-    let host = head.host_value().or_else(|| {
-        head.uri()
-            .authority()
-            .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
-    });
-    if let Some(host) = host {
+    if let Some(host) = host_of(head) {
         parts.headers.insert(HOST, host);
     }
     let fields = head.fields();
     let mut copy = |name: &HeaderName| {
-        if nominated.contains(name) {
+        if about.nominated.contains(name) {
             return;
         }
         for value in fields.values(name) {
@@ -493,31 +548,258 @@ fn asked<H: Forwarded>(
     Ok(parts)
 }
 
-/// `body` read to its end, if that is no more than [`MOST_ANSWER_BODY`] and it can be read.
-async fn read(body: &mut Body) -> Option<Bytes> {
+/// The method a check gives a request: a WebSocket's extended CONNECT as the GET it
+/// replaces, any other its own.
+fn method_of<H: Forwarded>(head: &H, checking: &Checking) -> Method {
+    if checking.websocket().is_some() {
+        Method::GET
+    } else {
+        head.method().clone()
+    }
+}
+
+/// The host a request names: its `Host`, or its target's authority.
+fn host_of<H: Forwarded>(head: &H) -> Option<HeaderValue> {
+    head.host_value().or_else(|| {
+        head.uri()
+            .authority()
+            .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
+    })
+}
+
+/// The head of a gRPC check, to the endpoint at `authority`: a call of Envoy's
+/// `Authorization/Check`, its `:authority` the endpoint's, as a gRPC client names the server
+/// it calls.
+fn called(authority: &http::uri::Authority) -> Result<http::request::Parts, Rejection> {
+    let (mut parts, ()) = Request::new(()).into_parts();
+    parts.method = Method::POST;
+    parts.uri = at_endpoint(&Uri::from_static(PATH), authority).ok_or(Rejection::Target)?;
+    parts.version = Version::HTTP_2;
+    let headers = &mut parts.headers;
+    let host = HeaderValue::from_str(authority.as_str()).map_err(|_| Rejection::Target)?;
+    headers.insert(HOST, host);
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+    headers.insert(TE, HeaderValue::from_static("trailers"));
+    Ok(parts)
+}
+
+/// The request described for a gRPC service, as Envoy describes one: its connection's two
+/// ends, the client's peer and the listener's address; its ID, method, normalised path and
+/// query, host, scheme, version and size; its headers by lower-case name — the
+/// pseudo-headers an HTTP/2 request has, then its fields but those of hop and framing and
+/// those its `Connection` named, values of a name given more than once joined by `,` —
+/// only the names the rule lists, where it lists any; and the body `forwarded`, where it is.
+fn described<H: Forwarded>(
+    head: &H,
+    external: &CompiledExternal,
+    forwarded: Option<(Replayed, usize)>,
+    about: &About<'_>,
+) -> Result<CheckRequest, Rejection> {
+    let path = check_target(head, None)?;
+    let method = method_of(head, about.checking);
+    let host = host_of(head).map_or_else(String::new, |host| text(host.as_bytes()));
+    let scheme = match about.routed_on.protocol {
+        Protocol::Https => "https",
+        _ => "http",
+    };
+    let version = head.version();
+    let listed = &external.allowed_headers;
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut put = |name: &str, value: String| {
+        if !listed.is_empty() && !listed.iter().any(|listed| listed.as_str() == name) {
+            return;
+        }
+        headers
+            .entry(name.to_owned())
+            .and_modify(|joined| {
+                joined.push(',');
+                joined.push_str(&value);
+            })
+            .or_insert(value);
+    };
+    put(":authority", host.clone());
+    put(":method", method.as_str().to_owned());
+    put(":path", path.as_str().to_owned());
+    put(":scheme", scheme.to_owned());
+    head.outgoing().each_field(|name, value| {
+        let Ok(name) = HeaderName::from_bytes(name) else {
+            return;
+        };
+        let framing = edgerush_filters::RESERVED.contains(&name);
+        if !(framing || is_hop_by_hop(&name) || about.nominated.contains(&name)) {
+            put(name.as_str(), text(value));
+        }
+    });
+    let id = head
+        .fields()
+        .values(&edgerush_filters::request_id::HEADER)
+        .next()
+        .map(text)
+        .unwrap_or_default();
+    let (raw_body, size) = match forwarded {
+        Some((body, length)) => {
+            let mut raw_body = Vec::with_capacity(length);
+            for data in body.data() {
+                raw_body.extend_from_slice(data);
+            }
+            (raw_body, i64::try_from(length).unwrap_or(i64::MAX))
+        }
+        None => (
+            Vec::new(),
+            match about.sending {
+                Sending::None => 0,
+                Sending::Length(length) => i64::try_from(length).unwrap_or(i64::MAX),
+                // Not known until it ends.
+                Sending::Chunked => -1,
+            },
+        ),
+    };
+    // QUIC's datagrams are UDP's.
+    let transport = if version == Version::HTTP_3 { UDP } else { TCP };
+    let peer = |address: SocketAddr| Peer {
+        address: Some(Address {
+            socket_address: Some(SocketAddress {
+                protocol: transport,
+                address: address.ip().to_canonical().to_string(),
+                port_value: u32::from(address.port()),
+            }),
+        }),
+    };
+    let source = about
+        .client
+        .peer()
+        .unwrap_or_else(|| SocketAddr::new(about.client.address(), 0));
+    Ok(CheckRequest {
+        attributes: Some(AttributeContext {
+            source: Some(peer(source)),
+            destination: Some(peer(about.routed_on.address)),
+            request: Some(Described {
+                http: Some(HttpRequest {
+                    id,
+                    method: method.as_str().to_owned(),
+                    headers,
+                    path: path.as_str().to_owned(),
+                    host,
+                    scheme: scheme.to_owned(),
+                    size,
+                    protocol: protocol_of(version).to_owned(),
+                    raw_body,
+                }),
+            }),
+        }),
+    })
+}
+
+/// A version as Envoy's protos name it.
+fn protocol_of(version: Version) -> &'static str {
+    match version {
+        Version::HTTP_10 => "HTTP/1.0",
+        Version::HTTP_11 => "HTTP/1.1",
+        Version::HTTP_2 => "HTTP/2",
+        Version::HTTP_3 => "HTTP/3",
+        _ => "",
+    }
+}
+
+/// A gRPC service's answer, read: its call's status, in its trailers or, where it has no
+/// body, its head; then its one message, read as the service's verdict.
+///
+/// # Errors
+///
+/// The service unavailable for an answer that is not a 200, or a call that ended with any
+/// status but OK; unreadable for one that says no status, is not gRPC's, or whose message
+/// cannot be read.
+async fn verdict(status: StatusCode, head: &HeaderMap, body: &mut Body) -> Result<Verdict, Answer> {
+    let invalid = Answer::AuthExternalInvalid;
+    if status != StatusCode::OK {
+        return Err(Answer::AuthExternalUnavailable);
+    }
+    if !is_grpc_answer(status, head) {
+        return Err(invalid);
+    }
+    let (message, trailers) = read(body, MOST_ANSWER_BODY + 5).await.ok_or(invalid)?;
+    let said = match &trailers {
+        Some(trailers) => trailers.get("grpc-status"),
+        // Trailers-only: its head is the end of the call, and holds its status.
+        None if message.is_empty() => head.get("grpc-status"),
+        None => None,
+    };
+    let code = said.map(|said| code_of(said.as_bytes())).ok_or(invalid)?;
+    if code != 0 {
+        return Err(Answer::AuthExternalUnavailable);
+    }
+    let message = unframed(&message).map_err(|_| invalid)?;
+    edgerush_ext_authz::read(message, edgerush_config::is_gateways_own).map_err(|_| invalid)
+}
+
+/// What a gRPC service's `verdict` comes to, the headers it named and the gateway skipped
+/// counted on its upstream's `counters`.
+fn heard(
+    verdict: Verdict,
+    counters: Option<&crate::metrics::UpstreamCounters>,
+) -> Result<Heard, Answer> {
+    let skipped = |skipped: usize| {
+        if let Some(counters) = counters
+            && skipped > 0
+        {
+            counters
+                .external_auth_headers_skipped
+                .add(u64::try_from(skipped).unwrap_or(u64::MAX));
+        }
+    };
+    match verdict {
+        Verdict::Allowed(allow) => {
+            skipped(allow.skipped);
+            Ok(Heard::Allowed(Change::granted(
+                &allow.set,
+                &allow.appended,
+                &allow.removed,
+            )))
+        }
+        Verdict::Denied(denial) => {
+            skipped(denial.skipped);
+            let mut headers = HeaderMap::with_capacity(denial.headers.len());
+            for (name, value) in denial.headers {
+                headers.append(name, value);
+            }
+            Ok(Heard::Denied {
+                status: denial.status,
+                headers,
+                body: Bytes::from(denial.body),
+            })
+        }
+        Verdict::Failing => Err(Answer::AuthExternalUnavailable),
+    }
+}
+
+/// `body` read to its end, if that is no more than `most` bytes and it can be read, and its
+/// trailers, if it has any.
+async fn read(body: &mut Body, most: usize) -> Option<(Bytes, Option<HeaderMap>)> {
     let mut read = BytesMut::new();
+    let mut trailers = None;
     loop {
         let frame = std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await;
         let Some(frame) = frame else {
-            return Some(read.freeze());
+            return Some((read.freeze(), trailers));
         };
-        let Ok(data) = frame.ok()?.into_data() else {
-            // Trailers: nothing of them is passed on.
-            continue;
+        let data = match frame.ok()?.into_data() {
+            Ok(data) => data,
+            Err(frame) => {
+                trailers = frame.into_trailers().ok();
+                continue;
+            }
         };
-        if read.len() + data.len() > MOST_ANSWER_BODY {
+        if read.len() + data.len() > most {
             return None;
         }
         read.extend_from_slice(&data);
     }
 }
 
-/// The values of what `given` holds that `external`'s rule's limits read, in their order,
-/// each the first the service gave of its name: none where its limits read none.
-fn kept(
-    external: &CompiledExternal,
-    given: &[(HeaderName, HeaderValue)],
-) -> Option<Box<[Option<HeaderValue>]>> {
+/// The values of what an allow's `changes` give that `external`'s rule's limits read, in
+/// their order: each name's first value once the changes are made, where the service gave
+/// it, and none where it gave none, or took it off after. None where its limits read none.
+fn kept(external: &CompiledExternal, changes: &[Change]) -> Option<Box<[Option<HeaderValue>]>> {
     if external.read.is_empty() {
         return None;
     }
@@ -526,11 +808,72 @@ fn kept(
             .read
             .iter()
             .map(|name| {
-                given
-                    .iter()
-                    .find(|(given, _)| given.as_str() == &**name)
-                    .map(|(_, value)| value.clone())
+                let mut value = None;
+                for change in changes {
+                    match change {
+                        Change::Remove(removed) if removed.as_str() == &**name => value = None,
+                        Change::Add(added, given) if added.as_str() == &**name => {
+                            value.get_or_insert_with(|| given.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                value
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use edgerush_config::UpstreamId;
+
+    /// What a rule's limits read of an allow is each name's first value once its changes are
+    /// made, where the service gave it, and nothing where it did not: never the client's own,
+    /// whatever it sent.
+    #[test]
+    fn limits_read_what_the_service_gave_and_nothing_else() {
+        let name = HeaderName::from_static;
+        let value = HeaderValue::from_static;
+        let external = |protocol| CompiledExternal {
+            upstream: UpstreamId(0),
+            protocol,
+            timeout: std::time::Duration::from_millis(200),
+            path: None,
+            allowed_headers: Box::default(),
+            allowed_response_headers: vec![name("x-account")].into(),
+            read: vec!["x-account".into(), "x-tier".into(), "x-plan".into()].into(),
+            forward_body: 0,
+        };
+        let http = external(ExternalProtocol::Http);
+        let changes = Change::of_allow(
+            &http,
+            &[
+                (name("x-account"), value("acme")),
+                (name("x-account"), value("two")),
+                (name("x-tier"), value("not copied")),
+            ],
+        );
+        let read: Box<[_]> = [Some(value("acme")), None, None].into();
+        assert_eq!(kept(&http, &changes), Some(read));
+        // Set twice, the later; set then removed, none; only appended to, none.
+        let changes = Change::granted(
+            &[
+                (name("x-account"), value("acme")),
+                (name("x-account"), value("two")),
+                (name("x-tier"), value("gold")),
+            ],
+            &[(name("x-plan"), value("p"))],
+            &[name("x-tier")],
+        );
+        let grpc = external(ExternalProtocol::Grpc);
+        let read: Box<[_]> = [Some(value("two")), None, None].into();
+        assert_eq!(kept(&grpc, &changes), Some(read));
+        let unread = CompiledExternal {
+            read: Box::default(),
+            ..grpc
+        };
+        assert_eq!(kept(&unread, &changes), None);
+    }
 }

@@ -326,6 +326,22 @@ pub(crate) struct Replayed {
 }
 
 impl Replayed {
+    /// A body of these bytes alone, made by the gateway: an external check's gRPC message
+    /// ([03 §5](../../../docs/03-data-plane.md)).
+    pub(crate) fn given(data: Bytes) -> Self {
+        Self {
+            frames: VecDeque::from([Kept::Data(data)]),
+        }
+    }
+
+    /// The bytes it holds, in their order, its trailers left out.
+    pub(crate) fn data(&self) -> impl Iterator<Item = &Bytes> {
+        self.frames.iter().filter_map(|kept| match kept {
+            Kept::Data(data) => Some(data),
+            Kept::Trailers(_) => None,
+        })
+    }
+
     /// A body of these frames, as though kept: for tests and the benchmarks.
     #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn of(frames: Vec<Frame<Bytes>>) -> Self {

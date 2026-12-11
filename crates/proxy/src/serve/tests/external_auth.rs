@@ -86,11 +86,11 @@ fn dechunked(mut rest: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Every request an upstream was sent: its head in lower case, and its body.
-type Sent = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
+pub(super) type Sent = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
 
 /// An HTTP/1 upstream answering every request 200, one to a connection; and every request
 /// it was sent, its head in lower case and its body read whole, by its length or in chunks.
-fn bodies_upstream() -> (SocketAddr, Sent) {
+pub(super) fn bodies_upstream() -> (SocketAddr, Sent) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     socket.set_nonblocking(true).unwrap();
@@ -137,7 +137,7 @@ fn bodies_upstream() -> (SocketAddr, Sent) {
 const ALLOWS: &str = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 
 /// A POST of `body` to `/orders`, its length said, with `fields`, closing its connection.
-fn post(body: &str, fields: &str) -> Vec<u8> {
+pub(super) fn post(body: &str, fields: &str) -> Vec<u8> {
     format!(
         "POST /orders HTTP/1.1\r\nhost: api.example.com\r\nconnection: close\r\ncontent-length: {}\r\n{fields}\r\n{body}",
         body.len()
@@ -146,7 +146,7 @@ fn post(body: &str, fields: &str) -> Vec<u8> {
 }
 
 /// A POST of `chunks` to `/orders`, in chunks, no length said, closing its connection.
-fn post_in_chunks(chunks: &[&str]) -> Vec<u8> {
+pub(super) fn post_in_chunks(chunks: &[&str]) -> Vec<u8> {
     let mut request = b"POST /orders HTTP/1.1\r\nhost: api.example.com\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
     for chunk in chunks {
         request.extend_from_slice(format!("{:x}\r\n{chunk}\r\n", chunk.len()).as_bytes());
@@ -185,13 +185,13 @@ upstreams:
 }
 
 /// An HTTP/1.1 GET of `target` with `fields`, closing its connection.
-fn get(target: &str, fields: &str) -> Vec<u8> {
+pub(super) fn get(target: &str, fields: &str) -> Vec<u8> {
     format!("GET {target} HTTP/1.1\r\nhost: api.example.com\r\nconnection: close\r\n{fields}\r\n")
         .into_bytes()
 }
 
 /// How many requests of `listener` `web` the gateway answered itself for `reason`.
-fn answered_for(worker: &Worker, reason: &str) -> u64 {
+pub(super) fn answered_for(worker: &Worker, reason: &str) -> u64 {
     let scrape = worker.proxy().metrics();
     let series =
         format!("edgerush_listener_local_answers_total{{listener=\"web\",reason=\"{reason}\"}} ");

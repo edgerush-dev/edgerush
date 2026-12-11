@@ -30,6 +30,9 @@ edgerush-config = { path = "../crates/config" }
 edgerush-control-stream = { path = "../crates/control-stream" }
 # A nameserver's answers, read as the resolver reads them.
 edgerush-dns = { path = "../crates/dns" }
+# An external authorization service's gRPC answer, read as the proxy reads it and as the
+# reference reads it.
+edgerush-ext-authz = { path = "../crates/ext-authz", features = ["reference"] }
 # The admission webhook's reviews, read and answered.
 edgerush-controller = { path = "../crates/controller" }
 # A bearer token read and checked, and an issuer's key set read.
@@ -313,6 +316,13 @@ bench = false
 [[bin]]
 name = "basic_credentials"
 path = "fuzz_targets/basic_credentials.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ext_authz_answer"
+path = "fuzz_targets/ext_authz_answer.rs"
 test = false
 doc = false
 bench = false

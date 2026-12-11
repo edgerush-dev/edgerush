@@ -1282,6 +1282,7 @@ routes:
 upstreams:
   u: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }}
   authz: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }}
+  authz-grpc: {{ protocol: http2, load_balancer: p2c, endpoints: {{ listed: [] }} }}
   datagrams: {{ protocol: udp, load_balancer: p2c, endpoints: {{ listed: [] }} }}
   proxied: {{ proxy_protocol: v1, load_balancer: p2c, endpoints: {{ listed: [] }} }}
 issuers: {{ idp: {{ issuer: 'https://idp.example.com/', keys: {{ jwks: '{}' }} }} }}
@@ -1373,6 +1374,115 @@ fn an_external_check_is_sent_the_body_up_to_its_most() {
     assert_eq!(crate::MOST_FORWARDED_BODY, 65_536);
 }
 
+/// A rule asks a service over gRPC, Envoy's protocol, of an upstream spoken to in HTTP/2:
+/// sending it the headers listed, or all where none are, and written and read back the same.
+#[test]
+fn a_rule_asks_a_service_over_grpc() {
+    let asked = |grpc: &str| {
+        let config = external_config(&format!(
+            "auth: {{ external: {{ upstream: authz-grpc, protocol: grpc{grpc} }} }}"
+        ));
+        let written = serde_saphyr::to_string(&config).unwrap();
+        let read: Config = serde_saphyr::from_str(&written).unwrap();
+        assert_eq!(read, config, "{written}");
+        let compiled = compile(&config).unwrap();
+        let Some(auth) = &compiled.rules_of(0)[0].auth else {
+            panic!("no auth");
+        };
+        let external = auth.external.as_deref().expect("a service asked").clone();
+        assert_eq!(compiled.upstreams()[external.upstream.0].name, "authz-grpc");
+        assert_eq!(external.protocol, crate::ExternalProtocol::Grpc);
+        assert!(external.allowed_response_headers.is_empty());
+        external
+    };
+    assert!(asked("").allowed_headers.is_empty());
+    let listed = asked(", grpc: { allowed_headers: [X-Tenant, authorization] }");
+    assert_eq!(&*listed.allowed_headers, ["x-tenant", "authorization"]);
+    let with_body = asked(", forward_body: { max_size: 1024 }, timeout_ms: 50");
+    assert_eq!(with_body.forward_body, 1024);
+    assert_eq!(with_body.timeout, std::time::Duration::from_millis(50));
+}
+
+/// A check asked over gRPC is refused an upstream not spoken to in HTTP/2, and either
+/// protocol is refused the other's settings, which would say what is never done; its list
+/// of headers is held to what the HTTP check's is.
+#[test]
+fn a_grpc_check_is_held_to_what_grpc_can_do() {
+    let problems_of = |external: &str| {
+        problems(&external_config(&format!(
+            "auth: {{ external: {external} }}"
+        )))
+        .into_iter()
+        .map(|(_, rule, problem)| (rule, problem))
+        .collect::<Vec<_>>()
+    };
+    let at_rule = |problem| vec![(Some(0), problem)];
+    assert_eq!(
+        problems_of("{ upstream: authz, protocol: grpc }"),
+        at_rule(Problem::AuthExternalGrpcNeedsHttp2("authz".into()))
+    );
+    // Refused as any HTTP route's upstream is first.
+    assert_eq!(
+        problems_of("{ upstream: datagrams, protocol: grpc }"),
+        at_rule(Problem::UdpUpstream("datagrams".into()))
+    );
+    assert_eq!(
+        problems_of("{ upstream: authz-grpc, protocol: grpc, http: { path: /auth } }"),
+        at_rule(Problem::AuthExternalOtherProtocol {
+            given: "http",
+            asked: "grpc"
+        })
+    );
+    assert_eq!(
+        problems_of("{ upstream: authz, protocol: http, grpc: { allowed_headers: [x-a] } }"),
+        at_rule(Problem::AuthExternalOtherProtocol {
+            given: "grpc",
+            asked: "http"
+        })
+    );
+    assert_eq!(
+        problems_of(
+            "{ upstream: authz-grpc, protocol: grpc, grpc: { allowed_headers: ['x y', host, x-a, X-A] } }"
+        ),
+        vec![
+            (
+                Some(0),
+                Problem::AuthExternalHeader {
+                    list: "grpc.allowed_headers",
+                    name: "x y".into()
+                }
+            ),
+            (
+                Some(0),
+                Problem::AuthExternalHeaderReserved {
+                    list: "grpc.allowed_headers",
+                    name: "host".into()
+                }
+            ),
+            (
+                Some(0),
+                Problem::AuthExternalHeaderTwice {
+                    list: "grpc.allowed_headers",
+                    name: "X-A".into()
+                }
+            ),
+        ]
+    );
+    let many = (0..65)
+        .map(|n| format!("x-h{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(
+        problems_of(&format!(
+            "{{ upstream: authz-grpc, protocol: grpc, grpc: {{ allowed_headers: [{many}] }} }}"
+        )),
+        at_rule(Problem::AuthExternalHeadersTooMany {
+            list: "grpc.allowed_headers",
+            count: 65
+        })
+    );
+}
+
 /// An external check that cannot be served is refused, each problem with what it is: an
 /// upstream there is not, or one no HTTP request can go to; a timeout of nothing; more of
 /// the body than may be held; a path that is no prefix; headers that are no headers, the
@@ -1428,42 +1538,42 @@ fn external_auth_that_cannot_be_served_is_refused() {
             (
                 Some(0),
                 Problem::AuthExternalHeader {
-                    list: "allowed_headers",
+                    list: "http.allowed_headers",
                     name: "x y".into()
                 }
             ),
             (
                 Some(0),
                 Problem::AuthExternalHeaderReserved {
-                    list: "allowed_headers",
+                    list: "http.allowed_headers",
                     name: "content-length".into()
                 }
             ),
             (
                 Some(0),
                 Problem::AuthExternalHeaderTwice {
-                    list: "allowed_headers",
+                    list: "http.allowed_headers",
                     name: "x-tenant".into()
                 }
             ),
             (
                 Some(0),
                 Problem::AuthExternalHeaderReserved {
-                    list: "allowed_response_headers",
+                    list: "http.allowed_response_headers",
                     name: "host".into()
                 }
             ),
             (
                 Some(0),
                 Problem::AuthExternalHeaderReserved {
-                    list: "allowed_response_headers",
+                    list: "http.allowed_response_headers",
                     name: "X-Request-ID".into()
                 }
             ),
             (
                 Some(0),
                 Problem::AuthExternalHeaderReserved {
-                    list: "allowed_response_headers",
+                    list: "http.allowed_response_headers",
                     name: "transfer-encoding".into()
                 }
             ),
@@ -1478,7 +1588,7 @@ fn external_auth_that_cannot_be_served_is_refused() {
             "{{ upstream: authz, protocol: http, http: {{ allowed_response_headers: [{many}] }} }}"
         )),
         at_rule(Problem::AuthExternalHeadersTooMany {
-            list: "allowed_response_headers",
+            list: "http.allowed_response_headers",
             count: 65
         })
     );
@@ -1507,7 +1617,7 @@ upstreams: {{ u: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }} }}
     let refused = yaml("auth: { external: { upstream: u, protocol: http }, invalid: broken }");
     let error = serde_saphyr::from_str::<Config>(&refused).expect_err("refused");
     assert!(error.to_string().contains("stands alone"), "{error}");
-    let unknown = yaml("auth: { external: { upstream: u, protocol: grpc } }");
+    let unknown = yaml("auth: { external: { upstream: u, protocol: ldap } }");
     assert!(serde_saphyr::from_str::<Config>(&unknown).is_err());
 }
 

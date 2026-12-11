@@ -28,7 +28,7 @@ use crate::host::{HostError, bare_host};
 use crate::jwt::JwtKeys;
 use edgerush_config::{
     Caller, Compiled, CompiledExternal, CompiledListener, CompiledMethod, CompiledRule,
-    Destination, Outcome, Protocol, RuleId, Step, UpstreamId,
+    Destination, ExternalProtocol, Outcome, Protocol, RuleId, Step, UpstreamId,
 };
 use edgerush_filters::{Requested, Scheme, UrlRewrite};
 use edgerush_jwt::{Refusal, Verified, bearer, check};
@@ -964,14 +964,76 @@ impl Checking {
     }
 }
 
+/// A change an external service's allow makes to a request's headers
+/// ([03 §5](../../docs/03-data-plane.md)), made before its rule's own, which may change them
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// Every value of the name taken off.
+    Remove(HeaderName),
+    /// A value added, after any the name has.
+    Add(HeaderName, HeaderValue),
+    /// A value added where the name has one already; nothing where it has none.
+    AddToHad(HeaderName, HeaderValue),
+}
+
+impl Change {
+    /// What an allow that gave `given` changes, as `external`'s check reads one. Over HTTP,
+    /// the client's own of every name the rule copies comes off whether or not the service
+    /// gave one, so that such a header comes from the service or not at all, then each
+    /// value the service gave of those names is added, in its order. Over gRPC, each header
+    /// given is set, in place of the request's of its name, but those the gateway keeps for
+    /// itself ([`edgerush_config::is_gateways_own`]): as [`Change::granted`] has them.
+    #[must_use]
+    pub fn of_allow(external: &CompiledExternal, given: &[(HeaderName, HeaderValue)]) -> Vec<Self> {
+        match external.protocol {
+            ExternalProtocol::Http => {
+                let copied = &external.allowed_response_headers;
+                let removed = copied.iter().cloned().map(Self::Remove);
+                let added = given
+                    .iter()
+                    .filter(|(name, _)| copied.contains(name))
+                    .map(|(name, value)| Self::Add(name.clone(), value.clone()));
+                removed.chain(added).collect()
+            }
+            ExternalProtocol::Grpc => {
+                let set: Vec<_> = given
+                    .iter()
+                    .filter(|(name, _)| !edgerush_config::is_gateways_own(name))
+                    .cloned()
+                    .collect();
+                Self::granted(&set, &[], &[])
+            }
+        }
+    }
+
+    /// What a gRPC service's allow changes, as Envoy makes it: each header `set` in place of
+    /// the request's of its name, a later one of a name replacing an earlier; then each
+    /// `appended` added where the request has its name; then each name `removed` taken off.
+    #[must_use]
+    pub fn granted(
+        set: &[(HeaderName, HeaderValue)],
+        appended: &[(HeaderName, HeaderValue)],
+        removed: &[HeaderName],
+    ) -> Vec<Self> {
+        let set = set.iter().flat_map(|(name, value)| {
+            [
+                Self::Remove(name.clone()),
+                Self::Add(name.clone(), value.clone()),
+            ]
+        });
+        let appended = appended
+            .iter()
+            .map(|(name, value)| Self::AddToHad(name.clone(), value.clone()));
+        let removed = removed.iter().cloned().map(Self::Remove);
+        set.chain(appended).chain(removed).collect()
+    }
+}
+
 /// Goes on deciding a request whose rule's external service allowed it, as [`decide`] would
 /// have, from where it stopped to ask (`checking`), on `snapshot`, the config it was decided
-/// on: with the service's `given` headers made
-/// on the request, each value of each the rule copies in the order the service gave them,
-/// once the client's own of every name the rule copies have come off whether or not the
-/// service gave one — a header the rule copies comes from the service or not at all — and
-/// before the rule's own changes, which may change them again. `random` is drawn from as
-/// [`decide`] draws from it.
+/// on: with the allow's `changes` made on the request, in their order, before the rule's
+/// own, which may change them again. `random` is drawn from as [`decide`] draws from it.
 ///
 /// It keeps its own copy of what [`decide`] does after the auth step: a change to either is
 /// made in both, as `decide_with` says.
@@ -985,10 +1047,10 @@ pub fn resume<'a, H: Head>(
     head: &mut H,
     random: &mut impl FnMut() -> u64,
     checking: Checking,
-    given: &[(HeaderName, HeaderValue)],
+    changes: &[Change],
 ) -> Result<Decision<'a>, Rejection> {
     // A rule found on the config it was routed on, which asks a service, as it did.
-    let (rule, external) = checking.rule(snapshot).ok_or(Rejection::InvalidAuth)?;
+    let (rule, _) = checking.rule(snapshot).ok_or(Rejection::InvalidAuth)?;
     let Checking {
         id,
         verified,
@@ -1042,7 +1104,7 @@ pub fn resume<'a, H: Head>(
         target,
         rewritten,
         &mut mirrors,
-        Some((external, given)),
+        changes,
     )?;
     Ok(Decision::Forward(Forward {
         rule,
@@ -1270,9 +1332,9 @@ fn target_of<H: Head>(
 /// Makes a request's head what its upstream is to see, once nothing can refuse it: the
 /// normal `target`, if it changes; no hop-by-hop headers, as `found` says it had; no
 /// trailers' declaration; its credential taken off unless its rule forwards it; then what
-/// an external service's allow gave, `allowed` (none where no service was asked); then the
-/// rule's changes, in its order, its `rewritten` target among them, and a copy made at
-/// each of `mirrors`' places — none for a WebSocket's handshake (`websocket`).
+/// an external service's allow changes, `allowed`; then the rule's changes, in its order,
+/// its `rewritten` target among them, and a copy made at each of `mirrors`' places — none
+/// for a WebSocket's handshake (`websocket`).
 #[expect(
     clippy::too_many_arguments,
     reason = "each is a different thing deciding has found, as for `decide_with`"
@@ -1285,7 +1347,7 @@ fn changed<H: Head>(
     target: Option<Uri>,
     mut rewritten: Option<Uri>,
     mirrors: &mut [Mirroring],
-    allowed: Option<(&CompiledExternal, &[(HeaderName, HeaderValue)])>,
+    allowed: &[Change],
 ) -> Result<(), Rejection> {
     // What every copy has: the normal target, no hop-by-hop headers.
     if let Some(target) = target {
@@ -1321,19 +1383,18 @@ fn changed<H: Head>(
         }) => head.remove_where(|name| name.eq_ignore_ascii_case(b"authorization"))?,
         _ => {}
     }
-    // What the service's allow gave, in place of the client's own of every name the rule
-    // copies, which come off whether or not the allow has them (03 §5).
-    if let Some((external, given)) = allowed {
-        let copied = &external.allowed_response_headers;
-        if !copied.is_empty() {
-            head.remove_where(|name| {
-                copied
-                    .iter()
-                    .any(|copied| name.eq_ignore_ascii_case(copied.as_str().as_bytes()))
-            })?;
-        }
-        for (name, value) in given {
-            head.append_field(name.clone(), value.clone())?;
+    // What the service's allow changes (03 §5).
+    for change in allowed {
+        match change {
+            Change::Remove(name) => {
+                head.remove_where(|field| field.eq_ignore_ascii_case(name.as_str().as_bytes()))?;
+            }
+            Change::Add(name, value) => head.append_field(name.clone(), value.clone())?,
+            Change::AddToHad(name, value) => {
+                if head.fields().values(name).next().is_some() {
+                    head.append_field(name.clone(), value.clone())?;
+                }
+            }
         }
     }
     // Then the rule's changes, in its order, and the copies made between them.
@@ -1642,7 +1703,8 @@ upstreams:
                 HeaderValue::from_static("acme-two"),
             ),
         ];
-        let resumed = resume(&asking, web, &mut head, &mut || 0, *checking, &given).unwrap();
+        let changes = Change::of_allow(external, &given);
+        let resumed = resume(&asking, web, &mut head, &mut || 0, *checking, &changes).unwrap();
         let forward = forwarding(resumed);
         assert_eq!(asking.upstream(forward.upstream).unwrap().name, "orders");
         assert_eq!(head.uri, "/v2/7?q=1");
@@ -1656,6 +1718,65 @@ upstreams:
         let copied = forward.mirrors[0].own.as_ref().unwrap();
         assert_eq!(copied.fields["x-account"], "acme");
         assert_eq!(copied.target, "/orders/7?q=1");
+    }
+
+    /// An HTTP check's allow takes off every name its rule copies, then adds each value it
+    /// gave of those names, in order; a gRPC allow's headers are set, but the gateway's own,
+    /// and its own changes made as Envoy makes them: each set, then each appended, then each
+    /// removed.
+    #[test]
+    fn an_allow_is_read_as_changes_as_its_protocol_reads_one() {
+        let name = HeaderName::from_static;
+        let value = HeaderValue::from_static;
+        let external = |protocol| CompiledExternal {
+            upstream: UpstreamId(0),
+            protocol,
+            timeout: std::time::Duration::from_millis(200),
+            path: None,
+            allowed_headers: Box::default(),
+            allowed_response_headers: vec![name("x-account"), name("x-tier")].into(),
+            read: Box::default(),
+            forward_body: 0,
+        };
+        let given = [
+            (name("x-other"), value("o")),
+            (name("x-account"), value("a1")),
+            (name("host"), value("evil")),
+            (name("x-account"), value("a2")),
+        ];
+        assert_eq!(
+            Change::of_allow(&external(ExternalProtocol::Http), &given),
+            [
+                Change::Remove(name("x-account")),
+                Change::Remove(name("x-tier")),
+                Change::Add(name("x-account"), value("a1")),
+                Change::Add(name("x-account"), value("a2")),
+            ]
+        );
+        assert_eq!(
+            Change::of_allow(&external(ExternalProtocol::Grpc), &given),
+            [
+                Change::Remove(name("x-other")),
+                Change::Add(name("x-other"), value("o")),
+                Change::Remove(name("x-account")),
+                Change::Add(name("x-account"), value("a1")),
+                Change::Remove(name("x-account")),
+                Change::Add(name("x-account"), value("a2")),
+            ]
+        );
+        assert_eq!(
+            Change::granted(
+                &[(name("x-a"), value("1"))],
+                &[(name("x-b"), value("2"))],
+                &[name("x-c")]
+            ),
+            [
+                Change::Remove(name("x-a")),
+                Change::Add(name("x-a"), value("1")),
+                Change::AddToHad(name("x-b"), value("2")),
+                Change::Remove(name("x-c")),
+            ]
+        );
     }
 
     /// What deciding made of a request, as text to compare: the upstream, the limits marked,

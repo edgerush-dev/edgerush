@@ -50,6 +50,7 @@ edgerush-egress = { path = "crates/egress" }
 edgerush-kubernetes = { path = "crates/kubernetes" }
 edgerush-memory = { path = "crates/memory" }
 edgerush-explain = { path = "crates/explain" }
+edgerush-ext-authz = { path = "crates/ext-authz" }
 edgerush-gateway-api = { path = "crates/gateway-api" }
 edgerush-jwt = { path = "crates/jwt" }
 edgerush-key-fetch = { path = "crates/key-fetch" }
@@ -141,9 +142,10 @@ base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 # proxy's gRPC tests; prost encodes its messages, derived from Rust structs so the build
 # needs no protoc. Version skew between the two ends is what protobuf is for. Only the
 # rate-limiting service crate and the config stream's two (`edgerush-control-stream`,
-# whose messages are prost's, and `edgerush-control-service`) may depend on these three
-# (the proxy and the control plane reach them through those crates); tower-service is the
-# trait tonic serves through.
+# whose messages are prost's, and `edgerush-control-service`) may depend on these three,
+# and on prost alone `edgerush-ext-authz`, the messages of Envoy's external authorization
+# protocol (03 §5), sent over the proxy's own HTTP/2 client (the proxy and the control
+# plane reach them through those crates); tower-service is the trait tonic serves through.
 prost = "0.14"
 tonic = { version = "0.14", default-features = false, features = ["transport"] }
 tower-service = "0.3"

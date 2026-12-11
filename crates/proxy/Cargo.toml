@@ -35,6 +35,8 @@ edgerush-config.workspace = true
 edgerush-egress.workspace = true
 # Which of a Service's EndpointSlices' endpoints take requests.
 edgerush-discovery.workspace = true
+# Envoy's external authorization protocol: a gRPC check written and its answer read (03 §5).
+edgerush-ext-authz.workspace = true
 # The list and watch of the namespaces discovered upstreams are in.
 edgerush-kubernetes.workspace = true
 edgerush-filters.workspace = true
