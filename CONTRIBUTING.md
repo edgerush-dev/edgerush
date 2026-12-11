@@ -80,9 +80,12 @@ The code is held to a few rules. Lints enforce what they can; review holds the r
 - A subject in the imperative of at most 72 characters, and a body that says why when it
   is not obvious. `git log` has plenty of examples.
 - A pull request usually lands squashed into one commit, its message tidied on the way,
-  so push review fixes as new commits; there is no need to force-push. One whose commits
-  are each a clean, separate change can land as they are, rebased. `main` has no merge
-  commits, and CI must pass before anything is merged.
+  so push review fixes as new commits; there is no need to force-push. `main` has no
+  merge commits, and CI must pass before anything is merged.
+- Every commit on `main` is signed, and GitHub shows it as verified. GitHub signs a
+  squashed pull request itself, so you need not sign yours. One whose commits are each a
+  clean, separate change can land as they are only if each is signed with a key on your
+  GitHub account and the branch sits on `main`'s tip; otherwise it is squashed.
 - Contributions are made under the project's licence, Apache-2.0 (its section 5). No CLA
   or sign-off is needed.
 

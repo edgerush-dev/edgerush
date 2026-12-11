@@ -47,3 +47,7 @@ and NASM on Windows) and the layout of the crates.
 
 One logical change per commit, with its tests and docs. Commit and push only when the
 person you are working for asks. Credit yourself with a `Co-Authored-By:` trailer.
+
+Commits on `main` are signed (CONTRIBUTING.md). Where their git signs commits, leave it
+on: never pass `--no-gpg-sign` or set `commit.gpgsign=false`, and if signing fails, stop
+and say so instead of committing unsigned.
