@@ -7,16 +7,16 @@
 //! the very request routed. The text is made from what that gives and from the config as
 //! written.
 
-use crate::asked::{Asked, Invalid, Shown};
+use crate::asked::{Asked, Invalid, Said, Shown};
 use edgerush_config::{
     CertificateName, Compiled, CompiledApiKeys, CompiledLimit, CompiledListener, CompiledMethod,
-    CompiledModel, CompiledRule, CompiledUsers, Config, ConfigError, EncodedSlash, Filter,
-    HeaderChanges, MatchId, Matches, PathChange, Protocol, RequestId, Rule, RuleAuth, RuleMethod,
-    Scheme, compile_with_matches,
+    CompiledModel, CompiledRule, CompiledUsers, Config, ConfigError, EXTERNAL_TIMEOUT,
+    EncodedSlash, ExternalAuth, Filter, HeaderChanges, MatchId, Matches, PathChange, Protocol,
+    RequestId, Rule, RuleAuth, RuleMethod, Scheme, compile_with_matches,
 };
 use edgerush_proxy::Asked as Handshake;
 use edgerush_proxy::{
-    CertificateRefusal, Client, Decision, JwtKeys, KeyRefused, Rejection, decide_routed,
+    CertificateRefusal, Client, Decision, JwtKeys, KeyRefused, Rejection, decide_routed, resume,
 };
 use edgerush_router::{Explanation, Failure, Key, Seen, Verdict, Wanted, explain};
 use http::header::{HeaderMap, HeaderValue};
@@ -73,6 +73,13 @@ pub enum Unexplained {
         "the request reaches a rule asking a client certificate: say what its client showed (none, unverified, nameless, a uri or a dns name)"
     )]
     Uncertified,
+    /// A request that reached a rule asking an external authorization service without
+    /// saying what the service answers: nothing here asks one
+    /// ([22 §2](../../../docs/22-explain-and-test.md)).
+    #[error(
+        "the request reaches a rule asking an authorization service, which is not asked here: say what it answers (allow, or deny and a 3xx or 4xx status)"
+    )]
+    Unasked,
 }
 
 impl Snapshot {
@@ -205,6 +212,28 @@ impl Snapshot {
         {
             return Err(Unexplained::Uncertified);
         }
+        // Its rule's service is not asked: what the request says it answers stands in. An
+        // allow goes on as the data plane goes on, with what the service gave that the rule
+        // copies; a denial is the answer.
+        let decided = match decided {
+            Ok(Decision::Check(checking)) => match &asked.external {
+                None => return Err(Unexplained::Unasked),
+                Some(Said::Allow(given)) => {
+                    let copied = checking
+                        .rule(compiled)
+                        .map(|(_, external)| &*external.allowed_response_headers)
+                        .unwrap_or_default();
+                    let given: Vec<_> = given
+                        .iter()
+                        .filter(|(name, _)| copied.contains(name))
+                        .cloned()
+                        .collect();
+                    resume(compiled, listener, &mut head, &mut draw, *checking, &given)
+                }
+                Some(Said::Deny(_)) => Ok(Decision::Check(checking)),
+            },
+            decided => decided,
+        };
         Ok(Explained {
             snapshot: self,
             listener,
@@ -249,9 +278,21 @@ impl<'s> Explained<'s> {
         Some((route.name.as_str(), route.rules.get(id.rule)?, id.rule))
     }
 
-    /// What the core decided: where the request goes, or why the gateway answers it.
+    /// What the core decided: where the request goes, or why the gateway answers it. A
+    /// request its rule's service denied is left at [`Decision::Check`], its answer the
+    /// service's ([`Self::denied`]).
     pub fn decided(&self) -> Result<&Decision<'s>, Rejection> {
         self.decided.as_ref().map_err(|rejection| *rejection)
+    }
+
+    /// The status its rule's external service denied it with, as the request said it would,
+    /// where it reached one that did.
+    #[must_use]
+    pub fn denied(&self) -> Option<http::StatusCode> {
+        match (&self.decided, &self.asked.external) {
+            (Ok(Decision::Check(_)), Some(Said::Deny(status))) => Some(*status),
+            _ => None,
+        }
     }
 
     /// The head as the upstream would be sent it, for a request that goes to one.
@@ -395,7 +436,7 @@ fn text(
             field(
                 &mut lines,
                 "auth",
-                auth_said(snapshot, listener, rule, auth),
+                auth_said(snapshot, listener, rule, auth, asked),
             );
         }
         if let Some(forward) = &rule.forward {
@@ -548,6 +589,11 @@ fn text(
             let said = format!("{} to {location}", redirected.status.as_u16());
             field(&mut lines, "redirect", vec![said]);
         }
+        Ok(Decision::Check(_)) => {
+            let status = outcome.denied().map_or(0, |status| status.as_u16());
+            let said = format!("{status} auth_external_denied, the service's own answer");
+            field(&mut lines, "answer", vec![said]);
+        }
         Err(rejection) => {
             let said = format!("{} {}", rejection.status().as_u16(), rejection.reason());
             field(&mut lines, "answer", vec![said]);
@@ -583,6 +629,60 @@ fn passed(rule: &CompiledRule, verified: &edgerush_jwt::Verified) -> Vec<String>
 /// those set aside, or the header and the set of its API keys, and whether the credential
 /// goes on.
 fn auth_said(
+    snapshot: &Snapshot,
+    listener: &CompiledListener,
+    rule: &Rule,
+    auth: &RuleAuth,
+    asked: &Asked,
+) -> Vec<String> {
+    let mut said = methods_said(snapshot, listener, rule, auth);
+    if let Some(external) = &auth.external {
+        said.extend(external_said(external, asked.external.as_ref()));
+    }
+    said
+}
+
+/// What a rule's external authorization asks, last, and what the request says its service
+/// answers.
+fn external_said(external: &ExternalAuth, answered: Option<&Said>) -> Vec<String> {
+    let http = external.http.clone().unwrap_or_default();
+    let timeout = external
+        .timeout_ms
+        .unwrap_or(u64::try_from(EXTERNAL_TIMEOUT.as_millis()).unwrap_or(u64::MAX));
+    let path = http
+        .path
+        .map_or(String::new(), |prefix| format!(", its path after {prefix}"));
+    let mut said = vec![format!(
+        "external, asked last: {} over http within {}{path}",
+        external.upstream,
+        millis(timeout)
+    )];
+    let mut sent = vec!["host".to_owned(), "authorization".to_owned()];
+    sent.extend(
+        http.allowed_headers
+            .iter()
+            .map(|name| name.to_ascii_lowercase()),
+    );
+    said.push(format!("  sends {}", sent.join(", ")));
+    if !http.allowed_response_headers.is_empty() {
+        let copied: Vec<String> = http
+            .allowed_response_headers
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        said.push(format!(
+            "  copies {} from its allow, the client's own taken off",
+            copied.join(", ")
+        ));
+    }
+    if let Some(answered) = answered {
+        said.push(format!("  the service {answered}, as the request says"));
+    }
+    said
+}
+
+/// What a rule's client certificate and method ask.
+fn methods_said(
     snapshot: &Snapshot,
     listener: &CompiledListener,
     rule: &Rule,
@@ -1079,6 +1179,7 @@ tcp_routes:
             sni: None,
             at: None,
             client_certificate: None,
+            external: None,
         }
     }
 
@@ -1694,6 +1795,7 @@ rate_limiting: {{ mode: local }}
             let asked = Asked {
                 at: Some(1_800_000_000),
                 client_certificate: None,
+                external: None,
                 ..asked(
                     "1.1",
                     "GET",
@@ -1864,6 +1966,7 @@ issuers:
         let asked_at = |token: &str, at: Option<u64>| Asked {
             at,
             client_certificate: None,
+            external: None,
             ..asked("1.1", "GET", "http://api.example.com/orders/7", &[token])
         };
         let text = snapshot
@@ -2039,6 +2142,7 @@ upstreams:
         let secure = snapshot.listener("secure").unwrap();
         let showing = |shown: Option<Shown>, url: &str| Asked {
             client_certificate: shown,
+            external: None,
             ..asked("1.1", "GET", url, &[])
         };
         let billing = Shown::Uri("spiffe://partners.example/acme/billing".to_owned());
@@ -2093,6 +2197,98 @@ upstreams:
         );
     }
 
+    /// A config of an `http` listener `web` whose `/orders` asks the service `authz`, its
+    /// path after `/check`, copying `x-account` from its allow.
+    fn under_a_service() -> Snapshot {
+        let yaml = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: pass }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: "*", falls_through: true }]
+    rules:
+      - matches: [{ path: { prefix: /orders } }]
+        auth: { external: { upstream: authz, protocol: http, http: { path: /check, allowed_response_headers: [x-account] } } }
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+upstreams:
+  orders: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9000"] } }
+  authz: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9001"] } }
+"#;
+        Snapshot::new(serde_saphyr::from_str(yaml).unwrap()).unwrap()
+    }
+
+    /// A request reaching a rule asking a service is decided by what it says the service
+    /// answers, since none is asked: an allow goes on with what the rule copies of what it
+    /// gave, the client's own of those names gone; a denial is the answer. One that says
+    /// nothing is not explained; one that reaches no such rule needs say nothing.
+    #[test]
+    fn what_the_service_answers_decides_a_rule_asking_one() {
+        let snapshot = under_a_service();
+        let web = snapshot.listener("web").unwrap();
+        let saying = |said: Option<Said>, url: &str| Asked {
+            external: said,
+            ..asked("1.1", "GET", url, &["X-Account: forged", "X-Other: kept"])
+        };
+        let allowed = Said::Allow(vec![
+            (
+                http::HeaderName::from_static("x-account"),
+                HeaderValue::from_static("acme"),
+            ),
+            (
+                http::HeaderName::from_static("x-not-copied"),
+                HeaderValue::from_static("no"),
+            ),
+        ]);
+        let explained = snapshot
+            .explain(web, &saying(Some(allowed), "http://a.example.com/orders/1"))
+            .unwrap();
+        let text = explained.text();
+        assert!(
+            text.contains(
+                "external, asked last: authz over http within 200 ms, its path after /check
+"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("copies x-account from its allow"), "{text}");
+        assert!(
+            text.contains("the service allows, giving x-account: acme, x-not-copied: no"),
+            "{text}"
+        );
+        let upstream = &explained.upstream().headers;
+        assert_eq!(upstream["x-account"], "acme");
+        assert_eq!(upstream["x-other"], "kept");
+        assert!(upstream.get("x-not-copied").is_none());
+        assert!(matches!(explained.decided(), Ok(Decision::Forward(_))));
+
+        let denying = Said::Deny(http::StatusCode::UNAUTHORIZED);
+        let explained = snapshot
+            .explain(web, &saying(Some(denying), "http://a.example.com/orders/1"))
+            .unwrap();
+        assert_eq!(explained.denied(), Some(http::StatusCode::UNAUTHORIZED));
+        let text = explained.text();
+        assert!(
+            text.ends_with(
+                "answer    401 auth_external_denied, the service's own answer
+"
+            ),
+            "{text}"
+        );
+
+        assert!(matches!(
+            snapshot.explain(web, &saying(None, "http://a.example.com/orders/1")),
+            Err(Unexplained::Unasked)
+        ));
+        assert!(
+            snapshot
+                .explain(web, &saying(None, "http://a.example.com/open"))
+                .is_ok()
+        );
+    }
+
     /// What a client showed is said only to a listener that validates clients, and never as
     /// what that listener's handshake refuses; a name is one a certificate can give.
     #[test]
@@ -2101,6 +2297,7 @@ upstreams:
         let web = fallback.listener("web").unwrap();
         let said = Asked {
             client_certificate: Some(Shown::Nameless),
+            external: None,
             ..asked("1.1", "GET", "http://a.example.com/partner", &[])
         };
         assert!(matches!(
@@ -2128,6 +2325,7 @@ upstreams:
         for shown in [Shown::None, Shown::Unverified] {
             let said = Asked {
                 client_certificate: Some(shown),
+                external: None,
                 ..asked("1.1", "GET", "https://a.example.com/partner", &[])
             };
             assert!(matches!(
@@ -2137,6 +2335,7 @@ upstreams:
         }
         let said = Asked {
             client_certificate: Some(Shown::Uri("spiffe://a b".to_owned())),
+            external: None,
             ..asked("1.1", "GET", "https://a.example.com/partner", &[])
         };
         assert!(matches!(

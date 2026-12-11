@@ -22,13 +22,13 @@ use crate::api_key::{self, ApiKeyRefusal};
 use crate::basic::{self, BasicRefusal};
 use crate::client_name::{self, CertificateRefusal};
 use crate::forwarding::{Client, Requester, forward};
-use crate::head::Head;
+use crate::head::{Head, Survey};
 use crate::hop_by_hop::ConnectionError;
 use crate::host::{HostError, bare_host};
 use crate::jwt::JwtKeys;
 use edgerush_config::{
-    Caller, Compiled, CompiledListener, CompiledMethod, CompiledRule, Destination, Outcome,
-    Protocol, RuleId, Step, UpstreamId,
+    Caller, Compiled, CompiledExternal, CompiledListener, CompiledMethod, CompiledRule,
+    Destination, Outcome, Protocol, RuleId, Step, UpstreamId,
 };
 use edgerush_filters::{Requested, Scheme, UrlRewrite};
 use edgerush_jwt::{Refusal, Verified, bearer, check};
@@ -52,6 +52,10 @@ pub enum Decision<'a> {
     Forward(Forward<'a>),
     /// It is answered with a redirect, and nothing goes upstream.
     Redirect(Redirected<'a>),
+    /// Its rule asks an external service whether it may go on: once the service allows it,
+    /// [`resume`] decides the rest. Boxed: rare, and every decision would otherwise carry
+    /// room for it.
+    Check(Box<Checking>),
 }
 
 /// A request answered with a redirect.
@@ -426,7 +430,7 @@ pub(crate) fn decide_noting<'a, H: Head>(
 }
 
 /// Which of a rule's limits a request is marked as under.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Marking {
     /// Those its data plane enforces: none with rate limiting off, so that a rule's limits
     /// cost a request nothing then.
@@ -483,6 +487,14 @@ fn to_https(rule: &CompiledRule, listener: &CompiledListener) -> bool {
         )
 }
 
+/// [`decide`] and [`decide_routed`] both: a request decided whole, unless its rule asks an
+/// external service, where deciding stops once the rest of its auth has passed.
+///
+/// What comes after the auth step has a copy of its own, [`resume`]'s (`choose`,
+/// `target_of`, `changed`), kept apart so that this core stays as small as it can for every
+/// other request (03 §5). A change to what this does after the auth step is made in both,
+/// and given a case in `going_on_after_an_allow_decides_as_asking_nothing_does`, which holds
+/// the two to each other only on the requests and rules it makes.
 #[expect(
     clippy::too_many_arguments,
     reason = "decide's and decide_routed's arguments, and which limits to mark"
@@ -670,6 +682,22 @@ fn decide_with<'a, H: Head>(
                 caller = Some(passed);
             }
         }
+        // An external service is asked last, once the rest has passed, and before anything
+        // the rule does: deciding stops here, and goes on in `resume` with what it said.
+        if auth.external.is_some() {
+            let paused = Paused {
+                named,
+                found,
+                connect,
+                websocket,
+                requester: Requester {
+                    address,
+                    peer: client.peer().map(|peer| peer.ip()),
+                },
+                marking,
+            };
+            return Ok(Decision::Check(checking(id, verified, caller, paused)));
+        }
     }
     let backends = match &rule.outcome {
         Outcome::Forward { backends, .. } => backends,
@@ -856,6 +884,487 @@ fn decide_with<'a, H: Head>(
         verified,
         caller,
     }))
+}
+
+/// A request whose rule asks an external service whether it may go on (03 §5), once the
+/// rest of its auth has passed: what deciding it found before it stopped to ask, none of it
+/// borrowed from the request's head, which has had nothing done to it that its rule does,
+/// nor from the config, which the rule is found in again by `id`. [`resume`] goes on with
+/// it, on the same config, once the service has said.
+#[derive(Debug, Clone)]
+pub struct Checking {
+    /// The rule's route and its position in it.
+    pub id: RuleId,
+    /// What its token established, under a rule that asks for one beside the service.
+    pub verified: Option<Box<Verified>>,
+    /// Who it passed as, its API key's caller or its user, under a rule that asks one beside
+    /// the service.
+    pub caller: Option<Caller>,
+    /// Where deciding stopped.
+    paused: Paused,
+}
+
+/// Where deciding stops for a rule asking a service. Out of line and cold: a rule asking one
+/// is the rare one, and its boxing stays out of the request core. The stop still costs a
+/// request under no such rule something, more than its one branch: with it, the compiler no
+/// longer inlines the survey and forwarding into the request core (03 §5 has the count).
+#[cold]
+#[inline(never)]
+fn checking(
+    id: RuleId,
+    verified: Option<Box<Verified>>,
+    caller: Option<Caller>,
+    paused: Paused,
+) -> Box<Checking> {
+    Box::new(Checking {
+        id,
+        verified,
+        caller,
+        paused,
+    })
+}
+
+/// What deciding a request found before it stopped to ask an external service, that the
+/// rest of deciding reads: whatever is borrowed from the head is read from it again.
+#[derive(Debug, Clone)]
+struct Paused {
+    /// The length of the host the target names, if it names one; the `Host` field's
+    /// otherwise.
+    named: Option<usize>,
+    /// What the head held as it came.
+    found: Survey,
+    /// Whether it is an extended CONNECT for WebSocket.
+    connect: bool,
+    /// How a WebSocket's handshake came, if it is one.
+    websocket: Option<Opening>,
+    /// The client, as a limit's key reads it.
+    requester: Requester,
+    /// Which of the rule's limits to mark.
+    marking: Marking,
+}
+
+impl Checking {
+    /// How a WebSocket's handshake came, if the request is one: a WebSocket is asked about
+    /// once, as its handshake.
+    #[must_use]
+    pub fn websocket(&self) -> Option<&Opening> {
+        self.paused.websocket.as_ref()
+    }
+
+    /// The rule the request was routed to, and what it asks of the service, in `snapshot`,
+    /// the config it was decided on.
+    #[must_use]
+    pub fn rule<'a>(
+        &self,
+        snapshot: &'a Compiled,
+    ) -> Option<(&'a Arc<CompiledRule>, &'a CompiledExternal)> {
+        let rule = snapshot.rule(self.id)?;
+        let external = rule.auth.as_ref()?.external.as_deref()?;
+        Some((rule, external))
+    }
+}
+
+/// Goes on deciding a request whose rule's external service allowed it, as [`decide`] would
+/// have, from where it stopped to ask (`checking`), on `snapshot`, the config it was decided
+/// on: with the service's `given` headers made
+/// on the request, each value of each the rule copies in the order the service gave them,
+/// once the client's own of every name the rule copies have come off whether or not the
+/// service gave one — a header the rule copies comes from the service or not at all — and
+/// before the rule's own changes, which may change them again. `random` is drawn from as
+/// [`decide`] draws from it.
+///
+/// It keeps its own copy of what [`decide`] does after the auth step: a change to either is
+/// made in both, as `decide_with` says.
+///
+/// # Errors
+///
+/// As [`decide`], for what can still refuse a request once its auth has passed.
+pub fn resume<'a, H: Head>(
+    snapshot: &'a Compiled,
+    listener: &CompiledListener,
+    head: &mut H,
+    random: &mut impl FnMut() -> u64,
+    checking: Checking,
+    given: &[(HeaderName, HeaderValue)],
+) -> Result<Decision<'a>, Rejection> {
+    // A rule found on the config it was routed on, which asks a service, as it did.
+    let (rule, external) = checking.rule(snapshot).ok_or(Rejection::InvalidAuth)?;
+    let Checking {
+        id,
+        verified,
+        caller,
+        paused,
+    } = checking;
+    // Nothing has changed the head since it was routed: what routing read of it, it reads
+    // again.
+    let host = routed_host(&*head, paused.named)?;
+    let (path, _) = routed_path(head.uri().path())?;
+    let matched = match listener.path_parameters {
+        PathParameters::Match => Cow::Borrowed(&*path),
+        PathParameters::Ignore => without_parameters(&path),
+    };
+    let (upstream, limited, mut mirrors, rewritten) = match choose(
+        snapshot,
+        listener,
+        &*head,
+        rule,
+        host,
+        &path,
+        &matched,
+        paused.connect,
+        paused.requester,
+        paused.marking,
+        random,
+    )? {
+        Chosen::Redirect { status, location } => {
+            return Ok(Decision::Redirect(Redirected {
+                rule,
+                id,
+                status,
+                location,
+                verified,
+                caller,
+            }));
+        }
+        Chosen::Forward {
+            upstream,
+            limited,
+            mirrors,
+            rewritten,
+        } => (upstream, limited, mirrors, rewritten),
+    };
+    let target = target_of(&*head, path, rewritten.is_some(), rule, &mirrors)?;
+    changed(
+        head,
+        rule,
+        paused.found,
+        paused.websocket.is_some(),
+        target,
+        rewritten,
+        &mut mirrors,
+        Some((external, given)),
+    )?;
+    Ok(Decision::Forward(Forward {
+        rule,
+        id,
+        upstream,
+        mirrors,
+        websocket: paused.websocket,
+        limited,
+        client: paused.requester.address,
+        verified,
+        caller,
+    }))
+}
+
+/// The path and query an external service is asked about for a request (03 §5): `prefix`,
+/// if its rule gives one, then the request's normalised path — as routed on, any parameters
+/// kept — and its query, as it came.
+///
+/// # Errors
+///
+/// [`Rejection::Path`] for a path with no normal form, which routing refused already, and
+/// [`Rejection::Target`] for a target the `http` crate does not take, not known to happen.
+pub(crate) fn check_target<H: Head>(
+    head: &H,
+    prefix: Option<&str>,
+) -> Result<PathAndQuery, Rejection> {
+    let (path, _) = routed_path(head.uri().path())?;
+    let query = head.uri().query();
+    let mut target = String::with_capacity(
+        prefix.map_or(0, str::len) + path.len() + query.map_or(0, |query| query.len() + 1),
+    );
+    if let Some(prefix) = prefix {
+        target.push_str(prefix);
+    }
+    target.push_str(&path);
+    if let Some(query) = query {
+        target.push('?');
+        target.push_str(query);
+    }
+    PathAndQuery::try_from(target).map_err(|_| Rejection::Target)
+}
+
+/// The host a request was routed on: the front `named` bytes of what its target names, if
+/// it names one; its `Host` field's host otherwise.
+fn routed_host<H: Head>(head: &H, named: Option<usize>) -> Result<&str, Rejection> {
+    Ok(match (named, head.uri().authority()) {
+        (Some(length), Some(authority)) => {
+            authority.as_str().get(..length).ok_or(HostError::Invalid)?
+        }
+        _ => bare_host(head.host_field()?)?,
+    })
+}
+
+/// `path` normalised, and whether it holds an encoded slash inside a segment, kept for
+/// routing and refused by every rule but one that takes it (03 §11); the usual path never
+/// takes the second pass.
+fn routed_path(path: &str) -> Result<(Cow<'_, str>, bool), Rejection> {
+    match normalise_path(path) {
+        Ok(path) => Ok((path, false)),
+        Err(NormaliseError::EncodedSlash) => {
+            Ok((normalise_path_with(path, EncodedSlash::Keep)?, true))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// What a request's rule makes of it once its auth has passed, worked out from its head
+/// without changing it.
+enum Chosen {
+    /// A redirect: its status, and where the client is sent.
+    Redirect {
+        status: StatusCode,
+        location: HeaderValue,
+    },
+    /// An upstream, and what goes with it.
+    Forward {
+        upstream: UpstreamId,
+        limited: u64,
+        mirrors: Vec<Mirroring>,
+        rewritten: Option<Uri>,
+    },
+}
+
+/// Works out what `rule` makes of a request routed on `host` and `path` (`matched` without
+/// parameters where the listener ignores them), from its head as it stands: a redirect's
+/// `Location`; or the backend picked, the limits it is under, the mirrors that take it and
+/// the target its rewrite gives it — all that can still refuse it, before anything of it
+/// changes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a different thing deciding has found, as for `decide_with`"
+)]
+fn choose<H: Head>(
+    snapshot: &Compiled,
+    listener: &CompiledListener,
+    head: &H,
+    rule: &CompiledRule,
+    host: &str,
+    path: &str,
+    matched: &str,
+    connect: bool,
+    requester: Requester,
+    marking: Marking,
+    random: &mut impl FnMut() -> u64,
+) -> Result<Chosen, Rejection> {
+    let backends = match &rule.outcome {
+        Outcome::Forward { backends, .. } => backends,
+        Outcome::Redirect(redirect) => {
+            let scheme = match listener.protocol {
+                Protocol::Https => Scheme::Https,
+                Protocol::Http | Protocol::Tcp | Protocol::Tls | Protocol::Udp => Scheme::Http,
+            };
+            let location = redirect
+                .location(&Requested {
+                    scheme,
+                    host,
+                    path,
+                    parameters: listener.path_parameters,
+                    query: head.uri().query(),
+                })
+                .map_err(|_| Rejection::Target)?;
+            return Ok(Chosen::Redirect {
+                status: redirect.status(),
+                location,
+            });
+        }
+    };
+    let upstream = match backends.pick(random()) {
+        Some(Destination::Upstream(upstream)) => upstream,
+        Some(Destination::Invalid(_)) => return Err(Rejection::InvalidBackend),
+        None => return Err(Rejection::NoBackend),
+    };
+    let limited = if rule.limits.is_empty()
+        || (marking == Marking::Enforced && !snapshot.rate_limiting().enforces())
+    {
+        0
+    } else {
+        let routed = Routed {
+            // An extended CONNECT for WebSocket is the GET it replaces here too (19 §3).
+            method: if connect {
+                crate::websocket::OPENING.as_str()
+            } else {
+                head.method().as_str()
+            },
+            host,
+            path: matched,
+            client: requester,
+        };
+        limited(rule, &routed)
+    };
+    // Which of the rule's mirrors take this request, drawn here, where what each is sent
+    // is made: only a mirror that takes it has a copy made. A rule without mirrors draws
+    // nothing and holds nothing for them.
+    let mut mirrors = Vec::new();
+    if !rule.mirrors.is_empty() {
+        for (at, mirror) in rule.mirrors.iter().enumerate() {
+            if mirror.takes(random()) {
+                mirrors.push(Mirroring {
+                    mirror: at,
+                    own: None,
+                });
+            }
+        }
+    }
+    // A rewrite's path is made from the normalised one, and is normal itself: from the
+    // one routed on, or, where parameters are ignored, so as to be its change once the
+    // upstream has set aside those it keeps (18 §4).
+    let rewritten = rule
+        .rewrite
+        .as_ref()
+        .and_then(UrlRewrite::path)
+        .map(|change| {
+            let mut rewritten = String::with_capacity(path.len());
+            match listener.path_parameters {
+                PathParameters::Match => change.write(path, &mut rewritten),
+                PathParameters::Ignore => {
+                    change.write_ignoring_parameters(path, &mut rewritten);
+                }
+            }
+            with_path(head.uri(), rewritten)
+        })
+        .transpose()?;
+    Ok(Chosen::Forward {
+        upstream,
+        limited,
+        mirrors,
+        rewritten,
+    })
+}
+
+/// The normalised target a request goes upstream with, made from its normalised `path`,
+/// where it is not the target it came with: unless a rewrite takes its place
+/// (`rewritten`), and then only for a copy of `mirrors` that stands before the rewrite.
+fn target_of<H: Head>(
+    head: &H,
+    path: Cow<'_, str>,
+    rewritten: bool,
+    rule: &CompiledRule,
+    mirrors: &[Mirroring],
+) -> Result<Option<Uri>, Rejection> {
+    // A query with no path before it (`http://a?q=1`) is read as the path `/`, and is
+    // given it: origin-form has no target without a path (RFC 9112 §3.2.1).
+    let pathless = head
+        .uri()
+        .path_and_query()
+        .is_some_and(|target| target.as_str().starts_with('?'));
+    let copied_before_rewrite = || {
+        rule.steps
+            .iter()
+            .take_while(|step| **step != Step::Rewrite)
+            .any(|step| {
+                matches!(step, Step::Copy(at) if mirrors.iter().any(|taken| taken.mirror == *at))
+            })
+    };
+    if rewritten && !copied_before_rewrite() {
+        return Ok(None);
+    }
+    Ok(match path {
+        Cow::Owned(path) => Some(with_path(head.uri(), path)?),
+        Cow::Borrowed(path) if pathless => Some(with_path(head.uri(), path.to_owned())?),
+        Cow::Borrowed(_) => None,
+    })
+}
+
+/// Makes a request's head what its upstream is to see, once nothing can refuse it: the
+/// normal `target`, if it changes; no hop-by-hop headers, as `found` says it had; no
+/// trailers' declaration; its credential taken off unless its rule forwards it; then what
+/// an external service's allow gave, `allowed` (none where no service was asked); then the
+/// rule's changes, in its order, its `rewritten` target among them, and a copy made at
+/// each of `mirrors`' places — none for a WebSocket's handshake (`websocket`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a different thing deciding has found, as for `decide_with`"
+)]
+fn changed<H: Head>(
+    head: &mut H,
+    rule: &CompiledRule,
+    found: Survey,
+    websocket: bool,
+    target: Option<Uri>,
+    mut rewritten: Option<Uri>,
+    mirrors: &mut [Mirroring],
+    allowed: Option<(&CompiledExternal, &[(HeaderName, HeaderValue)])>,
+) -> Result<(), Rejection> {
+    // What every copy has: the normal target, no hop-by-hop headers.
+    if let Some(target) = target {
+        head.set_uri(target);
+    }
+    let trailers = if found.hop_by_hop {
+        head.strip_request()?
+    } else {
+        found.trailers
+    };
+    head.note_trailers(trailers);
+    // A request's trailers go no further than the gateway (03 §11), and nor does the
+    // declaration of what they would hold.
+    if found.trailer {
+        head.remove_where(|name| name.eq_ignore_ascii_case(b"trailer"))?;
+    }
+    // A token, a key or credentials that passed go no further than the gateway unless the rule
+    // forwards it: neither to the backend nor to a mirror. A rule's own header changes,
+    // after, may set the field for the backend afresh.
+    match rule.auth.as_ref().and_then(|auth| auth.method.as_ref()) {
+        Some(CompiledMethod::Jwt {
+            forward_token: false,
+            ..
+        }) => head.remove_where(|name| name.eq_ignore_ascii_case(b"authorization"))?,
+        Some(CompiledMethod::ApiKey {
+            header,
+            forward_key: false,
+            ..
+        }) => head.remove_where(|name| name.eq_ignore_ascii_case(header.as_str().as_bytes()))?,
+        Some(CompiledMethod::Basic {
+            forward_credentials: false,
+            ..
+        }) => head.remove_where(|name| name.eq_ignore_ascii_case(b"authorization"))?,
+        _ => {}
+    }
+    // What the service's allow gave, in place of the client's own of every name the rule
+    // copies, which come off whether or not the allow has them (03 §5).
+    if let Some((external, given)) = allowed {
+        let copied = &external.allowed_response_headers;
+        if !copied.is_empty() {
+            head.remove_where(|name| {
+                copied
+                    .iter()
+                    .any(|copied| name.eq_ignore_ascii_case(copied.as_str().as_bytes()))
+            })?;
+        }
+        for (name, value) in given {
+            head.append_field(name.clone(), value.clone())?;
+        }
+    }
+    // Then the rule's changes, in its order, and the copies made between them.
+    for step in &rule.steps {
+        match *step {
+            Step::Rewrite => {
+                if let Some(target) = rewritten.take() {
+                    head.set_uri(target);
+                }
+                if let Some(host) = rule.rewrite.as_ref().and_then(UrlRewrite::host) {
+                    head.set_host(host)?;
+                }
+            }
+            Step::RequestHeaders => {
+                if let Some(changes) = &rule.request_headers {
+                    head.apply(changes)?;
+                }
+            }
+            Step::Copy(at) if !websocket => {
+                if let Some(taken) = mirrors.iter_mut().find(|taken| taken.mirror == at) {
+                    taken.own = Some(Copied {
+                        target: head.uri().clone(),
+                        fields: head.to_map(),
+                    });
+                }
+            }
+            // A handshake's mirrors are sent nothing, so nothing is copied for them.
+            Step::Copy(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// The same target with another path.
@@ -1056,7 +1565,332 @@ upstreams:
         match decision {
             Decision::Forward(forward) => forward,
             Decision::Redirect(redirected) => panic!("redirected to {:?}", redirected.location),
+            Decision::Check(checking) => panic!("stopped to ask a service for {:?}", checking.id),
         }
+    }
+
+    /// A config whose rule `/orders` asks a service, `authz`, before it goes to `orders`,
+    /// copying `x-account` and `authorization` from the allow; and then sets `x-rule`,
+    /// copies the request for its mirror and rewrites its path to `/v2`.
+    const ASKING: &str = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: shop
+    listeners: [web]
+    hostnames: [{ name: shop.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /orders } }]
+        auth: { external: { upstream: authz, protocol: http, http: { path: /check, allowed_response_headers: [x-account, authorization] } } }
+        filters:
+          - type: request_header_modifier
+            set: [{ name: x-rule, value: "1" }]
+          - { type: request_mirror, upstream: copies, fraction: { numerator: 1, denominator: 1 } }
+          - { type: url_rewrite, path: { replace_prefix: /v2 } }
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+upstreams:
+  orders: { load_balancer: p2c, endpoints: { listed: [] } }
+  authz: { load_balancer: p2c, endpoints: { listed: [] } }
+  copies: { load_balancer: p2c, endpoints: { listed: [] } }
+"#;
+
+    /// A rule asking a service stops deciding once the rest of its auth has passed, with
+    /// nothing its rule does done to the head; going on, the allow's headers are made in
+    /// place of the client's own of the names the rule copies, whether or not the allow
+    /// has them, before the rule's own changes, which come after as ever.
+    #[test]
+    fn a_rule_asking_a_service_stops_to_ask_and_goes_on_with_its_answer() {
+        let asking = compile(&serde_saphyr::from_str::<Config>(ASKING).unwrap()).unwrap();
+        let web = &asking.listeners()[0];
+        let asked = || {
+            head(
+                "/orders/./7?q=1",
+                &[
+                    ("host", "shop.example.com"),
+                    ("x-account", "forged"),
+                    ("authorization", "Bearer outer"),
+                    ("connection", "x-hop"),
+                    ("x-hop", "1"),
+                ],
+            )
+        };
+        let mut head = asked();
+        let decided = decide(&asking, web, &mut head, &peer(), &mut || 0, None).unwrap();
+        let Decision::Check(checking) = decided else {
+            panic!("not stopped to ask: {decided:?}");
+        };
+        let (rule, external) = checking.rule(&asking).unwrap();
+        assert!(Arc::ptr_eq(rule, asking.rule(checking.id).unwrap()));
+        assert_eq!(external.path.as_deref(), Some("/check"));
+        // Nothing the rule does is done yet, nor what only goes upstream.
+        assert_eq!(head.uri, "/orders/./7?q=1");
+        assert!(head.headers.get("x-rule").is_none());
+        assert_eq!(head.headers["x-account"], "forged");
+        assert_eq!(head.headers["x-hop"], "1");
+        assert_eq!(
+            check_target(&head, external.path.as_deref()).unwrap(),
+            "/check/orders/7?q=1"
+        );
+
+        let given = [
+            (
+                HeaderName::from_static("x-account"),
+                HeaderValue::from_static("acme"),
+            ),
+            (
+                HeaderName::from_static("x-account"),
+                HeaderValue::from_static("acme-two"),
+            ),
+        ];
+        let resumed = resume(&asking, web, &mut head, &mut || 0, *checking, &given).unwrap();
+        let forward = forwarding(resumed);
+        assert_eq!(asking.upstream(forward.upstream).unwrap().name, "orders");
+        assert_eq!(head.uri, "/v2/7?q=1");
+        let accounts: Vec<_> = head.headers.get_all("x-account").iter().collect();
+        assert_eq!(accounts, ["acme", "acme-two"]);
+        // Copied by the rule, not given by the service: the client's own is gone.
+        assert!(head.headers.get("authorization").is_none());
+        assert_eq!(head.headers["x-rule"], "1");
+        assert!(head.headers.get("x-hop").is_none());
+        // The mirror's copy stands where the rule places it: after the service's headers.
+        let copied = forward.mirrors[0].own.as_ref().unwrap();
+        assert_eq!(copied.fields["x-account"], "acme");
+        assert_eq!(copied.target, "/orders/7?q=1");
+    }
+
+    /// What deciding made of a request, as text to compare: the upstream, the limits marked,
+    /// the mirrors and what each was sent, the WebSocket opening, the client and its API
+    /// key's caller; or the
+    /// redirect; or the refusal; and the head as it then stands.
+    fn decided_as(
+        compiled: &Compiled,
+        decided: Result<Decision<'_>, Rejection>,
+        head: &Parts,
+    ) -> String {
+        let outcome = match decided {
+            Ok(Decision::Forward(forward)) => format!(
+                "forward {} limited {} mirrors {:?} websocket {:?} client {} caller {:?}",
+                compiled.upstream(forward.upstream).unwrap().name,
+                forward.limited,
+                forward
+                    .mirrors
+                    .iter()
+                    .map(|taken| (
+                        taken.mirror,
+                        taken
+                            .own
+                            .as_ref()
+                            .map(|own| (own.target.to_string(), format!("{:?}", own.fields)))
+                    ))
+                    .collect::<Vec<_>>(),
+                forward.websocket,
+                forward.client,
+                forward.caller,
+            ),
+            Ok(Decision::Redirect(redirected)) => {
+                format!("redirect {} {:?}", redirected.status, redirected.location)
+            }
+            Ok(Decision::Check(checking)) => format!("check {:?}", checking.id),
+            Err(rejection) => format!("refused {rejection:?}"),
+        };
+        format!("{outcome}\n{} {:?}", head.uri, head.headers)
+    }
+
+    /// The rules of the differential test below: [`ASKING`]'s, copying nothing of an allow,
+    /// under a limit, beside a redirect that asks too and a rule that asks beside an API key,
+    /// on two listeners, `java` ignoring path parameters. [`going_on`] takes the asking off
+    /// for the config that asks nothing.
+    const GOING_ON: &str = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+  java: { address: "[::]:8081", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate, path_parameters: ignore }
+routes:
+  - name: shop
+    listeners: [web, java]
+    hostnames: [{ name: shop.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /orders } }]
+        auth: { external: { upstream: authz, protocol: http } }
+        filters:
+          - type: request_header_modifier
+            set: [{ name: x-rule, value: "1" }]
+          - { type: request_mirror, upstream: copies, fraction: { numerator: 1, denominator: 1 } }
+          - { type: url_rewrite, path: { replace_prefix: /v2 } }
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+        rate_limits: [orders]
+      - matches: [{ path: { prefix: /old } }]
+        auth: { external: { upstream: authz, protocol: http } }
+        redirect: { status: 301, path: { replace_prefix: /new }, query: keep }
+      - matches: [{ path: { prefix: /keyed } }]
+        auth: { api_key: { keys: shop, header: x-api-key }, external: { upstream: authz, protocol: http } }
+        filters:
+          - { type: request_mirror, upstream: copies, fraction: { numerator: 1, denominator: 1 } }
+        forward: { backends: [{ upstream: orders, weight: 1 }] }
+upstreams:
+  orders: { load_balancer: p2c, endpoints: { listed: [] } }
+  authz: { load_balancer: p2c, endpoints: { listed: [] } }
+  copies: { load_balancer: p2c, endpoints: { listed: [] } }
+"#;
+
+    /// [`GOING_ON`], asking a service or, `plainly`, not, with its limit and its keys.
+    fn going_on(plainly: bool) -> Compiled {
+        let mut yaml = GOING_ON.to_owned();
+        if plainly {
+            yaml = yaml
+                .replace(
+                    "        auth: { external: { upstream: authz, protocol: http } }\n",
+                    "",
+                )
+                .replace(", external: { upstream: authz, protocol: http } }", " }");
+        }
+        let mut config: Config = serde_saphyr::from_str(&yaml).unwrap();
+        config.api_keys.insert(
+            "shop".to_owned(),
+            crate::api_key::line("acme", "acme-key-0123456789"),
+        );
+        config.limits = Some(
+            serde_saphyr::from_str(
+                "limits:\n  - { name: orders, key: client, match: { path_prefix: /orders/7 }, model: { bucket: { rate: 1/s, burst: 1 } } }\n",
+            )
+            .unwrap(),
+        );
+        compile(&config).unwrap()
+    }
+
+    /// Decides `head` on `listener` of `compiled` as the proxy does, or, `explained`, as
+    /// `explain` does, marking every limit whether or not it is enforced; and goes on with
+    /// an allow that gives nothing where its rule stops to ask.
+    fn decided_going_on<'a>(
+        compiled: &'a Compiled,
+        listener: &str,
+        explained: bool,
+        head: &mut Parts,
+    ) -> Result<Decision<'a>, Rejection> {
+        let listener = compiled
+            .listeners()
+            .iter()
+            .find(|l| l.name == listener)
+            .unwrap();
+        let decided = if explained {
+            decide_routed(
+                compiled,
+                listener,
+                head,
+                &peer(),
+                &mut || 0,
+                None,
+                |request| listener.router.route(request).copied(),
+            )
+        } else {
+            decide(compiled, listener, head, &peer(), &mut || 0, None)
+        };
+        match decided {
+            Ok(Decision::Check(checking)) => {
+                resume(compiled, listener, head, &mut || 0, *checking, &[])
+            }
+            decided => decided,
+        }
+    }
+
+    proptest! {
+        /// Going on after a service's allow that gives nothing decides as a rule that asks no
+        /// service decides: the same upstream, limits, copies for its mirrors and head,
+        /// whatever the request. `resume` keeps its own copy of the rest of deciding, so that
+        /// `decide_with` stays as small as it can for every other request (03 §5), and this
+        /// holds the two copies to each other.
+        #[test]
+        fn going_on_after_an_allow_decides_as_asking_nothing_does(
+            path in prop::sample::select(vec![
+                "/orders/7", "/orders/./a/../7", "/orders/%61b", "/orders;v=1/7",
+                "/orders/x%2Fy", "/orders", "/old/x", "/old;v=1/x", "/keyed/1", "/other",
+            ]),
+            query in prop::option::of("[a-z]{1,3}=[a-z0-9%]{0,4}"),
+            in_the_target in any::<bool>(),
+            hop_by_hop in any::<bool>(),
+            websocket in any::<bool>(),
+            fields in prop::collection::vec(
+                (
+                    prop::sample::select(vec!["x-account", "x-rule", "cookie", "authorization", "trailer", "x-api-key", "x-debug"]),
+                    prop_oneof![3 => "[a-z0-9]{1,4}", 1 => Just("acme-key-0123456789".to_owned())],
+                ),
+                0..4,
+            ),
+            method in prop::sample::select(vec![Method::GET, Method::POST, Method::DELETE]),
+            listener in prop::sample::select(vec!["web", "java"]),
+            explained in any::<bool>(),
+        ) {
+            let asking = going_on(false);
+            let plain = going_on(true);
+            let mut target = String::new();
+            if in_the_target {
+                target.push_str("http://shop.example.com");
+            }
+            target.push_str(path);
+            if let Some(query) = &query {
+                target.push('?');
+                target.push_str(query);
+            }
+            let mut fields: Vec<(&str, &str)> = fields.iter().map(|(name, value)| (*name, value.as_str())).collect();
+            fields.push(("host", "shop.example.com"));
+            if hop_by_hop {
+                fields.extend([("connection", "x-hop"), ("x-hop", "1"), ("te", "trailers")]);
+            }
+            if websocket {
+                fields.extend([
+                    ("connection", "upgrade"),
+                    ("upgrade", "websocket"),
+                    ("sec-websocket-version", "13"),
+                    ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ]);
+            }
+            let request = || {
+                let mut made = head(&target, &fields);
+                made.method = method.clone();
+                made
+            };
+            let mut plainly = request();
+            let decided = decided_going_on(&plain, listener, explained, &mut plainly);
+            let expected = decided_as(&plain, decided, &plainly);
+            let mut asked = request();
+            let decided = decided_going_on(&asking, listener, explained, &mut asked);
+            prop_assert_eq!(decided_as(&asking, decided, &asked), expected);
+        }
+    }
+
+    /// A rule asking a service stops for every request that reaches it, a redirect's too,
+    /// but a plain-HTTP request it sends to `https`; and a request its other auth refuses is
+    /// refused before any service would be asked.
+    #[test]
+    fn a_service_is_asked_last_and_never_for_a_redirect_to_https() {
+        let yaml = ASKING.replace(
+            "        forward: { backends: [{ upstream: orders, weight: 1 }] }",
+            "        forward: { backends: [{ upstream: orders, weight: 1 }] }
+      - matches: [{ path: { prefix: /old } }]
+        auth: { external: { upstream: authz, protocol: http } }
+        redirect: { status: 301, scheme: https, query: keep }",
+        );
+        let asking = compile(&serde_saphyr::from_str::<Config>(&yaml).unwrap()).unwrap();
+        let web = &asking.listeners()[0];
+        let mut old = head("/old/x", &[("host", "shop.example.com")]);
+        let decided = decide(&asking, web, &mut old, &peer(), &mut || 0, None).unwrap();
+        assert!(matches!(decided, Decision::Redirect(_)), "{decided:?}");
+
+        let to_http = ASKING.replace(
+            "        forward: { backends: [{ upstream: orders, weight: 1 }] }",
+            "        forward: { backends: [{ upstream: orders, weight: 1 }] }
+      - matches: [{ path: { prefix: /old } }]
+        auth: { external: { upstream: authz, protocol: http } }
+        redirect: { status: 301, query: keep }",
+        );
+        let asking = compile(&serde_saphyr::from_str::<Config>(&to_http).unwrap()).unwrap();
+        let web = &asking.listeners()[0];
+        let mut old = head("/old/x", &[("host", "shop.example.com")]);
+        let decided = decide(&asking, web, &mut old, &peer(), &mut || 0, None).unwrap();
+        let Decision::Check(checking) = decided else {
+            panic!("not stopped to ask: {decided:?}");
+        };
+        let resumed = resume(&asking, web, &mut old, &mut || 0, *checking, &[]).unwrap();
+        assert!(matches!(resumed, Decision::Redirect(_)), "{resumed:?}");
     }
 
     /// Decides on the named listener; the name of the upstream, or the rejection.
@@ -1822,7 +2656,7 @@ upstreams:
                 redirected.status,
                 redirected.location.to_str().unwrap().to_owned(),
             )),
-            Decision::Forward(_) => None,
+            Decision::Forward(_) | Decision::Check(_) => None,
         }
     }
 
@@ -1933,6 +2767,7 @@ upstreams:
                 redirected.location.to_str().unwrap().to_owned(),
                 false,
             ),
+            Decision::Check(_) => ("check".to_owned(), String::new(), false),
         })
     }
 

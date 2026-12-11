@@ -305,6 +305,42 @@ pub fn call_rejected<A: AnswerHead + ?Sized>(answer: &mut A, rejection: Rejectio
     challenge(answer, reason);
 }
 
+/// Makes `answer` the answer to a gRPC call its rule's external authorization service
+/// denied with `status` ([03 §5](../../docs/03-data-plane.md)): trailers-only, its status
+/// read from the service's as Envoy reads it — 401 `UNAUTHENTICATED`, 403
+/// `PERMISSION_DENIED`, 429, 502, 503 and 504 `UNAVAILABLE`, any other `UNKNOWN`. The
+/// status it ends with, as gRPC numbers it.
+pub fn call_denied<A: AnswerHead + ?Sized>(answer: &mut A, status: StatusCode) -> u32 {
+    use crate::grpc::status::Code;
+    let (code, why) = match status.as_u16() {
+        401 => (
+            Code::Unauthenticated,
+            "the authorization service did not authenticate the call",
+        ),
+        403 => (
+            Code::PermissionDenied,
+            "the authorization service denied the call",
+        ),
+        429 | 502 | 503 | 504 => (
+            Code::Unavailable,
+            "the authorization service could not take the call now",
+        ),
+        _ => (Code::Unknown, "the authorization service denied the call"),
+    };
+    answer.set_status(StatusCode::OK);
+    // An answer of the gateway's own holds these three and more: nothing here fails.
+    let _told = answer
+        .set_field(CONTENT_TYPE, HeaderValue::from_static("application/grpc"))
+        .and_then(|()| answer.set_field(HeaderName::from_static("grpc-status"), code.value()))
+        .and_then(|()| {
+            answer.set_field(
+                HeaderName::from_static("grpc-message"),
+                crate::grpc::status::message(why),
+            )
+        });
+    code as u32
+}
+
 /// Makes `answer` the data plane's own answer to a request it refused for `rejection`: its
 /// status, and for a token refused, what `WWW-Authenticate` says of it (RFC 6750 §3), as
 /// the data plane's answer says.

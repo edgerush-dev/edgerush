@@ -60,11 +60,13 @@ pub struct Limit {
     /// client by its /64, which one client holds whole. Never what an untrusted client says.
     /// Or what an authentication established for the request: `auth.principal`, a JSON
     /// Web Token's issuer and subject together; a claim of its, as it states it,
-    /// `auth.claims["tenant"]`; `auth.api_key`, an API key's name, never the key; or
-    /// `auth.user`, a basic authentication's user. Such a limit counts only on rules whose
-    /// requests pass that authentication, and is left off every other. Or `none`: one count
-    /// for every request it applies to, wherever it is named — a backend's
-    /// requests-a-second ceiling, a contracted rate to a third party.
+    /// `auth.claims["tenant"]`; `auth.api_key`, an API key's name, never the key;
+    /// `auth.user`, a basic authentication's user; `auth.certificate`, the name a client
+    /// certificate gives its client; or what an external authorization service's allow
+    /// gave, by the header's lower-case name, `auth.external["x-account"]`. Such a limit
+    /// counts only on rules whose requests pass that authentication, and is left off every
+    /// other. Or `none`: one count for every request it applies to, wherever it is named —
+    /// a backend's requests-a-second ceiling, a contracted rate to a third party.
     pub key: String,
     /// How the requests are counted.
     pub model: Model,
@@ -352,9 +354,11 @@ pub(crate) fn compile_limits(
         }
         let header = limit.key.starts_with("headers[");
         let keyless = limit.key == "none";
-        // What the gateway established; a claim's spelling is the rule's to check.
-        let established =
-            ESTABLISHED_KEYS.contains(&limit.key.as_str()) || limit.key.starts_with("auth.claims[");
+        // What the gateway established; a claim's spelling, and a header's that the allow
+        // gave, are the rule's to check.
+        let established = ESTABLISHED_KEYS.contains(&limit.key.as_str())
+            || limit.key.starts_with("auth.claims[")
+            || limit.key.starts_with("auth.external[");
         let key_refused = if header && !header_keys {
             Some(Problem::LimitHeaderKeyOff(limit.key.clone()))
         } else if !header && !keyless && !established {

@@ -10,7 +10,7 @@ use crate::client_certificate::{
     ClientCertificateAuth, CompiledClientCertificate, NameFault, compile_names,
 };
 use crate::compile::{Object, Place, Problem};
-use crate::{CompiledApiKeys, CompiledUsers, ConfigError};
+use crate::{CompiledApiKeys, CompiledUsers, ConfigError, UpstreamId};
 use edgerush_jwt::{Issuer, KeySet};
 use edgerush_rules::Method;
 use http::{HeaderName, HeaderValue};
@@ -18,9 +18,20 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The most issuers a rule may trust: a token of any one of them passes.
 pub const MOST_ISSUERS: usize = 16;
+
+/// The most headers each of an external check's lists may name, as GEP-1494's.
+pub const MOST_EXTERNAL_HEADERS: usize = 64;
+
+/// The longest prefix an HTTP check's path may be given, as GEP-1494's.
+pub const LONGEST_EXTERNAL_PATH: usize = 1024;
+
+/// How long an external authorization service is waited for, unless a rule says: Envoy's
+/// default, well inside what a service answering from memory takes (03 §5).
+pub const EXTERNAL_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// An issuer of JSON Web Tokens that rules may trust ([03 §5](../../../docs/03-data-plane.md)).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -51,8 +62,9 @@ pub enum IssuerKeys {
 }
 
 /// What a rule asks of its requests before they go on: a client certificate, a method of
-/// authentication, or both, the certificate checked first; or that it cannot be served.
-/// Written as one mapping (`auth: { client_certificate: {...}, jwt: {...} }`).
+/// authentication, an external service's leave, or any of them together, the certificate
+/// checked first and the service asked last; or that it cannot be served. Written as one
+/// mapping (`auth: { client_certificate: {...}, jwt: {...}, external: {...} }`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(try_from = "AuthFields", into = "AuthFields")]
@@ -61,6 +73,8 @@ pub struct RuleAuth {
     pub client_certificate: Option<ClientCertificateAuth>,
     /// The method its requests must pass beside it, if any.
     pub method: Option<RuleMethod>,
+    /// The service asked, once the rest has passed, whether a request may go on, if any.
+    pub external: Option<ExternalAuth>,
 }
 
 /// A rule's method of authentication, or that its auth cannot be served.
@@ -86,6 +100,7 @@ impl RuleAuth {
         Self {
             client_certificate: None,
             method: Some(method),
+            external: None,
         }
     }
 
@@ -109,20 +124,21 @@ impl RuleAuth {
     /// names a rule's limits before it is compiled: the control plane.
     #[must_use]
     pub fn establishes(&self, needs: Method) -> bool {
-        if needs == Method::Certificate {
-            return self.client_certificate.is_some();
+        match needs {
+            Method::Certificate => self.client_certificate.is_some(),
+            Method::External => self.external.is_some(),
+            Method::Jwt | Method::ApiKey | Method::Basic => matches!(
+                (&self.method, needs),
+                (Some(RuleMethod::Jwt(_)), Method::Jwt)
+                    | (Some(RuleMethod::ApiKey(_)), Method::ApiKey)
+                    | (Some(RuleMethod::Basic(_)), Method::Basic)
+            ),
         }
-        matches!(
-            (&self.method, needs),
-            (Some(RuleMethod::Jwt(_)), Method::Jwt)
-                | (Some(RuleMethod::ApiKey(_)), Method::ApiKey)
-                | (Some(RuleMethod::Basic(_)), Method::Basic)
-        )
     }
 }
 
-/// A rule's `auth` as it is written: a client certificate, one method, or both; or
-/// `invalid` alone.
+/// A rule's `auth` as it is written: a client certificate, one method, an external service,
+/// or any of them together; or `invalid` alone.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -143,6 +159,10 @@ struct AuthFields {
     /// A user of a set it names, by basic authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     basic: Option<BasicAuth>,
+    /// A service asked whether each request may go on, once the rest of `auth` has passed:
+    /// alone, or beside a client certificate and one method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external: Option<ExternalAuth>,
     /// Nothing can pass: the policy that would say what cannot be served, and every request
     /// is answered 500 (a gRPC call `UNAVAILABLE`), as a backend the control plane could not
     /// follow is. Why, for `explain` and `test` to show; nothing acts on it. Alone.
@@ -159,6 +179,7 @@ impl TryFrom<AuthFields> for RuleAuth {
             jwt,
             api_key,
             basic,
+            external,
             invalid,
         } = fields;
         let mut methods = [
@@ -175,21 +196,25 @@ impl TryFrom<AuthFields> for RuleAuth {
                 "`auth` says more than one of `jwt`, `api_key`, `basic` and `invalid`".to_owned(),
             );
         }
-        if matches!(method, Some(RuleMethod::Invalid(_))) && client_certificate.is_some() {
+        if matches!(method, Some(RuleMethod::Invalid(_)))
+            && (client_certificate.is_some() || external.is_some())
+        {
             return Err(
-                "`auth.invalid` stands alone, never beside `client_certificate`".to_owned(),
+                "`auth.invalid` stands alone, never beside `client_certificate` or `external`"
+                    .to_owned(),
             );
         }
-        if method.is_none() && client_certificate.is_none() {
+        if method.is_none() && client_certificate.is_none() && external.is_none() {
             return Err(
                 "`auth` asks nothing: say `client_certificate`, one of `jwt`, `api_key` and \
-                 `basic`, or both; left out, anyone passes"
+                 `basic`, `external`, or several; left out, anyone passes"
                     .to_owned(),
             );
         }
         Ok(Self {
             client_certificate,
             method,
+            external,
         })
     }
 }
@@ -198,6 +223,7 @@ impl From<RuleAuth> for AuthFields {
     fn from(auth: RuleAuth) -> Self {
         let mut fields = Self {
             client_certificate: auth.client_certificate,
+            external: auth.external,
             ..Self::default()
         };
         match auth.method {
@@ -209,6 +235,67 @@ impl From<RuleAuth> for AuthFields {
         }
         fields
     }
+}
+
+/// A rule's external authorization ([03 §5](../../../docs/03-data-plane.md)): a service asked
+/// whether each request may go on, once the rest of its rule's auth has passed, spelled as
+/// Gateway API's `ExternalAuth` filter (GEP-1494). The service allows with a 200, and the
+/// request goes on; denies with a 3xx or 4xx, which its client is answered with; and one
+/// that cannot answer in time, or answers what cannot be read, refuses the request 503: it
+/// fails closed, never open.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ExternalAuth {
+    /// The service, by the name of one of the config's upstreams: its endpoints, balancing,
+    /// connections, TLS and protection are that upstream's, as any request to it has them.
+    pub upstream: String,
+    /// How it is asked: `http`.
+    pub protocol: ExternalProtocol,
+    /// Milliseconds it is waited for, from the check's sending, a place on its upstream and
+    /// a connection included, to its answer's end; never past the request's own deadline.
+    /// 200 unless said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
+    pub timeout_ms: Option<u64>,
+    /// How an HTTP service is asked, and what of its allow goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<ExternalHttp>,
+}
+
+/// How an external authorization service is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalProtocol {
+    /// A request of the client's method and path, with no body, which a 200 allows.
+    Http,
+}
+
+/// How an HTTP external authorization service is asked, and what of its allow goes on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ExternalHttp {
+    /// A prefix the check's path is given before the request's own (`/auth` asks
+    /// `/auth/orders/7` of `/orders/7`): starting with `/` and not ending with one, at most
+    /// 1,024 bytes of what a path may hold. Left out, the request's path as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The request's headers the service is sent beside `Host` and `Authorization`, which it
+    /// always is; at most 64, each once, none of the gateway's own (`Content-Length`,
+    /// `Connection`, …).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(length(max = MOST_EXTERNAL_HEADERS)))]
+    pub allowed_headers: Vec<String>,
+    /// The allow's headers copied onto the request to the backend, each in place of the
+    /// client's of its name, which is taken off whether or not the allow has one: a header
+    /// named here comes from the service or not at all. Each is also what the request
+    /// establishes as `auth.external["name"]`, for its limits. Left out, none: at most 64,
+    /// each once, none of the gateway's own (`Host`, `Content-Length`, `X-Request-ID`, …).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(length(max = MOST_EXTERNAL_HEADERS)))]
+    pub allowed_response_headers: Vec<String>,
 }
 
 /// A rule's basic authentication: of which set of users, the realm it says it is, and
@@ -262,13 +349,34 @@ pub struct JwtAuth {
     pub forward_token: bool,
 }
 
-/// What a rule asks of its requests, checked: a client certificate, a method, or both.
+/// What a rule asks of its requests, checked: a client certificate, a method, an external
+/// service, or any of them together.
 #[derive(Debug, Clone)]
 pub struct CompiledAuth {
     /// The client certificate its requests' connections must have shown, checked first.
     pub client_certificate: Option<CompiledClientCertificate>,
     /// The method its requests must pass beside it.
     pub method: Option<CompiledMethod>,
+    /// The service asked last, once the rest has passed.
+    pub external: Option<Box<CompiledExternal>>,
+}
+
+/// A rule's external authorization, checked.
+#[derive(Debug, Clone)]
+pub struct CompiledExternal {
+    /// The service's upstream.
+    pub upstream: UpstreamId,
+    /// How long it is waited for.
+    pub timeout: Duration,
+    /// The prefix its check's path is given, if any.
+    pub path: Option<Box<str>>,
+    /// The request's headers it is sent beside `Host` and `Authorization`.
+    pub allowed_headers: Box<[HeaderName]>,
+    /// The allow's headers copied onto the request in place of the client's.
+    pub allowed_response_headers: Box<[HeaderName]>,
+    /// Those of them its rule's limits read, by lower-case name, each once: all that is
+    /// kept of the allow for a request ([07 §2](../../../docs/07-config-and-dsl.md)).
+    pub read: Box<[Box<str>]>,
 }
 
 /// A rule's method of authentication, checked.
@@ -311,15 +419,16 @@ impl CompiledAuth {
     /// fields a limit's key may read.
     #[must_use]
     pub fn establishes(&self, needs: Method) -> bool {
-        if needs == Method::Certificate {
-            return self.client_certificate.is_some();
+        match needs {
+            Method::Certificate => self.client_certificate.is_some(),
+            Method::External => self.external.is_some(),
+            Method::Jwt | Method::ApiKey | Method::Basic => matches!(
+                (&self.method, needs),
+                (Some(CompiledMethod::Jwt { .. }), Method::Jwt)
+                    | (Some(CompiledMethod::ApiKey { .. }), Method::ApiKey)
+                    | (Some(CompiledMethod::Basic { .. }), Method::Basic)
+            ),
         }
-        matches!(
-            (&self.method, needs),
-            (Some(CompiledMethod::Jwt { .. }), Method::Jwt)
-                | (Some(CompiledMethod::ApiKey { .. }), Method::ApiKey)
-                | (Some(CompiledMethod::Basic { .. }), Method::Basic)
-        )
     }
 
     /// The header its method's credential is read from, by its lower-case name, and what a
@@ -679,13 +788,15 @@ fn each(of: usize) -> &'static str {
 /// The longest realm a rule may say.
 const LONGEST_REALM: usize = 128;
 
-/// What `auth` asks of a rule's requests, checked against `issuers`, `api_keys` and
-/// `users`; every problem pushed to `errors` at `place`, the rule's.
+/// What `auth` asks of a rule's requests, checked against `issuers`, `api_keys`, `users`
+/// and the config's upstreams, `upstream_ids`; every problem pushed to `errors` at `place`,
+/// the rule's.
 pub(crate) fn rule_auth(
     auth: Option<&RuleAuth>,
     issuers: &CompiledIssuers,
     api_keys: &CompiledApiKeySets,
     users: &CompiledUserSets,
+    upstream_ids: &BTreeMap<&str, UpstreamId>,
     place: &Place,
     errors: &mut Vec<ConfigError>,
 ) -> Option<CompiledAuth> {
@@ -694,10 +805,26 @@ pub(crate) fn rule_auth(
         .method
         .as_ref()
         .map(|method| rule_method(method, issuers, api_keys, users, place, errors));
+    let external = match &auth.external {
+        Some(external) => match rule_external(external, upstream_ids, place, errors) {
+            Some(compiled) => Some(Box::new(compiled)),
+            None => {
+                return Some(CompiledAuth {
+                    client_certificate: None,
+                    method: Some(CompiledMethod::Invalid(
+                        "external authorization that cannot be served".into(),
+                    )),
+                    external: None,
+                });
+            }
+        },
+        None => None,
+    };
     let Some(certificate) = &auth.client_certificate else {
         return Some(CompiledAuth {
             client_certificate: None,
             method,
+            external,
         });
     };
     let mut faults = Vec::new();
@@ -706,6 +833,7 @@ pub(crate) fn rule_auth(
         return Some(CompiledAuth {
             client_certificate: Some(compiled),
             method,
+            external,
         });
     }
     errors.extend(faults.into_iter().map(|fault| {
@@ -720,7 +848,141 @@ pub(crate) fn rule_auth(
         method: Some(CompiledMethod::Invalid(
             "client certificate names that cannot be listed".into(),
         )),
+        external: None,
     })
+}
+
+/// The headers no external check may name in its list of the allow's headers to copy: the
+/// ones no rule may change ([`edgerush_filters::RESERVED`]), and the request's ID, which is
+/// the gateway's to give (03 §5).
+fn reserved_from_the_allow(name: &HeaderName) -> bool {
+    edgerush_filters::RESERVED.contains(name) || *name == edgerush_filters::request_id::HEADER
+}
+
+/// `external` checked against the config's upstreams, `upstream_ids`; every problem pushed to
+/// `errors` at `place`, and none compiled if there was one.
+fn rule_external(
+    external: &ExternalAuth,
+    upstream_ids: &BTreeMap<&str, UpstreamId>,
+    place: &Place,
+    errors: &mut Vec<ConfigError>,
+) -> Option<CompiledExternal> {
+    let had = errors.len();
+    let upstream = upstream_ids.get(external.upstream.as_str()).copied();
+    if upstream.is_none() {
+        errors.push(place.problem(Problem::UnknownUpstream(external.upstream.clone())));
+    }
+    if external.timeout_ms == Some(0) {
+        errors.push(place.problem(Problem::AuthExternalTimeout));
+    }
+    let http = external.http.clone().unwrap_or_default();
+    if let Some(path) = &http.path
+        && !is_external_path(path)
+    {
+        errors.push(place.problem(Problem::AuthExternalPath(path.clone())));
+    }
+    let allowed_headers = external_headers(
+        &http.allowed_headers,
+        "allowed_headers",
+        |name| edgerush_filters::RESERVED.contains(name),
+        place,
+        errors,
+    );
+    let allowed_response_headers = external_headers(
+        &http.allowed_response_headers,
+        "allowed_response_headers",
+        reserved_from_the_allow,
+        place,
+        errors,
+    );
+    if errors.len() > had {
+        return None;
+    }
+    Some(CompiledExternal {
+        upstream: upstream?,
+        timeout: external
+            .timeout_ms
+            .map_or(EXTERNAL_TIMEOUT, Duration::from_millis),
+        path: http.path.map(String::into_boxed_str),
+        allowed_headers,
+        allowed_response_headers,
+        // Its rule's limits are known only once they are gathered.
+        read: Box::default(),
+    })
+}
+
+/// The headers `list` names, the list `which` of an external check: each a header's name,
+/// named once, none that `reserved` refuses, and no more than 64 of them; every problem
+/// pushed to `errors` at `place`.
+fn external_headers(
+    list: &[String],
+    which: &'static str,
+    reserved: impl Fn(&HeaderName) -> bool,
+    place: &Place,
+    errors: &mut Vec<ConfigError>,
+) -> Box<[HeaderName]> {
+    if list.len() > MOST_EXTERNAL_HEADERS {
+        errors.push(place.problem(Problem::AuthExternalHeadersTooMany {
+            list: which,
+            count: list.len(),
+        }));
+    }
+    let mut headers: Vec<HeaderName> = Vec::with_capacity(list.len());
+    for written in list {
+        let Ok(name) = HeaderName::from_bytes(written.as_bytes()) else {
+            errors.push(place.problem(Problem::AuthExternalHeader {
+                list: which,
+                name: written.clone(),
+            }));
+            continue;
+        };
+        if reserved(&name) {
+            errors.push(place.problem(Problem::AuthExternalHeaderReserved {
+                list: which,
+                name: written.clone(),
+            }));
+        } else if headers.contains(&name) {
+            errors.push(place.problem(Problem::AuthExternalHeaderTwice {
+                list: which,
+                name: written.clone(),
+            }));
+        } else {
+            headers.push(name);
+        }
+    }
+    headers.into()
+}
+
+/// Whether `path` can be the prefix an HTTP check's path is given: starting with `/` and not
+/// ending with one, at most 1,024 bytes, of what GEP-1494 lets a path hold — unreserved and
+/// sub-delimiting characters, `/`, `:`, `@`, and `%` with two hex digits.
+#[must_use]
+pub fn is_external_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() > LONGEST_EXTERNAL_PATH
+        || bytes.first() != Some(&b'/')
+        || bytes.last() == Some(&b'/')
+    {
+        return false;
+    }
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        if byte == b'%' {
+            let escaped = bytes
+                .get(at + 1..at + 3)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit));
+            if !escaped {
+                return false;
+            }
+            at += 3;
+            continue;
+        }
+        if !(byte.is_ascii_alphanumeric() || b"-/._~!$&'()*+,;=:@".contains(&byte)) {
+            return false;
+        }
+        at += 1;
+    }
+    true
 }
 
 /// What `method` asks of a rule's requests, checked as [`rule_auth`] has it.

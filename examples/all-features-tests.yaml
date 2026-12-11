@@ -145,6 +145,31 @@ tests:
         backends: [{ upstream: web_backend, weight: 1 }]
       upstream_request:
         headers: [{ name: Authorization, absent: true }]
+  - name: what the authorization service allows goes on with the account it gave
+    request:
+      listener: internal
+      client: 127.0.0.1
+      protocol: "1.1"
+      method: GET
+      url: http://localhost:8081/reports/2026
+      headers: [{ name: X-Account, value: forged }]
+      # Nothing here asks the service: the test says what it answers.
+      external: { allow: [{ name: X-Account, value: acme }] }
+    expect:
+      route: internal_status
+      rule: 2
+      forward:
+        backends: [{ upstream: web_backend, weight: 1 }]
+      upstream_request:
+        headers: [{ name: X-Account, value: acme }]
+  - name: what the authorization service denies gets its answer
+    request: { listener: internal, client: 127.0.0.1, protocol: "1.1", method: GET, url: "http://localhost:8081/reports/2026", headers: [], external: { deny: 403 } }
+    expect:
+      route: internal_status
+      rule: 2
+      answer: auth_external_denied
+      response:
+        status: 403
   - name: no token is answered 401, saying how to authenticate
     request: { listener: internal, client: 127.0.0.1, protocol: "1.1", method: GET, url: "http://localhost:8081/admin/users", headers: [], at: 1800000000 }
     expect:

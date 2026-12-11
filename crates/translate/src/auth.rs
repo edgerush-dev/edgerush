@@ -964,6 +964,7 @@ fn certificate_asked(asked: Asked, certificate: &AuthPolicyClientCertificate) ->
         auth: Some(RuleAuth {
             client_certificate: Some(ClientCertificateAuth { names }),
             method: asked.auth.and_then(|auth| auth.method),
+            external: None,
         }),
         any_certificate,
         ..asked

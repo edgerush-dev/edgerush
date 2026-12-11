@@ -447,6 +447,85 @@
         }
       ]
     },
+    "ExternalAuth": {
+      "description": "A rule's external authorization: a service asked\nwhether each request may go on, once the rest of its rule's auth has passed, spelled as\nGateway API's `ExternalAuth` filter (GEP-1494). The service allows with a 200, and the\nrequest goes on; denies with a 3xx or 4xx, which its client is answered with; and one\nthat cannot answer in time, or answers what cannot be read, refuses the request 503: it\nfails closed, never open.",
+      "type": "object",
+      "properties": {
+        "http": {
+          "description": "How an HTTP service is asked, and what of its allow goes on.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalHttp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "protocol": {
+          "description": "How it is asked: `http`.",
+          "$ref": "#/$defs/ExternalProtocol"
+        },
+        "timeout_ms": {
+          "description": "Milliseconds it is waited for, from the check's sending, a place on its upstream and\na connection included, to its answer's end; never past the request's own deadline.\n200 unless said.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1
+        },
+        "upstream": {
+          "description": "The service, by the name of one of the config's upstreams: its endpoints, balancing,\nconnections, TLS and protection are that upstream's, as any request to it has them.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "upstream",
+        "protocol"
+      ]
+    },
+    "ExternalHttp": {
+      "description": "How an HTTP external authorization service is asked, and what of its allow goes on.",
+      "type": "object",
+      "properties": {
+        "allowed_headers": {
+          "description": "The request's headers the service is sent beside `Host` and `Authorization`, which it\nalways is; at most 64, each once, none of the gateway's own (`Content-Length`,\n`Connection`, …).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64
+        },
+        "allowed_response_headers": {
+          "description": "The allow's headers copied onto the request to the backend, each in place of the\nclient's of its name, which is taken off whether or not the allow has one: a header\nnamed here comes from the service or not at all. Each is also what the request\nestablishes as `auth.external[\"name\"]`, for its limits. Left out, none: at most 64,\neach once, none of the gateway's own (`Host`, `Content-Length`, `X-Request-ID`, …).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64
+        },
+        "path": {
+          "description": "A prefix the check's path is given before the request's own (`/auth` asks\n`/auth/orders/7` of `/orders/7`): starting with `/` and not ending with one, at most\n1,024 bytes of what a path may hold. Left out, the request's path as it is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ExternalProtocol": {
+      "description": "How an external authorization service is asked.",
+      "oneOf": [
+        {
+          "description": "A request of the client's method and path, with no body, which a 200 allows.",
+          "type": "string",
+          "const": "http"
+        }
+      ]
+    },
     "Filter": {
       "description": "Something done to a request or its response.",
       "oneOf": [
@@ -1953,7 +2032,7 @@
       ]
     },
     "RuleAuth": {
-      "description": "What a rule asks of its requests before they go on: a client certificate, a method of\nauthentication, or both, the certificate checked first; or that it cannot be served.\nWritten as one mapping (`auth: { client_certificate: {...}, jwt: {...} }`).",
+      "description": "What a rule asks of its requests before they go on: a client certificate, a method of\nauthentication, an external service's leave, or any of them together, the certificate\nchecked first and the service asked last; or that it cannot be served. Written as one\nmapping (`auth: { client_certificate: {...}, jwt: {...}, external: {...} }`).",
       "type": "object",
       "properties": {
         "api_key": {
@@ -1983,6 +2062,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/ClientCertificateAuth"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "external": {
+          "description": "A service asked whether each request may go on, once the rest of `auth` has passed:\nalone, or beside a client certificate and one method.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalAuth"
             },
             {
               "type": "null"

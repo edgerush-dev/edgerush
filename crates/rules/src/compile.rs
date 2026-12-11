@@ -160,6 +160,7 @@ impl TextNode {
             Self::Field(Text::User) => Some(Method::Basic),
             Self::Field(Text::Certificate) => Some(Method::Certificate),
             Self::Named(Named::Claim, _) => Some(Method::Jwt),
+            Self::Named(Named::External, _) => Some(Method::External),
             Self::Default(value, default) => {
                 match (value.established_by(), default.established_by()) {
                     (Some(one), Some(other)) if one == other => Some(one),
@@ -358,6 +359,7 @@ fn named(path: &str) -> Option<(Named, bool)> {
         "query" => Some((Named::Query, true)),
         "cookies" => Some((Named::Cookie, true)),
         "auth.claims" => Some((Named::Claim, false)),
+        "auth.external" => Some((Named::External, false)),
         _ => None,
     }
 }
@@ -467,7 +469,7 @@ impl Checker<'_> {
         let Some(path) = dotted(base) else {
             return Err(error(
                 at,
-                "only `headers`, `query`, `cookies` and `auth.claims` take `[…]`",
+                "only `headers`, `query`, `cookies`, `auth.claims` and `auth.external` take `[…]`",
             ));
         };
         let Some((field, said)) = named(&path) else {
@@ -482,7 +484,7 @@ impl Checker<'_> {
                 "a name in quotes: values are looked up by a name the rule gives",
             ));
         };
-        let name = if field == Named::Header {
+        let name = if matches!(field, Named::Header | Named::External) {
             name.to_ascii_lowercase()
         } else {
             name.clone()

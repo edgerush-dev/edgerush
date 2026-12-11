@@ -210,6 +210,18 @@ routes:
         auth: { jwt: { issuers: [example_idp] } }
         forward:
           backends: [{ upstream: web_backend, weight: 1 }]
+      # Asks the service `authz` whether each request may go on, at its path after /check:
+      # allowed, the request goes on with the `X-Account` the service gave, the client's own
+      # taken off; denied, the client gets the service's answer; a service that cannot say
+      # within 200 ms refuses it 503.
+      - matches: [{ path: { prefix: /reports } }]
+        auth:
+          external:
+            upstream: authz
+            protocol: http
+            http: { path: /check, allowed_response_headers: [x-account] }
+        forward:
+          backends: [{ upstream: web_backend, weight: 1 }]
 
 tcp_routes:
   - name: raw_forward
@@ -253,6 +265,11 @@ upstreams:
 
   canary:
     endpoints: { listed: ["127.0.0.1:9002"] }
+    load_balancer: round_robin
+
+  # An external authorization service, asked as any upstream is.
+  authz:
+    endpoints: { listed: ["127.0.0.1:9100"] }
     load_balancer: round_robin
 
   grpc_backend:

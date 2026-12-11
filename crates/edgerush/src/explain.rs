@@ -29,6 +29,9 @@ Request, every part of it required for an http or https listener:
                                  listener that validates clients: none, unverified,
                                  nameless, uri:NAME or dns:NAME; needed where a rule asks
                                  a client certificate
+      --external <ANSWER>        What a rule's authorization service answers it, since
+                                 none is asked: allow, or deny:STATUS (a 3xx or 4xx);
+                                 needed where a rule asks one
 
 Connection to a tls listener, or to an https one whose port listeners share, one of the
 two (a tcp listener's takes nothing, nor do a udp listener's datagrams; one whose name an
@@ -80,6 +83,7 @@ struct Options {
     connect_protocol: Option<String>,
     at: Option<String>,
     client_certificate: Option<String>,
+    external: Option<String>,
     sni: Option<String>,
     no_sni: bool,
 }
@@ -119,6 +123,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, UsageError> {
             "--connect-protocol" => "--connect-protocol",
             "--at" => "--at",
             "--client-certificate" => "--client-certificate",
+            "--external" => "--external",
             "--sni" => "--sni",
             _ => return Err(UsageError::Unexpected(arg)),
         };
@@ -133,6 +138,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, UsageError> {
             "--connect-protocol" => &mut options.connect_protocol,
             "--at" => &mut options.at,
             "--client-certificate" => &mut options.client_certificate,
+            "--external" => &mut options.external,
             "--sni" => &mut options.sni,
             _ => {
                 options.headers.push(value);
@@ -197,6 +203,7 @@ fn run(options: &Options) -> Result<String, Failed> {
         ("--connect-protocol", options.connect_protocol.is_some()),
         ("--at", options.at.is_some()),
         ("--client-certificate", options.client_certificate.is_some()),
+        ("--external", options.external.is_some()),
     ];
     let sni = [
         ("--sni", options.sni.is_some()),
@@ -280,6 +287,11 @@ fn run(options: &Options) -> Result<String, Failed> {
             .client_certificate
             .as_deref()
             .map(asked::client_certificate)
+            .transpose()?,
+        external: options
+            .external
+            .as_deref()
+            .map(asked::external)
             .transpose()?,
     };
     Ok(snapshot.explain(listener, &asked)?.text())
@@ -469,6 +481,50 @@ redirect  301 to /open
             ),
             "{stderr}"
         );
+    }
+
+    /// What a rule's authorization service answers is said as `allow` or `deny:STATUS`,
+    /// and needed where a rule asking one is reached, since none is asked.
+    #[test]
+    fn what_a_service_answers_is_said_where_a_rule_asks_one() {
+        let asking = CONFIG.replacen(
+            "    rules:\n",
+            "    rules:\n      - matches: [{ path: { prefix: /checked } }]\n        auth: { external: { upstream: fallback, protocol: http } }\n        forward: { backends: [{ upstream: fallback, weight: 1 }] }\n",
+            1,
+        );
+        let run = |test: &str, more: &[&str]| {
+            let mut args = request("web", "1.1", "GET", "http://shop.example.com/checked");
+            args.extend_from_slice(more);
+            explain_on(&asking, test, &args)
+        };
+        let (status, text, stderr) = run("allowed", &["--external", "allow"]);
+        assert_eq!((status, stderr.as_str()), (0, ""), "{text}");
+        assert!(
+            text.contains("the service allows, as the request says"),
+            "{text}"
+        );
+        let (status, text, _) = run("denied", &["--external", "deny:403"]);
+        assert_eq!(status, 0);
+        assert!(
+            text.ends_with("answer    403 auth_external_denied, the service's own answer\n"),
+            "{text}"
+        );
+        let (status, _, stderr) = run("unasked", &[]);
+        assert_eq!(status, 2);
+        assert!(
+            stderr.starts_with("error: the request reaches a rule asking an authorization service"),
+            "{stderr}"
+        );
+        for bogus in ["deny", "deny:200", "deny:500", "maybe"] {
+            let (status, _, stderr) = run("bogus", &["--external", bogus]);
+            assert_eq!(status, 2, "{bogus}");
+            assert!(
+                stderr.starts_with(&format!(
+                    "error: '{bogus}' is not what an authorization service answers"
+                )),
+                "{bogus}: {stderr}"
+            );
+        }
     }
 
     /// An `https` listener that validates clients takes what a request's client showed,

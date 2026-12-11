@@ -105,7 +105,7 @@ impl PlainRule {
                     && name
                         .bytes()
                         .all(|b| b.is_ascii_lowercase() || b == b'_' || b == b'.');
-                if !plain_name && !is_header(name) && !is_claim(name) {
+                if !plain_name && !is_header(name) && !is_claim(name) && !is_external(name) {
                     return Err(fail("key", format!("`{name}` is not a field's name")));
                 }
                 name.clone()
@@ -157,16 +157,30 @@ fn is_claim(field: &str) -> bool {
         })
 }
 
+/// Whether `field` is what an external authorization service's allow gave, written as the
+/// language writes one, `auth.external["x-account"]`: the name of the header it came in,
+/// lower case, of letters, digits and hyphens, as a request header's is.
+fn is_external(field: &str) -> bool {
+    field
+        .strip_prefix("auth.external[\"")
+        .and_then(|rest| rest.strip_suffix("\"]"))
+        .is_some_and(is_lower_header_name)
+}
+
+/// Whether `name` is a header's name as a plain key writes one: lower case, of letters,
+/// digits and hyphens.
+fn is_lower_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// Whether `field` is a request header written as the language writes one,
 /// `headers["x-api-key"]`: a header's name, lower case, of letters, digits and hyphens.
 fn is_header(field: &str) -> bool {
     field
         .strip_prefix("headers[\"")
         .and_then(|rest| rest.strip_suffix("\"]"))
-        .is_some_and(|name| {
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
+        .is_some_and(is_lower_header_name)
 }

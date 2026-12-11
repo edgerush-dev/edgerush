@@ -738,6 +738,8 @@ impl fmt::Display for OnNoRoute {
             AuthMethod::ApiKey => ("APIKey", "an API key's check"),
             AuthMethod::Basic => ("User", "basic authentication's check"),
             AuthMethod::Certificate => ("Certificate", "a client certificate's check"),
+            // No key a RateLimitPolicy writes reads what an external service's allow gave.
+            AuthMethod::External => ("External", "an external authorization service's check"),
         };
         write!(
             f,

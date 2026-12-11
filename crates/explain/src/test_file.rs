@@ -85,6 +85,39 @@ pub struct Request {
     /// reaches a rule asking a client certificate without it fails, saying so.
     #[serde(default)]
     pub client_certificate: Option<ClientCertificate>,
+    /// What its rule's external authorization service answers it, since none is asked:
+    /// `allow`, `{ allow: [headers] }` giving those headers, or `{ deny: STATUS }`, a 3xx or
+    /// 4xx. A request that reaches a rule asking one without it fails, saying so.
+    #[serde(default)]
+    pub external: Option<External>,
+}
+
+/// What an external authorization service answers, as a test says it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum External {
+    /// `allow`: it allows, giving nothing.
+    Word(ExternalWord),
+    /// `{ allow: [headers] }` or `{ deny: STATUS }`.
+    Said(ExternalSaid),
+}
+
+/// The word `allow`, and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalWord {
+    /// It allows, giving nothing.
+    Allow,
+}
+
+/// What an external authorization service answers, said whole.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExternalSaid {
+    /// It allows, giving these headers.
+    Allow(Vec<Header>),
+    /// It denies, with this status.
+    Deny(u16),
 }
 
 /// What a client showed at its handshake, as a test says it.
@@ -282,8 +315,10 @@ pub struct HeaderExpected {
     pub absent: Option<bool>,
 }
 
-/// The reasons the request core answers a request itself for, as the metrics name them.
-const ANSWERS: [&str; 38] = [
+/// The reasons the request core answers a request itself for, as the metrics name them;
+/// and a denial by a rule's external authorization service, as a test says the service
+/// answers.
+const ANSWERS: [&str; 39] = [
     "bad_host",
     "bad_path",
     "bad_connection",
@@ -322,6 +357,7 @@ const ANSWERS: [&str; 38] = [
     "auth_certificate_missing",
     "auth_certificate_unverified",
     "auth_certificate_not_taken",
+    "auth_external_denied",
 ];
 
 /// The reasons a `tcp` or `tls` connection is refused for, as the metrics name them.
@@ -733,6 +769,21 @@ fn for_listener(test: &Test, listener: &CompiledListener) -> Vec<Problem> {
     problems
 }
 
+/// What a test says its rule's external service answers, as a request says it.
+fn external(said: &External) -> Result<asked::Said, Invalid> {
+    match said {
+        External::Word(ExternalWord::Allow) => Ok(asked::Said::Allow(Vec::new())),
+        External::Said(ExternalSaid::Allow(headers)) => headers
+            .iter()
+            .map(|header| asked::answer_header(&header.name, &header.value))
+            .collect::<Result<_, _>>()
+            .map(asked::Said::Allow),
+        External::Said(ExternalSaid::Deny(status)) => asked::denial(*status)
+            .map(asked::Said::Deny)
+            .ok_or_else(|| Invalid::External(format!("deny: {status}"))),
+    }
+}
+
 /// What a test sends its listener, made for the listener: every field the listener's kind
 /// needs, none it does not, and each one what it can be.
 fn asked(request: &Request, snapshot: &Snapshot) -> Result<Asking, Problem> {
@@ -749,6 +800,7 @@ fn asked(request: &Request, snapshot: &Snapshot) -> Result<Asking, Problem> {
         ("connect_protocol", request.connect_protocol.is_some()),
         ("at", request.at.is_some()),
         ("client_certificate", request.client_certificate.is_some()),
+        ("external", request.external.is_some()),
     ];
     let unwanted = |given: &[(&'static str, bool)]| {
         given
@@ -818,6 +870,7 @@ fn asked(request: &Request, snapshot: &Snapshot) -> Result<Asking, Problem> {
             ClientCertificate::Named(CertificateNamed::Uri(name)) => Shown::Uri(name.clone()),
             ClientCertificate::Named(CertificateNamed::Dns(name)) => Shown::Dns(name.clone()),
         }),
+        external: request.external.as_ref().map(external).transpose()?,
     };
     // What only the listener can say of the request: its scheme, HTTP/3, a connect
     // protocol, an SNI.
@@ -1047,6 +1100,48 @@ tls_routes:
             assert!(
                 file.prepare(&snapshot()).is_ok(),
                 "{rejection:?} answers as {reason}, which a test cannot expect"
+            );
+        }
+    }
+
+    /// What a rule's service answers is said as `allow`, an allow giving headers, or a
+    /// denial of a 3xx or 4xx; anything else is refused with its line.
+    #[test]
+    fn what_the_service_answers_is_said_one_of_three_ways() {
+        let request = |external: &str| {
+            format!(
+                "{{ listener: web, client: 203.0.113.7, protocol: \"1.1\", method: GET, url: \"http://shop.example.com/cart\", headers: [], external: {external} }}"
+            )
+        };
+        let expect = FORWARD;
+        for external in [
+            "allow",
+            "{ allow: [{ name: X-Account, value: acme }] }",
+            "{ deny: 302 }",
+            "{ deny: 499 }",
+        ] {
+            let yaml = format!("tests:\n{}", test("a", &request(external), expect));
+            let file = read(yaml.as_bytes()).unwrap();
+            assert!(file.prepare(&snapshot()).is_ok(), "{external}");
+        }
+        for (external, said) in [
+            (
+                "{ deny: 200 }",
+                "'deny: 200' is not what an authorization service answers",
+            ),
+            (
+                "{ deny: 503 }",
+                "'deny: 503' is not what an authorization service answers",
+            ),
+            (
+                "{ allow: [{ name: 'x y', value: a }] }",
+                "'x y' is not a header name",
+            ),
+        ] {
+            let mistakes = mistakes(&[test("a", &request(external), expect)]);
+            assert!(
+                mistakes.iter().any(|(_, mistake)| mistake.contains(said)),
+                "{external}: {mistakes:?}"
             );
         }
     }

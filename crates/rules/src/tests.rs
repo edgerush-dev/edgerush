@@ -27,6 +27,7 @@ struct Request {
     query: Vec<(String, String)>,
     cookies: Vec<(String, String)>,
     claims: Vec<(String, String)>,
+    external: Vec<(String, String)>,
 }
 
 impl Default for Request {
@@ -51,6 +52,7 @@ impl Default for Request {
             query: Vec::new(),
             cookies: Vec::new(),
             claims: Vec::new(),
+            external: Vec::new(),
         }
     }
 }
@@ -87,6 +89,7 @@ impl Context for Request {
             Named::Query => &self.query,
             Named::Cookie => &self.cookies,
             Named::Claim => &self.claims,
+            Named::External => &self.external,
         };
         values
             .iter()
@@ -999,6 +1002,7 @@ fn auth_results_are_keys() {
         user: Some("ops".into()),
         principal: Some(("https://idp.example/".into(), "248289761001".into())),
         claims: vec![("tenant".into(), "acme".into())],
+        external: vec![("x-account".into(), "acme-parent".into())],
         ..Request::default()
     };
     let key = |source: &str| rule(None, source, "10");
@@ -1006,6 +1010,10 @@ fn auth_results_are_keys() {
         ("auth.api_key", KeyValue::Text("partner-k3")),
         ("auth.user", KeyValue::Text("ops")),
         (r#"auth.claims["tenant"]"#, KeyValue::Text("acme")),
+        (
+            r#"auth.external["x-account"]"#,
+            KeyValue::Text("acme-parent"),
+        ),
         (
             "auth.principal",
             KeyValue::Principal {
@@ -1027,10 +1035,29 @@ fn auth_results_are_keys() {
             "{source}"
         );
     }
-    // A claim the token lacks is as missing as no token.
+    // A claim the token lacks is as missing as no token, and so is a header the service's
+    // allow did not give.
     assert_eq!(
         key(r#"auth.claims["plan"]"#).evaluate(&passed, &Data::default()),
         Outcome::Unkeyed
+    );
+    assert_eq!(
+        key(r#"auth.external["x-tier"]"#).evaluate(&passed, &Data::default()),
+        Outcome::Unkeyed
+    );
+}
+
+/// What the external service's allow gave is read by its header's name in any case, as a
+/// header is: the names it is kept by are lower case.
+#[test]
+fn an_external_value_is_read_by_its_name_in_lower_case() {
+    let passed = Request {
+        external: vec![("x-account".into(), "acme-parent".into())],
+        ..Request::default()
+    };
+    assert_eq!(
+        rule(None, r#"auth.external["X-Account"]"#, "10").evaluate(&passed, &Data::default()),
+        applies(KeyValue::Text("acme-parent"), 10)
     );
 }
 
@@ -1076,7 +1103,9 @@ fn a_key_says_which_authentication_it_needs() {
         ("auth.api_key", Some(Method::ApiKey)),
         ("auth.user", Some(Method::Basic)),
         ("auth.certificate", Some(Method::Certificate)),
+        (r#"auth.external["x-account"]"#, Some(Method::External)),
         (r#"auth.api_key ?? auth.user"#, None),
+        (r#"auth.external["x-account"] ?? auth.api_key"#, None),
         (r#"auth.claims["tenant"] ?? "shared""#, None),
         ("auth.account", None),
         ("client", None),
@@ -1107,6 +1136,10 @@ fn a_key_says_what_it_reads_by_name() {
             (Named::Claim, "tenant".into()),
             (Named::Claim, "org".into())
         ]
+    );
+    assert_eq!(
+        reads(r#"auth.external["X-Account"]"#),
+        [(Named::External, "x-account".into())]
     );
     for source in ["client", "auth.principal", "auth.api_key", r#""shared""#] {
         assert_eq!(reads(source), [], "{source}");
@@ -1142,6 +1175,7 @@ fn plain_rules_take_claims_and_the_principal() {
         "auth.principal",
         "auth.user",
         "auth.api_key",
+        r#"auth.external["x-account"]"#,
     ] {
         assert!(plain(key).compile(&schema()).is_ok(), "{key}");
     }
@@ -1153,6 +1187,10 @@ fn plain_rules_take_claims_and_the_principal() {
         r#"auth.claims["a"b"]"#,
         "auth.claims",
         r#"auth.claims['tenant']"#,
+        r#"auth.external["X-Account"]"#,
+        r#"auth.external["x account"]"#,
+        r#"auth.external[""]"#,
+        "auth.external",
     ] {
         let error = plain(key).compile(&schema()).unwrap_err();
         assert_eq!(error.field, "key", "{key}");

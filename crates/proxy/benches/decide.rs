@@ -29,9 +29,9 @@ use edgerush_config::{Compiled, Config, compile};
 use edgerush_proxy::map_head::MapHead;
 use edgerush_proxy::storage::{LIMIT, Storage};
 use edgerush_proxy::upstream::h1::blocks::{Blocks, Sizes};
-use edgerush_proxy::{Asked, Client, JwtKeys, Showed, decide};
+use edgerush_proxy::{Asked, Client, Decision, JwtKeys, Showed, decide, resume};
 use http::request::Parts;
-use http::{HeaderValue, Request};
+use http::{HeaderName, HeaderValue, Request};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use std::cell::RefCell;
 use std::hint::black_box;
@@ -258,6 +258,24 @@ fn certified() -> Compiled {
     compile(&config).expect("valid config")
 }
 
+/// The shop with a rule `/orders` that asks the service `authz`, its path after `/check`,
+/// copying `x-account` from its allow.
+fn asking() -> Compiled {
+    let yaml = SHOP
+        .replacen(
+            "    rules:\n",
+            "    rules:\n      - matches:\n          - path: { prefix: /orders }\n        auth: { external: { upstream: authz, protocol: http, http: { path: /check, allowed_response_headers: [x-account] } } }\n        forward:\n          backends:\n            - { upstream: pages, weight: 1 }\n",
+            1,
+        )
+        .replacen(
+            "upstreams:\n",
+            "upstreams:\n  authz: { load_balancer: p2c, endpoints: { listed: [\"127.0.0.1:9001\"] } }\n",
+            1,
+        );
+    let config: Config = serde_saphyr::from_str(&yaml).expect("valid YAML");
+    compile(&config).expect("valid config")
+}
+
 /// A client whose certificate verified at its handshake, giving it `name`.
 fn verified(name: &str) -> Client {
     let client = peer();
@@ -273,6 +291,13 @@ fn verified(name: &str) -> Client {
 /// names of the core's own functions, which iai-callgrind then stops counting in (10 §3).
 fn draw() -> u64 {
     0x9E37_79B9_7F4A_7C15
+}
+
+/// The clock a rule with auth reads. A function of its own, as [`draw`] is: a closure written
+/// in the benchmark named the request core's routing closure after the benchmark, which
+/// stopped iai-callgrind counting inside it, and routing went uncounted.
+fn clock() -> u64 {
+    0
 }
 
 // The config and the head are handed back so that dropping them is not measured.
@@ -433,7 +458,7 @@ fn request_core(
             black_box(&mut head),
             black_box(&client),
             &mut draw,
-            &mut || 0,
+            &mut clock,
             Some(&ID),
         )
         .is_ok(),
@@ -442,5 +467,73 @@ fn request_core(
     (snapshot, client, head, forwarded)
 }
 
-library_benchmark_group!(name = core; benchmarks = request_core);
+/// What the service's allow gives, made beforehand.
+fn given() -> Vec<(HeaderName, HeaderValue)> {
+    vec![(
+        HeaderName::from_static("x-account"),
+        HeaderValue::from_static("acme"),
+    )]
+}
+
+// A request to a rule asking a service: deciding up to the check, and, where the service
+// allowed it with `given`, the rest. The service itself is not asked: that is a request of
+// its own, measured as any request is.
+#[library_benchmark]
+#[bench::external_rule_stops_to_ask(
+    asking(),
+    peer(),
+    mapped(head("/orders/42?expand=items", Some("shop.example.com"))),
+    None
+)]
+#[bench::external_rule_stops_and_goes_on(
+    asking(),
+    peer(),
+    mapped(head_with(
+        "/orders/42?expand=items",
+        Some("shop.example.com"),
+        &[("x-account", "forged")]
+    )),
+    Some(given())
+)]
+#[bench::asking_shop_without_auth(
+    asking(),
+    peer(),
+    mapped(head("/pages/about?lang=en", Some("shop.example.com"))),
+    None
+)]
+fn asked_core(
+    snapshot: Compiled,
+    client: Client,
+    mut head: MapHead,
+    given: Option<Vec<(HeaderName, HeaderValue)>>,
+) -> (Compiled, Client, MapHead, bool) {
+    let Some(listener) = snapshot.listeners().first() else {
+        return (snapshot, client, head, false);
+    };
+    let decided = decide(
+        black_box(&snapshot),
+        &JwtKeys::default(),
+        listener,
+        black_box(&mut head),
+        black_box(&client),
+        &mut draw,
+        &mut clock,
+        Some(&ID),
+    );
+    let forwarded = match (decided, &given) {
+        (Ok(Decision::Check(checking)), Some(given)) => resume(
+            black_box(&snapshot),
+            listener,
+            black_box(&mut head),
+            &mut draw,
+            *checking,
+            black_box(given),
+        )
+        .is_ok(),
+        (decided, _) => decided.is_ok(),
+    };
+    (snapshot, client, head, forwarded)
+}
+
+library_benchmark_group!(name = core; benchmarks = request_core, asked_core);
 main!(library_benchmark_groups = core);

@@ -13,6 +13,9 @@ use edgerush_proxy::{Decision, Rejection};
 use http::header::HeaderMap;
 use http::{StatusCode, Version};
 
+/// What a request its rule's external service denied is answered for.
+const DENIED: &str = "auth_external_denied";
+
 /// What a test came to.
 #[derive(Debug)]
 pub struct Ran {
@@ -100,6 +103,17 @@ fn request(
                 explanation: String::new(),
             });
         }
+        // Nor without what its rule's service answers, which is not asked: the check was
+        // not run.
+        Err(Unexplained::Unasked) => {
+            return Ok(Ran {
+                differences: vec![
+                    "external: none said, and the request reaches a rule asking an authorization service, which is not asked here: the check was not run"
+                        .to_owned(),
+                ],
+                explanation: String::new(),
+            });
+        }
         explained => explained?,
     };
     let mut differences = Differences::default();
@@ -174,6 +188,9 @@ fn request(
         (_, _, Some(answer), Err(rejection)) => {
             differ("answer", answer.clone(), rejection.reason().to_owned());
         }
+        (_, _, Some(answer), Ok(Decision::Check(_))) => {
+            differ("answer", answer.clone(), DENIED.to_owned());
+        }
         (forward, redirect, answer, decided) => {
             let expected = if forward.is_some() {
                 "forward".to_owned()
@@ -189,6 +206,7 @@ fn request(
                     redirected.status.as_u16(),
                     String::from_utf8_lossy(redirected.location.as_bytes())
                 ),
+                Ok(Decision::Check(_)) => format!("answer {DENIED}"),
                 Err(rejection) => format!("answer {}", rejection.reason()),
             };
             differ("outcome", expected, got);
@@ -196,7 +214,13 @@ fn request(
     }
 
     if let Some(response) = &expect.response
-        && let Some(got) = answer(listener, asked, decided, upstream_answer)
+        && let Some(got) = answer(
+            listener,
+            asked,
+            decided,
+            explained.denied(),
+            upstream_answer,
+        )
     {
         if let Some(status) = response.status {
             differ(
@@ -225,6 +249,7 @@ fn answer(
     listener: &CompiledListener,
     asked: &Asked,
     decided: Result<&Decision<'_>, Rejection>,
+    denied: Option<StatusCode>,
     stated: Option<&UpstreamAnswer>,
 ) -> Option<http::Response<()>> {
     // Read from the head as the client sent it, as `serve` reads it.
@@ -258,6 +283,11 @@ fn answer(
                 redirected.rule.response_headers.as_ref(),
             );
         }
+        // Its service's denial, whose headers and body a test does not state.
+        Ok(Decision::Check(_)) if call => {
+            way_back::call_denied(&mut answer, denied?);
+        }
+        Ok(Decision::Check(_)) => *answer.status_mut() = denied?,
         Err(rejection) if call => way_back::call_rejected(&mut answer, rejection),
         Err(Rejection::MaxForwards { options }) => {
             // A map takes every field it is given: nothing fails.

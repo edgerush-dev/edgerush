@@ -1,11 +1,12 @@
 //! A request, from its head to its answer: directed by the config in force, admitted, and
 //! answered by its upstream or by the data plane itself.
 
+use super::external::Asked;
 use super::logged::{Logging, logged};
 use super::{
     Body, Called, Connection, Directed, Directing, Handshake, Looking, Mirrored, Others, Pending,
     Proxy, Queued, Redirect, Snapshot, TUNNEL_IDLE, Timed, Timing, Toward, Worker, at_endpoint,
-    balance_of,
+    balance_of, external,
 };
 use crate::balance::Tried;
 use crate::connections::Kind;
@@ -533,115 +534,145 @@ impl Worker {
         // from and everything it named looks like an ordinary field, so a trailer of that
         // name would travel on ([13 §4](../../docs/13-http1-upstream.md)).
         let nominated = crate::hop_by_hop::nominated(head.outgoing());
-        let mut directed = match self.proxy.direct(
-            snapshot,
-            listener,
-            client,
-            &mut head,
-            id,
-            &self.balancing,
-            logging,
-        ) {
-            Ok(Directing::Upstream(directed)) => directed,
-            Ok(Directing::Redirect(redirect)) => {
-                return self.proxy.redirect(listener, redirect, call).into();
-            }
-            Ok(Directing::Challenged { answer, challenge }) => {
-                let mut response = self.proxy.answer_to(listener, answer, call);
-                if call.is_none()
-                    && let Some(challenge) = challenge
-                {
-                    response
-                        .headers_mut()
-                        .insert(http::header::WWW_AUTHENTICATE, challenge);
-                }
-                return response.into();
-            }
-            Ok(Directing::FinalRecipient { options }) => {
-                let mut response = self.proxy.answer(listener, Answer::MaxForwards);
-                // A map takes every field it is given: nothing here fails.
-                let _made = way_back::final_recipient_answer(&mut response, options);
-                return response.into();
-            }
-            Err(answer) => return self.proxy.answer_to(listener, answer, call).into(),
-        };
-        // The rate limits it is under, if any: decided at once from the worker's copies, or,
-        // for keys it holds no fresh copy of, by a service pod (06 §4).
-        // Dry runs are decided apart, once the others admit it (06 §2).
-        if directed.limited != 0
-            && let Some(rule) = &directed.rule
-            && let Some(address) = directed.client
+        // What its rule's service's allow gave that its limits read, if it was asked: held
+        // only until they have decided, in a block of its own, so that no wait after holds
+        // it (14 §3).
+        let mut directed;
         {
-            let requester = Requester {
-                address,
-                peer: client.peer().map(|peer| peer.ip()),
+            let kept;
+            // The client, for the limits: handed back by a check, so that its wait holds
+            // none (`ask`).
+            let from: &Client;
+            (directed, kept, from) = match self.proxy.direct(
+                snapshot,
+                listener,
+                client,
+                &mut head,
+                id,
+                &self.balancing,
+                logging,
+            ) {
+                Ok(Directing::Upstream(directed)) => (directed, None, &**client),
+                Ok(Directing::Redirect(redirect)) => {
+                    return self.proxy.redirect(listener, redirect, call).into();
+                }
+                Ok(Directing::Challenged { answer, challenge }) => {
+                    let mut response = self.proxy.answer_to(listener, answer, call);
+                    if call.is_none()
+                        && let Some(challenge) = challenge
+                    {
+                        response
+                            .headers_mut()
+                            .insert(http::header::WWW_AUTHENTICATE, challenge);
+                    }
+                    return response.into();
+                }
+                Ok(Directing::FinalRecipient { options }) => {
+                    let mut response = self.proxy.answer(listener, Answer::MaxForwards);
+                    // A map takes every field it is given: nothing here fails.
+                    let _made = way_back::final_recipient_answer(&mut response, options);
+                    return response.into();
+                }
+                // Boxed: a future is as big as its biggest state, and every request would
+                // otherwise carry room for the wait on the service.
+                Ok(Directing::Check(asking)) => {
+                    match Box::pin(self.ask(listener, client, &mut head, asking, &nominated, call))
+                        .await
+                    {
+                        Asked::Allowed {
+                            directed,
+                            kept,
+                            client,
+                        } => (directed, kept, client),
+                        Asked::Answered(answered) => return answered,
+                    }
+                }
+                Err(answer) => return self.proxy.answer_to(listener, answer, call).into(),
             };
-            let slots = directed.limit_slots.as_deref().unwrap_or_default();
-            let established = established(rule, directed.verified.as_deref(), directed.caller);
-            let certificate = certified(rule, client);
-            let dry = directed.limited & dry_runs(rule);
-            let enforced = directed.limited & !dry;
-            if enforced != 0 {
-                // With the request's fields, for a limit keyed by a header (07 §2).
-                let missing = Cell::new(0);
-                let limited = self.rate_limits(
-                    rule,
-                    enforced,
-                    KeyedBy {
-                        client: requester,
-                        fields: Some(&LookUp(head.outgoing())),
-                        established,
-                        certificate,
-                        missing: Some(&missing),
-                    },
-                );
-                // Each limit it has no key for let it through uncounted, whatever the others
-                // make of it (06 §2).
-                let unkeyed = missing.get();
-                self.count_limits(rule, unkeyed, slots, |counters| &counters.unkeyed);
-                let (admitted, said, told) = match limited {
-                    Limited::Admit => (true, None, None),
-                    Limited::Refuse(said) => (false, said, None),
-                    Limited::Later(decided) => match decided.decided().await {
-                        Ok(decided) => (decided.admitted, None, Some(decided.refused_by)),
-                        Err(why) => return self.undecided(listener, why, call).into(),
-                    },
-                    Limited::Undecided(why) => return self.undecided(listener, why, call).into(),
+            // The rate limits it is under, if any: decided at once from the worker's copies, or,
+            // for keys it holds no fresh copy of, by a service pod (06 §4).
+            // Dry runs are decided apart, once the others admit it (06 §2).
+            if directed.limited != 0
+                && let Some(rule) = &directed.rule
+                && let Some(address) = directed.client
+            {
+                let requester = Requester {
+                    address,
+                    peer: from.peer().map(|peer| peer.ip()),
                 };
-                let under = Under {
-                    rule,
-                    marked: enforced,
-                    slots,
-                };
-                if !admitted {
-                    let told = told.as_deref().unwrap_or_default();
+                let slots = directed.limit_slots.as_deref().unwrap_or_default();
+                let established = established(rule, directed.verified.as_deref(), directed.caller);
+                let certificate = certified(rule, from);
+                let given = given(rule, kept.as_deref());
+                let dry = directed.limited & dry_runs(rule);
+                let enforced = directed.limited & !dry;
+                if enforced != 0 {
+                    // With the request's fields, for a limit keyed by a header (07 §2).
+                    let missing = Cell::new(0);
+                    let limited = self.rate_limits(
+                        rule,
+                        enforced,
+                        KeyedBy {
+                            client: requester,
+                            fields: Some(&LookUp(head.outgoing())),
+                            established,
+                            certificate,
+                            external: given,
+                            missing: Some(&missing),
+                        },
+                    );
+                    // Each limit it has no key for let it through uncounted, whatever the others
+                    // make of it (06 §2).
+                    let unkeyed = missing.get();
+                    self.count_limits(rule, unkeyed, slots, |counters| &counters.unkeyed);
+                    let (admitted, said, told) = match limited {
+                        Limited::Admit => (true, None, None),
+                        Limited::Refuse(said) => (false, said, None),
+                        Limited::Later(decided) => match decided.decided().await {
+                            Ok(decided) => (decided.admitted, None, Some(decided.refused_by)),
+                            Err(why) => return self.undecided(listener, why, call).into(),
+                        },
+                        Limited::Undecided(why) => {
+                            return self.undecided(listener, why, call).into();
+                        }
+                    };
+                    let under = Under {
+                        rule,
+                        marked: enforced,
+                        slots,
+                    };
+                    if !admitted {
+                        let told = told.as_deref().unwrap_or_default();
+                        let by = KeyedBy {
+                            client: requester,
+                            fields: Some(&LookUp(head.outgoing())),
+                            established,
+                            certificate,
+                            external: given,
+                            missing: None,
+                        };
+                        return self.refused(listener, under, by, call, said, told).into();
+                    }
+                    self.count_limits(rule, enforced & !unkeyed, slots, |counters| {
+                        &counters.admitted
+                    });
+                }
+                if dry != 0 {
+                    let under = Under {
+                        rule,
+                        marked: dry,
+                        slots,
+                    };
                     let by = KeyedBy {
                         client: requester,
                         fields: Some(&LookUp(head.outgoing())),
                         established,
                         certificate,
+                        external: given,
                         missing: None,
                     };
-                    return self.refused(listener, under, by, call, said, told).into();
+                    self.dry_run(under, by);
                 }
-                self.count_limits(rule, enforced & !unkeyed, slots, |counters| {
-                    &counters.admitted
-                });
-            }
-            if dry != 0 {
-                let under = Under {
-                    rule,
-                    marked: dry,
-                    slots,
-                };
-                let by = KeyedBy {
-                    client: requester,
-                    fields: Some(&LookUp(head.outgoing())),
-                    established,
-                    certificate,
-                    missing: None,
-                };
-                self.dry_run(under, by);
             }
         }
         // Its deadline counts from here, a wait in its backend's queue among what it bounds
@@ -1006,7 +1037,12 @@ impl Proxy {
     /// that is, `200` and the status gRPC gives the cause, with nothing after the head — a
     /// trailers-only answer, which is how gRPC answers a call it fails before any message
     /// (15 §6). Counted by its reason either way.
-    fn answer_to(&self, listener: usize, answer: Answer, call: Option<Call>) -> Response<Body> {
+    pub(super) fn answer_to(
+        &self,
+        listener: usize,
+        answer: Answer,
+        call: Option<Call>,
+    ) -> Response<Body> {
         let mut response = self.answer(listener, answer);
         if call.is_some() {
             if let Some(counters) = self.metrics.listener(listener) {
@@ -1034,7 +1070,12 @@ impl Proxy {
     /// the answer's headers; counted among the data plane's own. A gRPC call is answered as
     /// one, as it is with the data plane's other answers
     /// ([15 §6](../../docs/15-http2-and-grpc.md)): no gRPC client follows a redirect.
-    fn redirect(&self, listener: usize, redirect: Redirect, call: Option<Call>) -> Response<Body> {
+    pub(super) fn redirect(
+        &self,
+        listener: usize,
+        redirect: Redirect,
+        call: Option<Call>,
+    ) -> Response<Body> {
         if call.is_some() {
             return self.answer_to(listener, Answer::Redirected, call);
         }
@@ -1106,6 +1147,39 @@ impl Proxy {
             }
             decided => decided?,
         };
+        match decided {
+            // Asked once the snapshot is let go of, as anything waited for is: kept whole for
+            // the rest of deciding, which must be on the config the request was routed on.
+            Decision::Check(checking) => Ok(Directing::Check(Box::new(external::Asking {
+                snapshot: Guard::into_inner(snapshot),
+                listener: came_on,
+                checking: *checking,
+                logging,
+            }))),
+            decided => self.directed(
+                &snapshot, came_on, client, head, decided, balancing, logging,
+            ),
+        }
+    }
+
+    /// What `decided` makes of a request that came in on the listener `came_on`, decided on
+    /// `snapshot`: its endpoint picked and its head made to go there, the copies its mirrors
+    /// take, its WebSocket's way; or its redirect. What it keeps of the snapshot is what
+    /// [`Self::direct`] says.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is a different thing directing needs, as for `direct`"
+    )]
+    pub(super) fn directed<H: Forwarded>(
+        &self,
+        snapshot: &Snapshot,
+        came_on: usize,
+        client: &Client,
+        head: &mut H,
+        decided: Decision<'_>,
+        balancing: &RefCell<Balancing>,
+        logging: Option<Rc<Logging>>,
+    ) -> Result<Directing, Answer> {
         let forward = match decided {
             Decision::Forward(forward) => forward,
             Decision::Redirect(redirected) => {
@@ -1129,6 +1203,8 @@ impl Proxy {
                     location: redirected.location,
                 }));
             }
+            // Asked before it is directed, never after.
+            Decision::Check(_) => return Err(Answer::AuthInvalid),
         };
         // An upstream the snapshot does not have is not known to happen.
         let upstream = forward.upstream.0;
@@ -1149,7 +1225,7 @@ impl Proxy {
         }
         let endpoints = snapshot.endpoints.get(upstream).ok_or(Answer::NoBackend)?;
         let destinations = snapshot.destinations.of(upstream);
-        let balance = balance_of(balancing, &snapshot, upstream).ok_or(Answer::NoEndpoints)?;
+        let balance = balance_of(balancing, snapshot, upstream).ok_or(Answer::NoEndpoints)?;
         let zoned = snapshot.zoned(upstream);
         // A request its rate limits may yet refuse looks at a protected upstream's endpoints
         // now and takes its slot once they admit it: it holds none while they decide, and a
@@ -1269,7 +1345,7 @@ impl Proxy {
                     counters.mirrors_nowhere.inc();
                 }
             };
-            let Some(balance) = balance_of(balancing, &snapshot, upstream) else {
+            let Some(balance) = balance_of(balancing, snapshot, upstream) else {
                 nowhere();
                 continue;
             };
@@ -1351,7 +1427,7 @@ impl Proxy {
     /// zone's, and its count; or, `later`, the one a look chose, its count taken once the
     /// request's rate limits admit it ([`Self::aim`], 25 §5). Counted as passing over a
     /// full endpoint where it did.
-    fn chosen(
+    pub(super) fn chosen(
         &self,
         balance: &balancing::Upstream,
         destinations: &[Arc<ReuseIdentity>],
@@ -1570,7 +1646,7 @@ fn unix_millis() -> u64 {
 /// What a request's authentication established under `rule`, for its limits' keys: its
 /// token's, with the claims its check was asked for, or its API key's caller; none for a
 /// rule that asks for neither.
-fn established<'r>(
+pub(super) fn established<'r>(
     rule: &'r CompiledRule,
     verified: Option<&'r Verified>,
     caller: Option<Caller>,
@@ -1586,10 +1662,24 @@ fn established<'r>(
     }
 }
 
+/// What `rule`'s external service's allow gave a request of its, `kept`, for its limits'
+/// keys: `auth.external[…]`. None where the rule asks no service, or its limits read none of
+/// it.
+fn given<'r>(
+    rule: &'r CompiledRule,
+    kept: Option<&'r [Option<HeaderValue>]>,
+) -> Option<crate::ratelimit::Given<'r>> {
+    let external = rule.auth.as_ref()?.external.as_deref()?;
+    Some(crate::ratelimit::Given {
+        names: &external.read,
+        values: kept?,
+    })
+}
+
 /// The name `client`'s certificate gives it, where `rule` asked a client certificate and a
 /// request of its passed: `auth.certificate`, for its limits' keys and its record. None
 /// where the rule asks none, or takes any certificate and took one of no name.
-fn certified<'r>(rule: &CompiledRule, client: &'r Client) -> Option<&'r str> {
+pub(super) fn certified<'r>(rule: &CompiledRule, client: &'r Client) -> Option<&'r str> {
     rule.auth.as_ref()?.client_certificate.as_ref()?;
     match client.shown()? {
         Shown::Verified(Some(name)) => Some(name.as_str()),

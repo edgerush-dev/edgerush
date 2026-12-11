@@ -18,6 +18,7 @@
 mod connection;
 mod datagrams;
 mod exchange;
+mod external;
 mod kubernetes;
 mod logged;
 mod passthrough;
@@ -158,6 +159,10 @@ enum Body {
     Logged(Box<Logged>),
     /// An answer of the data plane's own. It has no body, and never will have one.
     Empty,
+    /// An answer of the data plane's own with a body given whole: an external authorization
+    /// service's denial, passed on ([03 §5](../../docs/03-data-plane.md)). Boxed: rare, and
+    /// every answer would otherwise carry room for it.
+    Given(Box<Bytes>),
 }
 
 /// An answer held to its request's deadline: cut off, as a body that failed, if the
@@ -347,6 +352,12 @@ impl HttpBody for Body {
             }
             Self::Logged(logged) => logged.poll_frame(context),
             Self::Empty => Poll::Ready(None),
+            Self::Given(given) => {
+                if given.is_empty() {
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(Ok(Frame::data(std::mem::take(&mut **given)))))
+            }
         }
     }
 
@@ -358,6 +369,7 @@ impl HttpBody for Body {
             Self::Timed(timed) => timed.body.is_end_stream(),
             Self::Logged(logged) => logged.body.is_end_stream(),
             Self::Empty => true,
+            Self::Given(given) => given.is_empty(),
         }
     }
 
@@ -369,6 +381,7 @@ impl HttpBody for Body {
             Self::Timed(timed) => timed.body.size_hint(),
             Self::Logged(logged) => logged.body.size_hint(),
             Self::Empty => SizeHint::with_exact(0),
+            Self::Given(given) => SizeHint::with_exact(given.len() as u64),
         }
     }
 }
@@ -942,6 +955,9 @@ enum Directing {
         answer: Answer,
         challenge: Option<http::HeaderValue>,
     },
+    /// Its rule asks an external service whether it may go on, once the rest of its auth
+    /// passed (03 §5). Boxed: rare, and every request's future would otherwise hold it.
+    Check(Box<external::Asking>),
 }
 
 /// What a redirected request keeps of the snapshot it was decided on.
@@ -1003,6 +1019,29 @@ struct Directed {
 }
 
 impl Directed {
+    /// A request of the gateway's own to `endpoint` of `upstream`, a place on which it has:
+    /// under no rule, no limit and no record, never sent again. `alone` as for any request.
+    fn to(upstream: Rc<balancing::Upstream>, endpoint: Arc<ReuseIdentity>, alone: bool) -> Self {
+        Self {
+            rule: None,
+            limited: 0,
+            limit_slots: None,
+            client: None,
+            verified: None,
+            caller: None,
+            upstream,
+            alone,
+            endpoint,
+            counted: None,
+            pending: None,
+            others: None,
+            mirrors: Vec::new(),
+            websocket: None,
+            upgradable: false,
+            logging: None,
+        }
+    }
+
     /// Its backend's queue, for a request that is to wait in one.
     fn take_line(&mut self) -> Option<Box<Queued>> {
         match self.pending.take() {

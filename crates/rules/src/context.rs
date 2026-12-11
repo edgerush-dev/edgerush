@@ -59,6 +59,9 @@ pub enum Named {
     /// A verified token's claims: those of its top level that are text, as the token
     /// states them.
     Claim,
+    /// What an external authorization service's allow gave, by the lower-case name of the
+    /// header it came in: the headers its rule copies from the allow (stage 9).
+    External,
 }
 
 /// The authentication that establishes a field. A limit keyed by such a field counts only
@@ -73,6 +76,8 @@ pub enum Method {
     Basic,
     /// A client certificate: its client's name.
     Certificate,
+    /// An external authorization service: what its allow gave.
+    External,
 }
 
 /// What a request holds, as expressions read it: every answer borrowed from the request.

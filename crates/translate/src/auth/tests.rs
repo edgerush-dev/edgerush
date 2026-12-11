@@ -1606,6 +1606,7 @@ fn a_client_certificate_is_written_beside_a_token_and_its_notes_said() {
     let Some(RuleAuth {
         client_certificate: Some(certificate),
         method: Some(RuleMethod::Jwt(_)),
+        external: None,
     }) = &auth_of(&translation, "httproute/shop/other/")[0]
     else {
         panic!("{:?}", auth_of(&translation, "httproute/shop/other/"));
@@ -1621,6 +1622,7 @@ fn a_client_certificate_is_written_beside_a_token_and_its_notes_said() {
     let any = Some(RuleAuth {
         client_certificate: Some(edgerush_config::ClientCertificateAuth { names: None }),
         method: None,
+        external: None,
     });
     assert_eq!(
         auth_of(&translation, "httproute/shop/web/"),

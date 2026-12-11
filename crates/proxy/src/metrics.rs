@@ -561,10 +561,24 @@ pub(crate) enum Answer {
     AuthCertificateUnverified,
     /// Its certificate verified, of a name the rule does not take, or of none.
     AuthCertificateNotTaken,
+    /// Its rule's external authorization service denied it: answered with the service's
+    /// own status, headers and body, which take this one's place
+    /// ([03 §5](../../docs/03-data-plane.md)).
+    AuthExternalDenied,
+    /// Its rule's external authorization service did not answer within its timeout. This
+    /// and the two after it are the service unable to decide, 503: the gateway's trouble,
+    /// never a verdict on the client.
+    AuthExternalTimeout,
+    /// Its rule's external authorization service could not be asked, or said it could not
+    /// decide: no endpoint, none with room, a connection that failed, a 5xx.
+    AuthExternalUnavailable,
+    /// Its rule's external authorization service answered what cannot be read: a status
+    /// that neither allows nor denies, or an answer longer than is read of one.
+    AuthExternalInvalid,
 }
 
 impl Answer {
-    const ALL: [Self; 61] = [
+    const ALL: [Self; 65] = [
         Self::BadHost,
         Self::BadPath,
         Self::BadConnection,
@@ -626,6 +640,10 @@ impl Answer {
         Self::AuthCertificateMissing,
         Self::AuthCertificateUnverified,
         Self::AuthCertificateNotTaken,
+        Self::AuthExternalDenied,
+        Self::AuthExternalTimeout,
+        Self::AuthExternalUnavailable,
+        Self::AuthExternalInvalid,
     ];
 
     /// The status that is answered with.
@@ -652,7 +670,10 @@ impl Answer {
             | Self::QueueTimedOut
             | Self::RateLimitFull
             | Self::RateLimitTimeout
-            | Self::RateLimitUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            | Self::RateLimitUnavailable
+            | Self::AuthExternalTimeout
+            | Self::AuthExternalUnavailable
+            | Self::AuthExternalInvalid => StatusCode::SERVICE_UNAVAILABLE,
             Self::ConnectionAuth | Self::UnknownProtocol => StatusCode::NOT_IMPLEMENTED,
             Self::DeadlineExceeded | Self::UpstreamTimedOut => StatusCode::GATEWAY_TIMEOUT,
             Self::Unreachable | Self::UpstreamFailed => StatusCode::BAD_GATEWAY,
@@ -685,10 +706,12 @@ impl Answer {
             | Self::AuthBasicTooLong
             | Self::AuthBasicUnknownUser
             | Self::AuthBasicWrongPassword => StatusCode::UNAUTHORIZED,
+            // A denial's own status, whatever the service said, takes its place.
             Self::AuthAudience
             | Self::AuthCertificateMissing
             | Self::AuthCertificateUnverified
-            | Self::AuthCertificateNotTaken => StatusCode::FORBIDDEN,
+            | Self::AuthCertificateNotTaken
+            | Self::AuthExternalDenied => StatusCode::FORBIDDEN,
             Self::AuthInvalid => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -709,7 +732,7 @@ impl Answer {
             Self::AuthAudience => Some(HeaderValue::from_static(
                 "Bearer error=\"insufficient_scope\"",
             )),
-            Self::AuthUnavailable | Self::AuthInvalid => None,
+            Self::AuthUnavailable | Self::AuthInvalid | Self::AuthExternalDenied => None,
             _ if self.status() == StatusCode::UNAUTHORIZED => {
                 Some(HeaderValue::from_static("Bearer error=\"invalid_token\""))
             }
@@ -780,6 +803,10 @@ impl Answer {
             Self::AuthCertificateMissing => "auth_certificate_missing",
             Self::AuthCertificateUnverified => "auth_certificate_unverified",
             Self::AuthCertificateNotTaken => "auth_certificate_not_taken",
+            Self::AuthExternalDenied => "auth_external_denied",
+            Self::AuthExternalTimeout => "auth_external_timeout",
+            Self::AuthExternalUnavailable => "auth_external_unavailable",
+            Self::AuthExternalInvalid => "auth_external_invalid",
         }
     }
 
@@ -903,6 +930,24 @@ impl Answer {
             Self::AuthCertificateUnverified | Self::AuthCertificateNotTaken => (
                 Code::PermissionDenied,
                 "the call's client certificate is not taken",
+            ),
+            // A denied call's status is read from the service's, as Envoy reads it; this is
+            // said only for completeness.
+            Self::AuthExternalDenied => (
+                Code::PermissionDenied,
+                "the authorization service denied the call",
+            ),
+            Self::AuthExternalTimeout => (
+                Code::Unavailable,
+                "the authorization service did not answer in time",
+            ),
+            Self::AuthExternalUnavailable => (
+                Code::Unavailable,
+                "the authorization service could not be asked",
+            ),
+            Self::AuthExternalInvalid => (
+                Code::Unavailable,
+                "the authorization service's answer could not be read",
             ),
         }
     }

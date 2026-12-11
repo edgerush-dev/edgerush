@@ -812,18 +812,19 @@ fn rule_limits(
     limits
 }
 
-/// The claims `limits`' keys read, each once, in the order they are first read: what a
-/// token's check is asked for, so that a limit keyed by one finds it at its place.
-fn claims_read(limits: &[Arc<CompiledLimit>]) -> Box<[Box<str>]> {
-    let mut claims: Vec<Box<str>> = Vec::new();
+/// The names of `field` that `limits`' keys read, each once, in the order they are first
+/// read: the claims a token's check is asked for, so that a limit keyed by one finds it at
+/// its place; what of an external service's allow is kept.
+fn read_by_name(limits: &[Arc<CompiledLimit>], field: edgerush_rules::Named) -> Box<[Box<str>]> {
+    let mut read: Vec<Box<str>> = Vec::new();
     for limit in limits {
-        for (field, name) in limit.rule.key_reads() {
-            if field == edgerush_rules::Named::Claim && !claims.iter().any(|held| **held == *name) {
-                claims.push(name.into());
+        for (named, name) in limit.rule.key_reads() {
+            if named == field && !read.iter().any(|held| **held == *name) {
+                read.push(name.into());
             }
         }
     }
-    claims.into()
+    read.into()
 }
 
 /// The limits keyed by what an authentication establishes that the config names, globally,
@@ -2066,6 +2067,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 &issuers,
                 &api_keys,
                 &users,
+                &upstream_ids,
                 &place,
                 &mut errors,
             );
@@ -2076,7 +2078,14 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 ..
             }) = &mut auth
             {
-                *claims = claims_read(&limits);
+                *claims = read_by_name(&limits, edgerush_rules::Named::Claim);
+            }
+            if let Some(CompiledAuth {
+                external: Some(external),
+                ..
+            }) = &mut auth
+            {
+                external.read = read_by_name(&limits, edgerush_rules::Named::External);
             }
             compiled_rules.push(Arc::new(CompiledRule {
                 request_headers,
@@ -2255,7 +2264,8 @@ fn senders_of(senders: &[String]) -> Result<TrustedProxies, ForwardingError> {
     TrustedProxies::new(senders.iter().map(String::as_str))
 }
 
-/// Refuses as an HTTP route's backend or mirror an upstream spoken to over UDP, which takes
+/// Refuses as an HTTP route's backend, mirror or external authorization service an upstream
+/// spoken to over UDP, which takes
 /// datagrams (24 §2), and one that sends a PROXY header: its backends expect a header first
 /// on every connection, and a connection to an HTTP upstream carries many clients'
 /// requests, on which the spec forbids one (20 §2).
@@ -2296,6 +2306,12 @@ fn http_route_upstreams(config: &Config, errors: &mut Vec<ConfigError>) {
                     };
                     errors.push(place.problem(problem));
                 }
+            }
+            // An external authorization service is asked as a backend is.
+            if let Some(external) = rule.auth.as_ref().and_then(|auth| auth.external.as_ref())
+                && let Some(problem) = refused(&external.upstream)
+            {
+                errors.push(place.problem(problem));
             }
         }
     }
@@ -3928,6 +3944,46 @@ pub enum Problem {
         "`auth.basic.realm` is not 1 to 128 bytes of visible ASCII and spaces, neither `\"` nor `\\`"
     )]
     AuthRealm,
+    /// A rule's external check would wait no time at all for its service.
+    #[error("`auth.external.timeout_ms` is 0: at least 1, and 200 left out")]
+    AuthExternalTimeout,
+    /// A rule's external check gives its path a prefix that cannot be one.
+    #[error(
+        "`auth.external.http.path`: `{0}` is not a path's prefix: it starts with `/`, does not end with one, and holds at most 1,024 bytes of what a path may"
+    )]
+    AuthExternalPath(String),
+    /// A rule's external check names more headers in a list than it may.
+    #[error("`auth.external.http.{list}` names {count} headers, at most {most}", most = crate::auth::MOST_EXTERNAL_HEADERS)]
+    AuthExternalHeadersTooMany {
+        /// The list.
+        list: &'static str,
+        /// How many it names.
+        count: usize,
+    },
+    /// A rule's external check names, in a list of headers, what cannot be a header's name.
+    #[error("`auth.external.http.{list}`: `{name}` is not a header's name")]
+    AuthExternalHeader {
+        /// The list.
+        list: &'static str,
+        /// The name as written.
+        name: String,
+    },
+    /// A rule's external check names one of the gateway's own headers in a list.
+    #[error("`auth.external.http.{list}`: `{name}` is the gateway's own")]
+    AuthExternalHeaderReserved {
+        /// The list.
+        list: &'static str,
+        /// The name as written.
+        name: String,
+    },
+    /// A rule's external check names a header twice in a list.
+    #[error("`auth.external.http.{list}` names `{name}` twice")]
+    AuthExternalHeaderTwice {
+        /// The list.
+        list: &'static str,
+        /// The name as written, the second time.
+        name: String,
+    },
     /// A rule's API key read from `Authorization`, which is a token's.
     #[error(
         "`auth.api_key.header` is `Authorization`, a token's: an API key comes in a header of its own"

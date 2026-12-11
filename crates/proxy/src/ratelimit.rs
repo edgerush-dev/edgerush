@@ -111,6 +111,18 @@ struct ByKey<'f> {
     fields: Option<&'f dyn HeaderLookup>,
     established: Option<Established<'f>>,
     certificate: Option<&'f str>,
+    external: Option<Given<'f>>,
+}
+
+/// What an external authorization service's allow gave that a request's limits read
+/// (`auth.external[…]`): the names its rule's limits read, and each one's first value, if
+/// the allow gave one, in the same order.
+#[derive(Clone, Copy)]
+pub(crate) struct Given<'f> {
+    /// The names, lower case.
+    pub(crate) names: &'f [Box<str>],
+    /// Their values.
+    pub(crate) values: &'f [Option<http::HeaderValue>],
 }
 
 /// What a request's authentication established, for its limits' keys.
@@ -144,6 +156,9 @@ pub(crate) struct KeyedBy<'f> {
     /// The name its client certificate gives its client, where its rule asked one and it
     /// passed: `auth.certificate`, beside what a method established.
     pub(crate) certificate: Option<&'f str>,
+    /// What its rule's external service's allow gave, where its rule asks one and it
+    /// allowed: `auth.external[…]`, beside the rest.
+    pub(crate) external: Option<Given<'f>>,
     /// Where the limits it has no key for are marked, bit `n` for the `n`th of those it is
     /// under, as its keys are made: each lets it through uncounted, and counts it so
     /// (06 §2).
@@ -157,6 +172,7 @@ impl From<Requester> for KeyedBy<'_> {
             fields: None,
             established: None,
             certificate: None,
+            external: None,
             missing: None,
         }
     }
@@ -212,6 +228,12 @@ impl Context for ByKey<'_> {
                 };
                 let at = claims.iter().position(|claim| **claim == *name)?;
                 verified.claim(at)
+            }
+            Named::External => {
+                let given = self.external?;
+                let at = given.names.iter().position(|held| **held == *name)?;
+                let value = given.values.get(at)?.as_ref()?;
+                std::str::from_utf8(value.as_bytes()).ok()
             }
             Named::Query | Named::Cookie => None,
         }
@@ -1075,6 +1097,7 @@ pub(crate) fn with_keys<R, H: Held>(
         fields: client.fields,
         established: client.established,
         certificate: client.certificate,
+        external: client.external,
     };
     let mut used = 0;
     // The keys of limits with no key, bit `n` for the `n`th: first, as the rule orders them.

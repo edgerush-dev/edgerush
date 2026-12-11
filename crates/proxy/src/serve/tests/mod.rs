@@ -47,6 +47,7 @@ mod auth;
 mod datagrams;
 mod deadlines;
 mod drain;
+mod external_auth;
 mod grpc;
 mod headers;
 mod health;

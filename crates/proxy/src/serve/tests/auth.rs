@@ -513,6 +513,7 @@ async fn a_rule_asking_a_certificate_refuses_all_on_a_listener_that_validates_no
             config.routes[0].rules[0].auth = Some(edgerush_config::RuleAuth {
                 client_certificate: Some(edgerush_config::ClientCertificateAuth::default()),
                 method: None,
+                external: None,
             });
             let (front, worker) = serving_config(&config).await;
             let answer = h1_answer(

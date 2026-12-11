@@ -1262,3 +1262,300 @@ limits:
     assert!(names(&compiled, 3).is_empty());
     assert!(compiled.unplaced_limits().is_empty());
 }
+
+/// A config of one route whose rule `/api` says `auth`, beside the issuer `idp`, the
+/// upstreams `u` and `authz`, and `datagrams` (UDP) and `proxied` (PROXY headers), neither
+/// of which an HTTP request can go to.
+fn external_config(auth: &str) -> Config {
+    let yaml = format!(
+        r#"
+listeners:
+  web: {{ address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: shop
+    listeners: [web]
+    hostnames: [{{ name: shop.example.com, falls_through: false }}]
+    rules:
+      - matches: [{{ path: {{ prefix: /api }} }}]
+        {auth}
+        forward: {{ backends: [{{ upstream: u, weight: 1 }}] }}
+upstreams:
+  u: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }}
+  authz: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }}
+  datagrams: {{ protocol: udp, load_balancer: p2c, endpoints: {{ listed: [] }} }}
+  proxied: {{ proxy_protocol: v1, load_balancer: p2c, endpoints: {{ listed: [] }} }}
+issuers: {{ idp: {{ issuer: 'https://idp.example.com/', keys: {{ jwks: '{}' }} }} }}
+"#,
+        jwks()
+    );
+    serde_saphyr::from_str(&yaml).unwrap_or_else(|error| panic!("{error}\n{yaml}"))
+}
+
+/// A rule asks an external service alone, or beside a client certificate and a method: the
+/// service by its upstream, waited for 200 ms unless the rule says, its headers by name.
+#[test]
+fn a_rule_asks_an_external_service_alone_or_beside_the_rest_of_its_auth() {
+    let alone = compile(&external_config(
+        "auth: { external: { upstream: authz, protocol: http } }",
+    ))
+    .unwrap();
+    let Some(auth) = &alone.rules_of(0)[0].auth else {
+        panic!("no auth");
+    };
+    assert!(auth.method.is_none() && auth.client_certificate.is_none());
+    let external = auth.external.as_deref().expect("a service asked");
+    assert_eq!(alone.upstreams()[external.upstream.0].name, "authz");
+    assert_eq!(external.timeout, crate::EXTERNAL_TIMEOUT);
+    assert_eq!(external.timeout, std::time::Duration::from_millis(200));
+    assert!(external.path.is_none());
+    assert!(external.allowed_headers.is_empty() && external.allowed_response_headers.is_empty());
+    assert!(auth.establishes(Method::External) && !auth.establishes(Method::Jwt));
+
+    let beside = external_config(
+        "auth: { client_certificate: {}, jwt: { issuers: [idp] }, external: { upstream: authz, protocol: http, timeout_ms: 1500, http: { path: /check, allowed_headers: [X-Tenant, cookie], allowed_response_headers: [Authorization, X-Account] } } }",
+    );
+    let compiled = compile(&beside).unwrap();
+    let Some(auth) = &compiled.rules_of(0)[0].auth else {
+        panic!("no auth");
+    };
+    assert!(auth.client_certificate.is_some());
+    assert!(matches!(auth.method, Some(CompiledMethod::Jwt { .. })));
+    let external = auth.external.as_deref().expect("a service asked");
+    assert_eq!(external.timeout, std::time::Duration::from_millis(1500));
+    assert_eq!(external.path.as_deref(), Some("/check"));
+    assert_eq!(
+        external.allowed_headers.as_ref(),
+        [
+            http::HeaderName::from_static("x-tenant"),
+            http::header::COOKIE
+        ]
+    );
+    assert_eq!(
+        external.allowed_response_headers.as_ref(),
+        [
+            http::header::AUTHORIZATION,
+            http::HeaderName::from_static("x-account")
+        ]
+    );
+    for method in [Method::Certificate, Method::Jwt, Method::External] {
+        assert!(auth.establishes(method), "{method:?}");
+    }
+    // Written and read back the same.
+    let written = serde_saphyr::to_string(&beside).unwrap();
+    let read: Config = serde_saphyr::from_str(&written).unwrap();
+    assert_eq!(read, beside, "{written}");
+}
+
+/// An external check that cannot be served is refused, each problem with what it is: an
+/// upstream there is not, or one no HTTP request can go to; a timeout of nothing; a path
+/// that is no prefix; headers that are no headers, the gateway's own, named twice or too
+/// many.
+#[test]
+fn external_auth_that_cannot_be_served_is_refused() {
+    let problems_of = |external: &str| {
+        problems(&external_config(&format!(
+            "auth: {{ external: {external} }}"
+        )))
+        .into_iter()
+        .map(|(_, rule, problem)| (rule, problem))
+        .collect::<Vec<_>>()
+    };
+    let at_rule = |problem| vec![(Some(0), problem)];
+    assert_eq!(
+        problems_of("{ upstream: nowhere, protocol: http }"),
+        at_rule(Problem::UnknownUpstream("nowhere".into()))
+    );
+    assert_eq!(
+        problems_of("{ upstream: datagrams, protocol: http }"),
+        at_rule(Problem::UdpUpstream("datagrams".into()))
+    );
+    assert_eq!(
+        problems_of("{ upstream: proxied, protocol: http }"),
+        at_rule(Problem::ProxyProtocolToHttp("proxied".into()))
+    );
+    assert_eq!(
+        problems_of("{ upstream: authz, protocol: http, timeout_ms: 0 }"),
+        at_rule(Problem::AuthExternalTimeout)
+    );
+    for path in ["check", "/check/", "/", "/a b", "/%zz", "/a?b"] {
+        assert_eq!(
+            problems_of(&format!(
+                "{{ upstream: authz, protocol: http, http: {{ path: '{path}' }} }}"
+            )),
+            at_rule(Problem::AuthExternalPath(path.into())),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        problems_of(
+            "{ upstream: authz, protocol: http, http: { allowed_headers: ['x y', content-length, X-Tenant, x-tenant], allowed_response_headers: [host, X-Request-ID, transfer-encoding] } }"
+        ),
+        vec![
+            (
+                Some(0),
+                Problem::AuthExternalHeader {
+                    list: "allowed_headers",
+                    name: "x y".into()
+                }
+            ),
+            (
+                Some(0),
+                Problem::AuthExternalHeaderReserved {
+                    list: "allowed_headers",
+                    name: "content-length".into()
+                }
+            ),
+            (
+                Some(0),
+                Problem::AuthExternalHeaderTwice {
+                    list: "allowed_headers",
+                    name: "x-tenant".into()
+                }
+            ),
+            (
+                Some(0),
+                Problem::AuthExternalHeaderReserved {
+                    list: "allowed_response_headers",
+                    name: "host".into()
+                }
+            ),
+            (
+                Some(0),
+                Problem::AuthExternalHeaderReserved {
+                    list: "allowed_response_headers",
+                    name: "X-Request-ID".into()
+                }
+            ),
+            (
+                Some(0),
+                Problem::AuthExternalHeaderReserved {
+                    list: "allowed_response_headers",
+                    name: "transfer-encoding".into()
+                }
+            ),
+        ]
+    );
+    let many = (0..65)
+        .map(|n| format!("x-h{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(
+        problems_of(&format!(
+            "{{ upstream: authz, protocol: http, http: {{ allowed_response_headers: [{many}] }} }}"
+        )),
+        at_rule(Problem::AuthExternalHeadersTooMany {
+            list: "allowed_response_headers",
+            count: 65
+        })
+    );
+}
+
+/// `external` may stand beside anything but `invalid`, and `invalid` beside nothing.
+#[test]
+fn external_never_stands_beside_invalid() {
+    let yaml = |auth: &str| {
+        format!(
+            r#"
+listeners:
+  web: {{ address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: shop
+    listeners: [web]
+    hostnames: [{{ name: shop.example.com, falls_through: false }}]
+    rules:
+      - matches: [{{ path: {{ prefix: /api }} }}]
+        {auth}
+        forward: {{ backends: [{{ upstream: u, weight: 1 }}] }}
+upstreams: {{ u: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }} }}
+"#
+        )
+    };
+    let refused = yaml("auth: { external: { upstream: u, protocol: http }, invalid: broken }");
+    let error = serde_saphyr::from_str::<Config>(&refused).expect_err("refused");
+    assert!(error.to_string().contains("stands alone"), "{error}");
+    let unknown = yaml("auth: { external: { upstream: u, protocol: grpc } }");
+    assert!(serde_saphyr::from_str::<Config>(&unknown).is_err());
+}
+
+/// A path's prefix starts with `/`, does not end with one, and holds what GEP-1494 lets a
+/// path hold, escapes included; never more than 1,024 bytes.
+#[test]
+fn an_external_paths_prefix_is_a_path() {
+    for path in [
+        "/a",
+        "/auth/check",
+        "/a%2Fb",
+        "/v1:check",
+        "/~x/@y/!$&'()*+,;=",
+    ] {
+        assert!(crate::is_external_path(path), "{path}");
+    }
+    let longest = format!("/{}", "a".repeat(crate::LONGEST_EXTERNAL_PATH - 1));
+    assert!(crate::is_external_path(&longest));
+    for path in [
+        "",
+        "/",
+        "a",
+        "/a/",
+        "/a b",
+        "/a%",
+        "/a%2",
+        "/a%2g",
+        "/a?q",
+        "/a#f",
+        "/é",
+        &format!("{longest}a"),
+    ] {
+        assert!(!crate::is_external_path(path), "{path}");
+    }
+}
+
+/// A limit keyed by what the service's allow gave is on the rules that ask one, and the
+/// names it reads are what such a rule keeps of the allow, each once.
+#[test]
+fn a_limit_keyed_by_what_the_allow_gave_is_only_on_rules_asking_a_service() {
+    let yaml = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: shop
+    listeners: [web]
+    hostnames: [{ name: shop.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /external } }]
+        auth: { external: { upstream: authz, protocol: http, http: { allowed_response_headers: [x-account, x-tier] } } }
+        forward: { backends: [{ upstream: u, weight: 1 }] }
+      - matches: [{ path: { prefix: /open } }]
+        forward: { backends: [{ upstream: u, weight: 1 }] }
+upstreams:
+  u: { load_balancer: p2c, endpoints: { listed: [] } }
+  authz: { load_balancer: p2c, endpoints: { listed: [] } }
+rate_limiting: { mode: local }
+"#;
+    let mut config: Config = serde_saphyr::from_str(yaml).unwrap();
+    config.limits = Some(
+        serde_saphyr::from_str(
+            r#"
+global: { rate_limits: [per-account, per-account-again, per-client] }
+limits:
+  - { name: per-account, key: 'auth.external["x-account"]', model: { bucket: { rate: 100/s, burst: 1 } } }
+  - { name: per-account-again, key: 'auth.external["x-account"]', model: { bucket: { rate: 50/s, burst: 2 } } }
+  - { name: per-client, key: client, model: { bucket: { rate: 100/s, burst: 3 } } }
+"#,
+        )
+        .unwrap(),
+    );
+    let compiled = compile(&config).unwrap();
+    assert_eq!(
+        names(&compiled, 0),
+        ["per-account", "per-account-again", "per-client"]
+    );
+    assert_eq!(names(&compiled, 1), ["per-client"]);
+    let external = compiled.rules_of(0)[0]
+        .auth
+        .as_ref()
+        .and_then(|auth| auth.external.as_deref())
+        .expect("a service asked");
+    assert_eq!(external.read.as_ref(), [Box::<str>::from("x-account")]);
+    assert!(compiled.unplaced_limits().is_empty());
+}

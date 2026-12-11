@@ -254,24 +254,11 @@ impl Worker {
             let nominated = nominated.to_vec();
             let worker = Rc::clone(&worker);
             let _copying = tokio::task::spawn_local(async move {
-                let directed = Directed {
-                    rule: None,
-                    limited: 0,
-                    limit_slots: None,
-                    client: None,
-                    verified: None,
-                    caller: None,
-                    upstream: Rc::clone(&mirror.upstream),
+                let directed = Directed::to(
+                    Rc::clone(&mirror.upstream),
+                    Arc::clone(&mirror.endpoint),
                     alone,
-                    endpoint: Arc::clone(&mirror.endpoint),
-                    counted: None,
-                    pending: None,
-                    others: None,
-                    mirrors: Vec::new(),
-                    websocket: None,
-                    upgradable: false,
-                    logging: None,
-                };
+                );
                 // A copy given up on is let go of at once, its exchange and place with it:
                 // what sends it may be waiting for room its upstream will never give, and
                 // would learn of it only at its idle bound.

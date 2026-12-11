@@ -10,7 +10,7 @@ use edgerush_proxy::head::set_protocol;
 use http::header::{HOST, HeaderName, HeaderValue};
 use http::request::Parts;
 use http::uri::{Authority, PathAndQuery, Scheme};
-use http::{Method, Request, Uri, Version};
+use http::{Method, Request, StatusCode, Uri, Version};
 use std::fmt;
 use std::net::IpAddr;
 
@@ -45,6 +45,60 @@ pub struct Asked {
     /// reaches a rule asking a client certificate, which cannot be explained without it,
     /// and only to a listener that validates clients.
     pub client_certificate: Option<Shown>,
+    /// What its rule's external authorization service answers it (03 §5): said where it
+    /// reaches a rule that asks one, which cannot be explained without it, since nothing
+    /// here asks a service.
+    pub external: Option<Said>,
+}
+
+/// What an external authorization service answers a request, as a test or a flag says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Said {
+    /// It allows, giving these headers: those its rule copies go on to the backend.
+    Allow(Vec<(HeaderName, HeaderValue)>),
+    /// It denies, with this status, a 3xx or a 4xx, which its client is answered with.
+    Deny(StatusCode),
+}
+
+impl fmt::Display for Said {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Allow(given) if given.is_empty() => f.write_str("allows"),
+            Self::Allow(given) => {
+                f.write_str("allows, giving ")?;
+                for (at, (name, value)) in given.iter().enumerate() {
+                    if at > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{name}: {}", String::from_utf8_lossy(value.as_bytes()))?;
+                }
+                Ok(())
+            }
+            Self::Deny(status) => write!(f, "denies {}", status.as_u16()),
+        }
+    }
+}
+
+/// What an external authorization service's answer is said as, `allow` or `deny:STATUS`, a
+/// 3xx or 4xx status, as a flag gives it.
+pub fn external(text: &str) -> Result<Said, Invalid> {
+    if text == "allow" {
+        return Ok(Said::Allow(Vec::new()));
+    }
+    text.strip_prefix("deny:")
+        .and_then(|status| status.parse::<u16>().ok())
+        .and_then(denial)
+        .map(Said::Deny)
+        .ok_or_else(|| Invalid::External(text.to_owned()))
+}
+
+/// `status` as a service's denial: a 3xx or a 4xx.
+#[must_use]
+pub fn denial(status: u16) -> Option<StatusCode> {
+    (300..500)
+        .contains(&status)
+        .then(|| StatusCode::from_u16(status).ok())
+        .flatten()
 }
 
 /// What a request's client showed at its handshake, as a test says it.
@@ -164,6 +218,11 @@ pub enum Invalid {
     /// A client certificate said in no form it takes.
     #[error("'{0}' is not a client certificate: none, unverified, nameless, uri:NAME or dns:NAME")]
     ClientCertificate(String),
+    /// An external service's answer said in no form it takes.
+    #[error(
+        "'{0}' is not what an authorization service answers: allow, or deny:STATUS, a 3xx or 4xx"
+    )]
+    External(String),
     /// A client certificate said for a listener that validates no clients, which asks for
     /// none and reads none.
     #[error(
@@ -390,6 +449,7 @@ upstreams: {}
             sni: None,
             at: None,
             client_certificate: None,
+            external: None,
         }
     }
 
