@@ -359,7 +359,7 @@ and the filters' `reference` modules, the same ones the property tests use. The 
 An input that fails is saved under `fuzz/artifacts/`: fix the bug and add the input to the
 unit tests. Run a target after changing the code it covers. Being
 outside the workspace, the package is formatted on its own:
-`cargo fmt --manifest-path fuzz/Cargo.toml`.
+`cargo fmt --manifest-path fuzz/Cargo.toml`; `check.sh` fails if it is not.
 
 ## Layout
 

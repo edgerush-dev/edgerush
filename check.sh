@@ -28,6 +28,9 @@ fi
 
 say "fmt"
 cargo fmt --check
+# fuzz/ is a package outside the workspace, which the line above does not reach: a target
+# written and never formatted stayed that way until somebody ran this by hand.
+cargo fmt --manifest-path fuzz/Cargo.toml --check
 
 say "bench scripts"
 # The Python that runs the benchmarks and reads their results (bench/, bench/ratelimit/)

@@ -23,7 +23,7 @@ and NASM on Windows) and the layout of the crates.
 ## Easy to get wrong here
 
 - `fuzz/` is a package outside the workspace, so workspace commands do not reach it.
-  Format it with `cargo fmt --manifest-path fuzz/Cargo.toml`.
+  Format it with `cargo fmt --manifest-path fuzz/Cargo.toml`; `check.sh` checks that it is.
 - `vendor/quiche` and `vendor/h2` are patched copies of third-party crates; each has a
   `VENDORED.md` saying what is changed and why. Leave them alone unless the task is about
   them.

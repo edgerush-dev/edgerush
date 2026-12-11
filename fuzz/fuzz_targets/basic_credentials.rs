@@ -22,7 +22,10 @@ fuzz_target!(|input: &[u8]| {
     let meant = match values.as_slice() {
         [value] => {
             let value = value.trim_ascii();
-            let space = value.iter().position(|byte| *byte == b' ').unwrap_or(value.len());
+            let space = value
+                .iter()
+                .position(|byte| *byte == b' ')
+                .unwrap_or(value.len());
             let (scheme, rest) = value.split_at(space);
             scheme
                 .eq_ignore_ascii_case(b"Basic")
