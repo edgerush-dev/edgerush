@@ -2124,7 +2124,7 @@ async fn with_local_only_the_keys_out_of_reach_are_decided_locally() {
         .await;
 }
 
-/// The process's own buckets are swept, on the checking thread: a key full and unused for a
+/// The process's own buckets are swept, on their own thread: a key full and unused for a
 /// second is forgotten. Read from the process itself, not from the metrics a worker writes
 /// once a sweep: the key could come and go between two of those.
 #[tokio::test]

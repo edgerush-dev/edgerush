@@ -1333,8 +1333,8 @@ impl Proxy {
 
     /// The synchronous mode's side of the process for `config`: none in another mode;
     /// `running`, if it asks as `config` says, so that its workers keep their streams; else
-    /// a new one, carrying across what `running` knows of an outage, its probe thread
-    /// calling `failed` if it fails.
+    /// a new one, carrying across what `running` knows of an outage, its threads calling
+    /// `failed` if one fails.
     fn sync_for(
         &self,
         snapshot: &Snapshot,

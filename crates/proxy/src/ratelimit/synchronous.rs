@@ -33,8 +33,9 @@
 //!
 //! With `when_unreachable: local`, the keys of the owners out of reach are decided from the
 //! process's own keys, as local mode decides (`super::local`): each made full when first met
-//! without its owner and kept from one outage to the next until the sweep, on the checking
-//! thread, forgets it full and idle. Nothing is charged there while the owners answer.
+//! without its owner and kept from one outage to the next until their sweep, on a thread of
+//! its own as local mode's is, forgets it full and idle. Nothing is charged there while the
+//! owners answer.
 
 use super::local::{LocalLimiter, Process as LocalKeys};
 use super::{
@@ -61,15 +62,14 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// How many messages may wait for a stream while it is opened: past them, a key is sent
 /// another way, as if its stream were down.
 const QUEUED: usize = 1_024;
 
-/// How often the checking thread looks for seeds and members met and not yet checked, and
-/// takes the process's own keys' turn with `when_unreachable: local`.
+/// How often the checking thread looks for seeds and members met and not yet checked.
 const LOOK: Duration = Duration::from_millis(50);
 
 /// How long a connection given up for a new one is still read past the longest any ask on
@@ -130,8 +130,8 @@ enum Ended {
 impl Process {
     /// The process's synchronous mode for `config`, with `workers` workers, its own keys
     /// (with `when_unreachable: local`) within `max_key_bytes`, the cap the data plane runs
-    /// the config at, and the thread that checks its seeds and members, which calls `failed`
-    /// if it panics.
+    /// the config at, with the thread that sweeps them, and the thread that checks its seeds
+    /// and members; each calls `failed` if it panics.
     ///
     /// A reload carries an outage's state across from the `running` one: every member met,
     /// marked down or up as its checks last said, whatever else changed, and the process's
@@ -140,8 +140,9 @@ impl Process {
     ///
     /// # Errors
     ///
-    /// When the thread cannot be started, or cannot build the runtime its checks run on: a
-    /// process with no checks would mark no pod down, and sweep none of its own keys.
+    /// When a thread cannot be started, or the checks' cannot build the runtime they run on:
+    /// a process with no checks would mark no pod down, and one with no sweep would keep
+    /// every key of its own.
     pub(crate) fn start(
         config: CompiledSynchronous,
         max_key_bytes: u64,
@@ -176,7 +177,7 @@ impl Process {
         tls: Option<SslConnector>,
         runtime: fn() -> std::io::Result<tokio::runtime::Runtime>,
     ) -> std::io::Result<Arc<Self>> {
-        let process = Self::new(config, max_key_bytes, workers, running, tls);
+        let process = Self::new(config, max_key_bytes, workers, failed.clone(), running, tls)?;
         let checked = Arc::downgrade(&process);
         // The runtime is built on the thread that runs it, which says how that went before
         // the process is handed out. Built here and moved there, a thread that could not be
@@ -200,23 +201,31 @@ impl Process {
 
     /// The same, without the thread that checks: nothing marks a pod down or up. Its seeds
     /// are met from the start, so that they are checked before any worker asks them.
+    ///
+    /// Its own keys are swept by a thread of their own, as local mode's are, and never by
+    /// the thread that checks: sweeping the keys of a full cap, or evicting past it, takes
+    /// from tenths of a second to seconds (GitHub #815), and a check must not wait behind
+    /// that. Keys a `running` process hands on come with the thread that sweeps them already.
     fn new(
         config: CompiledSynchronous,
         max_key_bytes: u64,
         workers: NonZeroUsize,
+        failed: Option<Failed>,
         running: Option<&Self>,
         tls: Option<SslConnector>,
-    ) -> Arc<Self> {
+    ) -> std::io::Result<Arc<Self>> {
         let members = running.map_or_else(BTreeMap::new, |running| running.members().clone());
-        let local = (config.when_unreachable == WhenUnreachable::Local).then(|| {
-            match running.and_then(|running| running.local.as_ref()) {
+        let local = if config.when_unreachable == WhenUnreachable::Local {
+            Some(match running.and_then(|running| running.local.as_ref()) {
                 Some(local) => {
                     local.set_capacity(max_key_bytes);
                     Arc::clone(local)
                 }
-                None => LocalKeys::unswept(max_key_bytes),
-            }
-        });
+                None => LocalKeys::start(max_key_bytes, failed)?,
+            })
+        } else {
+            None
+        };
         let process = Arc::new(Self {
             members: Mutex::new(members),
             unreachable: running.map_or_else(
@@ -232,7 +241,7 @@ impl Process {
         for seed in &process.config.addresses {
             process.member_at(seed, None);
         }
-        process
+        Ok(process)
     }
 
     /// Whether it asks as `config` says, so that a reload saying the same keeps it.
@@ -473,9 +482,8 @@ impl Misses {
 /// Checks every seed and member `process`'s workers have met on `runtime`, each on a task and
 /// a stream of its own, for as long as the process is kept and the member is not gone
 /// ([`Process::drop_gone`], by the newest table the checks' streams were told); tells `failed`
-/// if it panics, as the other rate-limiting threads do (03 §2). With `when_unreachable: local`, it takes the process's
-/// own keys' turn at every look too ([`LocalKeys::turn`]), sweeping and evicting as local
-/// mode's thread does.
+/// if it panics, as the other rate-limiting threads do (03 §2). It does nothing else: the
+/// process's own keys are swept on a thread of their own ([`Process::new`]).
 fn check(
     runtime: &tokio::runtime::Runtime,
     process: &std::sync::Weak<Process>,
@@ -495,7 +503,6 @@ fn check(
     runtime.block_on(async {
         let mut look = tokio::time::interval(LOOK);
         look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut swept = Instant::now();
         let mut checking: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
         // The tables its checks' streams are told, as every pod tells each stream the tables
         // it commits: the newest says which members are gone.
@@ -510,9 +517,6 @@ fn check(
             let Some(held) = process.upgrade() else {
                 return;
             };
-            if let Some(local) = &held.local {
-                swept = local.turn(swept, Instant::now());
-            }
             let met = held.drop_gone(lock(&newest).table());
             drop(held);
             // `met` is in order, as the map keeps it.
@@ -1907,16 +1911,16 @@ mod tests {
     #[test]
     fn a_reload_carries_what_the_checks_said() {
         let one = NonZeroUsize::MIN;
-        let before = Process::new(config(20), 1 << 20, one, None, None);
+        let before = Process::new(config(20), 1 << 20, one, None, None, None).unwrap();
         before.member_at("rl-0:7000", Some(7)).health.mark(true);
         before.member_at("rl-1:7000", Some(8));
-        let after = Process::new(config(30), 1 << 20, one, Some(&before), None);
+        let after = Process::new(config(30), 1 << 20, one, None, Some(&before), None).unwrap();
         assert!(after.member_at("rl-0:7000", Some(7)).health.is_down());
         assert!(!after.member_at("rl-1:7000", Some(8)).health.is_down());
     }
 
     /// A process whose checking thread cannot build its runtime is not started: with no
-    /// checks, no pod would ever be marked down, and nothing would sweep its own keys.
+    /// checks, no pod would ever be marked down.
     #[test]
     fn a_process_whose_checks_cannot_run_is_not_started() {
         let one = NonZeroUsize::MIN;
@@ -1927,12 +1931,71 @@ mod tests {
         assert!(started.is_ok());
     }
 
+    /// The process's own keys are swept by a thread of their own, not by the thread that
+    /// checks, which a sweep would hold up: with no thread checking at all, a key past a
+    /// one-byte cap is still evicted.
+    #[tokio::test]
+    async fn its_own_keys_are_swept_though_nothing_checks() {
+        let mut config: edgerush_config::Config = serde_saphyr::from_str(
+            r#"
+listeners: { web: { address: "127.0.0.1:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate } }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: "*", falls_through: true }]
+    rules: [{ matches: [{ path: { prefix: / } }], forward: { backends: [{ upstream: u, weight: 1 }] }, rate_limits: [b] }]
+upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
+"#,
+        )
+        .unwrap();
+        config.limits = Some(
+            serde_saphyr::from_str(
+                "limits:
+  - { name: b, key: client, model: { bucket: { rate: 1/h, burst: 1 } } }
+",
+            )
+            .unwrap(),
+        );
+        let compiled = edgerush_config::compile(&config).unwrap();
+        let rule = compiled
+            .rule(edgerush_config::RuleId { route: 0, rule: 0 })
+            .unwrap();
+        let mut unreachable = self::config(20);
+        unreachable.when_unreachable = WhenUnreachable::Local;
+        let process = Process::new(unreachable, 1, NonZeroUsize::MIN, None, None, None).unwrap();
+        let keys = std::sync::Arc::clone(process.local.as_ref().expect("its own keys"));
+        // A worker's handles to the keys are kept on its own tasks.
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let limiter = crate::ratelimit::local::LocalLimiter::new(keys, 0);
+                let client = crate::forwarding::Requester {
+                    address: "203.0.113.7".parse().unwrap(),
+                    peer: None,
+                };
+                assert!(matches!(
+                    limiter.decide_all(&rule.limits, 1, client),
+                    crate::ratelimit::Limited::Admit
+                ));
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while process.usage().evicted == 0 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the key never evicted"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(process.usage().keys, 0);
+            })
+            .await;
+    }
+
     /// A member met is the same handle for every worker, and its metrics are labelled by its
     /// address. A seed's pod, once a table names it, keeps what the seed's checks said;
     /// another member at the address, its pod restarted, starts up.
     #[test]
     fn a_member_is_shared_and_shown_by_its_address() {
-        let process = Process::new(config(20), 1 << 20, NonZeroUsize::MIN, None, None);
+        let process =
+            Process::new(config(20), 1 << 20, NonZeroUsize::MIN, None, None, None).unwrap();
         let seed = process.member_at("rl-0:7000", None);
         seed.health.mark(true);
         let named = process.member_at("rl-0:7000", Some(7));
@@ -1990,7 +2053,8 @@ mod tests {
     /// Before any table, nothing is dropped.
     #[test]
     fn a_member_gone_from_the_table_and_held_by_no_worker_is_dropped() {
-        let process = Process::new(config(20), 1 << 20, NonZeroUsize::MIN, None, None);
+        let process =
+            Process::new(config(20), 1 << 20, NonZeroUsize::MIN, None, None, None).unwrap();
         let held = process.member_at("rl-1:7000", Some(1));
         drop(process.member_at("rl-2:7000", Some(2)));
         drop(process.member_at("rl-3:7000", Some(3)));
@@ -2018,9 +2082,9 @@ mod tests {
     #[test]
     fn members_carried_over_a_reload_are_kept_while_the_table_names_them() {
         let one = NonZeroUsize::MIN;
-        let before = Process::new(config(20), 1 << 20, one, None, None);
+        let before = Process::new(config(20), 1 << 20, one, None, None, None).unwrap();
         before.member_at("rl-1:7000", Some(1)).health.mark(true);
-        let after = Process::new(config(30), 1 << 20, one, Some(&before), None);
+        let after = Process::new(config(30), 1 << 20, one, None, Some(&before), None).unwrap();
         drop(before);
         after.drop_gone(None);
         after.drop_gone(Some(&table_of(&[(1, "rl-1:7000")])));
@@ -2034,7 +2098,8 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let process = Process::new(config(20), 1 << 20, NonZeroUsize::MIN, None, None);
+                let process =
+                    Process::new(config(20), 1 << 20, NonZeroUsize::MIN, None, None, None).unwrap();
                 let limiter = SyncLimiter::new(std::sync::Arc::clone(&process), 0);
                 let mut table = table_of(&[(1, "rl-1:7000"), (2, "rl-2:7000")]);
                 assert!(limiter.plane.borrow_mut().learn(table.clone()));
@@ -2067,7 +2132,8 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let process = Process::new(config(20), 1 << 20, NonZeroUsize::MIN, None, None);
+                let process =
+                    Process::new(config(20), 1 << 20, NonZeroUsize::MIN, None, None, None).unwrap();
                 let limiter = SyncLimiter::new(std::sync::Arc::clone(&process), 0);
                 let mut table = table_of(&[(1, "rl-1:7000"), (2, "rl-2:7000"), (3, "rl-3:7000")]);
                 assert!(limiter.plane.borrow_mut().learn(table.clone()));
