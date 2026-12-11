@@ -28,6 +28,8 @@ http.workspace = true
 http-body-util.workspace = true
 # The binary's allocator (`main.rs`), its transparent huge pages off.
 mimalloc.workspace = true
+# What the allocator freed handed back while the pod is quiet (`main.rs`).
+edgerush-allocator.workspace = true
 # `/metrics`, served as tonic serves gRPC: by hyper.
 hyper.workspace = true
 hyper-util.workspace = true

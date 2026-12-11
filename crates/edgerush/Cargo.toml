@@ -40,6 +40,8 @@ http.workspace = true
 k8s-openapi.workspace = true
 # The binary's allocator (`main.rs`), its transparent huge pages off.
 mimalloc.workspace = true
+# What the allocator freed handed back while the process is quiet (`main.rs`).
+edgerush-allocator.workspace = true
 # "serialize": the config the control plane writes with `--write-config`.
 serde-saphyr = { workspace = true, features = ["serialize"] }
 socket2.workspace = true

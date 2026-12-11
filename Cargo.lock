@@ -253,6 +253,7 @@ version = "0.0.0"
 dependencies = [
  "boring",
  "bytes",
+ "edgerush-allocator",
  "edgerush-certificates",
  "edgerush-config",
  "edgerush-control-service",
@@ -278,6 +279,13 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-boring",
+]
+
+[[package]]
+name = "edgerush-allocator"
+version = "0.0.0"
+dependencies = [
+ "mimalloc",
 ]
 
 [[package]]
@@ -666,6 +674,7 @@ version = "0.0.0"
 dependencies = [
  "boring",
  "bytes",
+ "edgerush-allocator",
  "edgerush-certificates",
  "edgerush-cluster",
  "edgerush-cluster-asynchronous",

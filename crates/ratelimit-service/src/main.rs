@@ -88,9 +88,10 @@ use tonic::server::NamedService;
 
 /// The pod's allocator: mimalloc, not the system's, as the data plane's is too (02 §). A pod
 /// letting go of its shards frees their keys about four times as fast as under glibc, for
-/// 7-8% less CPU at the same load (#618). It marks none of its memory for transparent huge
-/// pages (the crate's `no_thp`), and the pod turns them off for itself as it starts
-/// ([`huge_pages_off`]).
+/// 7-8% less CPU at the same load (#618). What it frees once the pod has gone quiet it hands
+/// back only when asked, and the pod asks once a second from a thread of its own
+/// (`edgerush_allocator`, #814). It marks none of its memory for transparent huge pages (the
+/// crate's `no_thp`), and the pod turns them off for itself as it starts ([`huge_pages_off`]).
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -283,6 +284,14 @@ fn run(args: impl Iterator<Item = String>) -> ExitCode {
     #[cfg(target_os = "linux")]
     if let Err(error) = huge_pages_off() {
         eprintln!("edgerush-ratelimit-service: warning: transparent huge pages left on: {error}");
+    }
+    // Before it frees what it took. A thread that could not be made leaves what the pod frees
+    // to mimalloc's own purges: said, not refused.
+    if let Err(error) = edgerush_allocator::hand_back_freed_memory(&ALLOCATOR) {
+        eprintln!(
+            "edgerush-ratelimit-service: warning: memory freed is kept while the pod is quiet: \
+             {error}"
+        );
     }
     // Before a file is opened, its config and its runtime's own among them, as the data
     // plane does: under containerd 2.x the soft limit is 1,024, for every data plane's
@@ -570,6 +579,34 @@ mod tests {
         let args = ["--config".to_owned(), missing.display().to_string()];
         assert_eq!(run(args.into_iter()), ExitCode::from(2));
         assert_eq!(transparent_huge_pages_are_disabled(), Ok(true));
+    }
+
+    /// It starts the thread that has the allocator hand back what was freed as it starts,
+    /// before its config file is read (#814).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn it_starts_handing_freed_memory_back_as_it_starts() {
+        let missing = std::env::temp_dir().join("edgerush-no-such-service.yaml");
+        let args = ["--config".to_owned(), missing.display().to_string()];
+        assert_eq!(run(args.into_iter()), ExitCode::from(2));
+        // The thread names itself as it starts, which may come after `run` has returned.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while threads_named("allocator") == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(threads_named("allocator"), 1);
+    }
+
+    /// How many of the process's threads have this name.
+    #[cfg(target_os = "linux")]
+    fn threads_named(name: &str) -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter(|task| {
+                let comm = task.as_ref().unwrap().path().join("comm");
+                std::fs::read_to_string(comm).is_ok_and(|named| named.trim_end() == name)
+            })
+            .count()
     }
 
     #[test]

@@ -32,6 +32,7 @@ boring = "5.2"
 # The buffers an answer is read into, and the frames cut from them without a copy. Already
 # in the tree through hyper and http, at the same version.
 bytes = "1.12"
+edgerush-allocator = { path = "crates/allocator" }
 # Benchmark-only: what the micro-benchmarks share (10 §3).
 edgerush-bench-support = { path = "crates/bench-support" }
 edgerush-certificates = { path = "crates/certificates" }
@@ -122,8 +123,9 @@ rustix ={ version = "1.1", default-features = false, features = ["std", "process
 # glibc, for 7-8% less CPU at the same load (#618); a data plane hands back what a burst
 # took and evicts a flood of new keys in half the time. Its transparent huge pages are off
 # ("no_thp"): a fault in memory it marks for them has the kernel compact memory first, and
-# pods waited up to 137 ms on it. Only the binaries depend on it, and the tests that run
-# their code as they run it.
+# pods waited up to 137 ms on it. Only the binaries depend on it, the tests that run their
+# code as they run it, and `edgerush-allocator`, which has it hand back what a quiet process
+# freed.
 mimalloc = { version = "0.1.52", features = ["no_thp"] }
 regex = { version = "1.13", default-features = false, features = ["std", "perf"] }
 # Finding the line feeds of a head a vector at a time; regex brings it in already.
@@ -227,8 +229,8 @@ debug = true
 inherits = "release"
 debug = true
 
-# `crates/proxy` copies these, `unsafe_code` lowered to deny for its one exception: a
-# change here goes there too.
+# `crates/proxy` and `crates/allocator` copy these, `unsafe_code` lowered to deny for each
+# one's exception: a change here goes there too.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

@@ -1,0 +1,32 @@
+[package]
+name = "edgerush-allocator"
+description = "What the binaries ask of their allocator, mimalloc, beyond allocating: what a quiet process freed handed back to the system"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The allocator whose freed memory is handed back: the binaries' own, whose C library holds
+# the functions called.
+mimalloc.workspace = true
+
+# The workspace's lints, copied, but for one: `unsafe_code` is denied here rather than
+# forbidden, so that the one exception allowed, declaring the mimalloc functions this crate
+# calls (`src/lib.rs`, 09 §3 in the docs), can be allowed where it stands. A forbid cannot be
+# allowed anywhere, and a crate taking the workspace's cannot change one. Kept in step with
+# the workspace's `[workspace.lints]` by hand.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
