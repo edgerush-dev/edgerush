@@ -123,6 +123,13 @@ fn draw() -> u64 {
     0x9E37_79B9_7F4A_7C15
 }
 
+/// The clock a rule with auth reads. A function of its own, as [`draw`] is: a closure written
+/// in a benchmark names the request core's routing closure after the benchmark, and routing
+/// is then counted only while the compiler inlines it.
+fn clock() -> u64 {
+    0
+}
+
 // Both are measured from the same bytes to the same decision: the parser's reading, then a
 // header map built of it or its lines taken down, then the request core. The config and
 // what was made are handed back so that dropping them is not measured.
@@ -181,7 +188,7 @@ fn by_raw(
             head,
             black_box(&client),
             &mut draw,
-            &mut || 0,
+            &mut clock,
             Some(&ID),
         )
         .is_ok(),
@@ -254,7 +261,7 @@ fn by_map(
             head,
             black_box(&client),
             &mut draw,
-            &mut || 0,
+            &mut clock,
             Some(&ID),
         )
         .is_ok(),
@@ -285,8 +292,8 @@ fn decided_raw(sent: &Bytes) -> RawHead {
         listener,
         &mut head,
         &peer(),
-        &mut || 0,
-        &mut || 0,
+        &mut draw,
+        &mut clock,
         Some(&ID),
     )
     .expect("decided");
@@ -316,8 +323,8 @@ fn decided_map(sent: &Bytes) -> Parts {
         listener,
         &mut parts,
         &peer(),
-        &mut || 0,
-        &mut || 0,
+        &mut draw,
+        &mut clock,
         Some(&ID),
     )
     .expect("decided");
