@@ -37,6 +37,13 @@ fn naming_file() -> std::path::PathBuf {
     file
 }
 
+/// The seeds of the pod at `own`: every other address of `all`. `Forming` names only the pods
+/// that have answered it, so one whose first answer comes after it has named the rest, as
+/// under load, is left to join by its seeds, as in Kubernetes; with none, it never would.
+fn seeds(all: &[String], own: &str) -> Vec<String> {
+    all.iter().filter(|seed| *seed != own).cloned().collect()
+}
+
 /// The same, what each pod tells a data plane's stream before `hold` held back for [`HELD`],
 /// and all that follows it on the stream behind it; served with mutual TLS if `tls` gives the
 /// authority that issues the pods' certificates, carrying [`POD_ID`], to serve the data plane
@@ -47,7 +54,8 @@ async fn held_service(hold: &Arc<Mutex<Option<Instant>>>, tls: Option<&Authority
 }
 
 /// Three pods of the store, pod `id` holding back what it tells a data planes' stream as
-/// `holds[id - 1]` says, as [`held_service`] holds it: their addresses, and the pods.
+/// `holds[id - 1]` says, as [`held_service`] holds it, each seeded with the others as the
+/// bench's pods are: their addresses, and the pods.
 async fn held_pods(
     holds: &[Arc<Mutex<Option<Instant>>>; 3],
     tls: Option<&Authority>,
@@ -70,12 +78,17 @@ async fn held_pods(
         shards: 16,
         ..StoreConfig::defaults()
     };
+    let all: Vec<String> = listeners
+        .iter()
+        .map(|(_, address)| address.clone())
+        .collect();
     let mut pods = Vec::new();
     let mut addresses = Vec::new();
     for ((id, (listener, address)), hold) in (1..).zip(listeners).zip(holds) {
         let mut mode = Pod::new(id, address.clone(), config, []);
         mode.set_life(id);
-        let pod = StorePod::start(mode, address.clone(), dial.clone(), Vec::new()).unwrap();
+        let pod =
+            StorePod::start(mode, address.clone(), dial.clone(), seeds(&all, &address)).unwrap();
         let server = Held {
             server: StoreServer::new(pod.clone()),
             hold: Arc::clone(hold),

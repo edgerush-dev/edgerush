@@ -71,11 +71,19 @@ fn naming_file() -> std::path::PathBuf {
     file
 }
 
+/// The seeds of the pod at `own`: every other address of `all`. `Forming` names only the pods
+/// that have answered it, so one whose first answer comes after it has named the rest, as
+/// under load, is left to join by its seeds, as in Kubernetes; with none, it never would.
+fn seeds(all: &[String], own: &str) -> Vec<String> {
+    all.iter().filter(|seed| *seed != own).cloned().collect()
+}
+
 impl Store {
     /// Pods served on `listeners`, each giving the address beside its listener — its own, or a
-    /// relay's in front of it — with `config`, forwarding as the service's binary has them, and
-    /// formed into one cluster by `Forming` at those addresses; once every pod is ready on one
-    /// table. Served plain, or with `tls`'s, which `Forming` dials as the controller.
+    /// relay's in front of it — with `config`, forwarding as the service's binary has them,
+    /// each seeded with the others as the bench's pods are, and formed into one cluster by
+    /// `Forming` at those addresses; once every pod is ready on one table. Served plain, or
+    /// with `tls`'s, which `Forming` dials as the controller.
     async fn formed(
         listeners: Vec<(TcpListener, String)>,
         config: &StoreConfig,
@@ -88,10 +96,20 @@ impl Store {
             .as_ref()
             .map_or(Dial::Plain, |secured| secured.forming.clone());
         let serving = tls.map(|secured| tokio::sync::watch::channel(Arc::new(secured.tls)).1);
+        let all: Vec<String> = listeners
+            .iter()
+            .map(|(_, address)| address.clone())
+            .collect();
         let mut pods = Vec::new();
         for (id, (listener, address)) in (1..).zip(listeners) {
-            let pod =
-                StorePod::spawn(id, address.clone(), *config, dial.clone(), Vec::new()).unwrap();
+            let pod = StorePod::spawn(
+                id,
+                address.clone(),
+                *config,
+                dial.clone(),
+                seeds(&all, &address),
+            )
+            .unwrap();
             pod.set_forwarding(true).await;
             let service = StoreServer::new(pod.clone());
             let server = match &serving {
