@@ -19,9 +19,14 @@ use std::time::{Duration, Instant};
 pub(crate) const SWEEP: Duration = Duration::from_secs(1);
 
 /// How often the sweep's thread looks, between sweeps, whether the keys hold more than the
-/// cap, evicting if they do: keys made faster than the cap allows pass it by at most what
-/// is made in this time, not in a [`SWEEP`] (GitHub #410). Within the cap a look reads one
-/// count.
+/// cap, evicting if they do, so that keys made faster than the cap allows do not pass it by
+/// a whole [`SWEEP`]'s worth (GitHub #410). Within the cap a look reads one count.
+///
+/// The thread cannot look while it sweeps or evicts, so such keys pass the cap by what is
+/// made in this time or in one sweep or eviction, whichever is longer. Both walk every key:
+/// a sweep about 0.18 µs a key held, an eviction 0.23–0.3 µs and freeing what it evicted up
+/// to 0.16 µs more (the Linux benchmark laptop), so with a full cap an eviction outlasts
+/// this time from 128 MiB, and a sweep from 256 MiB (GitHub #820).
 pub(crate) const CAP_LOOK: Duration = Duration::from_millis(100);
 
 /// The process's keys and the clock every worker decides them by.
@@ -272,8 +277,8 @@ mod tests {
     }
 
     /// Between sweeps the thread's turn evicts the keys past the cap at once, not at the next
-    /// sweep, so keys made faster than the sweep runs pass it only by a [`CAP_LOOK`]'s worth
-    /// (GitHub #410); a [`SWEEP`] after the last, the turn sweeps.
+    /// sweep, so that keys made faster than the cap allows do not pass it by a whole
+    /// [`SWEEP`]'s worth (GitHub #410); a [`SWEEP`] after the last, the turn sweeps.
     #[test]
     fn a_turn_between_sweeps_evicts_past_the_cap() {
         let process = Process::unswept(u64::MAX);
