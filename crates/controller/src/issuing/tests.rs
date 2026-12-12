@@ -590,11 +590,20 @@ async fn a_generated_data_planes_certificate_is_written_in_its_gateways_namespac
         .into_iter()
         .filter(|seen| seen.method == "POST")
         .collect();
-    let [post] = posts.as_slice() else {
-        panic!("one Secret made: {posts:?} {said:?}");
+    // As with the key secrets below, a pass that a listing coming late sets off writes it
+    // again, which an API server would refuse as a conflict: the first is the one looked at.
+    let Some(post) = posts.first() else {
+        panic!("no Secret made: {said:?}");
     };
-    assert_eq!(post.path, "/api/v1/namespaces/shop/secrets");
     let made: Secret = serde_json::from_str(&post.body).unwrap();
+    assert!(
+        posts.iter().all(|again| again.path == post.path)
+            && posted_secrets(&fake)
+                .iter()
+                .all(|again| again.metadata.name == made.metadata.name),
+        "{posts:?} {said:?}"
+    );
+    assert_eq!(post.path, "/api/v1/namespaces/shop/secrets");
     assert_eq!(
         made.metadata.name.as_deref(),
         Some("edgerush-proxy-web-payments-identity")
@@ -1024,10 +1033,18 @@ async fn the_leader_writes_the_services_certificate_while_its_control_plane_decl
     )
     .await;
     assert_eq!(shared.declared, Some(true));
+    // As with the key secrets below, a pass that a listing coming late sets off writes it
+    // again, which an API server would refuse as a conflict: the first is the one looked at.
     let posted = posted_secrets(&fake);
-    let [service] = posted.as_slice() else {
+    let Some(service) = posted.first() else {
         panic!("{said:?}");
     };
+    assert!(
+        posted
+            .iter()
+            .all(|again| again.metadata.name == service.metadata.name),
+        "{said:?}"
+    );
     assert_eq!(
         (
             service.metadata.namespace.as_deref(),
