@@ -144,10 +144,17 @@ impl Fake {
                         }
                         let answer = answers(&seen.method, &path);
                         let recorded = Arc::clone(&recorded);
+                        // A client can go mid-request, as one a test stops once it has seen
+                        // what it waits for does: its stream is reset, and nothing more is
+                        // read or answered. A write cut short is not recorded, as an API
+                        // server acts on none it never got whole.
                         tokio::spawn(async move {
                             if !read {
                                 let mut written = Vec::new();
-                                while let Some(Ok(chunk)) = body.data().await {
+                                while let Some(chunk) = body.data().await {
+                                    let Ok(chunk) = chunk else {
+                                        return;
+                                    };
                                     let _ = body.flow_control().release_capacity(chunk.len());
                                     written.extend_from_slice(&chunk);
                                 }
@@ -158,7 +165,9 @@ impl Fake {
                                 .status(answer.status)
                                 .body(())
                                 .unwrap();
-                            let mut stream = respond.send_response(head, false).unwrap();
+                            let Ok(mut stream) = respond.send_response(head, false) else {
+                                return;
+                            };
                             for chunk in answer.chunks {
                                 tokio::time::sleep(answer.pause).await;
                                 if stream.send_data(chunk, false).is_err() {
