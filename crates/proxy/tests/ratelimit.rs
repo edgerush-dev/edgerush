@@ -79,8 +79,16 @@ fn naming_file() -> std::path::PathBuf {
     file
 }
 
+/// The seeds of the pod at `own`: every other address of `all`. `Forming` names only the pods
+/// that have answered it, so one whose first answer comes after it has named the rest, as
+/// under load, is left to join by its seeds, as in Kubernetes; with none, it never would.
+fn seeds(all: &[String], own: &str) -> Vec<String> {
+    all.iter().filter(|seed| *seed != own).cloned().collect()
+}
+
 /// Three pods of the store, asynchronous, formed as the bench's example program forms them,
-/// once ready on one table: their addresses, the data planes' seeds.
+/// each seeded with the others as the bench's are, once ready on one table: their addresses,
+/// the data planes' seeds.
 async fn service() -> Vec<String> {
     slow_service(None).await
 }
@@ -93,14 +101,27 @@ async fn slow_service(delay: Option<Duration>) -> Vec<String> {
         shards: 16,
         ..StoreConfig::defaults()
     };
-    let mut pods = Vec::new();
-    let mut addresses = Vec::new();
-    for id in 1..=3 {
+    let mut listeners = Vec::new();
+    for _ in 0..3 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
+        listeners.push((listener, address));
+    }
+    let addresses: Vec<String> = listeners
+        .iter()
+        .map(|(_, address)| address.clone())
+        .collect();
+    let mut pods = Vec::new();
+    for (id, (listener, address)) in (1..).zip(listeners) {
         let mut mode = Pod::new(id, address.clone(), config, []);
         mode.set_life(id);
-        let pod = StorePod::start(mode, address.clone(), Dial::Plain, Vec::new()).unwrap();
+        let pod = StorePod::start(
+            mode,
+            address.clone(),
+            Dial::Plain,
+            seeds(&addresses, &address),
+        )
+        .unwrap();
         let server = Slowed {
             server: StoreServer::new(pod.clone()),
             delay: delay.unwrap_or_default(),
@@ -112,7 +133,6 @@ async fn slow_service(delay: Option<Duration>) -> Vec<String> {
                 .await;
         });
         pods.push(pod);
-        addresses.push(address);
     }
     let forming = Forming::new(&config, naming_file()).unwrap();
     let forming_at = addresses.clone();
