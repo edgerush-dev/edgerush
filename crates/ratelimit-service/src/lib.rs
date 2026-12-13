@@ -5,7 +5,7 @@
 //! - [`service_file`]: what a pod runs as, from its config file.
 //! - [`wire`]: an asynchronous entry's contract and report as protobuf, and their conversions.
 //! - [`grpc`]: what the store's calls share: the codec, the longest message, a pod's client.
-//! - [`scrape`]: a pod's metrics at `/metrics`, and its readiness at `/ready`.
+//! - [`scrape`]: a pod's metrics at `/metrics`.
 //! - [`secure`]: mutual TLS, and who may call what.
 
 pub mod cluster;

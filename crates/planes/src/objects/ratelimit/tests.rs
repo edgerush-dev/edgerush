@@ -214,7 +214,11 @@ fn its_file_is_what_the_control_plane_declares_with_no_pod_address() {
     assert_eq!(
         file(&made),
         serde_json::json!({
-            "pod": { "listen": "0.0.0.0:7000", "metrics": "0.0.0.0:9090" },
+            "pod": {
+                "listen": "0.0.0.0:7000",
+                "metrics": "0.0.0.0:9090",
+                "health": "0.0.0.0:8081",
+            },
             "store": {
                 "seeds": ["edgerush-ratelimit-payments-peers.edge.svc:7000"],
                 "shards": 64,
@@ -387,7 +391,24 @@ fn its_pods_are_ready_once_they_serve_and_rolled_one_at_a_time() {
         .as_ref()
         .unwrap();
     assert_eq!(probe.path.as_deref(), Some("/ready"));
-    assert_eq!(probe.port, IntOrString::String("metrics".to_owned()));
+    // On a port of its own, which its file has it answer on: never its metrics', whose
+    // connections anyone who reaches them can hold (#830).
+    assert_eq!(probe.port, IntOrString::String("health".to_owned()));
+    let ports: Vec<(Option<&str>, i32)> = pod(&made).containers[0]
+        .ports
+        .iter()
+        .flatten()
+        .map(|port| (port.name.as_deref(), port.container_port))
+        .collect();
+    assert_eq!(
+        ports,
+        [
+            (Some("store"), 7000),
+            (Some("metrics"), 9090),
+            (Some("health"), 8081)
+        ]
+    );
+    assert_eq!(file(&made)["pod"]["health"], "0.0.0.0:8081");
     let rolling = deployment(&made, "edgerush-ratelimit-payments")
         .spec
         .strategy

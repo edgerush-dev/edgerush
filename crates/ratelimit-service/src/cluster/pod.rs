@@ -24,6 +24,10 @@
 //! in the log, as it goes past and every [`SKEW_TOLD_AGAIN`] while it stays, and counted in
 //! [`StorePod::skewed`] (T4d3): nothing corrects for skew.
 //!
+//! Whether it is ready its task says at each tick ([`StorePod::readiness`]), for the pod's
+//! readiness probe to be answered from without asking the task: not ready from the moment
+//! the task ends, however it ends.
+//!
 //! Clients ask it through a [`StoreClient`], in-process, as data planes will through a stream
 //! for them (T5c): a request reaching a pod not its key's owner is forwarded one hop to the
 //! owner, when forwarding is on, and answered back through it; a request under several keys
@@ -331,6 +335,7 @@ pub struct StorePod {
     counts: Arc<Counts>,
     skewed: Arc<AtomicUsize>,
     load: Arc<Load>,
+    ready: watch::Receiver<bool>,
 }
 
 impl Clone for StorePod {
@@ -342,7 +347,27 @@ impl Clone for StorePod {
             counts: Arc::clone(&self.counts),
             skewed: Arc::clone(&self.skewed),
             load: Arc::clone(&self.load),
+            ready: self.ready.clone(),
         }
+    }
+}
+
+/// Whether a pod is ready, as its task says it: what [`StorePod::readiness`] follows. Not
+/// ready once dropped, as it is when the task ends, whether stopped, drained or gone with a
+/// panic.
+struct Readiness(watch::Sender<bool>);
+
+impl Readiness {
+    /// Says the pod is `ready`, waking those who follow only when that is news.
+    fn say(&self, ready: bool) {
+        self.0
+            .send_if_modified(|was| std::mem::replace(was, ready) != ready);
+    }
+}
+
+impl Drop for Readiness {
+    fn drop(&mut self) {
+        self.say(false);
     }
 }
 
@@ -450,6 +475,7 @@ impl StorePod {
         let counts = Arc::new(Counts::default());
         let skewed = Arc::new(AtomicUsize::new(0));
         let load = Arc::new(Load::default());
+        let (readiness, ready) = watch::channel(false);
         let pod = Self {
             commands: commands.clone(),
             id,
@@ -457,6 +483,7 @@ impl StorePod {
             counts: Arc::clone(&counts),
             skewed: Arc::clone(&skewed),
             load: Arc::clone(&load),
+            ready,
         };
         let running = Running {
             node,
@@ -474,6 +501,7 @@ impl StorePod {
             skews: SkewWarnings::default(),
             lapses: LapseWarnings::default(),
             skewed,
+            readiness: Readiness(readiness),
             clients: BTreeMap::new(),
             next_client: CLIENTS,
             told: (0, 0),
@@ -579,6 +607,14 @@ impl StorePod {
         self.with(|node, now| node.ready(now))
             .await
             .unwrap_or(false)
+    }
+
+    /// Whether it is ready, as its task last said: at each [`TICK`], and not ready once the
+    /// task has ended. For its readiness probe (`edgerush_control_service::health`), which
+    /// is so answered without a place in the task's queue.
+    #[must_use]
+    pub fn readiness(&self) -> watch::Receiver<bool> {
+        self.ready.clone()
     }
 
     /// Drains it: its store hands its shards on and leaves the voting set, and once drained
@@ -723,6 +759,8 @@ struct Running {
     lapses: LapseWarnings,
     /// The peers skewed now, as [`StorePod::skewed`] says.
     skewed: Arc<AtomicUsize>,
+    /// Whether it is ready, said at each tick, as [`StorePod::readiness`] follows.
+    readiness: Readiness,
     /// The clients asking it, each with where what it tells them goes.
     clients: BTreeMap<NodeId, ToClient>,
     next_client: NodeId,
@@ -848,6 +886,7 @@ impl Running {
                 self.ask_seeds();
                 self.warn_skews();
                 self.warn_lapses();
+                self.readiness.say(self.node.store().ready(now));
             }
             Taken::Command(command) => {
                 self.taken += 1;
@@ -865,6 +904,8 @@ impl Running {
         let drained = self.node.store().drained();
         if drained {
             self.hand_over();
+            // Not ready from here, rather than once what it sent has gone.
+            self.readiness.say(false);
         }
         self.busy += began.elapsed();
         if ticked {
@@ -1717,6 +1758,7 @@ mod tests {
             skews: SkewWarnings::default(),
             lapses: LapseWarnings::default(),
             skewed: Arc::default(),
+            readiness: Readiness(watch::channel(false).0),
             clients: BTreeMap::new(),
             next_client: CLIENTS,
             told: (0, 0),
@@ -2297,6 +2339,38 @@ mod tests {
             !send_from_stream(&commands, Command::Stop, &load).await,
             "the pod stopped"
         );
+    }
+
+    /// What its task says of its readiness reaches those who follow it, woken only by a
+    /// change; and the task gone, however it went, it is not ready.
+    #[tokio::test]
+    async fn its_readiness_is_as_its_task_last_said_and_none_once_the_task_is_gone() {
+        let (said, mut followed) = watch::channel(false);
+        let readiness = Readiness(said);
+        readiness.say(false);
+        assert!(!followed.has_changed().unwrap());
+        readiness.say(true);
+        assert!(followed.has_changed().unwrap());
+        assert!(*followed.borrow_and_update());
+        readiness.say(true);
+        assert!(!followed.has_changed().unwrap());
+        drop(readiness);
+        assert!(!*followed.borrow());
+    }
+
+    /// A pod drained is not ready from the turn its store is, before what it sent has gone
+    /// and its task with it.
+    #[tokio::test]
+    async fn a_pod_is_not_ready_from_the_turn_it_is_drained() {
+        let mut running = running();
+        let (said, followed) = watch::channel(false);
+        running.readiness = Readiness(said);
+        running.readiness.say(true);
+        // Never a member, it is drained as soon as told to drain.
+        let (stopped, _stopping) = oneshot::channel();
+        let drain = Taken::Command(Command::Drain(stopped));
+        assert_eq!(running.turn(drain, 0), Turned::Drained);
+        assert!(!*followed.borrow());
     }
 
     #[tokio::test]

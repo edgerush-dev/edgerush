@@ -28,6 +28,7 @@ use edgerush_cluster_modes::{Message as BothMessage, Pod, Value};
 use edgerush_cluster_synchronous::{
     Answer, Basis as SyncBasis, Message as ModeMessage, Rule, Value as SyncValue,
 };
+use edgerush_control_service::health;
 use edgerush_ratelimit_service::cluster::forming::{self, Forming};
 use edgerush_ratelimit_service::cluster::link::Dial;
 use edgerush_ratelimit_service::cluster::plane::{Plane, Told};
@@ -1821,18 +1822,27 @@ async fn get(address: SocketAddr, path: &str) -> Option<(u16, String)> {
     Some((status, body))
 }
 
-/// A pod's readiness and scrape are served as its store has them: not ready before forming,
-/// ready once formed, and not ready once cut off, its lease lost.
+/// A pod's readiness and scrape are served as its store has them, each on a listener of its
+/// own: not ready before forming, ready once formed, and not ready once cut off, its lease
+/// lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pods_readiness_and_scrape_are_served_as_its_store_has_them() {
     let _shared = ALONE.read().await;
     let mut cluster = Cluster::new();
     let addresses = unformed(&mut cluster, 1..=3).await;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let at = listener.local_addr().unwrap();
+    let scraped_at = listener.local_addr().unwrap();
     tokio::spawn(scrape::serve_store(listener, cluster.pod(1).clone()));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(health::serve(
+        listener,
+        cluster.pod(1).readiness(),
+        health::DEADLINE,
+        std::future::pending(),
+    ));
     assert_eq!(get(at, "/ready").await.map(|(status, _)| status), Some(503));
-    let (status, scraped) = get(at, "/metrics").await.unwrap();
+    let (status, scraped) = get(scraped_at, "/metrics").await.unwrap();
     assert_eq!(status, 200);
     assert!(
         scraped.contains("edgerush_rate_limit_pod_serving 0\n"),
@@ -1849,7 +1859,7 @@ async fn a_pods_readiness_and_scrape_are_served_as_its_store_has_them() {
     })
     .await;
     assert!(ready.is_some(), "not ready within {FORMED:?}");
-    let (_, scraped) = get(at, "/metrics").await.unwrap();
+    let (_, scraped) = get(scraped_at, "/metrics").await.unwrap();
     assert!(
         scraped.contains("edgerush_rate_limit_pod_serving 1\n"),
         "{scraped}"
@@ -1872,6 +1882,40 @@ async fn a_pods_readiness_and_scrape_are_served_as_its_store_has_them() {
         "still ready, cut off, after {FAILOVER:?}"
     );
     assert_eq!(get(at, "/live").await.map(|(status, _)| status), Some(404));
+    // Its readiness is no part of its scrape's listener (#830).
+    let elsewhere = get(scraped_at, "/ready").await;
+    assert_eq!(elsewhere.map(|(status, _)| status), Some(404));
+}
+
+/// A pod drained is not ready from then on, with no task left to say so; and one stopped
+/// likewise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_drained_or_stopped_is_not_ready() {
+    let _shared = ALONE.read().await;
+    let cluster = ready(3).await;
+    // The one drained first, while every pod is there to take its shards.
+    for (id, drained) in [(3, true), (2, false)] {
+        let pod = cluster.pod(id);
+        let mut readiness = pod.readiness();
+        let ready = tokio::time::timeout(FORMED, readiness.wait_for(|ready| *ready)).await;
+        assert!(
+            ready.is_ok_and(|said| said.is_ok()),
+            "pod {id} never said it was ready"
+        );
+        let gone = tokio::time::timeout(DRAINED, async {
+            if drained {
+                pod.drain().await;
+            } else {
+                pod.stop().await;
+            }
+        });
+        assert!(gone.await.is_ok(), "pod {id} not gone within {DRAINED:?}");
+        let unready = tokio::time::timeout(FAILOVER, readiness.wait_for(|ready| !*ready)).await;
+        assert!(
+            unready.is_ok_and(|said| said.is_ok()),
+            "pod {id}, gone, still says it is ready"
+        );
+    }
 }
 
 /// What a pod's scrape shows is its store's: one leader among the pods, each the table it has

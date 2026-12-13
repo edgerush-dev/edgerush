@@ -1,9 +1,12 @@
 //! A pod of the store's (`cluster`) metrics served at `/metrics` where its file says, in the
 //! text format a data plane's scrape uses: whether it serves, its keys and what they hold
 //! against what they may (06 §8), each mode's keys beside them and what each mode counts, its
-//! peers' clocks, what it dropped and the table it follows; and at `/ready` whether it is
-//! ready, for a readiness probe. Each mode's own are named with it, beside the totals, never
-//! a label of theirs.
+//! peers' clocks, what it dropped and the table it follows. Each mode's own are named with
+//! it, beside the totals, never a label of theirs.
+//!
+//! Its readiness is not answered here: whoever reaches this listener can hold its few
+//! connections at once, and would keep the pod's readiness probe out with them (#830). The
+//! probe is answered on a listener of its own (`edgerush_control_service::health`).
 
 use crate::cluster::mode::{BothCounted, KindCounted};
 use crate::cluster::pod::{Observed, StorePod};
@@ -212,48 +215,22 @@ pub fn render_store(observed: Observed) -> String {
 }
 
 /// Serves a store `pod`'s scrape on `listener` for as long as it runs, `GET /metrics`, each
-/// connection one scrape, at most ten at once, each given five seconds; and its readiness: `GET
-/// /ready`, 200 while its store has it ready and 503 while not, for a readiness probe.
+/// connection one scrape, at most ten at once, each given five seconds.
 pub async fn serve_store(listener: TcpListener, pod: StorePod) {
-    serve_with(listener, move |asked| {
+    serve_with(listener, move || {
         let pod = pod.clone();
-        async move {
-            match (asked, pod.observed().await) {
-                (_, None) => Said::Stopped,
-                (Asked::Metrics, Some(observed)) => Said::Scrape(render_store(observed)),
-                (Asked::Ready, Some(observed)) => Said::Ready(observed.ready),
-            }
-        }
+        async move { pod.observed().await.map(render_store) }
     })
     .await;
 }
 
-/// What a request to the listener asks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Asked {
-    /// `GET /metrics`.
-    Metrics,
-    /// `GET /ready`.
-    Ready,
-}
-
-/// What a pod says to a request.
-enum Said {
-    /// Its scrape.
-    Scrape(String),
-    /// Whether it is ready.
-    Ready(bool),
-    /// Nothing: it has stopped.
-    Stopped,
-}
-
-/// Serves on `listener` what `said` says to each request, nothing once its pod has stopped:
-/// `GET /metrics` and `GET /ready`, each connection one request, at most
-/// ten at once, each given five seconds.
-async fn serve_with<F, S>(listener: TcpListener, said: F)
+/// Serves on `listener` the scrape `scraped` gives each request, none once its pod has
+/// stopped: `GET /metrics`, each connection one request, at most ten at once, each given
+/// five seconds.
+async fn serve_with<F, S>(listener: TcpListener, scraped: F)
 where
-    F: Fn(Asked) -> S + Clone + Send + Sync + 'static,
-    S: Future<Output = Said> + Send,
+    F: Fn() -> S + Clone + Send + Sync + 'static,
+    S: Future<Output = Option<String>> + Send,
 {
     let room = Arc::new(Semaphore::new(MOST));
     loop {
@@ -264,12 +241,12 @@ where
         let Ok(permit) = Arc::clone(&room).try_acquire_owned() else {
             continue;
         };
-        let said = said.clone();
+        let scraped = scraped.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let answering = service_fn(move |request: Request<Incoming>| {
-                let said = said.clone();
-                async move { Ok::<_, Infallible>(answer(&request, said).await) }
+                let scraped = scraped.clone();
+                async move { Ok::<_, Infallible>(answer(&request, scraped).await) }
             });
             let mut http1 = hyper::server::conn::http1::Builder::new();
             http1
@@ -282,34 +259,27 @@ where
     }
 }
 
-/// The answer to `request`, as `said` says: the scrape for `GET /metrics`, 200 or 503 for `GET
-/// /ready` as the pod is ready or not, 404 for anything else, 503 if the pod has stopped.
-async fn answer<F, S>(request: &Request<Incoming>, said: F) -> Response<Full<Bytes>>
+/// The answer to `request`: the scrape `scraped` gives for `GET /metrics`, 503 if the pod has
+/// stopped; 404 for anything else, the pod's readiness among it.
+async fn answer<F, S>(request: &Request<Incoming>, scraped: F) -> Response<Full<Bytes>>
 where
-    F: Fn(Asked) -> S,
-    S: Future<Output = Said>,
+    F: Fn() -> S,
+    S: Future<Output = Option<String>>,
 {
     let mut response = Response::new(Full::new(Bytes::new()));
-    let asked = match (request.method(), request.uri().path()) {
-        (&Method::GET, "/metrics") => Asked::Metrics,
-        (&Method::GET, "/ready") => Asked::Ready,
-        _ => {
-            *response.status_mut() = StatusCode::NOT_FOUND;
-            return response;
-        }
-    };
-    match said(asked).await {
-        Said::Scrape(scrape) => {
+    if (request.method(), request.uri().path()) != (&Method::GET, "/metrics") {
+        *response.status_mut() = StatusCode::NOT_FOUND;
+        return response;
+    }
+    match scraped().await {
+        Some(scrape) => {
             *response.body_mut() = Full::new(Bytes::from(scrape));
             response.headers_mut().insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
             );
         }
-        Said::Ready(true) => *response.body_mut() = Full::new(Bytes::from_static(b"ready\n")),
-        Said::Ready(false) | Said::Stopped => {
-            *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-        }
+        None => *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE,
     }
     response
 }

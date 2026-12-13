@@ -41,8 +41,12 @@ pub const RATE_LIMITING_COMPONENT: &str = "ratelimit";
 
 /// The port its pods serve data planes and each other on, and its Services' port.
 pub const RATELIMIT_PORT: i32 = 7000;
-/// The port its pods show `/metrics` and answer `/ready` on.
+/// The port its pods show `/metrics` on.
 const METRICS_PORT: i32 = 9090;
+/// The port its pods answer their readiness probe on, `/ready`, apart from anything else, as
+/// the controller's do on theirs: whoever reaches their metrics can hold the few connections
+/// those take at once, and would keep the probe out with them.
+const HEALTH_PORT: i32 = 8081;
 
 /// The binary its pods run, in the planes' image beside `edgerush` (05 §7).
 const BINARY: &str = "edgerush-ratelimit-service";
@@ -106,6 +110,7 @@ struct File {
 struct FilePod {
     listen: String,
     metrics: String,
+    health: String,
 }
 
 #[derive(Serialize)]
@@ -170,6 +175,8 @@ fn file(
         pod: FilePod {
             listen: format!("0.0.0.0:{RATELIMIT_PORT}"),
             metrics: format!("0.0.0.0:{METRICS_PORT}"),
+            // Its readiness, which its probe asks (06 §4).
+            health: format!("0.0.0.0:{HEALTH_PORT}"),
         },
         store: FileStore {
             seeds: vec![format!(
@@ -281,13 +288,15 @@ pub(super) fn objects(
         ports: Some(vec![
             port("store", RATELIMIT_PORT),
             port("metrics", METRICS_PORT),
+            port("health", HEALTH_PORT),
         ]),
         // Ready once it serves: out of the data planes' Service until then, and the next
-        // pod of a rollout not started before (06 §4).
+        // pod of a rollout not started before (06 §4). Asked on a port of its own, never
+        // its metrics'.
         readiness_probe: Some(Probe {
             http_get: Some(HTTPGetAction {
                 path: Some("/ready".to_owned()),
-                port: IntOrString::String("metrics".to_owned()),
+                port: IntOrString::String("health".to_owned()),
                 ..HTTPGetAction::default()
             }),
             ..Probe::default()
