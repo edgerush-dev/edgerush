@@ -61,10 +61,12 @@ fn address(text: &str) -> IpAddr {
 #[bench::default_names(defaults())]
 #[bench::none(HeaderNames::default())]
 fn survey(names: HeaderNames) -> (HeaderNames, usize) {
-    let found = NAMES
-        .iter()
-        .filter(|name| black_box(&names).matches(black_box(name)))
-        .count();
+    let mut found = 0;
+    for name in &NAMES {
+        if black_box(&names).matches(black_box(name)) {
+            found += 1;
+        }
+    }
     (names, found)
 }
 

@@ -245,14 +245,15 @@ fn rust(setup: (usize, Request, Accounts)) -> (bool, (usize, Request, Accounts))
 #[bench::wide(compiled(5))]
 fn thousand(setup: (Rule, Request, Accounts)) -> (usize, (Rule, Request, Accounts)) {
     let (rule, request, tables) = &setup;
-    let applied = (0..1_000)
-        .filter(|_| {
-            matches!(
-                rule.evaluate(black_box(request), black_box(tables)),
-                Outcome::Applies { .. }
-            )
-        })
-        .count();
+    let mut applied = 0;
+    for _ in 0..1_000 {
+        if matches!(
+            rule.evaluate(black_box(request), black_box(tables)),
+            Outcome::Applies { .. }
+        ) {
+            applied += 1;
+        }
+    }
     (applied, setup)
 }
 
