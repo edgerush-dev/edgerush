@@ -842,7 +842,7 @@ rl_sync_form_pid=
 # A lone pod's config file, on the store on 127.0.0.1:$1, reached at that address, its
 # readiness at 127.0.0.1:$2. The data planes' cycle is theirs: each batch says it.
 rl_service_config() {
-    printf 'pod: { listen: 127.0.0.1:%s, address: 127.0.0.1:%s, metrics: 127.0.0.1:%s }\n' \
+    printf 'pod: { listen: 127.0.0.1:%s, address: 127.0.0.1:%s, health: 127.0.0.1:%s }\n' \
         "$1" "$1" "$2"
     printf 'store: {}\n'
     if [ -n "$RL_MAX_KEY_BYTES" ]; then

@@ -1,6 +1,7 @@
 //! A replica's readiness, for its readiness probe: the control plane's
-//! ([04 §2](../../../docs/04-control-plane.md)) and the data plane's
-//! ([03 §10](../../../docs/03-data-plane.md)). Plain HTTP/1.1 on a listener of its own,
+//! ([04 §2](../../../docs/04-control-plane.md)), the data plane's
+//! ([03 §10](../../../docs/03-data-plane.md)) and a rate-limiting service pod's
+//! ([06 §4](../../../docs/06-rate-limiting.md)). Plain HTTP/1.1 on a listener of its own,
 //! `GET` or `HEAD` [`PATH`] answered 200 while the replica is ready and 503 while not. This
 //! knows nothing of what makes it ready.
 //!

@@ -238,6 +238,7 @@ data:
     pod:
       listen: 0.0.0.0:7000
       metrics: 0.0.0.0:9090
+      health: 0.0.0.0:8081
     store:
       seeds:
       - edgerush-ratelimit-payments-peers.payments-edge.svc:7000
@@ -303,7 +304,7 @@ spec:
   template:
     metadata:
       annotations:
-        gateway.edgerush.dev/config-digest: 376fe1acf69b6c69
+        gateway.edgerush.dev/config-digest: 061b0f43b4a1e8ee
       labels:
         app.kubernetes.io/component: ratelimit
         app.kubernetes.io/managed-by: edgerush-operator
@@ -330,10 +331,12 @@ spec:
           name: store
         - containerPort: 9090
           name: metrics
+        - containerPort: 8081
+          name: health
         readinessProbe:
           httpGet:
             path: /ready
-            port: metrics
+            port: health
         resources:
           limits:
             memory: 16Gi

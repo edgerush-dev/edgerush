@@ -69,12 +69,20 @@
           ],
           "default": null
         },
+        "health": {
+          "description": "Where `/ready` says whether the pod is ready, for a readiness probe: a listener of\nits own, apart from the metrics', so that connections held open there cannot keep\nthe probe out; nowhere when left out.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "listen": {
           "description": "Where it serves data planes and the other pods, `host:port`.",
           "type": "string"
         },
         "metrics": {
-          "description": "Where `/metrics` shows the pod's store and what each mode counts, and `/ready` whether\nit is ready; nowhere when left out.",
+          "description": "Where `/metrics` shows the pod's store and what each mode counts; nowhere when left\nout.",
           "type": [
             "string",
             "null"

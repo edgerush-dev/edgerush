@@ -12,6 +12,7 @@
 //!   listen: 0.0.0.0:7000
 //!   address: rl-0.rl:7000     # POD_IP with listen's port when left out
 //!   metrics: 0.0.0.0:9090     # nowhere when left out
+//!   health: 0.0.0.0:8081      # nowhere when left out
 //! store:
 //!   seeds: [rl-0:7000]        # none when left out
 //!   shards: 256               # each as the store's defaults when left out
@@ -41,8 +42,10 @@
 //! the address, left out, taken from the environment's `POD_IP`, an IP, with `pod.listen`'s
 //! port, as Kubernetes gives each pod its own while every pod reads one file.
 //! A pod takes a member id of its own each time it starts, shows its store's `/metrics` and what
-//! each mode counts, says at `/ready` whether it is ready, and, told to stop, hands its shards on
-//! before it does. Should its store's task end untold, which only a panic does, the pod ends
+//! each mode counts at `pod.metrics`, says at `/ready` whether it is ready at `pod.health`, a
+//! listener of its own (`edgerush_control_service::health`) so that the metrics' few
+//! connections at once, held open by whoever reaches them, cannot keep its readiness probe
+//! out (#830), and, told to stop, hands its shards on before it does. Should its store's task end untold, which only a panic does, the pod ends
 //! too, failed, for Kubernetes to restart it. `keys.max_bytes` is what its keys of both modes may hold, past which those
 //! that may be forgotten soonest are evicted, whatever their mode: never more than half the
 //! memory limit its cgroup sets it, which it reads as it starts and says with the cap it runs
@@ -66,6 +69,7 @@
 
 use boring::ssl::SslConnector;
 use edgerush_cluster_modes::Pod;
+use edgerush_control_service::health;
 use edgerush_control_service::memory_limit::{self, Memory};
 use edgerush_control_service::open_files::{self, OpenFiles};
 use edgerush_control_service::reread;
@@ -343,6 +347,8 @@ async fn serve(
         None => None,
     };
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    let metrics = bound("metrics", args.metrics).await?;
+    let health = bound("readiness", args.health).await?;
     let (serving, dial) = match tls {
         Some((serving, dialling)) => (Some(serving), Dial::Secured(dialling)),
         None => (None, Dial::Plain),
@@ -351,7 +357,8 @@ async fn serve(
     let stop = Running {
         listener,
         serving,
-        metrics: args.metrics,
+        metrics,
+        health,
     };
     let store = args.store;
     let address = store.address.clone();
@@ -380,22 +387,43 @@ async fn serve(
     stop.run(pod).await
 }
 
-/// Where a store pod serves, and its metrics.
+/// A listener for `what` at `at`, if the file says one, said as it is opened.
+async fn bound(what: &str, at: Option<SocketAddr>) -> std::io::Result<Option<TcpListener>> {
+    let Some(at) = at else {
+        return Ok(None);
+    };
+    let listener = TcpListener::bind(at).await?;
+    eprintln!("edgerush-ratelimit-service: {what} on {at}");
+    Ok(Some(listener))
+}
+
+/// Where a store pod serves, its metrics, and its readiness.
 struct Running {
     listener: TcpListener,
     serving: Option<watch::Receiver<Arc<PodTls>>>,
-    metrics: Option<SocketAddr>,
+    /// Where its metrics are scraped, if anywhere.
+    metrics: Option<TcpListener>,
+    /// Where its readiness probe is answered, if anywhere: never where its metrics are,
+    /// whose few connections at once anyone who reaches them can hold (#830).
+    health: Option<TcpListener>,
 }
 
 impl Running {
-    /// Serves `pod`, its metrics and readiness too if said, until told to stop: it then hands
-    /// its shards on while it still serves, and stops once drained. A store's task that ends
-    /// untold ends it too, failed ([`until_ended`]).
+    /// Serves `pod`, its metrics and its readiness too where either is said, until told to
+    /// stop: it then hands its shards on while it still serves, and stops once drained. A
+    /// store's task that ends untold ends it too, failed ([`until_ended`]).
     async fn run(self, pod: StorePod) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(at) = self.metrics {
-            let listener = tokio::net::TcpListener::bind(at).await?;
-            eprintln!("edgerush-ratelimit-service: metrics and readiness on {at}");
+        if let Some(listener) = self.metrics {
             tokio::spawn(scrape::serve_store(listener, pod.clone()));
+        }
+        if let Some(listener) = self.health {
+            // Answered as its store's task last said, for as long as the process runs.
+            tokio::spawn(health::serve(
+                listener,
+                pod.readiness(),
+                health::DEADLINE,
+                std::future::pending(),
+            ));
         }
         let (said, ended) = oneshot::channel();
         let ending = pod.clone();
@@ -732,6 +760,7 @@ mod tests {
             listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
             serving: None,
             metrics: None,
+            health: None,
         };
         let (ended, gone) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(5), running.run(pod.clone())),
@@ -743,6 +772,74 @@ mod tests {
         assert_eq!(gone, None);
         let said = ended.unwrap().unwrap_err().to_string();
         assert!(said.contains("store's task ended"), "{said}");
+    }
+
+    /// The status `GET path` is answered with at `address`, asked on a connection of its
+    /// own as a probe or a scrape asks; none if the connection is closed unanswered.
+    async fn asked(address: SocketAddr, path: &str) -> Option<u16> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let asking = async {
+            let mut stream = tokio::net::TcpStream::connect(address).await.ok()?;
+            let request = format!("GET {path} HTTP/1.1\r\nhost: pod\r\n\r\n");
+            stream.write_all(request.as_bytes()).await.ok()?;
+            let mut answer = Vec::new();
+            // Closed by a reset where the listener had no room, as by an end.
+            let _ended = stream.read_to_end(&mut answer).await;
+            let answer = String::from_utf8(answer).ok()?;
+            answer.split(' ').nth(1)?.parse().ok()
+        };
+        tokio::time::timeout(Duration::from_secs(10), asking)
+            .await
+            .unwrap_or_else(|_| panic!("{path} at {address}: neither answered nor closed"))
+    }
+
+    /// Whoever reaches a pod's metrics can hold every connection they take at once, and
+    /// leaves its readiness probe answered all the same, on a listener of its own: with the
+    /// two on one, ten idle connections kept a healthy pod's probe out, and the pod out of
+    /// its Service (#830).
+    #[tokio::test]
+    async fn connections_held_on_its_metrics_leave_its_readiness_probe_answered() {
+        let pod = lone(false);
+        let listener = || async { TcpListener::bind("127.0.0.1:0").await.unwrap() };
+        let (metrics, health) = (listener().await, listener().await);
+        let scraped_at = metrics.local_addr().unwrap();
+        let probed_at = health.local_addr().unwrap();
+        let running = Running {
+            listener: listener().await,
+            serving: None,
+            metrics: Some(metrics),
+            health: Some(health),
+        };
+        let asking = async {
+            let mut held = Vec::new();
+            for _ in 0..10 {
+                held.push(tokio::net::TcpStream::connect(scraped_at).await.unwrap());
+            }
+            // Its metrics have no room left: a scrape is closed unanswered.
+            assert_eq!(asked(scraped_at, "/metrics").await, None);
+            // Its probe is answered: not ready, a pod no table names.
+            assert_eq!(asked(probed_at, "/ready").await, Some(503));
+            // Let go of, its metrics are scraped again, and say nothing of its readiness.
+            drop(held);
+            let mut scraped = None;
+            for _ in 0..500 {
+                scraped = asked(scraped_at, "/metrics").await;
+                if scraped.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(scraped, Some(200));
+            assert_eq!(asked(scraped_at, "/ready").await, Some(404));
+            assert_eq!(asked(probed_at, "/metrics").await, Some(404));
+        };
+        tokio::select! {
+            ended = running.run(pod) => panic!(
+                "the pod stopped serving: {:?}",
+                ended.map_err(|error| error.to_string())
+            ),
+            () = asking => {}
+        }
     }
 
     fn on(on: usize) -> Cpus {

@@ -47,10 +47,15 @@ pub struct ServicePod {
     /// Kubernetes is given its own, every pod reading one file.
     #[serde(default)]
     pub address: Option<String>,
-    /// Where `/metrics` shows the pod's store and what each mode counts, and `/ready` whether
-    /// it is ready; nowhere when left out.
+    /// Where `/metrics` shows the pod's store and what each mode counts; nowhere when left
+    /// out.
     #[serde(default)]
     pub metrics: Option<SocketAddr>,
+    /// Where `/ready` says whether the pod is ready, for a readiness probe: a listener of
+    /// its own, apart from the metrics', so that connections held open there cannot keep
+    /// the probe out; nowhere when left out.
+    #[serde(default)]
+    pub health: Option<SocketAddr>,
 }
 
 /// The most milliseconds any of the store's timings may be: an hour, far past any use, and
@@ -172,6 +177,7 @@ pod:
   listen: 0.0.0.0:7000
   address: rl-1:7000
   metrics: 0.0.0.0:9090
+  health: 0.0.0.0:8081
 store:
   seeds: [rl-0:7000, rl-2:7000]
   shards: 64
@@ -198,6 +204,7 @@ tls:
                     listen: "0.0.0.0:7000".parse().unwrap(),
                     address: Some("rl-1:7000".to_owned()),
                     metrics: Some("0.0.0.0:9090".parse().unwrap()),
+                    health: Some("0.0.0.0:8081".parse().unwrap()),
                 },
                 store: Some(ServiceStore {
                     seeds: vec!["rl-0:7000".to_owned(), "rl-2:7000".to_owned()],
@@ -227,7 +234,7 @@ tls:
     #[test]
     fn what_is_left_out_is_left_to_the_service() {
         let file = read(LEAST).unwrap();
-        assert_eq!(file.pod.metrics, None);
+        assert_eq!((file.pod.metrics, file.pod.health), (None, None));
         // Where it is reached and the store too: that a pod needs them the service says.
         assert_eq!((file.pod.address, file.store), (None, None));
         assert_eq!(file.keys, ServiceKeys::default());

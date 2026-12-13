@@ -21,8 +21,10 @@ pub const MAX_KEY_BYTES: u64 = 256 << 20;
 pub struct PodSettings {
     /// Where it serves data planes and the other pods.
     pub listen: SocketAddr,
-    /// Where it serves its metrics and readiness, if anywhere.
+    /// Where it serves its metrics, if anywhere.
     pub metrics: Option<SocketAddr>,
+    /// Where it answers its readiness probe, if anywhere: apart from its metrics.
+    pub health: Option<SocketAddr>,
     /// Its credentials, or none to be served plain.
     pub tls: Option<PodFiles>,
     /// Its keys' cap, which the store runs at, and where it came from.
@@ -145,6 +147,7 @@ fn checked(
     Ok(PodSettings {
         listen: file.pod.listen,
         metrics: file.pod.metrics,
+        health: file.pod.health,
         tls,
         keys,
         store,
@@ -236,14 +239,18 @@ store: {}
     #[test]
     fn what_keys_may_hold_and_where_metrics_go_are_said_or_left_out() {
         let plain = parsed_from(&with("")).unwrap();
-        assert_eq!(plain.metrics, None);
+        assert_eq!((plain.metrics, plain.health), (None, None));
         assert_eq!(plain.store.config.max_key_bytes, Some(256 << 20));
         let said = parsed_from(&format!(
             "keys: {{ max_bytes: 1048576 }}\n{}",
-            sections(", metrics: 127.0.0.1:9090", "store: {}\n")
+            sections(
+                ", metrics: 127.0.0.1:9090, health: 127.0.0.1:8081",
+                "store: {}\n"
+            )
         ))
         .unwrap();
         assert_eq!(said.metrics, Some("127.0.0.1:9090".parse().unwrap()));
+        assert_eq!(said.health, Some("127.0.0.1:8081".parse().unwrap()));
         assert_eq!(said.store.config.max_key_bytes, Some(1 << 20));
         assert_eq!(
             parsed_from(&with("keys: { max_bytes: 0 }\n")),
@@ -251,6 +258,7 @@ store: {}
         );
         assert!(parsed_from(&with("keys: { max_bytes: lots }\n")).is_err());
         assert!(parsed_from(&sections(", metrics: nowhere", "store: {}\n")).is_err());
+        assert!(parsed_from(&sections(", health: nowhere", "store: {}\n")).is_err());
     }
 
     const MIB: u64 = 1024 * 1024;
@@ -437,6 +445,8 @@ spec:
         let settings = the_operators("{ shards: 64, copies: 1, maxKeyBytes: 1048576 }");
         assert_eq!(settings.listen, "0.0.0.0:7000".parse().unwrap());
         assert_eq!(settings.metrics, Some("0.0.0.0:9090".parse().unwrap()));
+        // Its readiness on a port of its own, which its probe asks.
+        assert_eq!(settings.health, Some("0.0.0.0:8081".parse().unwrap()));
         assert_eq!(settings.store.address, "10.1.2.3:7000");
         assert_eq!(
             settings.store.seeds,
