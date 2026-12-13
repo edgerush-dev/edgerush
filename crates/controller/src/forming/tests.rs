@@ -242,8 +242,21 @@ struct Pods {
 }
 
 impl Pods {
-    /// At `127.0.0.<base + 1>` to `<base + 3>`, apart from every other test's.
-    async fn start(base: u8) -> Self {
+    /// Each seeded with the others, as in Kubernetes. Forming names only the pods that have
+    /// answered it, so one whose first answer comes after it has named the rest, as under
+    /// load, joins through its seeds (06 §4); with none, it never would.
+    async fn seeded(base: u8) -> Self {
+        Self::start(base, true).await
+    }
+
+    /// With no seeds: a pod left out of a naming stays out, told nothing.
+    async fn unseeded(base: u8) -> Self {
+        Self::start(base, false).await
+    }
+
+    /// At `127.0.0.<base + 1>` to `<base + 3>`, apart from every other test's, each seeded
+    /// with the others or not.
+    async fn start(base: u8, seeded: bool) -> Self {
         let ips: Vec<String> = (1..=3).map(|at| format!("127.0.0.{}", base + at)).collect();
         let keys = std::hash::RandomState::new();
         // Drawn below every system's ephemeral range, as the CLI's tests draw theirs (#594),
@@ -263,12 +276,20 @@ impl Pods {
         for ((id, ip), listener) in (1..).zip(&ips).zip(listeners) {
             listener.set_nonblocking(true).unwrap();
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let seeds = if seeded {
+                ips.iter()
+                    .filter(|seed| *seed != ip)
+                    .map(|seed| format!("{seed}:{port}"))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let pod = StorePod::spawn(
                 id,
                 format!("{ip}:{port}"),
                 Config::defaults(),
                 Dial::Plain,
-                Vec::new(),
+                seeds,
             )
             .unwrap();
             let service = StoreServer::new(pod.clone());
@@ -373,6 +394,12 @@ fn applied(fake: &Fake) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// The naming `body` applies.
+fn naming_in(body: &serde_json::Value) -> Naming {
+    naming_of(&serde_json::from_value(body["status"]["rateLimiting"]["naming"].clone()).unwrap())
+        .unwrap()
+}
+
 /// What the shell is handed, and what it has said.
 struct Shelled {
     control_planes: watch::Sender<Arc<Listed<ControlPlane>>>,
@@ -442,10 +469,11 @@ async fn formed(pods: &Pods, generation: u64, voting: &[NodeId]) -> bool {
 }
 
 /// The pods running, none named yet, are named, the naming applied as of the ControlPlane's
-/// version under its own field manager, and form once it is kept.
+/// version under its own field manager, and form once it is kept: those that have answered by
+/// then named, any after joining through its seeds (06 §4).
 #[tokio::test]
 async fn the_pods_running_form_once_their_naming_is_kept() {
-    let pods = Pods::start(20).await;
+    let pods = Pods::seeded(20).await;
     let (fake, said) = run(
         &pods,
         control_plane(true, "7", None),
@@ -456,6 +484,19 @@ async fn the_pods_running_form_once_their_naming_is_kept() {
     .await;
     let applied = applied(&fake);
     assert_eq!(applied.len(), 1, "{applied:?}");
+    // Which pods have answered when it names is not fixed, a pod's first answer late under
+    // load: each named is one of them, at its own address.
+    let named = applied[0]["status"]["rateLimiting"]["naming"]["named"].clone();
+    let running: Vec<serde_json::Value> = (1..=3)
+        .map(|member| {
+            serde_json::json!({ "member": member.to_string(), "address": pods.address(member) })
+        })
+        .filter(|pod| named.as_array().is_some_and(|named| named.contains(pod)))
+        .collect();
+    assert!(
+        !running.is_empty() && named == serde_json::Value::Array(running),
+        "named other than the pods at their addresses: {named:?}"
+    );
     assert_eq!(
         applied[0],
         serde_json::json!({
@@ -465,11 +506,7 @@ async fn the_pods_running_form_once_their_naming_is_kept() {
             "status": { "rateLimiting": { "naming": {
                 "generation": 1,
                 "latest": { "term": 0, "version": 0 },
-                "named": [
-                    { "member": "1", "address": pods.address(1) },
-                    { "member": "2", "address": pods.address(2) },
-                    { "member": "3", "address": pods.address(3) },
-                ],
+                "named": named,
             } } },
         })
     );
@@ -484,7 +521,7 @@ async fn the_pods_running_form_once_their_naming_is_kept() {
 /// A naming that cannot be kept is told to no pod: none forms, and it is applied again.
 #[tokio::test]
 async fn a_naming_that_cannot_be_kept_is_told_to_no_pod() {
-    let pods = Pods::start(30).await;
+    let pods = Pods::seeded(30).await;
     let (fake, said) = run(
         &pods,
         control_plane(true, "7", None),
@@ -511,52 +548,61 @@ async fn a_naming_that_cannot_be_kept_is_told_to_no_pod() {
 }
 
 /// Its naming refused as of a version another replica has moved past, keeping a naming of
-/// its own, it goes on from that one: the pods it names form, the one it alone named is told
+/// its own, it goes on from that one: the pods it names form, one its own named alone is told
 /// nothing, and it applies no other.
 #[tokio::test]
 async fn a_naming_another_kept_first_is_gone_on_from() {
-    let pods = Pods::start(40).await;
-    let theirs = Naming {
-        generation: 1,
-        named: [(1, pods.address(1)), (2, pods.address(2))].into(),
-        latest: (0, 0),
-    };
-    let mut moved = false;
+    // With no seeds, so that the pod left out of the other's naming is not let in by them.
+    let pods = Pods::unseeded(40).await;
+    let mut theirs: Option<Naming> = None;
     let (fake, said) = run(
         &pods,
         control_plane(true, "7", None),
         true,
         |_, _| answer(409, r#"{"kind":"Status","code":409}"#),
         async |shelled, fake, pods| {
-            if !moved && !applied(fake).is_empty() {
-                shelled.control_planes.send_replace(listed(control_plane(
-                    true,
-                    "8",
-                    Some(&theirs),
-                )));
-                moved = true;
+            if theirs.is_none()
+                && let Some(ours) = applied(fake).first()
+            {
+                // The other's names those its own does but the last: each has answered this
+                // replica, as its own names no other. A pod that had not would run no member
+                // for it yet, so a naming of it would be mostly gone, and named again.
+                let mut named = naming_in(ours).named;
+                assert!(named.len() > 1, "two pods answered late: {named:?}");
+                named.pop_last();
+                let other = Naming {
+                    generation: 1,
+                    named,
+                    latest: (0, 0),
+                };
+                shelled
+                    .control_planes
+                    .send_replace(listed(control_plane(true, "8", Some(&other))));
+                theirs = Some(other);
             }
+            let Some(other) = theirs.as_ref() else {
+                return false;
+            };
             let tables = pods.tables().await;
-            moved
-                && tables[..2]
-                    .iter()
-                    .all(|table| table.as_ref().is_some_and(|(of, _)| *of == 1))
+            other.named.keys().all(|member| {
+                tables[usize::try_from(*member).unwrap() - 1]
+                    .as_ref()
+                    .is_some_and(|(of, _)| *of == 1)
+            })
         },
     )
     .await;
-    // Pod 3, named in its own naming alone, was told nothing.
-    assert_eq!(pods.tables().await[2], None);
     let applied = applied(&fake);
+    // The pod in its own naming alone was told nothing.
+    let alone = *naming_in(&applied[0]).named.keys().last().unwrap();
+    assert_eq!(
+        pods.tables().await[usize::try_from(alone).unwrap() - 1],
+        None
+    );
     assert!(
-        applied
-            .iter()
-            .all(|body| body["metadata"]["resourceVersion"] == "7"
-                && body["status"]["rateLimiting"]["naming"]["named"]
-                    .as_array()
-                    .unwrap()
-                    .len()
-                    == 3),
-        "applied over the other's: {applied:?}"
+        applied.iter().all(|body| *body == applied[0])
+            && applied[0]["metadata"]["resourceVersion"] == "7",
+        "applied other than its own naming as of the version it read: {applied:?}"
     );
     assert!(
         said.iter()
@@ -569,7 +615,7 @@ async fn a_naming_another_kept_first_is_gone_on_from() {
 /// names, none of them with a table yet, are told it, and nothing is applied.
 #[tokio::test]
 async fn a_naming_in_the_status_is_gone_on_from_unwritten() {
-    let pods = Pods::start(50).await;
+    let pods = Pods::seeded(50).await;
     let kept = Naming {
         generation: 1,
         named: (1..=3)
@@ -596,7 +642,7 @@ async fn a_naming_in_the_status_is_gone_on_from_unwritten() {
 /// A replica that does not lead asks no pod and applies nothing; once it leads, it forms.
 #[tokio::test]
 async fn a_replica_forms_only_while_it_leads() {
-    let pods = Pods::start(60).await;
+    let pods = Pods::seeded(60).await;
     let started = Instant::now();
     let mut leads = false;
     let (fake, _) = run(
@@ -625,7 +671,7 @@ async fn a_replica_forms_only_while_it_leads() {
 /// without it under its field manager, and no pod is asked.
 #[tokio::test]
 async fn a_naming_is_dropped_once_no_service_is_declared() {
-    let pods = Pods::start(70).await;
+    let pods = Pods::seeded(70).await;
     let kept = Naming {
         generation: 1,
         named: [(1, pods.address(1))].into(),
