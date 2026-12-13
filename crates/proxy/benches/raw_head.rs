@@ -432,9 +432,10 @@ fn answer_raw(
     let mut room = [httparse::EMPTY_HEADER; 32];
     let mut response = httparse::Response::new(&mut room);
     let parsed = response.parse(black_box(&sent));
-    let status = response
-        .code
-        .and_then(|code| StatusCode::from_u16(code).ok());
+    let status = match response.code {
+        Some(code) => StatusCode::from_u16(code).ok(),
+        None => None,
+    };
     let lines = FieldLines::new(&sent, response.headers).ok();
     let answer = match (parsed, status, lines) {
         (Ok(httparse::Status::Complete(_)), Some(status), Some(lines)) => {
@@ -461,9 +462,10 @@ fn answer_map(
     let mut room = [httparse::EMPTY_HEADER; 32];
     let mut response = httparse::Response::new(&mut room);
     let parsed = response.parse(black_box(&sent));
-    let status = response
-        .code
-        .and_then(|code| StatusCode::from_u16(code).ok());
+    let status = match response.code {
+        Some(code) => StatusCode::from_u16(code).ok(),
+        None => None,
+    };
     let answer = match (parsed, status) {
         (Ok(httparse::Status::Complete(_)), Some(status)) => {
             // As our client's codec builds its map.

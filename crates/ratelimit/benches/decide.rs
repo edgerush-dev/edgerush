@@ -207,7 +207,7 @@ fn worker_all(held: Vec<Arc<Entry>>) -> (Outcome, Vec<Arc<Entry>>) {
     let outcome = match held.as_slice() {
         [a, b] => pooled::decide(black_box(&[&**a, &**b]), now),
         [a, b, c] => pooled::decide(black_box(&[&**a, &**b, &**c]), now),
-        more => pooled::decide(&more.iter().map(|entry| &**entry).collect::<Vec<_>>(), now),
+        more => pooled::decide(&more.iter().map(Arc::as_ref).collect::<Vec<_>>(), now),
     };
     (outcome, held)
 }
