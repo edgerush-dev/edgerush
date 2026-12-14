@@ -165,9 +165,12 @@ mod tests {
             .map_err(|error| error.to_string())
     }
 
+    /// A store of its defaults, asking one seed.
+    const STORE: &str = "store: { seeds: [rl-1.rl:7000] }\n";
+
     /// A pod's file, on the store, with `more` after its sections.
     fn with(more: &str) -> String {
-        sections("", &format!("store: {{}}\n{more}"))
+        sections("", &format!("{STORE}{more}"))
     }
 
     /// A pod's file with its `pod` section's `more`, and `rest` after it.
@@ -196,7 +199,7 @@ mod tests {
     #[test]
     fn a_file_without_the_pods_address_takes_the_one_it_was_given() {
         let yaml = b"pod: { listen: 0.0.0.0:7000 }
-store: {}
+store: { seeds: [rl-1.rl:7000] }
 ";
         let own = Some("10.1.2.3".parse().unwrap());
         let settings = parsed(yaml, Path::new("/etc/edgerush"), own, None).unwrap();
@@ -215,10 +218,13 @@ store: {}
     #[test]
     fn the_file_names_no_mode_and_reads_every_setting() {
         assert!(
-            !parsed_from(&sections("", "store: { forwarder_decides: false }\n"))
-                .unwrap()
-                .store
-                .forwarder_decides
+            !parsed_from(&sections(
+                "",
+                "store: { seeds: [rl-1.rl:7000], forwarder_decides: false }\n"
+            ))
+            .unwrap()
+            .store
+            .forwarder_decides
         );
         assert!(parsed_from(&with("")).unwrap().store.forwarder_decides);
         // What a pod served before it served both, what the asynchronous mode's pods agreed by
@@ -227,9 +233,9 @@ store: {}
         for gone in [
             with("mode: asynchronous\n"),
             with("mode: synchronous\n"),
-            sections(", id: 0", "store: {}\n"),
+            sections(", id: 0", STORE),
             with("membership: { pods: { 0: rl-0:7000 } }\n"),
-            sections(", cycle_ms: 10", "store: {}\n"),
+            sections(", cycle_ms: 10", STORE),
         ] {
             let said = parsed_from(&gone).unwrap_err();
             assert!(said.contains("unknown field"), "{said}");
@@ -243,10 +249,7 @@ store: {}
         assert_eq!(plain.store.config.max_key_bytes, Some(256 << 20));
         let said = parsed_from(&format!(
             "keys: {{ max_bytes: 1048576 }}\n{}",
-            sections(
-                ", metrics: 127.0.0.1:9090, health: 127.0.0.1:8081",
-                "store: {}\n"
-            )
+            sections(", metrics: 127.0.0.1:9090, health: 127.0.0.1:8081", STORE)
         ))
         .unwrap();
         assert_eq!(said.metrics, Some("127.0.0.1:9090".parse().unwrap()));
@@ -257,8 +260,8 @@ store: {}
             Err("`keys.max_bytes`: a number of bytes, at least 1".to_owned())
         );
         assert!(parsed_from(&with("keys: { max_bytes: lots }\n")).is_err());
-        assert!(parsed_from(&sections(", metrics: nowhere", "store: {}\n")).is_err());
-        assert!(parsed_from(&sections(", health: nowhere", "store: {}\n")).is_err());
+        assert!(parsed_from(&sections(", metrics: nowhere", STORE)).is_err());
+        assert!(parsed_from(&sections(", health: nowhere", STORE)).is_err());
     }
 
     const MIB: u64 = 1024 * 1024;
@@ -353,7 +356,7 @@ store: {}
             Some("`pod.address` is for the store, and there is no `store` section".to_owned())
         );
         assert_eq!(
-            parsed_from("pod: { listen: 0.0.0.0:7000 }\nstore: {}\n").err(),
+            parsed_from(&format!("pod: {{ listen: 0.0.0.0:7000 }}\n{STORE}")).err(),
             Some(
                 "`pod.address`, or an address in `POD_IP`, is needed with a `store` section"
                     .to_owned()
@@ -365,13 +368,36 @@ store: {}
             "a store of its defaults"
         );
         assert_eq!(
-            parsed_from(&sections("", "store: { stop_serving_ms: 500 }\n")).err(),
+            parsed_from(&sections(
+                "",
+                "store: { seeds: [rl-1.rl:7000], stop_serving_ms: 500 }\n"
+            ))
+            .err(),
             Some(
                 "`store.stop_serving_ms` 500 must be more than a heartbeat (100 ms) and at \
                  least 200 ms less than `store.silence_ms` 600"
                     .to_owned()
             )
         );
+    }
+
+    /// A store section names its seeds, one at least: with none a pod no forming named would
+    /// never join (#838).
+    #[test]
+    fn a_store_with_no_seeds_is_refused_as_the_file_is_read() {
+        assert_eq!(
+            parsed_from(&sections("", "store: { seeds: [] }\n")).err(),
+            Some(
+                "`store.seeds`: at least one address, which a pod asks to join a cluster \
+                 that already runs; a lone pod names its own"
+                    .to_owned()
+            )
+        );
+        let left_out = parsed_from(&sections("", "store: {}\n")).unwrap_err();
+        assert!(left_out.contains("missing field `seeds`"), "{left_out}");
+        // A lone pod's, its own address its seed.
+        let lone = parsed_from(&sections("", "store: { seeds: [rl-0.rl:7000] }\n")).unwrap();
+        assert_eq!(lone.store.seeds, [lone.store.address.as_str()]);
     }
 
     #[test]

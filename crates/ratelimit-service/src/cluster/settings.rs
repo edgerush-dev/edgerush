@@ -3,7 +3,9 @@
 //! without `pod.address` gives the pod the address it was given in its environment, as
 //! Kubernetes gives each pod its own while every pod reads one file (06 §4).
 //!
-//! Every setting left out has the store's default (`Config::defaults`), and the timings are
+//! The section names its seeds, one at least: only by asking them does a pod join a cluster
+//! that already runs, and a lone pod names its own address. Every other setting left out has
+//! the store's default (`Config::defaults`), and the timings are
 //! checked against each other as the store checks them. The keys' cap is the file's
 //! `keys.max_bytes`, as today's modes have it; how big a copy's part is, how many bytes of
 //! parts go unanswered, and how fast whole copies go, are the service's to fix, not the file's.
@@ -18,7 +20,7 @@ use std::net::{IpAddr, SocketAddr};
 pub struct Settings {
     /// Where the other pods reach it, as it tells them.
     pub address: String,
-    /// Addresses it asks as it starts, until it is a member.
+    /// Addresses it asks as it starts, until it is a member: one at least.
     pub seeds: Vec<String>,
     /// What every pod of the cluster is to share.
     pub config: Config,
@@ -35,6 +37,13 @@ pub enum SettingsError {
     /// An address, but no store to give it in.
     #[error("`pod.address` is for the store, and there is no `store` section")]
     NoStore,
+    /// No seeds: only by asking them does a pod join a cluster that already runs, so one no
+    /// forming named, as one that answered late or one restarted, would stay out for good.
+    #[error(
+        "`store.seeds`: at least one address, which a pod asks to join a cluster that already \
+         runs; a lone pod names its own"
+    )]
+    NoSeeds,
     /// A timing past [`STORE_MOST_MS`].
     #[error("`store.{0}`: at most an hour, {STORE_MOST_MS} ms")]
     TooLong(&'static str),
@@ -89,6 +98,9 @@ pub fn settings(
         (Some(_), None) => return Ok(None),
         (Some(address), Some(store)) => (address, store),
     };
+    if store.seeds.is_empty() {
+        return Err(SettingsError::NoSeeds);
+    }
     let defaults = Config::defaults();
     let millis = |name, set: Option<u64>, default: Time| match set {
         None => Ok(default),
@@ -168,6 +180,9 @@ mod tests {
 
     const ADDRESS: &str = ", address: rl-0.rl:7000";
 
+    /// A seed, which a store section needs.
+    const SEEDED: &str = "seeds: [rl-1.rl:7000]";
+
     #[test]
     fn a_file_without_a_store_has_none() {
         assert_eq!(settings(&file("", None), 1 << 20, None), Ok(None));
@@ -175,14 +190,14 @@ mod tests {
 
     #[test]
     fn what_is_left_out_has_the_stores_default_and_the_keys_their_cap() {
-        let settings = settings(&file(ADDRESS, Some("")), 1 << 20, None)
+        let settings = settings(&file(ADDRESS, Some(SEEDED)), 1 << 20, None)
             .unwrap()
             .unwrap();
         assert_eq!(
             settings,
             Settings {
                 address: "rl-0.rl:7000".to_owned(),
-                seeds: Vec::new(),
+                seeds: vec!["rl-1.rl:7000".to_owned()],
                 config: Config {
                     max_key_bytes: Some(1 << 20),
                     ..Config::defaults()
@@ -222,7 +237,7 @@ mod tests {
     #[test]
     fn an_address_goes_with_a_store_and_a_store_with_an_address() {
         assert_eq!(
-            settings(&file("", Some("")), 1, None),
+            settings(&file("", Some(SEEDED)), 1, None),
             Err(SettingsError::NoAddress)
         );
         assert_eq!(
@@ -231,14 +246,27 @@ mod tests {
         );
     }
 
+    /// Only by asking its seeds does a pod join a cluster that already runs, so a store with
+    /// none is refused: named by no forming, as one that answered late or one restarted, it
+    /// would stay out for good (#838). A lone pod names its own address.
+    #[test]
+    fn a_store_names_at_least_one_seed() {
+        assert_eq!(
+            settings(&file(ADDRESS, Some("seeds: []")), 1, None),
+            Err(SettingsError::NoSeeds)
+        );
+        let lone = settings(&file(ADDRESS, Some("seeds: [rl-0.rl:7000]")), 1, None);
+        assert_eq!(lone.unwrap().unwrap().seeds, ["rl-0.rl:7000"]);
+    }
+
     #[test]
     fn a_pod_without_an_address_takes_its_own_ip_with_the_port_it_listens_on() {
-        let own = |ip: &str| settings(&file("", Some("")), 1, Some(ip.parse().unwrap()));
+        let own = |ip: &str| settings(&file("", Some(SEEDED)), 1, Some(ip.parse().unwrap()));
         assert_eq!(own("10.1.2.3").unwrap().unwrap().address, "10.1.2.3:7000");
         assert_eq!(own("fd00::1").unwrap().unwrap().address, "[fd00::1]:7000");
         // An address the file says is the pod's, whatever it was given.
         let said = settings(
-            &file(ADDRESS, Some("")),
+            &file(ADDRESS, Some(SEEDED)),
             1,
             Some("10.1.2.3".parse().unwrap()),
         );
@@ -283,14 +311,15 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                settings(&file(ADDRESS, Some(store)), 1, None),
+                settings(&file(ADDRESS, Some(&format!("{SEEDED}, {store}"))), 1, None),
                 Err(refused),
                 "{store}"
             );
         }
         // At the edges: an hour, and a stop exactly two heartbeats short.
-        assert!(settings(&file(ADDRESS, Some("skew_warning_ms: 3600000")), 1, None).is_ok());
-        assert!(settings(&file(ADDRESS, Some("stop_serving_ms: 400")), 1, None).is_ok());
+        let edge = |store: &str| file(ADDRESS, Some(&format!("{SEEDED}, {store}")));
+        assert!(settings(&edge("skew_warning_ms: 3600000"), 1, None).is_ok());
+        assert!(settings(&edge("stop_serving_ms: 400"), 1, None).is_ok());
     }
 
     #[test]

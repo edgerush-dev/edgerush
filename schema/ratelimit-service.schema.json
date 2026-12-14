@@ -180,12 +180,12 @@
           "minimum": 0
         },
         "seeds": {
-          "description": "Pods' addresses, `host:port`, which a pod starting asks who answers there until it is\na member. None when left out.",
+          "description": "Pods' addresses, `host:port`, or names that reach them, which a pod starting asks who\nanswers there until it is a member. Only through them does it join a cluster that\nalready runs, so one is needed at least: the other pods, or one name for them all. A\nlone pod names its own address.",
           "type": "array",
-          "default": [],
           "items": {
             "type": "string"
-          }
+          },
+          "minItems": 1
         },
         "shards": {
           "description": "The number of shards keys are split into, fixed for the cluster's life: a pod of\nanother number does not join. 256 when left out.",
@@ -232,7 +232,10 @@
           "minimum": 0
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "seeds"
+      ]
     }
   }
 }
