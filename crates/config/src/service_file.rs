@@ -64,13 +64,15 @@ pub const STORE_MOST_MS: u64 = 3_600_000;
 
 /// The store's settings: the pods a new one asks first, and how every pod of the cluster
 /// watches the others and shapes it. The service checks the timings against each other.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ServiceStore {
-    /// Pods' addresses, `host:port`, which a pod starting asks who answers there until it is
-    /// a member. None when left out.
-    #[serde(default)]
+    /// Pods' addresses, `host:port`, or names that reach them, which a pod starting asks who
+    /// answers there until it is a member. Only through them does it join a cluster that
+    /// already runs, so one is needed at least: the other pods, or one name for them all. A
+    /// lone pod names its own address.
+    #[cfg_attr(feature = "schema", schemars(length(min = 1)))]
     pub seeds: Vec<String>,
     /// The number of shards keys are split into, fixed for the cluster's life: a pod of
     /// another number does not join. 256 when left out.
@@ -239,8 +241,22 @@ tls:
         assert_eq!((file.pod.address, file.store), (None, None));
         assert_eq!(file.keys, ServiceKeys::default());
         assert_eq!(file.tls, None);
-        let file = read(&format!("{LEAST}store: {{}}\n")).unwrap();
-        assert_eq!(file.store, Some(ServiceStore::default()));
+        let file = read(&format!("{LEAST}store: {{ seeds: [rl-1:7000] }}\n")).unwrap();
+        assert_eq!(
+            file.store,
+            Some(ServiceStore {
+                seeds: vec!["rl-1:7000".to_owned()],
+                shards: None,
+                replicas: None,
+                heartbeat_ms: None,
+                stop_serving_ms: None,
+                silence_ms: None,
+                election_jitter_ms: None,
+                cycle_ms: None,
+                skew_warning_ms: None,
+                forwarder_decides: None,
+            })
+        );
     }
 
     #[test]
@@ -261,11 +277,14 @@ tls:
             // Not an address.
             "pod: { listen: nowhere }\n".to_owned(),
             // The store's: one it does not know, the control plane's own, a count of shards
-            // past what a cluster can have, seeds not a list.
+            // past what a cluster can have, seeds not a list, and no seeds said, which a
+            // store needs (#838).
             format!("{LEAST}store: {{ moves: 4 }}\n"),
             format!("{LEAST}store: {{ form_wait_ms: 5000 }}\n"),
             format!("{LEAST}store: {{ shards: 65536 }}\n"),
             format!("{LEAST}store: {{ seeds: rl-0:7000 }}\n"),
+            format!("{LEAST}store: {{}}\n"),
+            format!("{LEAST}store: {{ shards: 64 }}\n"),
             // The TLS files go together.
             format!("{LEAST}tls: {{ certificate: pod.pem, key: pod.key, authorities: ca.pem }}\n"),
         ] {

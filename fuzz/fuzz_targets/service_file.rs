@@ -7,7 +7,7 @@
 //! says of a refusal must be told without failing: the pod writes it to its log. A file the
 //! pod would run is one the target reads too, with the same options, and the pod runs what
 //! it says: where it listens and is reached, its metrics, its keys' cap and its TLS, on a
-//! store whose settings the store itself would take. It is given an address of its own, as
+//! store whose settings the store itself would take, with a seed to join by. It is given an address of its own, as
 //! a pod in Kubernetes is, which it is reached at where the file says none, and no memory
 //! limit, so that its keys' cap is the file's: what a limit cuts it to is arithmetic, tested
 //! beside it (`service_file::keys`).
@@ -52,4 +52,5 @@ fuzz_target!(|data: &[u8]| {
     assert_ne!(store.config.max_key_bytes, Some(0));
     assert_eq!(store.config.max_key_bytes, Some(pod.keys.bytes));
     assert_eq!(store.config.check(), Ok(()));
+    assert!(!store.seeds.is_empty());
 });

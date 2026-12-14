@@ -14,7 +14,7 @@
 //!   metrics: 0.0.0.0:9090     # nowhere when left out
 //!   health: 0.0.0.0:8081      # nowhere when left out
 //! store:
-//!   seeds: [rl-0:7000]        # none when left out
+//!   seeds: [rl-0:7000]        # needed, one at least: a lone pod names its own address
 //!   shards: 256               # each as the store's defaults when left out
 //!   replicas: 2
 //!   heartbeat_ms: 100
@@ -540,7 +540,7 @@ mod tests {
 
     /// A pod's file, on the store, with `more` after its sections.
     fn with(more: &str) -> String {
-        sections("", &format!("store: {{}}\n{more}"))
+        sections("", &format!("store: {{ seeds: [rl-1.rl:7000] }}\n{more}"))
     }
 
     /// A pod's file with its `pod` section's `more`, and `rest` after it.
