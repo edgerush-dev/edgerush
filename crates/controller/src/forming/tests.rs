@@ -242,9 +242,7 @@ struct Pods {
 }
 
 impl Pods {
-    /// Each seeded with the others, as in Kubernetes. Forming names only the pods that have
-    /// answered it, so one whose first answer comes after it has named the rest, as under
-    /// load, joins through its seeds (06 §4); with none, it never would.
+    /// Each seeded with the others, as in Kubernetes.
     async fn seeded(base: u8) -> Self {
         Self::start(base, true).await
     }
@@ -469,8 +467,8 @@ async fn formed(pods: &Pods, generation: u64, voting: &[NodeId]) -> bool {
 }
 
 /// The pods running, none named yet, are named, the naming applied as of the ControlPlane's
-/// version under its own field manager, and form once it is kept: those that have answered by
-/// then named, any after joining through its seeds (06 §4).
+/// version under its own field manager, and form once it is kept: each of them, though its
+/// first answer come late, as under load (#842).
 #[tokio::test]
 async fn the_pods_running_form_once_their_naming_is_kept() {
     let pods = Pods::seeded(20).await;
@@ -484,19 +482,6 @@ async fn the_pods_running_form_once_their_naming_is_kept() {
     .await;
     let applied = applied(&fake);
     assert_eq!(applied.len(), 1, "{applied:?}");
-    // Which pods have answered when it names is not fixed, a pod's first answer late under
-    // load: each named is one of them, at its own address.
-    let named = applied[0]["status"]["rateLimiting"]["naming"]["named"].clone();
-    let running: Vec<serde_json::Value> = (1..=3)
-        .map(|member| {
-            serde_json::json!({ "member": member.to_string(), "address": pods.address(member) })
-        })
-        .filter(|pod| named.as_array().is_some_and(|named| named.contains(pod)))
-        .collect();
-    assert!(
-        !running.is_empty() && named == serde_json::Value::Array(running),
-        "named other than the pods at their addresses: {named:?}"
-    );
     assert_eq!(
         applied[0],
         serde_json::json!({
@@ -506,7 +491,11 @@ async fn the_pods_running_form_once_their_naming_is_kept() {
             "status": { "rateLimiting": { "naming": {
                 "generation": 1,
                 "latest": { "term": 0, "version": 0 },
-                "named": named,
+                "named": [
+                    { "member": "1", "address": pods.address(1) },
+                    { "member": "2", "address": pods.address(2) },
+                    { "member": "3", "address": pods.address(3) },
+                ],
             } } },
         })
     );
@@ -548,61 +537,49 @@ async fn a_naming_that_cannot_be_kept_is_told_to_no_pod() {
 }
 
 /// Its naming refused as of a version another replica has moved past, keeping a naming of
-/// its own, it goes on from that one: the pods it names form, one its own named alone is told
-/// nothing, and it applies no other.
+/// its own, it goes on from that one: the pods it names form, the pod only its own named is
+/// told nothing, and it applies no other. A pod not answering it yet is waited on, so the
+/// other's naming is not taken as gone and named again (#842).
 #[tokio::test]
 async fn a_naming_another_kept_first_is_gone_on_from() {
     // With no seeds, so that the pod left out of the other's naming is not let in by them.
     let pods = Pods::unseeded(40).await;
-    let mut theirs: Option<Naming> = None;
+    let theirs = Naming {
+        generation: 1,
+        named: [(1, pods.address(1)), (2, pods.address(2))].into(),
+        latest: (0, 0),
+    };
+    let mut moved = false;
     let (fake, said) = run(
         &pods,
         control_plane(true, "7", None),
         true,
         |_, _| answer(409, r#"{"kind":"Status","code":409}"#),
         async |shelled, fake, pods| {
-            if theirs.is_none()
-                && let Some(ours) = applied(fake).first()
-            {
-                // The other's names those its own does but the last: each has answered this
-                // replica, as its own names no other. A pod that had not would run no member
-                // for it yet, so a naming of it would be mostly gone, and named again.
-                let mut named = naming_in(ours).named;
-                assert!(named.len() > 1, "two pods answered late: {named:?}");
-                named.pop_last();
-                let other = Naming {
-                    generation: 1,
-                    named,
-                    latest: (0, 0),
-                };
-                shelled
-                    .control_planes
-                    .send_replace(listed(control_plane(true, "8", Some(&other))));
-                theirs = Some(other);
+            if !moved && !applied(fake).is_empty() {
+                shelled.control_planes.send_replace(listed(control_plane(
+                    true,
+                    "8",
+                    Some(&theirs),
+                )));
+                moved = true;
             }
-            let Some(other) = theirs.as_ref() else {
-                return false;
-            };
             let tables = pods.tables().await;
-            other.named.keys().all(|member| {
-                tables[usize::try_from(*member).unwrap() - 1]
-                    .as_ref()
-                    .is_some_and(|(of, _)| *of == 1)
-            })
+            moved
+                && tables[..2]
+                    .iter()
+                    .all(|table| table.as_ref().is_some_and(|(of, _)| *of == 1))
         },
     )
     .await;
+    // Pod 3, named in its own naming alone, was told nothing.
+    assert_eq!(pods.tables().await[2], None);
     let applied = applied(&fake);
-    // The pod in its own naming alone was told nothing.
-    let alone = *naming_in(&applied[0]).named.keys().last().unwrap();
-    assert_eq!(
-        pods.tables().await[usize::try_from(alone).unwrap() - 1],
-        None
-    );
     assert!(
         applied.iter().all(|body| *body == applied[0])
-            && applied[0]["metadata"]["resourceVersion"] == "7",
-        "applied other than its own naming as of the version it read: {applied:?}"
+            && applied[0]["metadata"]["resourceVersion"] == "7"
+            && naming_in(&applied[0]).named.len() == 3,
+        "applied other than its own naming of the three as of the version it read: {applied:?}"
     );
     assert!(
         said.iter()

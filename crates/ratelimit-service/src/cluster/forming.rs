@@ -8,7 +8,7 @@
 //! under the same generation, to other pods.
 
 use super::link::Dial;
-use super::pod::{TICK, ask};
+use super::pod::{CLIENTS, TICK, ask};
 use crate::grpc::{Client, Error};
 use edgerush_cluster::{Authority, Config, Message, Naming, NodeId, Time};
 use edgerush_cluster_modes::Value;
@@ -163,6 +163,10 @@ pub enum Heard {
 /// Messages, each with the address it is sent to.
 pub type Sent = Vec<(String, Message<Value>)>;
 
+/// Where the ids a [`Formation`] gives the `Authority` for pods it knows no member of start:
+/// no pod's member id, each below it ([`member_id`](super::settings::member_id)).
+const STAND_INS: NodeId = CLIENTS;
+
 /// What one tick of a [`Formation`] says to do.
 #[derive(Debug, Default)]
 pub struct Tick {
@@ -174,14 +178,16 @@ pub struct Tick {
 }
 
 /// The control plane's part in forming, as decided, against pods at the addresses it is
-/// given: the `Authority`, and the member each address runs, from that member's first answer
-/// until the address refuses connections, its process gone, answers as another member,
-/// restarted, or is no longer given. One refusing runs none, whether its process is gone or
-/// not listening yet, as a pod just started: it holds no counts, and is not waited on, so that
-/// one that never comes up cannot keep the cluster from forming; it is asked again each
-/// heartbeat, and joins once it answers (06 §4). One that answers nothing but does not refuse — cut off,
-/// or hung — still runs, as a pod cut off stays in the API, and the `Authority` waits on it as
-/// it does on any pod running. Keeping a naming, and sending, are the caller's.
+/// given: the `Authority`, and what each address runs. One that answers runs the member that
+/// answered, until the address refuses connections, its process gone, answers as another
+/// member, restarted, or is no longer given. One refusing runs none, whether its process is
+/// gone or not listening yet, as a pod just started: it holds no counts, and is not waited on,
+/// so that one that never comes up cannot keep the cluster from forming; it is asked again
+/// each heartbeat, and joins once it answers (06 §4). Any other — not answered yet, or
+/// answering nothing but not refusing: slow, cut off or hung — runs a pod, as a pod cut off
+/// stays in the API, and the `Authority` waits on it as it does on any pod running that has not
+/// answered, at a first install as when resumed: it may run a member of a cluster that runs.
+/// Keeping a naming, and sending, are the caller's.
 pub struct Formation {
     authority: Authority,
     /// The generation last kept.
@@ -189,6 +195,8 @@ pub struct Formation {
     heartbeat: Time,
     /// The member each address runs, from its first answer.
     members: BTreeMap<String, NodeId>,
+    /// Addresses refusing connections at their last asking, which run nothing.
+    refused: BTreeSet<String>,
     /// Addresses with no member yet, being asked who they are, and when each was last asked.
     asking: BTreeSet<String>,
     asked: BTreeMap<String, Time>,
@@ -210,6 +218,7 @@ impl Formation {
             authority,
             heartbeat: config.heartbeat,
             members: BTreeMap::new(),
+            refused: BTreeSet::new(),
             asking: BTreeSet::new(),
             asked: BTreeMap::new(),
             held: None,
@@ -233,6 +242,8 @@ impl Formation {
             .retain(|address, _| given.contains(address.as_str()));
         self.asked
             .retain(|address, _| given.contains(address.as_str()));
+        self.refused
+            .retain(|address| given.contains(address.as_str()));
         let mut send = Sent::new();
         for address in addresses {
             let due = self
@@ -253,16 +264,32 @@ impl Formation {
                 keep: Some(self.authority.naming()),
             };
         }
-        let running: BTreeMap<NodeId, String> = self
+        let members: BTreeMap<NodeId, String> = self
             .members
             .iter()
             .map(|(address, member)| (*member, address.clone()))
             .collect();
+        // An address with no member, not refusing, runs a pod whose member is not known yet:
+        // the `Authority` is given a stand-in for it, which never answers, so that it waits on
+        // it as on any pod running that has not answered.
+        let mut running = members.clone();
+        let mut stand_in = STAND_INS;
+        for address in &given {
+            if self.members.contains_key(*address) || self.refused.contains(*address) {
+                continue;
+            }
+            // Apart from every member, whatever id a pod answered with.
+            while running.contains_key(&stand_in) {
+                stand_in += 1;
+            }
+            running.insert(stand_in, (*address).to_owned());
+        }
+        // A stand-in's address is asked who it runs, above, and nothing else.
         let said: Sent = self
             .authority
             .tick::<Value>(now, &running)
             .into_iter()
-            .filter_map(|(to, message)| running.get(&to).map(|address| (address.clone(), message)))
+            .filter_map(|(to, message)| members.get(&to).map(|address| (address.clone(), message)))
             .collect();
         if self.authority.generation() == self.kept {
             send.extend(said);
@@ -299,6 +326,7 @@ impl Formation {
                 message,
             } => {
                 self.asking.remove(&address);
+                self.refused.remove(&address);
                 // An address answering as another member: its pod restarted, the member before
                 // gone with its life.
                 let before = self.members.insert(address, from);
@@ -311,9 +339,12 @@ impl Formation {
             Heard::Refused { address } => {
                 self.asking.remove(&address);
                 self.members.remove(&address);
+                self.refused.insert(address);
             }
+            // Not refusing: a pod is there, if cut off, hung or slow.
             Heard::Silent { address } => {
                 self.asking.remove(&address);
+                self.refused.remove(&address);
             }
         }
     }
@@ -488,7 +519,7 @@ async fn refuses(address: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use edgerush_cluster::ms;
+    use edgerush_cluster::{first_term, ms};
 
     /// Three pods' addresses, and the member each runs.
     fn pods() -> (Vec<String>, BTreeMap<String, NodeId>) {
@@ -504,6 +535,18 @@ mod tests {
     /// Each message of `sent` to an address of `members` answered by the member there: a
     /// question with no table applied, a naming with nothing.
     fn answer(formation: &mut Formation, sent: &Sent, members: &BTreeMap<String, NodeId>) {
+        report(formation, sent, members, (0, 0), &[]);
+    }
+
+    /// The same, each question answered with the table `committed` applied, its voting set
+    /// `voting`.
+    fn report(
+        formation: &mut Formation,
+        sent: &Sent,
+        members: &BTreeMap<String, NodeId>,
+        committed: (u64, u64),
+        voting: &[NodeId],
+    ) {
         for (address, message) in sent {
             let Some(from) = members.get(address) else {
                 continue;
@@ -512,8 +555,8 @@ mod tests {
                 Message::Probe { life, round } => Some(Message::Report {
                     life: *life,
                     round: *round,
-                    committed: (0, 0),
-                    voting: vec![],
+                    committed,
+                    voting: voting.to_vec(),
                 }),
                 _ => None,
             };
@@ -661,6 +704,177 @@ mod tests {
             tick.send
         );
         assert_eq!(formation.generation(), 1, "named again for it");
+    }
+
+    /// Each message of `sent` to an address of `silent` unanswered, the address not refusing.
+    fn silence(formation: &mut Formation, sent: &Sent, silent: &[&String]) {
+        for (address, _) in sent {
+            if silent.contains(&address) {
+                formation.hear(Heard::Silent {
+                    address: address.clone(),
+                });
+            }
+        }
+    }
+
+    /// `members` but the one at `address`.
+    fn but(members: &BTreeMap<String, NodeId>, address: &str) -> BTreeMap<String, NodeId> {
+        members
+            .iter()
+            .filter(|(at, _)| *at != address)
+            .map(|(at, member)| (at.clone(), *member))
+            .collect()
+    }
+
+    /// Resumed from a naming, as restarted or taking the lead, it waits on each address that
+    /// has neither answered nor refused, as on any pod running that has not answered: it may
+    /// run a member of the cluster that runs. One answering with the naming's table, the rest
+    /// of whose voting set has not answered, is no cause to name another (#842).
+    #[test]
+    fn resumed_it_waits_on_the_addresses_that_have_not_answered() {
+        let (addresses, members) = pods();
+        let kept = Naming {
+            generation: 1,
+            named: members
+                .iter()
+                .map(|(address, member)| (*member, address.clone()))
+                .collect(),
+            latest: (0, 0),
+        };
+        let mut formation = Formation::new(&Config::defaults(), Some(kept));
+        let table = (first_term(1), 4);
+        let answering: BTreeMap<String, NodeId> = [(addresses[1].clone(), 2)].into();
+        let silent = [&addresses[0], &addresses[2]];
+        // Ten seconds, longer than any wait of its own.
+        for beat in 1..100 {
+            let tick = formation.tick(ms(100 * beat), &addresses);
+            assert_eq!(
+                tick.keep, None,
+                "named at heartbeat {beat}, pods 1 and 3 unheard"
+            );
+            report(&mut formation, &tick.send, &answering, table, &[1, 2, 3]);
+            silence(&mut formation, &tick.send, &silent);
+        }
+        // The others answering at last, with the same table: it runs, and nothing is named.
+        for beat in 100..120 {
+            let tick = formation.tick(ms(100 * beat), &addresses);
+            assert_eq!(tick.keep, None, "named a cluster that runs");
+            report(&mut formation, &tick.send, &members, table, &[1, 2, 3]);
+        }
+        assert_eq!(formation.generation(), 1);
+    }
+
+    /// At a first install as when resumed, an address that answers nothing but does not
+    /// refuse — cut off, hung or slow — is waited on: the pods answering are named only once it
+    /// has answered too.
+    #[test]
+    fn an_address_answering_nothing_is_waited_on_at_a_first_install() {
+        let (addresses, members) = pods();
+        let mut formation = Formation::new(&Config::defaults(), None);
+        let up = but(&members, &addresses[2]);
+        for beat in 1..50 {
+            let tick = formation.tick(ms(100 * beat), &addresses);
+            assert_eq!(
+                tick.keep, None,
+                "named without the address answering nothing"
+            );
+            answer(&mut formation, &tick.send, &up);
+            silence(&mut formation, &tick.send, &[&addresses[2]]);
+        }
+        let (naming, _) = until_named(&mut formation, 50, &addresses, &members);
+        assert_eq!(naming.named.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    /// An address asked who it runs and not answered yet — its first answer slow, as under
+    /// load — is waited on as one that answers nothing: the pods answering first are not
+    /// named without it. Meanwhile it is asked nothing more, the `Authority`'s questions to
+    /// the pod it stands in for included.
+    #[test]
+    fn an_address_not_answered_yet_is_waited_on() {
+        let (addresses, members) = pods();
+        let mut formation = Formation::new(&Config::defaults(), None);
+        let up = but(&members, &addresses[2]);
+        let mut unanswered = Sent::new();
+        for beat in 1..30 {
+            let tick = formation.tick(ms(100 * beat), &addresses);
+            assert_eq!(
+                tick.keep, None,
+                "named without the address not answered yet"
+            );
+            answer(&mut formation, &tick.send, &up);
+            unanswered.extend(
+                tick.send
+                    .into_iter()
+                    .filter(|(address, _)| *address == addresses[2]),
+            );
+        }
+        assert_eq!(
+            unanswered,
+            [(addresses[2].clone(), Message::Probe { life: 0, round: 0 })],
+            "asked more than who it runs"
+        );
+        answer(&mut formation, &unanswered, &members);
+        let (naming, _) = until_named(&mut formation, 30, &addresses, &members);
+        assert_eq!(naming.named.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    /// An address that refused connections, then answers nothing without refusing — its pod
+    /// listening now, but hung or slow — is waited on again.
+    #[test]
+    fn an_address_refusing_then_answering_nothing_is_waited_on_again() {
+        let (addresses, members) = pods();
+        let mut formation = Formation::new(&Config::defaults(), None);
+        let up = but(&members, &addresses[2]);
+        let mut refused = false;
+        for beat in 1..50 {
+            let tick = formation.tick(ms(100 * beat), &addresses);
+            assert_eq!(
+                tick.keep, None,
+                "named without the address answering nothing"
+            );
+            answer(&mut formation, &tick.send, &up);
+            if refused {
+                silence(&mut formation, &tick.send, &[&addresses[2]]);
+            } else if tick
+                .send
+                .iter()
+                .any(|(address, _)| *address == addresses[2])
+            {
+                formation.hear(Heard::Refused {
+                    address: addresses[2].clone(),
+                });
+                refused = true;
+            }
+        }
+        assert!(refused, "never asked");
+    }
+
+    /// An address given again, as a pod's IP reused, is waited on until it answers or refuses
+    /// anew: a refusal before it went counts for nothing.
+    #[test]
+    fn an_address_given_again_is_waited_on_afresh() {
+        let (addresses, members) = pods();
+        let mut formation = Formation::new(&Config::defaults(), None);
+        let up = but(&members, &addresses[2]);
+        let tick = formation.tick(ms(100), &addresses);
+        assert!(
+            tick.send
+                .iter()
+                .any(|(address, _)| *address == addresses[2]),
+            "not asked who it runs"
+        );
+        answer(&mut formation, &tick.send, &up);
+        formation.hear(Heard::Refused {
+            address: addresses[2].clone(),
+        });
+        let tick = formation.tick(ms(200), &addresses[..2]);
+        answer(&mut formation, &tick.send, &up);
+        // Given again, its question out and not answered.
+        for beat in 3..30 {
+            let tick = formation.tick(ms(100 * beat), &addresses);
+            assert_eq!(tick.keep, None, "named without the address given again");
+            answer(&mut formation, &tick.send, &up);
+        }
     }
 
     /// An address no longer given runs nothing, and is asked nothing; given again, as a pod's
