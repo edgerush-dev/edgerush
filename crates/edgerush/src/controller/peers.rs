@@ -5,6 +5,7 @@
 //! endpoints, and follows the leader's, each taken into the snapshot it translates from.
 
 use edgerush_certificates::authority::Written;
+use edgerush_control_service::handshakes::Handshakes;
 use edgerush_control_service::{
     Credentials, Followed, ServeError, SslConnector, Unfollowed, acceptor_of, connector_to,
     follow_peer, serve_peers,
@@ -60,10 +61,11 @@ pub(super) fn leader_at(
 
 /// Serves `snapshot` on `listener` until `stop`, with each certificate the issuer signs on
 /// `signed`, from the first: nothing is served until it signs one, and each after it takes
-/// the next connection. Only the control plane's own `id` is taken. What is heard is said
-/// to `say`.
+/// the next connection. Only the control plane's own `id` is taken, its handshakes counted in
+/// `handshakes`. What is heard is said to `say`.
 pub(super) async fn serve_snapshot(
     listener: TcpListener,
+    handshakes: Arc<Handshakes>,
     mut signed: watch::Receiver<Option<Credentials>>,
     id: String,
     snapshot: watch::Receiver<Option<Arc<Snapshot>>>,
@@ -111,6 +113,7 @@ pub(super) async fn serve_snapshot(
     serve_peers(
         listener,
         accepting,
+        handshakes,
         snapshot,
         |snapshot: &Snapshot, version| snapshot.encode(version).map_err(|error| error.to_string()),
         move |peer, followed| {

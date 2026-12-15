@@ -4,11 +4,10 @@
 //! to answer: this knows nothing of what a review says.
 //!
 //! Anyone in the cluster can reach it, so what a client can make it hold is bounded: a
-//! handshake within the stream's time, then [`Bounds`]. Whatever goes wrong with one
+//! handshake within the API server's own wait, then [`Bounds`]. Whatever goes wrong with one
 //! connection is that connection's alone, and said to no one.
 
 use crate::accept;
-use crate::server::HANDSHAKE;
 use boring::ssl::SslAcceptor;
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderValue};
@@ -27,6 +26,12 @@ use tokio::task::JoinSet;
 
 /// Where reviews are sent: the path the webhook's registration names.
 pub const PATH: &str = "/validate";
+
+/// How long a client has to finish its handshake: as long as the API server waits for an
+/// answer, the registration's `timeoutSeconds` (04 §3), so that none is cut it still waits
+/// on. Not the other listeners' bounds (#832): anyone finishes a handshake here, so what
+/// needs a bound is how many connections it holds (#846).
+const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// What a request may make the webhook hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

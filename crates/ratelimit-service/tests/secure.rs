@@ -18,6 +18,7 @@ use edgerush_cluster::Message;
 use edgerush_cluster_modes::Value;
 use edgerush_config::Certificate;
 use edgerush_control_service::TlsError;
+use edgerush_control_service::handshakes::Handshakes;
 use edgerush_ratelimit_service::cluster::link::Dial;
 use edgerush_ratelimit_service::cluster::pod::{StorePod, StoreServer, ask, decide_stream};
 use edgerush_ratelimit_service::grpc::{Client, Error};
@@ -80,6 +81,7 @@ async fn serve_at(
     tokio::spawn(secure::serve(
         listener,
         tls,
+        Handshakes::new(),
         StoreServer::new(pod),
         move |_peer, why| {
             let _gone = refusing.send(why);
@@ -376,6 +378,28 @@ async fn credentials_replaced_serve_the_next_connection() {
     );
     assert!(failed(decide(&address, &left).await));
     assert!(refused.recv().await.is_some());
+}
+
+/// A caller silent in its handshake is refused once a caller's own call would have given up
+/// on it, a second, and no later (#832).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_silent_in_its_handshake_is_refused_once_a_call_would_give_up() {
+    let authority = Authority::new("workloads");
+    let served = authority.issue(&["127.0.0.1", PODS]);
+    let (_replace, tls) = watch::channel(Arc::new(pod(&authority, served)));
+    let (address, mut refused) = serve(tls).await;
+    let started = std::time::Instant::now();
+    let _silent = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let why = tokio::time::timeout(std::time::Duration::from_secs(5), refused.recv())
+        .await
+        .expect("not refused within 5 s")
+        .unwrap();
+    assert_eq!(why, "the handshake took too long");
+    let waited = started.elapsed();
+    assert!(
+        waited >= std::time::Duration::from_secs(1) && waited < std::time::Duration::from_secs(3),
+        "refused after {waited:?}"
+    );
 }
 
 /// Whose an ID is goes by its shape in the trust domain alone: `ns`, a namespace, `sa`, and a

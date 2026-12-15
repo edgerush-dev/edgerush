@@ -7,6 +7,8 @@
 use bytes::Bytes;
 use edgerush_certificates::authority::{Kind, Written};
 use edgerush_config::{Certificate, Config};
+use edgerush_control_service::cpus;
+use edgerush_control_service::handshakes::{self, Handshakes};
 use edgerush_control_service::open_files::{self, OpenFiles};
 use edgerush_control_service::webhook::{self, Bounds};
 use edgerush_control_service::{
@@ -331,9 +333,12 @@ pub(crate) fn command(
         },
         None => None,
     };
+    // The stream's and the replicas' listeners' backlog: what the one thread clears in about
+    // half a data plane's dial (#832).
+    let backlog = handshakes::backlog(cpus::quota());
     let serving = match (&options.stream, credentials) {
         (Some(stream), Some(credentials)) => {
-            let listener = match std::net::TcpListener::bind(stream.listen) {
+            let listener = match handshakes::listen(stream.listen, backlog) {
                 Ok(listener) => listener,
                 Err(error) => {
                     return writeln!(stderr, "error: {}: {error}", stream.listen).map_or(1, |()| 1);
@@ -429,7 +434,7 @@ pub(crate) fn command(
         None => None,
     };
     let peers = match options.peers {
-        Some(address) => match std::net::TcpListener::bind(address) {
+        Some(address) => match handshakes::listen(address, backlog) {
             Ok(listener) => Some(listener),
             Err(error) => return writeln!(stderr, "error: {address}: {error}").map_or(1, |()| 1),
         },
@@ -1148,6 +1153,33 @@ async fn control_until(
     };
     let scope = options.scope;
     let mut tasks = Vec::new();
+    // The stream's and the replicas' handshakes, shown with the metrics where each listens
+    // (#832).
+    let stream_handshakes = Handshakes::new();
+    let peers_handshakes = Handshakes::new();
+    let handshakes_shown = {
+        let (stream, peers) = (
+            Arc::clone(&stream_handshakes),
+            Arc::clone(&peers_handshakes),
+        );
+        let (streaming, sharing) = (listeners.stream.is_some(), listeners.peers.is_some());
+        move || {
+            let of_stream: &[(&str, &str)] = &[("listener", "stream")];
+            let of_peers: &[(&str, &str)] = &[("listener", "peers")];
+            let mut shown = Vec::new();
+            if streaming {
+                shown.push((of_stream, &*stream));
+            }
+            if sharing {
+                shown.push((of_peers, &*peers));
+            }
+            if shown.is_empty() {
+                String::new()
+            } else {
+                handshakes::exposition("edgerush_control_plane", &shown)
+            }
+        }
+    };
     // The data planes' settings, as they are or as their DataPlanes say them. Held for as
     // long as the control plane runs, as nothing more is said of fixed ones.
     let (settings, planes) = watch::channel(Planes::new());
@@ -1293,6 +1325,7 @@ async fn control_until(
             tokio::spawn(metrics::serve(
                 listener,
                 exposition,
+                handshakes_shown,
                 metrics::DEADLINE,
                 async move {
                     let _ = stopped.await;
@@ -1378,6 +1411,7 @@ async fn control_until(
                         tokio::spawn(serve(
                             listener,
                             tls.subscribe(),
+                            stream_handshakes,
                             offered,
                             addresses,
                             hear,
@@ -1425,6 +1459,7 @@ async fn control_until(
                             stopping,
                             tokio::task::spawn_local(peers::serve_snapshot(
                                 listener,
+                                Arc::clone(&peers_handshakes),
                                 credentials.clone(),
                                 peers.id.clone(),
                                 snapshot.subscribe(),
@@ -1490,6 +1525,7 @@ async fn control_until(
                     served = Some((
                         stopping,
                         tokio::task::spawn_local(async move {
+                            let handshakes = stream_handshakes;
                             // The first it can serve with: one it cannot is said, and the
                             // next waited for.
                             let tls = loop {
@@ -1518,7 +1554,10 @@ async fn control_until(
                                     }
                                 }
                             });
-                            serve(listener, accepting, offered, addresses, hear, until).await
+                            serve(
+                                listener, accepting, handshakes, offered, addresses, hear, until,
+                            )
+                            .await
                         }),
                     ));
                 }

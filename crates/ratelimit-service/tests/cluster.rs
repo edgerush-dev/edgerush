@@ -1832,7 +1832,7 @@ async fn a_pods_readiness_and_scrape_are_served_as_its_store_has_them() {
     let addresses = unformed(&mut cluster, 1..=3).await;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let scraped_at = listener.local_addr().unwrap();
-    tokio::spawn(scrape::serve_store(listener, cluster.pod(1).clone()));
+    tokio::spawn(scrape::serve_store(listener, cluster.pod(1).clone(), None));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let at = listener.local_addr().unwrap();
     tokio::spawn(health::serve(

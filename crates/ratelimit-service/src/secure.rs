@@ -14,11 +14,19 @@
 //!
 //! Served either way, a connection that cannot be taken, out of files most likely, is
 //! tried again only after a pause (`edgerush_control_service::accept`), not straight away:
-//! tonic's own listener retries at once, and would spin a core until a file frees.
+//! tonic's own listener retries at once, and would spin a core until a file frees. Served
+//! with TLS, each connection is taken through its handshake as the control plane's stream
+//! takes its own (`edgerush_control_service::handshakes`): at most 64 at once, one new a
+//! turn, each given a caller's own time to call (`grpc`'s `CALL_TIMEOUT`, 1 s), as none
+//! waits on it past that (#832).
 
+use crate::grpc::CALL_TIMEOUT;
 use boring::ssl::{SslAcceptor, SslConnector, SslRef};
 use edgerush_certificates::{Identity, spiffe_id};
 use edgerush_config::Certificate;
+/// What a pod's listener's handshakes come to, as [`serve`] counts them.
+pub use edgerush_control_service::handshakes::Handshakes;
+use edgerush_control_service::handshakes::{self, Acceptor};
 use edgerush_control_service::{
     Credentials, FilesError, Reread, TlsError, accept, acceptor, connector_to,
 };
@@ -283,16 +291,14 @@ async fn read(path: &Path) -> Result<String, FilesError> {
         })
 }
 
-/// How long a caller has to finish its handshake.
-const HANDSHAKE: Duration = Duration::from_secs(10);
-
 /// How many connections taken, with TLS their handshakes done, wait for the server to take
 /// them.
 const WAITING: usize = 16;
 
 /// Serves `service` on `listener` with TLS until `stop`, each connection with the latest of
-/// `tls`, so that certificates replaced serve the next, and each of its requests told who
-/// called. A connection refused in its handshake goes to `refused`, with why.
+/// `tls`, so that certificates replaced serve the next, its handshake taken as [`handshakes`]
+/// has it, counted in `handshakes`, and each of its requests told who called. A connection
+/// refused in its handshake goes to `refused`, with why.
 ///
 /// # Errors
 ///
@@ -300,6 +306,7 @@ const WAITING: usize = 16;
 pub async fn serve<S>(
     listener: TcpListener,
     tls: watch::Receiver<Arc<PodTls>>,
+    handshakes: Arc<Handshakes>,
     service: S,
     refused: impl Fn(SocketAddr, String) + Send + Sync + 'static,
     stop: impl Future<Output = ()>,
@@ -317,7 +324,23 @@ where
     S::Future: Send + 'static,
 {
     let (secured, incoming) = mpsc::channel(WAITING);
-    let accepting = tokio::spawn(accept(listener, tls, secured, Arc::new(refused)));
+    let handed = move |tls: &PodTls, stream: SslStream<TcpStream>, _peer| {
+        let caller = tls.caller(stream.ssl());
+        let secured = secured.clone();
+        async move {
+            let caller = caller?;
+            let _stopped = secured.send(Ok(Secured { stream, caller })).await;
+            Ok(())
+        }
+    };
+    let accepting = tokio::spawn(handshakes::accept(
+        listener,
+        tls,
+        CALL_TIMEOUT,
+        handshakes,
+        Arc::new(refused),
+        handed,
+    ));
     let served = tonic::transport::Server::builder()
         .serve_with_incoming_shutdown(service, Incoming(incoming), stop)
         .await;
@@ -325,35 +348,9 @@ where
     served
 }
 
-/// Takes each connection and its handshake, the handshakes apart, so that one slow caller
-/// holds up no other.
-async fn accept(
-    listener: TcpListener,
-    tls: watch::Receiver<Arc<PodTls>>,
-    secured: mpsc::Sender<Result<Secured, io::Error>>,
-    refused: Arc<dyn Fn(SocketAddr, String) + Send + Sync>,
-) {
-    loop {
-        let (socket, peer) = accept::next(|| listener.accept()).await;
-        let _nodelay = socket.set_nodelay(true);
-        let tls = tls.borrow().clone();
-        let secured = secured.clone();
-        let refused = refused.clone();
-        tokio::spawn(async move {
-            let handshake =
-                tokio::time::timeout(HANDSHAKE, tokio_boring::accept(&tls.acceptor, socket));
-            let stream = match handshake.await {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(error)) => return refused(peer, error.to_string()),
-                Err(_) => return refused(peer, "the handshake took too long".to_owned()),
-            };
-            match tls.caller(stream.ssl()) {
-                Ok(caller) => {
-                    let _stopped = secured.send(Ok(Secured { stream, caller })).await;
-                }
-                Err(why) => refused(peer, why),
-            }
-        });
+impl Acceptor for PodTls {
+    fn acceptor(&self) -> &SslAcceptor {
+        &self.acceptor
     }
 }
 

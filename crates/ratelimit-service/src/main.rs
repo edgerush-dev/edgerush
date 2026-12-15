@@ -69,6 +69,8 @@
 
 use boring::ssl::SslConnector;
 use edgerush_cluster_modes::Pod;
+use edgerush_control_service::cpus::Quota;
+use edgerush_control_service::handshakes::{self, Handshakes};
 use edgerush_control_service::health;
 use edgerush_control_service::memory_limit::{self, Memory};
 use edgerush_control_service::open_files::{self, OpenFiles};
@@ -161,13 +163,6 @@ struct Cpus {
     quota: Option<Quota>,
 }
 
-/// A cgroup's quota of CPU time: `time` microseconds in every `period`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Quota {
-    time: u64,
-    period: u64,
-}
-
 impl std::fmt::Display for Cpus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.quota {
@@ -210,7 +205,7 @@ const fn layout(cpus: Cpus) -> Layout {
 fn cpus() -> Cpus {
     let parallelism = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     #[cfg(target_os = "linux")]
-    if let Some(quota) = cpu_quota() {
+    if let Some(quota) = edgerush_control_service::cpus::quota() {
         let on = rustix::thread::sched_getaffinity(None)
             .ok()
             .and_then(|set| usize::try_from(set.count()).ok())
@@ -224,41 +219,6 @@ fn cpus() -> Cpus {
         on: parallelism,
         quota: None,
     }
-}
-
-/// The process's own cgroup's CPU quota, from `cpu.max` (cgroup v2), as the data plane reads
-/// its memory limit: none where there is none or it cannot be read.
-#[cfg(target_os = "linux")]
-fn cpu_quota() -> Option<Quota> {
-    let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let own = cgroup_of(&cgroups)?;
-    let file = Path::new("/sys/fs/cgroup")
-        .join(own.trim_start_matches('/'))
-        .join("cpu.max");
-    quota_in(&std::fs::read_to_string(file).ok()?)
-}
-
-/// The process's cgroup v2 path in what `/proc/self/cgroup` says: the line `0::<path>`,
-/// `/` inside a cgroup namespace. None where there is no cgroup v2.
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(dead_code, reason = "only Linux has cgroups to read")
-)]
-fn cgroup_of(cgroups: &str) -> Option<&str> {
-    cgroups.lines().find_map(|line| line.strip_prefix("0::"))
-}
-
-/// The quota a cgroup's `cpu.max` says, `<time> <period>` in microseconds: none for `max`, no
-/// limit, and none for what cannot be read, which leaves the pod to `available_parallelism`.
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(dead_code, reason = "only Linux has cgroups to read")
-)]
-fn quota_in(written: &str) -> Option<Quota> {
-    let mut fields = written.split_whitespace();
-    let time = fields.next()?.parse().ok()?;
-    let period = fields.next()?.parse().ok()?;
-    (period > 0 && fields.next().is_none()).then_some(Quota { time, period })
 }
 
 /// The runtime a pod's streams run on, one thread whatever its layout. A stream's answers
@@ -346,7 +306,9 @@ async fn serve(
         Some(files) => Some(secured(files.clone()).await?),
         None => None,
     };
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    // Its backlog what its one thread clears in about half a caller's second (#832).
+    let listener = handshakes::listen(args.listen, handshakes::backlog(cpus.quota))?;
+    let listener = TcpListener::from_std(listener)?;
     let metrics = bound("metrics", args.metrics).await?;
     let health = bound("readiness", args.health).await?;
     let (serving, dial) = match tls {
@@ -357,6 +319,7 @@ async fn serve(
     let stop = Running {
         listener,
         serving,
+        handshakes: Handshakes::new(),
         metrics,
         health,
     };
@@ -401,6 +364,8 @@ async fn bound(what: &str, at: Option<SocketAddr>) -> std::io::Result<Option<Tcp
 struct Running {
     listener: TcpListener,
     serving: Option<watch::Receiver<Arc<PodTls>>>,
+    /// Its connections in their handshake, served with TLS.
+    handshakes: Arc<Handshakes>,
     /// Where its metrics are scraped, if anywhere.
     metrics: Option<TcpListener>,
     /// Where its readiness probe is answered, if anywhere: never where its metrics are,
@@ -414,7 +379,9 @@ impl Running {
     /// store's task that ends untold ends it too, failed ([`until_ended`]).
     async fn run(self, pod: StorePod) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(listener) = self.metrics {
-            tokio::spawn(scrape::serve_store(listener, pod.clone()));
+            // Its handshakes shown where it takes them, served with TLS.
+            let handshakes = self.serving.as_ref().map(|_| Arc::clone(&self.handshakes));
+            tokio::spawn(scrape::serve_store(listener, pod.clone(), handshakes));
         }
         if let Some(listener) = self.health {
             // Answered as its store's task last said, for as long as the process runs.
@@ -430,7 +397,8 @@ impl Running {
         let stop = async move {
             let _gone = said.send(until_ended(&ending, stopped()).await);
         };
-        serve_on(self.listener, self.serving, StoreServer::new(pod), stop).await?;
+        let service = StoreServer::new(pod);
+        serve_on(self.listener, self.serving, self.handshakes, service, stop).await?;
         if ended.await == Ok(Ended::StoreGone) {
             return Err("its store's task ended without being told to stop".into());
         }
@@ -487,10 +455,12 @@ async fn secured(
     Ok((serving, dialling))
 }
 
-/// Serves `service` on `listener` until `stop` resolves: with TLS if given, else plain.
+/// Serves `service` on `listener` until `stop` resolves: with TLS if given, its handshakes
+/// counted in `handshakes`, else plain.
 async fn serve_on<S>(
     listener: TcpListener,
     tls: Option<watch::Receiver<Arc<PodTls>>>,
+    handshakes: Arc<Handshakes>,
     service: S,
     stop: impl Future<Output = ()> + Send,
 ) -> Result<(), tonic::transport::Error>
@@ -511,7 +481,7 @@ where
             let refused = |peer, why| {
                 eprintln!("edgerush-ratelimit-service: {peer} refused: {why}");
             };
-            secure::serve(listener, tls, service, refused, stop).await
+            secure::serve(listener, tls, handshakes, service, refused, stop).await
         }
         None => secure::serve_plain(listener, service, stop).await,
     }
@@ -759,6 +729,7 @@ mod tests {
         let running = Running {
             listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
             serving: None,
+            handshakes: Handshakes::new(),
             metrics: None,
             health: None,
         };
@@ -806,6 +777,7 @@ mod tests {
         let probed_at = health.local_addr().unwrap();
         let running = Running {
             listener: listener().await,
+            handshakes: Handshakes::new(),
             serving: None,
             metrics: Some(metrics),
             health: Some(health),
@@ -879,29 +851,6 @@ mod tests {
         assert_eq!(layout(quota(8, 150_000)), Layout::Apart);
         assert_eq!(layout(quota(8, 400_000)), Layout::Apart);
         assert_eq!(layout(quota(1, 150_000)), Layout::One);
-    }
-
-    #[test]
-    fn a_cgroups_cpu_quota_is_read_from_cpu_max() {
-        let read = |time, period| Some(Quota { time, period });
-        assert_eq!(quota_in("150000 100000\n"), read(150_000, 100_000));
-        assert_eq!(quota_in("50000 50000"), read(50_000, 50_000));
-        assert_eq!(quota_in("max 100000\n"), None);
-        assert_eq!(quota_in(""), None);
-        assert_eq!(quota_in("150000"), None);
-        assert_eq!(quota_in("150000 0"), None);
-        assert_eq!(quota_in("150000 100000 7"), None);
-        assert_eq!(quota_in("1.5 100000"), None);
-    }
-
-    #[test]
-    fn a_process_cgroup_v2_is_its_0_line() {
-        assert_eq!(
-            cgroup_of("0::/kubepods/pod1/c2\n"),
-            Some("/kubepods/pod1/c2")
-        );
-        assert_eq!(cgroup_of("0::/\n"), Some("/"));
-        assert_eq!(cgroup_of("12:cpu,cpuacct:/a\n11:memory:/a\n"), None);
     }
 
     #[test]

@@ -45,6 +45,7 @@ impl Replica {
         let served = tokio::spawn(serve_peers(
             listener,
             accepting,
+            Handshakes::new(),
             taken,
             move |snapshot: &Vec<u8>, version: ConfigVersion| {
                 let _ = wrote.send(version.get());

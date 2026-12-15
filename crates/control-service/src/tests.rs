@@ -112,6 +112,7 @@ impl Plane {
         let served = tokio::spawn(serve(
             listener,
             accepting,
+            handshakes::Handshakes::new(),
             offered,
             addresses,
             move |_peer: SocketAddr, heard: Heard| {
@@ -1526,4 +1527,23 @@ async fn a_data_plane_is_served_once_its_data_plane_is_and_no_longer_once_it_is_
     subscribing.abort();
     plane.signal();
     plane.join().await;
+}
+
+/// A caller silent in its handshake is refused once a data plane's own dial would have
+/// given up on it, and no later (#832).
+#[tokio::test(start_paused = true)]
+async fn a_caller_silent_in_its_handshake_is_refused_once_a_data_planes_dial_gives_up() {
+    let authority = Authority::new("stream");
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), None).await;
+    let _silent = tokio::net::TcpStream::connect(&plane.address)
+        .await
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let heard = plane.heard.recv().await.unwrap();
+    assert!(matches!(heard, Heard::Refused(_)), "{heard:?}");
+    let waited = started.elapsed();
+    assert!(
+        waited >= client::DIAL && waited < client::DIAL + Duration::from_secs(1),
+        "refused after {waited:?}"
+    );
 }

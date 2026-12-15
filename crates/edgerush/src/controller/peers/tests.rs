@@ -129,6 +129,7 @@ async fn a_follower_takes_each_snapshot_of_the_leader_the_lease_names() {
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
             let serving = tokio::task::spawn_local(serve_snapshot(
                 listener,
+                Handshakes::new(),
                 signed.clone(),
                 OWN.to_owned(),
                 leaders_held,
@@ -282,9 +283,17 @@ fn serving(
     let say = Rc::clone(say);
     tokio::task::spawn_local(async move {
         let _kept = (signed_out, served);
-        serve_snapshot(listener, signed, OWN.to_owned(), held, say, async move {
-            let _ = stopped.await;
-        })
+        serve_snapshot(
+            listener,
+            Handshakes::new(),
+            signed,
+            OWN.to_owned(),
+            held,
+            say,
+            async move {
+                let _ = stopped.await;
+            },
+        )
         .await
     });
     (port, stop)
@@ -412,6 +421,7 @@ async fn a_replica_that_gives_nothing_holds_up_the_lease_taker_for_its_wait_alon
             let (_none, nothing) = watch::channel(None::<Arc<Snapshot>>);
             tokio::task::spawn_local(serve_snapshot(
                 listener,
+                Handshakes::new(),
                 signed.clone(),
                 OWN.to_owned(),
                 nothing,

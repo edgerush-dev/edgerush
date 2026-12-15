@@ -1,6 +1,7 @@
 //! The control plane's side: the server data planes dial.
 
-use crate::accept;
+use crate::client::DIAL;
+use crate::handshakes::{self, Handshakes};
 use crate::{Prost, Received, SERVICE, SUBSCRIBE};
 use boring::ssl::SslAcceptor;
 use edgerush_certificates::spiffe_id;
@@ -21,9 +22,6 @@ use tokio_boring::SslStream;
 use tonic::server::NamedService;
 use tonic::transport::server::Connected;
 use tonic::{Request, Response, Status, Streaming};
-
-/// How long a data plane has to finish its handshake.
-pub(crate) const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// How often a quiet connection is pinged, and how long an answer may take before the data
 /// plane is taken as gone.
@@ -193,7 +191,8 @@ pub enum ServeError {
 /// goes to `heard`, with its address. Until those addresses are known it is sent nothing,
 /// however long that takes, so that one reconnecting keeps those it holds (03 §6). A data plane `served` does not serve is refused, with
 /// why, as it dials or once `served` no longer serves it. Each connection takes the latest
-/// of `tls`, so that certificates replaced serve the next. Streams end as it stops.
+/// of `tls`, so that certificates replaced serve the next, and its handshake as
+/// [`handshakes`] has it, counted in `handshakes`. Streams end as it stops.
 ///
 /// # Errors
 ///
@@ -201,6 +200,7 @@ pub enum ServeError {
 pub async fn serve(
     listener: TcpListener,
     tls: watch::Receiver<Arc<SslAcceptor>>,
+    handshakes: Arc<Handshakes>,
     served: watch::Receiver<Served>,
     gateway: watch::Receiver<Option<Arc<[IpAddr]>>>,
     heard: impl Fn(SocketAddr, Heard) + Send + Sync + 'static,
@@ -214,7 +214,7 @@ pub async fn serve(
         let heard = heard.clone();
         Arc::new(move |peer, why| heard(peer, Heard::Refused(why)))
     };
-    let accepting = tokio::spawn(accept(listener, tls, secured, refused));
+    let accepting = tokio::spawn(accept(listener, tls, handshakes, secured, refused));
     let service = Control {
         served,
         gateway,
@@ -235,39 +235,32 @@ pub async fn serve(
     Ok(served?)
 }
 
-/// Takes each connection and its handshake, the handshakes apart, so that one slow peer
-/// holds up no other; a handshake that fails is handed to `refused`, with why.
+/// Takes each connection through its handshake as [`handshakes::accept`] does, given its
+/// callers' own time to dial, [`DIAL`], each secured sent to `secured` with where it came
+/// from and the ID its certificate carries; a handshake that fails is handed to `refused`,
+/// with why.
 pub(crate) async fn accept(
     listener: TcpListener,
     tls: watch::Receiver<Arc<SslAcceptor>>,
+    handshakes: Arc<Handshakes>,
     secured: mpsc::Sender<Result<Secured, io::Error>>,
     refused: Arc<dyn Fn(SocketAddr, String) + Send + Sync>,
 ) {
-    loop {
-        let (socket, peer) = accept::next(|| listener.accept()).await;
-        let _nodelay = socket.set_nodelay(true);
-        let acceptor = tls.borrow().clone();
+    let handed = move |_: &SslAcceptor, stream: SslStream<TcpStream>, address| {
+        // Read once: its certificate is the handshake's, for the connection's life.
+        let id = stream
+            .ssl()
+            .peer_certificate()
+            .as_deref()
+            .and_then(spiffe_id);
         let secured = secured.clone();
-        let refused = refused.clone();
-        tokio::spawn(async move {
-            let handshake =
-                tokio::time::timeout(HANDSHAKE, tokio_boring::accept(&acceptor, socket));
-            match handshake.await {
-                Ok(Ok(stream)) => {
-                    // Read once: its certificate is the handshake's, for the connection's life.
-                    let id = stream
-                        .ssl()
-                        .peer_certificate()
-                        .as_deref()
-                        .and_then(spiffe_id);
-                    let peer = Peer { address: peer, id };
-                    let _stopped = secured.send(Ok(Secured { stream, peer })).await;
-                }
-                Ok(Err(error)) => refused(peer, error.to_string()),
-                Err(_) => refused(peer, "the handshake took too long".to_owned()),
-            }
-        });
-    }
+        async move {
+            let peer = Peer { address, id };
+            let _stopped = secured.send(Ok(Secured { stream, peer })).await;
+            Ok(())
+        }
+    };
+    handshakes::accept(listener, tls, DIAL, handshakes, refused, handed).await;
 }
 
 /// A peer's connection, its handshake done.

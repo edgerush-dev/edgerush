@@ -12,6 +12,7 @@
 //! and the follower is handed its bytes.
 
 use crate::client::{Dialler, error_chain};
+use crate::handshakes::Handshakes;
 use crate::server::{Peer, WAITING, accept};
 use crate::{Prost, Received, ServeError};
 use boring::ssl::{SslAcceptor, SslConnector};
@@ -92,8 +93,8 @@ type Write<S> = dyn Fn(&S, ConfigVersion) -> Result<Vec<u8>, String> + Send + Sy
 /// asks is sent the latest of `snapshots`, once there is one, and each later one, each as
 /// `write` writes it for the follower's version, and what is heard of each goes to `heard`,
 /// with its address. Each connection takes the latest of `tls`, which is to take the
-/// control plane's own identity alone, so that certificates replaced serve the next.
-/// Streams end as it stops.
+/// control plane's own identity alone, so that certificates replaced serve the next, and
+/// its handshake as the stream's does, counted in `handshakes`. Streams end as it stops.
 ///
 /// # Errors
 ///
@@ -101,6 +102,7 @@ type Write<S> = dyn Fn(&S, ConfigVersion) -> Result<Vec<u8>, String> + Send + Sy
 pub async fn serve_peers<S: Send + Sync + 'static>(
     listener: TcpListener,
     tls: watch::Receiver<Arc<SslAcceptor>>,
+    handshakes: Arc<Handshakes>,
     snapshots: watch::Receiver<Option<Arc<S>>>,
     write: impl Fn(&S, ConfigVersion) -> Result<Vec<u8>, String> + Send + Sync + 'static,
     heard: impl Fn(SocketAddr, Followed) + Send + Sync + 'static,
@@ -114,7 +116,7 @@ pub async fn serve_peers<S: Send + Sync + 'static>(
         let heard = heard.clone();
         Arc::new(move |peer, why| heard(peer, Followed::Refused(why)))
     };
-    let accepting = tokio::spawn(accept(listener, tls, secured, refused));
+    let accepting = tokio::spawn(accept(listener, tls, handshakes, secured, refused));
     let service = Peers {
         snapshots,
         write: Arc::new(write),

@@ -70,7 +70,7 @@ pub fn memory() -> Memory {
     not(target_os = "linux"),
     allow(dead_code, reason = "only Linux has cgroups to read")
 )]
-fn cgroup_of(cgroups: &str) -> Option<&str> {
+pub(crate) fn cgroup_of(cgroups: &str) -> Option<&str> {
     cgroups.lines().find_map(|line| line.strip_prefix("0::"))
 }
 

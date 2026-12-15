@@ -17,11 +17,20 @@ struct Metrics {
 
 impl Metrics {
     async fn start(text: &'static str, deadline: Duration) -> Self {
+        Self::reading(text, String::new, deadline).await
+    }
+
+    /// Serving `text`, then what `read` writes as each scrape asks.
+    async fn reading(
+        text: &'static str,
+        read: impl Fn() -> String + Send + Sync + 'static,
+        deadline: Duration,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let (text, reading) = watch::channel(Bytes::from_static(text.as_bytes()));
         let (stop, stopped) = oneshot::channel();
-        let served = tokio::spawn(serve(listener, reading, deadline, async move {
+        let served = tokio::spawn(serve(listener, reading, read, deadline, async move {
             let _ = stopped.await;
         }));
         Self {
@@ -74,6 +83,31 @@ async fn a_scrape_is_given_the_latest_text() {
     let head = metrics.ask("HEAD", PATH).await;
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
     assert!(head.ends_with("\r\n\r\n"), "{head}");
+}
+
+/// What changes too often to be handed on each change is read as each scrape asks, after
+/// the text.
+#[tokio::test]
+async fn what_is_read_as_a_scrape_asks_follows_the_text() {
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counting = std::sync::Arc::clone(&reads);
+    let read = move || {
+        let read = counting.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        format!("b {read}\n")
+    };
+    let metrics = Metrics::reading("a 1\n", read, DEADLINE).await;
+    assert!(
+        metrics
+            .ask("GET", PATH)
+            .await
+            .ends_with("\r\n\r\na 1\nb 1\n")
+    );
+    assert!(
+        metrics
+            .ask("GET", PATH)
+            .await
+            .ends_with("\r\n\r\na 1\nb 2\n")
+    );
 }
 
 /// Anywhere else is not found, and anything but `GET` and `HEAD` not allowed.

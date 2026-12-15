@@ -13,6 +13,8 @@ bytes.workspace = true
 edgerush-certificates.workspace = true
 edgerush-config.workspace = true
 edgerush-control-stream.workspace = true
+# The handshakes' metrics, written as every process's own are (`handshakes`).
+edgerush-telemetry.workspace = true
 futures-core.workspace = true
 http.workspace = true
 # The data plane's connection, made by our own connector, as tonic's client takes one.
@@ -21,6 +23,8 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 prost.workspace = true
+# The listeners that take handshakes, bound with a backlog of their own (`handshakes`, #832).
+socket2.workspace = true
 thiserror.workspace = true
 # "macros": a stream waits on the offers, the data plane and the control plane's stopping
 # at once; "sync": the offers and the stopping; "net" and "time": sockets and handshakes'
