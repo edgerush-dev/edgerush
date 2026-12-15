@@ -472,6 +472,11 @@ struct Connection<S> {
     left: Budget,
     /// How much the next read of a request's body asks for.
     read_size: ReadSize,
+    /// Whether the answer being written has more of its body to come than is queued.
+    /// While it has and its queue is short of the staging, a socket that takes nothing
+    /// does not start the write bound: the proxy can still take more for the client
+    /// (14 §8).
+    streaming: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
@@ -510,6 +515,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             budget: settings.budget,
             left: settings.budget,
             read_size: ReadSize::default(),
+            streaming: false,
         }
     }
 
@@ -719,8 +725,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             moved = true;
             self.deadlines.write_moved(now());
         }
-        self.deadlines
-            .write_waited_on(now(), !self.queued.is_empty());
+        // The bound runs only once the proxy can take no more for the client: its staging
+        // full, or the whole answer queued (14 §8).
+        let stuck = !self.queued.is_empty() && (!self.streaming || self.queued_bytes >= STAGING);
+        self.deadlines.write_waited_on(now(), stuck);
         Ok(moved)
     }
 
@@ -1377,6 +1385,7 @@ where
                         Some(Err(error)) => return Poll::Ready(Ok(Some(error))),
                     }
                 }
+                connection.streaming = body_left;
                 moved |= connection.poll_write_queued(context)?;
                 // Once a byte of the head has gone, nothing can take its place.
                 if !told && matches!(connection.outbound.on_failure(), OnFailure::Close) {
@@ -1410,6 +1419,9 @@ where
             }
         })
         .await;
+        // Whatever is written from here, a 502 in its place or the next answer, is queued
+        // whole before it is written.
+        connection.streaming = false;
         // Whose head the client gets is known now, and said before the body is let go of:
         // whatever ends with it, a record, is to say the same. The error goes here, and is
         // not kept across what is waited on next.
@@ -2945,6 +2957,81 @@ mod tests {
             handed.get() <= STAGING + 8 * 1024 + 2 * 1024,
             "{} bytes taken for a client reading none",
             handed.get()
+        );
+        drop(client);
+    }
+
+    /// A stream the client stops taking is not cut while the proxy can still take more of
+    /// it for the client: the write bound starts only once its staging is full (14 §8), so
+    /// a slow stream through a loss of signal keeps the room it had before the mark. The
+    /// clock is stopped, so the waits cost nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_nobody_reads_is_cut_only_once_its_staging_is_full() {
+        /// 1 KiB a second, for as long as it is asked.
+        struct Trickle(Pin<Box<Sleep>>);
+        impl Body for Trickle {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+                std::task::ready!(self.0.as_mut().poll(context));
+                let next = self.0.deadline() + Duration::from_secs(1);
+                self.0.as_mut().reset(next);
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from(vec![b'x'; 1024])))))
+            }
+        }
+        let idle = Bounds::default().idle;
+        // Takes 1 KiB, then nothing: a client that stops reading at once.
+        let (mut client, server) = tokio::io::duplex(1024);
+        client.write_all(GET).await.unwrap();
+        let answering = |_: Request<RequestBody>, _: Interim| async {
+            Response::new(Trickle(Box::pin(tokio::time::sleep(Duration::from_secs(
+                1,
+            )))))
+        };
+        let started = Instant::now();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(600),
+            serve(server, settings(), blocks(), date, answering),
+        )
+        .await
+        .expect("the write bound never ran out");
+        assert_eq!(ended, Ended::TimedOut(Clock::WriteIdle));
+        // Some 64 s to fill the staging, a KiB a second with its chunks' framing, then the
+        // bound; from the first refusal, it would have been 30 s in all.
+        let took = started.elapsed();
+        let full = Duration::from_secs(60);
+        assert!(
+            took >= full + idle && took < full + Duration::from_secs(10) + idle,
+            "{took:?}"
+        );
+        drop(client);
+    }
+
+    /// An answer queued whole that the client stops taking starts the write bound at once:
+    /// the proxy has nothing more to take for it (14 §8).
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_queued_whole_and_not_read_is_cut_at_the_write_bound() {
+        let idle = Bounds::default().idle;
+        let (mut client, server) = tokio::io::duplex(1024);
+        client.write_all(GET).await.unwrap();
+        let answering = |_: Request<RequestBody>, _: Interim| async {
+            Response::new(Full::new(Bytes::from(vec![b'x'; 8 * 1024])))
+        };
+        let started = Instant::now();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(600),
+            serve(server, settings(), blocks(), date, answering),
+        )
+        .await
+        .expect("the write bound never ran out");
+        assert_eq!(ended, Ended::TimedOut(Clock::WriteIdle));
+        let took = started.elapsed();
+        assert!(
+            took >= idle && took < idle + Duration::from_secs(2),
+            "{took:?}"
         );
         drop(client);
     }

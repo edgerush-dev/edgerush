@@ -213,7 +213,9 @@ impl Worker {
         if let Some(stream) = back.take() {
             if cut_off {
                 // It has been sent nothing, so there is no answer a reset could take with
-                // it, and lingering would only hold the connection longer.
+                // it, and lingering would only hold the connection longer. A TLS
+                // handshake's may still be on its way: let go of (03 §9).
+                crate::sockets::let_go(socket2::SockRef::from(&stream));
                 drop(stream);
             } else if connection.cut.get() {
                 // An answer cut after its head went: a reset tells its client so, where an

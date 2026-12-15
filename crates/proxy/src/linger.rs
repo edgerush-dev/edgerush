@@ -177,6 +177,8 @@ pub(crate) fn reset(stream: TcpStream) {
 }
 
 pub(crate) async fn linger(mut stream: TcpStream, quiet: Duration, most: Duration) {
+    // Let go of: a client gone meanwhile has what is still on its way aborted (03 §9).
+    crate::sockets::let_go(socket2::SockRef::from(&stream));
     // The engine has usually shut it already. Doing it again is harmless, and where it had
     // not, it is what tells the client the answer is over.
     let _unsent = stream.shutdown().await;
@@ -292,6 +294,23 @@ mod tests {
         linger(server, Duration::from_millis(500), most).await;
         let took = started.elapsed();
         assert!(took >= most && took < Duration::from_secs(5), "{took:?}");
+    }
+
+    /// A lingering close gives the socket the user timeout before it waits on the client,
+    /// so that a client gone meanwhile does not keep it, or what it holds, for minutes
+    /// (03 §9): read through a second handle on the socket.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_lingering_close_gives_the_socket_the_user_timeout() {
+        let (_client, server) = pair().await;
+        let kept = server.into_std().unwrap();
+        let server = TcpStream::from_std(kept.try_clone().unwrap()).unwrap();
+        let timeout = || socket2::SockRef::from(&kept).tcp_user_timeout().unwrap();
+        assert_eq!(timeout(), None, "before the close");
+        let lingering = tokio::spawn(linger(server, QUIET, MOST));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(timeout(), Some(crate::sockets::USER_TIMEOUT));
+        lingering.abort();
     }
 
     /// A lingering close holds no buffer while it waits for the client (14 §3): as small as

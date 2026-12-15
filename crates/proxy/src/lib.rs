@@ -129,6 +129,7 @@ pub mod share;
 pub mod slots;
 #[cfg(not(feature = "fuzzing"))]
 mod slots;
+pub mod sockets;
 // Private, save when the fuzz targets are being built, for the blocks `upstream` lends.
 #[cfg(feature = "fuzzing")]
 pub mod storage;

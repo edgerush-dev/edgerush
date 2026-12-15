@@ -65,6 +65,9 @@ mod rate_limits;
 mod resources;
 mod resumption;
 mod retries;
+// What it asks of the kernel can be read back on Linux alone.
+#[cfg(target_os = "linux")]
+mod sockets;
 mod stale;
 mod sync_limits;
 mod timeouts;

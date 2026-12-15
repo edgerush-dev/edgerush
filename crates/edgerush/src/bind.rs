@@ -21,7 +21,8 @@ pub(crate) enum Port {
 
 /// Listens on `address`, ready to be handed to the runtime. An IPv6 socket takes IPv4 as
 /// well, so that `[::]` is every address whatever the host's default
-/// (`net.ipv6.bindv6only`) says.
+/// (`net.ipv6.bindv6only`) says. It has the mark, which the kernel gives every connection
+/// accepted on it ([`edgerush_proxy::sockets`]).
 pub(crate) fn listen(address: SocketAddr, port: Port) -> io::Result<TcpListener> {
     listening(address, port, BACKLOG, None)
 }
@@ -75,6 +76,7 @@ fn listening(
         socket.set_recv_buffer_size(receive)?;
     }
     socket.set_nonblocking(true)?;
+    edgerush_proxy::sockets::mark(socket2::SockRef::from(&socket));
     socket.bind(&address.into())?;
     socket.listen(backlog)?;
     Ok(socket.into())
@@ -218,6 +220,22 @@ mod tests {
         let port = port_of(&socket);
         TcpStream::connect(("127.0.0.1", port)).unwrap();
         TcpStream::connect(("::1", port)).unwrap();
+    }
+
+    /// A connection accepted has the mark from its listener, with no call of its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connection_accepted_has_the_mark() {
+        let listener = listen("127.0.0.1:0".parse().unwrap(), Port::Own).unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        assert_eq!(
+            socket2::SockRef::from(&accepted)
+                .tcp_notsent_lowat()
+                .unwrap(),
+            edgerush_proxy::sockets::MARK
+        );
     }
 
     #[test]

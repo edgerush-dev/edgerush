@@ -50,7 +50,7 @@ impl Unconnected {
     }
 }
 
-/// A socket of `address`'s family, for a connect.
+/// A socket of `address`'s family, for a connect, with the mark (03 §9).
 ///
 /// # Errors
 ///
@@ -65,7 +65,9 @@ pub fn socket(address: SocketAddr) -> Result<TcpSocket, Unconnected> {
     } else {
         TcpSocket::new_v6()
     };
-    made.map_err(Unconnected::Short)
+    let socket = made.map_err(Unconnected::Short)?;
+    crate::sockets::mark(socket2::SockRef::from(&socket));
+    Ok(socket)
 }
 
 /// Whose a failed connect is, `error` being what the connect said.
@@ -119,7 +121,7 @@ pub(crate) async fn connect_counted(
 }
 
 /// A connection to an upstream, its file counted against its worker's share until it is
-/// dropped.
+/// dropped. Dropped, it is let go of: given the user timeout as it closes (03 §9).
 #[derive(Debug)]
 pub(crate) struct Counted {
     stream: TcpStream,
@@ -134,6 +136,13 @@ impl Counted {
             stream,
             _file: Descriptor::uncounted(),
         }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        // Closed in order, or reset, where the timeout changes nothing.
+        crate::sockets::let_go(socket2::SockRef::from(&self.stream));
     }
 }
 
@@ -324,5 +333,49 @@ mod tests {
         short_of_sockets(false);
         assert!(matches!(refused, Err(Unconnected::Short(_))));
         assert!(connect(address).await.is_ok());
+    }
+
+    /// The mark and the user timeout `socket` has.
+    #[cfg(target_os = "linux")]
+    fn asked(socket: socket2::SockRef<'_>) -> (u32, Option<std::time::Duration>) {
+        (
+            socket.tcp_notsent_lowat().unwrap(),
+            socket.tcp_user_timeout().unwrap(),
+        )
+    }
+
+    /// Every socket made to an upstream has the mark from the start, and no user timeout
+    /// while it is used (03 §9).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_socket_made_has_the_mark_and_no_user_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = connect(listener.local_addr().unwrap()).await.unwrap();
+        assert_eq!(
+            asked(socket2::SockRef::from(&stream)),
+            (crate::sockets::MARK, None)
+        );
+    }
+
+    /// A connection to an upstream is given the user timeout as it is dropped, and not
+    /// before: read through a second handle on its socket, which outlives the drop.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connection_dropped_is_given_the_user_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let kept = stream.try_clone().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let counted = Counted::uncounted(TcpStream::from_std(stream).unwrap());
+        assert_eq!(
+            asked(socket2::SockRef::from(&kept)).1,
+            None,
+            "while it is used"
+        );
+        drop(counted);
+        assert_eq!(
+            asked(socket2::SockRef::from(&kept)).1,
+            Some(crate::sockets::USER_TIMEOUT)
+        );
     }
 }

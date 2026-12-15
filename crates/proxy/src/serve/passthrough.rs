@@ -69,6 +69,8 @@ impl Worker {
                 logging.as_deref_mut(),
             )
             .await;
+        // Let go of, as it closes (03 §9); its backend's as that is dropped.
+        crate::sockets::let_go(socket2::SockRef::from(&client));
         self.tunnel_ended(listener, ended, logging);
         drop(connection);
     }
