@@ -119,6 +119,7 @@ impl Store {
                         let _ended = secure::serve(
                             listener,
                             tls,
+                            secure::Handshakes::new(),
                             service,
                             |_peer, _why| {},
                             std::future::pending(),

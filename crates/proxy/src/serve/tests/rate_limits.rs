@@ -98,6 +98,7 @@ async fn held_pods(
                 tokio::spawn(secure::serve(
                     listener,
                     tls.clone(),
+                    secure::Handshakes::new(),
                     server,
                     |_peer, _why| {},
                     std::future::pending(),

@@ -1,7 +1,7 @@
 //! The control plane's own metrics ([08 §1](../../../docs/08-observability.md)): plain
 //! HTTP/1.1, as the data plane serves its own, `GET` or `HEAD` [`PATH`] answered with the
-//! latest text it is handed, in the Prometheus text format. This knows nothing of what the
-//! text says.
+//! latest text it is handed and what is read as it is asked, in the Prometheus text format.
+//! This knows nothing of what the text says.
 //!
 //! Anyone in the cluster can reach it, so what a client can make it hold is bounded, as the
 //! data plane's scrape is: [`MOST`] connections at once, the next waiting in the backlog
@@ -39,14 +39,17 @@ const TEXT_FORMAT: HeaderValue =
     HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8");
 
 /// Serves the metrics on `listener` until `stop`: each scrape answered with the latest of
-/// `text`, each request's head within `deadline` ([`DEADLINE`] outside tests).
+/// `text`, then what `read` writes as it is asked, for what changes too often to hand on
+/// each change; each request's head within `deadline` ([`DEADLINE`] outside tests).
 /// Connections still open end as it stops.
 pub async fn serve(
     listener: TcpListener,
     text: watch::Receiver<Bytes>,
+    read: impl Fn() -> String + Send + Sync + 'static,
     deadline: Duration,
     stop: impl Future<Output = ()>,
 ) {
+    let read = std::sync::Arc::new(read);
     let mut connections = JoinSet::new();
     let mut stop = pin!(stop);
     loop {
@@ -58,9 +61,10 @@ pub async fn serve(
         };
         let _nodelay = socket.set_nodelay(true);
         let text = text.clone();
+        let read = std::sync::Arc::clone(&read);
         connections.spawn(async move {
             let service = service_fn(move |request| {
-                let answer = scrape(&request, &text);
+                let answer = scrape(&request, &text, &*read);
                 async move { Ok::<_, Infallible>(answer) }
             });
             // An error is the connection's end, whoever ended it.
@@ -73,8 +77,13 @@ pub async fn serve(
     }
 }
 
-/// The answer to one request: the text at [`PATH`], to `GET` or `HEAD`.
-fn scrape(request: &Request<Incoming>, text: &watch::Receiver<Bytes>) -> Response<Full<Bytes>> {
+/// The answer to one request: the text at [`PATH`], then what `read` writes, to `GET` or
+/// `HEAD`.
+fn scrape(
+    request: &Request<Incoming>,
+    text: &watch::Receiver<Bytes>,
+    read: &dyn Fn() -> String,
+) -> Response<Full<Bytes>> {
     if request.uri().path() != PATH {
         return empty(StatusCode::NOT_FOUND);
     }
@@ -85,7 +94,13 @@ fn scrape(request: &Request<Incoming>, text: &watch::Receiver<Bytes>) -> Respons
             .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
         return response;
     }
-    let mut response = Response::new(Full::new(text.borrow().clone()));
+    let read = read();
+    let body = if read.is_empty() {
+        text.borrow().clone()
+    } else {
+        Bytes::from([&text.borrow()[..], read.as_bytes()].concat())
+    };
+    let mut response = Response::new(Full::new(body));
     response.headers_mut().insert(CONTENT_TYPE, TEXT_FORMAT);
     response
 }

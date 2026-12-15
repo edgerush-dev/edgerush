@@ -13,6 +13,7 @@ use crate::cluster::pod::{Observed, StorePod};
 use bytes::Bytes;
 use edgerush_cluster_asynchronous::TurnedAway;
 use edgerush_control_service::accept;
+use edgerush_control_service::handshakes::{self, Handshakes};
 use edgerush_telemetry::{Exposition, Kind};
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
@@ -215,13 +216,32 @@ pub fn render_store(observed: Observed) -> String {
 }
 
 /// Serves a store `pod`'s scrape on `listener` for as long as it runs, `GET /metrics`, each
-/// connection one scrape, at most ten at once, each given five seconds.
-pub async fn serve_store(listener: TcpListener, pod: StorePod) {
+/// connection one scrape, at most ten at once, each given five seconds; with its listener's
+/// `handshakes`, where it takes them.
+pub async fn serve_store(
+    listener: TcpListener,
+    pod: StorePod,
+    handshakes: Option<Arc<Handshakes>>,
+) {
     serve_with(listener, move || {
         let pod = pod.clone();
-        async move { pod.observed().await.map(render_store) }
+        let handshakes = handshakes.clone();
+        async move {
+            let observed = pod.observed().await.map(render_store)?;
+            Some(match handshakes {
+                Some(handshakes) => observed + &render_handshakes(&handshakes),
+                None => observed,
+            })
+        }
     })
     .await;
+}
+
+/// What a pod's listener's handshakes come to: those under way and the times it stopped
+/// accepting with the most under way.
+#[must_use]
+pub fn render_handshakes(handshakes: &Handshakes) -> String {
+    handshakes::exposition("edgerush_rate_limit_pod", &[(&[], handshakes)])
 }
 
 /// Serves on `listener` the scrape `scraped` gives each request, none once its pod has
@@ -289,6 +309,24 @@ mod tests {
     use super::*;
     use crate::cluster::link::Dropped;
     use edgerush_cluster_asynchronous::Turned;
+
+    /// A pod's handshakes under its own names, beside its other metrics (#832).
+    #[test]
+    fn a_pods_handshakes_are_shown_under_its_own_names() {
+        let shown = render_handshakes(&Handshakes::new());
+        assert!(
+            shown.contains("# TYPE edgerush_rate_limit_pod_handshakes gauge\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("\nedgerush_rate_limit_pod_handshakes 0\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("\nedgerush_rate_limit_pod_accept_paused_total 0\n"),
+            "{shown}"
+        );
+    }
 
     #[test]
     fn a_store_pods_scrape_says_whether_it_serves_and_what_it_holds_drops_and_follows() {

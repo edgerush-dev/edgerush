@@ -19,8 +19,9 @@ use tokio_boring::SslStream;
 use tonic::Request;
 use tonic::transport::Endpoint;
 
-/// How long dialling may take, the handshake with it.
-const DIAL: Duration = Duration::from_secs(5);
+/// How long dialling may take, the handshake with it: and so how long the control plane
+/// gives a caller's handshake, as no caller waits on one past it (#832).
+pub(crate) const DIAL: Duration = Duration::from_secs(5);
 
 /// How often a quiet connection is pinged, and how long an answer may take before the
 /// control plane is taken as gone.

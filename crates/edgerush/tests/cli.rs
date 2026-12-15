@@ -11,6 +11,7 @@
 
 use edgerush_certificates::testing::Authority;
 use edgerush_config::HarnessFile;
+use edgerush_control_service::handshakes::Handshakes;
 use edgerush_control_service::{Credentials, Heard, Served, acceptor, serve};
 use edgerush_control_stream::{Listening, Offer, Versions};
 use std::hash::{BuildHasher, RandomState};
@@ -857,6 +858,7 @@ fn proxy_serves_what_its_control_plane_sends_and_follows_it() -> io::Result<()> 
         serve(
             listener,
             accepting,
+            Handshakes::new(),
             offered_rx,
             addresses,
             heard,
@@ -1110,6 +1112,7 @@ fn readiness_waits_for_the_first_config_that_runs_and_holds_after() -> io::Resul
         serve(
             listener,
             accepting,
+            Handshakes::new(),
             offered_rx,
             addresses,
             |_peer: SocketAddr, _heard: Heard| {},
