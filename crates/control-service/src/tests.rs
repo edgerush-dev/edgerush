@@ -1,4 +1,5 @@
 use super::*;
+use crate::handshakes::Why;
 use boring::ssl::{SslAcceptor, SslConnector, SslMethod, SslVerifyMode, SslVersion};
 use boring::x509::X509;
 use boring::x509::store::X509StoreBuilder;
@@ -293,12 +294,13 @@ async fn a_data_plane_runs_each_offer_and_says_so() {
     plane.join().await;
 }
 
+/// Each refused in its handshake, by why: a control plane apiece, as one would tell the
+/// second of a why only a minute after the first.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_data_plane_the_authorities_do_not_vouch_for_is_refused() {
     let authority = Authority::new("stream");
     let other = Authority::new("other");
     let offer = Offer::new(&config(80), None, &mut Versions::new(7)).unwrap();
-    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), Some(offer)).await;
     let another_authoritys = Credentials {
         certificate: other.issue(&["data-plane"]),
         authorities: authority.pem(),
@@ -309,23 +311,30 @@ async fn a_data_plane_the_authorities_do_not_vouch_for_is_refused() {
         &authority.pem(),
         SslVersion::TLS1_2,
     );
-    for (what, tls) in [
+    for (what, tls, why) in [
         (
             "another authority's",
             connector(&another_authoritys).unwrap(),
+            Why::Certificate,
         ),
-        ("none", without),
-        ("TLS 1.2", tls_1_2),
+        ("none", without, Why::Certificate),
+        ("TLS 1.2", tls_1_2, Why::Tls),
     ] {
+        let credentials = credentials(&authority, &["control.test"]);
+        let mut plane = Plane::start(&credentials, Some(offer.clone())).await;
         let (_, following) = follower(&plane.address, "control.test", tls, |_| false);
         assert!(
             matches!(ended(following, what).await, Ended::Unreachable(_)),
             "{what}"
         );
-        assert!(matches!(plane.next().await, Heard::Refused(_)), "{what}");
+        let heard = plane.next().await;
+        assert!(
+            matches!(&heard, Heard::Refused(refused) if refused.refusal.why == why),
+            "{what}: {heard:?}"
+        );
+        plane.signal();
+        plane.join().await;
     }
-    plane.signal();
-    plane.join().await;
 }
 
 /// The stream's own credentials of `authority`, a ControlPlane's, for `names`: what it

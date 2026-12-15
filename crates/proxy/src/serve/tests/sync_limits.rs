@@ -121,7 +121,7 @@ impl Store {
                             tls,
                             secure::Handshakes::new(),
                             service,
-                            |_peer, _why| {},
+                            |_| {},
                             std::future::pending(),
                         )
                         .await;

@@ -24,9 +24,9 @@ use crate::grpc::CALL_TIMEOUT;
 use boring::ssl::{SslAcceptor, SslConnector, SslRef};
 use edgerush_certificates::{Identity, spiffe_id};
 use edgerush_config::Certificate;
+use edgerush_control_service::handshakes::{self, Acceptor, Refusal, Why};
 /// What a pod's listener's handshakes come to, as [`serve`] counts them.
-pub use edgerush_control_service::handshakes::Handshakes;
-use edgerush_control_service::handshakes::{self, Acceptor};
+pub use edgerush_control_service::handshakes::{Handshakes, Refused};
 use edgerush_control_service::{
     Credentials, FilesError, Reread, TlsError, accept, acceptor, connector_to,
 };
@@ -297,8 +297,9 @@ const WAITING: usize = 16;
 
 /// Serves `service` on `listener` with TLS until `stop`, each connection with the latest of
 /// `tls`, so that certificates replaced serve the next, its handshake taken as [`handshakes`]
-/// has it, counted in `handshakes`, and each of its requests told who called. A connection
-/// refused in its handshake goes to `refused`, with why.
+/// has it, counted in `handshakes`, and each of its requests told who called. Connections
+/// refused, in their handshake or for an ID it does not serve, are told to `refused` as
+/// [`handshakes::accept`] tells them.
 ///
 /// # Errors
 ///
@@ -308,7 +309,7 @@ pub async fn serve<S>(
     tls: watch::Receiver<Arc<PodTls>>,
     handshakes: Arc<Handshakes>,
     service: S,
-    refused: impl Fn(SocketAddr, String) + Send + Sync + 'static,
+    refused: impl Fn(Refused) + Send + Sync + 'static,
     stop: impl Future<Output = ()>,
 ) -> Result<(), tonic::transport::Error>
 where
@@ -325,7 +326,9 @@ where
 {
     let (secured, incoming) = mpsc::channel(WAITING);
     let handed = move |tls: &PodTls, stream: SslStream<TcpStream>, _peer| {
-        let caller = tls.caller(stream.ssl());
+        let caller = tls
+            .caller(stream.ssl())
+            .map_err(|why| Refusal::new(Why::Id, why));
         let secured = secured.clone();
         async move {
             let caller = caller?;

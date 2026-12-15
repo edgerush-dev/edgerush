@@ -478,8 +478,9 @@ where
 {
     match tls {
         Some(tls) => {
-            let refused = |peer, why| {
-                eprintln!("edgerush-ratelimit-service: {peer} refused: {why}");
+            let refused = |refused: secure::Refused| {
+                let peer = refused.peer;
+                eprintln!("edgerush-ratelimit-service: {peer} refused: {refused}");
             };
             secure::serve(listener, tls, handshakes, service, refused, stop).await
         }

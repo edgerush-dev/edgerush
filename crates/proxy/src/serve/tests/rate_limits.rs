@@ -100,7 +100,7 @@ async fn held_pods(
                     tls.clone(),
                     secure::Handshakes::new(),
                     server,
-                    |_peer, _why| {},
+                    |_| {},
                     std::future::pending(),
                 ));
             }

@@ -18,7 +18,7 @@ use edgerush_cluster::Message;
 use edgerush_cluster_modes::Value;
 use edgerush_config::Certificate;
 use edgerush_control_service::TlsError;
-use edgerush_control_service::handshakes::Handshakes;
+use edgerush_control_service::handshakes::{Handshakes, Refusal, Refused, Why};
 use edgerush_ratelimit_service::cluster::link::Dial;
 use edgerush_ratelimit_service::cluster::pod::{StorePod, StoreServer, ask, decide_stream};
 use edgerush_ratelimit_service::grpc::{Client, Error};
@@ -57,16 +57,47 @@ fn pod(authority: &Authority, certificate: Certificate) -> PodTls {
 }
 
 /// A pod of the store, alone, served with the latest of `tls` on a port of its own: its
-/// address, and where the connections it refuses are said.
-async fn serve(tls: watch::Receiver<Arc<PodTls>>) -> (String, mpsc::UnboundedReceiver<String>) {
+/// address, and where the connections it refuses are counted and told.
+async fn serve(tls: watch::Receiver<Arc<PodTls>>) -> (String, Refusals) {
     serve_at("127.0.0.1:0".parse().unwrap(), tls).await
+}
+
+/// Where a pod's refusals are counted, by why, and told.
+struct Refusals {
+    handshakes: Arc<Handshakes>,
+    told: mpsc::UnboundedReceiver<Refused>,
+}
+
+impl Refusals {
+    /// The next refusal told, within a few seconds.
+    async fn told(&mut self) -> Refused {
+        tokio::time::timeout(std::time::Duration::from_secs(10), self.told.recv())
+            .await
+            .expect("nothing told within 10 s")
+            .unwrap()
+    }
+
+    /// Waits until `refused` connections have been refused for `why`, a few seconds at most.
+    async fn counted(&self, why: Why, refused: u64) {
+        let counted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while self.handshakes.refused(why) < refused {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        assert!(
+            counted.await.is_ok(),
+            "{} refused for {why:?}, not {refused}",
+            self.handshakes.refused(why)
+        );
+        assert_eq!(self.handshakes.refused(why), refused, "{why:?}");
+    }
 }
 
 /// The same, listening at `at`.
 async fn serve_at(
     at: std::net::SocketAddr,
     tls: watch::Receiver<Arc<PodTls>>,
-) -> (String, mpsc::UnboundedReceiver<String>) {
+) -> (String, Refusals) {
     let listener = TcpListener::bind(at).await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let pod = StorePod::spawn(
@@ -77,18 +108,19 @@ async fn serve_at(
         Vec::new(),
     )
     .unwrap();
-    let (refusing, refused) = mpsc::unbounded_channel();
+    let (refusing, told) = mpsc::unbounded_channel();
+    let handshakes = Handshakes::new();
     tokio::spawn(secure::serve(
         listener,
         tls,
-        Handshakes::new(),
+        Arc::clone(&handshakes),
         StoreServer::new(pod),
-        move |_peer, why| {
-            let _gone = refusing.send(why);
+        move |refused| {
+            let _gone = refusing.send(refused);
         },
         std::future::pending(),
     ));
-    (address, refused)
+    (address, Refusals { handshakes, told })
 }
 
 /// How a data plane dials the pods, presenting `certificate`, trusting `authority` to vouch
@@ -169,14 +201,14 @@ async fn each_caller_may_make_only_its_own_calls_on_sockets() {
 async fn any_data_plane_of_the_trust_domain_is_served_and_none_of_another() {
     let authority = Authority::new("workloads");
     let tls = pod(&authority, authority.issue(&["127.0.0.1", PODS]));
-    let (address, mut refused) = serve(watch::channel(Arc::new(tls)).1).await;
+    let (address, mut refusals) = serve(watch::channel(Arc::new(tls)).1).await;
     for id in [PLANE, PLANE_ELSEWHERE] {
         let data_plane = plane(authority.issue(&["data-plane", id]), &authority);
         decide(&address, &data_plane).await.unwrap();
     }
     let foreign = plane(authority.issue(&["data-plane", FOREIGN_PLANE]), &authority);
     assert!(failed(decide(&address, &foreign).await));
-    assert!(refused.recv().await.is_some());
+    assert_eq!(refusals.told().await.refusal.why, Why::Id);
 }
 
 /// Served plain, a pod takes every call from anyone: the data plane's and the controller's
@@ -205,32 +237,39 @@ async fn a_pod_served_plain_takes_any_call() {
 /// The authority vouches only that a caller is one of its workloads: one with another
 /// workload's ID, with none, or with two, is refused once its handshake is done, whatever
 /// it would call; one the authority does not vouch for, or without a certificate, in the
-/// handshake.
+/// handshake. Each is counted by why, and the first of each why told at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_caller_neither_a_pod_a_data_plane_nor_the_controller_is_refused() {
     let authority = Authority::new("workloads");
     let tls = pod(&authority, authority.issue(&["127.0.0.1", PODS]));
-    let (address, mut refused) = serve(watch::channel(Arc::new(tls)).1).await;
+    let (address, mut refusals) = serve(watch::channel(Arc::new(tls)).1).await;
+    let mut ids = 0;
     for names in [
         &["data-plane", OTHER][..],
         &["data-plane"],
         &["data-plane", PODS, PLANE],
     ] {
         // A client apiece: one whose connection failed may fail its next call undialled,
-        // and the pod would have no refusal to say.
+        // and the pod would have no refusal to count.
         let caller = || plane(authority.issue(names), &authority);
         assert!(failed(decide(&address, &caller()).await), "{names:?}");
-        assert!(refused.recv().await.is_some());
+        ids += 1;
+        refusals.counted(Why::Id, ids).await;
         assert!(
             failed(probe(&client(&address, &caller())).await),
             "{names:?}"
         );
-        assert!(refused.recv().await.is_some());
+        ids += 1;
+        refusals.counted(Why::Id, ids).await;
     }
+    let first = refusals.told().await;
+    assert_eq!((first.refusal.why, first.refused), (Why::Id, 1));
     let stranger = Authority::new("stranger");
     let unknown = controller(stranger.issue(&["controller", CONTROLLER]), &authority);
     assert!(failed(probe(&client(&address, &unknown)).await));
-    assert!(refused.recv().await.is_some());
+    refusals.counted(Why::Certificate, 1).await;
+    let first = refusals.told().await;
+    assert_eq!((first.refusal.why, first.refused), (Why::Certificate, 1));
 
     // TLS 1.3 and HTTP/2, as the service's own client, but no certificate at all.
     let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
@@ -241,7 +280,8 @@ async fn a_caller_neither_a_pod_a_data_plane_nor_the_controller_is_refused() {
     builder.set_alpn_protos(b"\x02h2").unwrap();
     let anonymous = Dial::Secured(watch::channel(builder.build()).1);
     assert!(failed(decide(&address, &anonymous).await));
-    assert!(refused.recv().await.is_some());
+    refusals.counted(Why::Certificate, 2).await;
+    refusals.counted(Why::Id, ids).await;
 }
 
 /// A data plane, and the controller, reach only a pod that the authority vouches for, with
@@ -345,7 +385,7 @@ async fn credentials_replaced_serve_the_next_connection() {
     let authority = Authority::new("workloads");
     let served = authority.issue(&["127.0.0.1", PODS]);
     let (replace, tls) = watch::channel(Arc::new(pod(&authority, served)));
-    let (address, mut refused) = serve(tls).await;
+    let (address, mut refusals) = serve(tls).await;
     let before = plane(authority.issue(&["data-plane", PLANE]), &authority);
     decide(&address, &before).await.unwrap();
 
@@ -377,7 +417,7 @@ async fn credentials_replaced_serve_the_next_connection() {
         .1,
     );
     assert!(failed(decide(&address, &left).await));
-    assert!(refused.recv().await.is_some());
+    assert_eq!(refusals.told().await.refusal.why, Why::Id);
 }
 
 /// A caller silent in its handshake is refused once a caller's own call would have given up
@@ -387,14 +427,16 @@ async fn a_caller_silent_in_its_handshake_is_refused_once_a_call_would_give_up()
     let authority = Authority::new("workloads");
     let served = authority.issue(&["127.0.0.1", PODS]);
     let (_replace, tls) = watch::channel(Arc::new(pod(&authority, served)));
-    let (address, mut refused) = serve(tls).await;
+    let (address, mut refusals) = serve(tls).await;
     let started = std::time::Instant::now();
     let _silent = tokio::net::TcpStream::connect(&address).await.unwrap();
-    let why = tokio::time::timeout(std::time::Duration::from_secs(5), refused.recv())
+    let told = tokio::time::timeout(std::time::Duration::from_secs(5), refusals.told())
         .await
-        .expect("not refused within 5 s")
-        .unwrap();
-    assert_eq!(why, "the handshake took too long");
+        .expect("not refused within 5 s");
+    assert_eq!(
+        told.refusal,
+        Refusal::new(Why::TimedOut, "the handshake took too long")
+    );
     let waited = started.elapsed();
     assert!(
         waited >= std::time::Duration::from_secs(1) && waited < std::time::Duration::from_secs(3),

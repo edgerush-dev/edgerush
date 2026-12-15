@@ -12,7 +12,7 @@
 //! and the follower is handed its bytes.
 
 use crate::client::{Dialler, error_chain};
-use crate::handshakes::Handshakes;
+use crate::handshakes::{Handshakes, Refused, Told};
 use crate::server::{Peer, WAITING, accept};
 use crate::{Prost, Received, ServeError};
 use boring::ssl::{SslAcceptor, SslConnector};
@@ -69,9 +69,10 @@ pub(crate) struct Part {
 /// What a replica hears of the replicas that follow it, for its caller to log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Followed {
-    /// A connection refused in the handshake: no certificate the authorities vouch for, or
-    /// not the control plane's own identity, or not TLS 1.3, or not in time.
-    Refused(String),
+    /// Connections refused in the handshake: no certificate the authorities vouch for, or
+    /// not the control plane's own identity, or not TLS 1.3, or not in time; told as
+    /// [`accept`](crate::handshakes::accept) tells them, the address given with it the last's.
+    Refused(Refused),
     /// A follower asked, at its config version, and is written at another, older, if this
     /// replica is.
     Asked {
@@ -112,9 +113,9 @@ pub async fn serve_peers<S: Send + Sync + 'static>(
     // Nothing is sent on it: each stream ends once it is dropped.
     let (stopping, stopped) = watch::channel(());
     let (secured, incoming) = mpsc::channel(WAITING);
-    let refused = {
+    let refused: Arc<Told> = {
         let heard = heard.clone();
-        Arc::new(move |peer, why| heard(peer, Followed::Refused(why)))
+        Arc::new(move |refused: Refused| heard(refused.peer, Followed::Refused(refused)))
     };
     let accepting = tokio::spawn(accept(listener, tls, handshakes, secured, refused));
     let service = Peers {
