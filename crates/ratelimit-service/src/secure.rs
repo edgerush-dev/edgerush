@@ -19,6 +19,13 @@
 //! takes its own (`edgerush_control_service::handshakes`): at most 64 at once, one new a
 //! turn, each given a caller's own time to call (`grpc`'s `CALL_TIMEOUT`, 1 s), as none
 //! waits on it past that (#832).
+//!
+//! Served either way, a connection is pinged once 30 s have passed with no request, nor any
+//! of one's body, read from it, and let go of if its caller has not answered within 10 s, as
+//! the control plane's stream has it: a caller that vanished without closing, its node lost
+//! or the network cut, is not held for the pod's life (#831). The callers ping the pod every
+//! second, to notice it gone; their pings do not hold off the pod's, as hyper's server
+//! counts only what it reads of requests.
 
 use crate::grpc::CALL_TIMEOUT;
 use boring::ssl::{SslAcceptor, SslConnector, SslRef};
@@ -295,11 +302,38 @@ async fn read(path: &Path) -> Result<String, FilesError> {
 /// them.
 const WAITING: usize = 16;
 
+/// How the pod pings its connections: as the control plane's stream pings its own
+/// (`edgerush_control_service`'s server), a caller vanished let go of within 40 s.
+const PINGS: Pings = Pings {
+    quiet: Duration::from_secs(30),
+    answer: Duration::from_secs(10),
+};
+
+/// When a connection is pinged, and how long its caller has to answer.
+#[derive(Debug, Clone, Copy)]
+struct Pings {
+    /// How long it goes with no request, nor any of one's body, read from it before it is
+    /// pinged.
+    quiet: Duration,
+    /// How long the ping's answer may take before the connection is let go of.
+    answer: Duration,
+}
+
+impl Pings {
+    /// gRPC's server, pinging its connections so.
+    fn server(self) -> tonic::transport::Server {
+        tonic::transport::Server::builder()
+            .http2_keepalive_interval(Some(self.quiet))
+            .http2_keepalive_timeout(Some(self.answer))
+    }
+}
+
 /// Serves `service` on `listener` with TLS until `stop`, each connection with the latest of
 /// `tls`, so that certificates replaced serve the next, its handshake taken as [`handshakes`]
 /// has it, counted in `handshakes`, and each of its requests told who called. Connections
 /// refused, in their handshake or for an ID it does not serve, are told to `refused` as
-/// [`handshakes::accept`] tells them.
+/// [`handshakes::accept`] tells them. Each is pinged once 30 s have passed with no request
+/// read from it, and let go of if not answered within 10 s.
 ///
 /// # Errors
 ///
@@ -311,6 +345,31 @@ pub async fn serve<S>(
     service: S,
     refused: impl Fn(Refused) + Send + Sync + 'static,
     stop: impl Future<Output = ()>,
+) -> Result<(), tonic::transport::Error>
+where
+    S: tower_service::Service<
+            http::Request<tonic::body::Body>,
+            Response = http::Response<tonic::body::Body>,
+            Error = std::convert::Infallible,
+        > + NamedService
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Future: Send + 'static,
+{
+    serve_pinged(listener, tls, handshakes, service, refused, stop, PINGS).await
+}
+
+/// [`serve`], its connections pinged as `pings` has it.
+async fn serve_pinged<S>(
+    listener: TcpListener,
+    tls: watch::Receiver<Arc<PodTls>>,
+    handshakes: Arc<Handshakes>,
+    service: S,
+    refused: impl Fn(Refused) + Send + Sync + 'static,
+    stop: impl Future<Output = ()>,
+    pings: Pings,
 ) -> Result<(), tonic::transport::Error>
 where
     S: tower_service::Service<
@@ -344,7 +403,8 @@ where
         Arc::new(refused),
         handed,
     ));
-    let served = tonic::transport::Server::builder()
+    let served = pings
+        .server()
         .serve_with_incoming_shutdown(service, Incoming(incoming), stop)
         .await;
     accepting.abort();
@@ -358,7 +418,7 @@ impl Acceptor for PodTls {
 }
 
 /// Serves `service` on `listener` plain until `stop`: any call from anyone, its requests
-/// told no caller.
+/// told no caller. Each connection is pinged as [`serve`] pings its own.
 ///
 /// # Errors
 ///
@@ -367,6 +427,28 @@ pub async fn serve_plain<S>(
     listener: TcpListener,
     service: S,
     stop: impl Future<Output = ()>,
+) -> Result<(), tonic::transport::Error>
+where
+    S: tower_service::Service<
+            http::Request<tonic::body::Body>,
+            Response = http::Response<tonic::body::Body>,
+            Error = std::convert::Infallible,
+        > + NamedService
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Future: Send + 'static,
+{
+    serve_plain_pinged(listener, service, stop, PINGS).await
+}
+
+/// [`serve_plain`], its connections pinged as `pings` has it.
+async fn serve_plain_pinged<S>(
+    listener: TcpListener,
+    service: S,
+    stop: impl Future<Output = ()>,
+    pings: Pings,
 ) -> Result<(), tonic::transport::Error>
 where
     S: tower_service::Service<
@@ -390,7 +472,8 @@ where
             }
         }
     });
-    let served = tonic::transport::Server::builder()
+    let served = pings
+        .server()
         .serve_with_incoming_shutdown(service, Incoming(incoming), stop)
         .await;
     accepting.abort();
@@ -549,3 +632,6 @@ pub(crate) fn host(uri: &Uri) -> Option<&str> {
     uri.host()
         .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
 }
+
+#[cfg(test)]
+mod tests;

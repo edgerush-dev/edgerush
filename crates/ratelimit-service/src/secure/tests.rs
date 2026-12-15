@@ -1,0 +1,180 @@
+//! A pod's connections pinged, served with TLS and plain, on real sockets: a caller that
+//! answers is kept, and one that stops answering without closing is let go of (#831).
+
+use super::*;
+use edgerush_certificates::testing::Authority;
+use std::convert::Infallible;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// The pods' trust domain, their ID, and a data plane's.
+const TRUST: &str = "edge.cluster.test";
+const PODS: &str = "spiffe://edge.cluster.test/ns/edge/sa/edgerush-ratelimit-edge";
+const PLANE: &str = "spiffe://edge.cluster.test/ns/edge/sa/edgerush-proxy-api";
+
+/// Pings sooner than the pod's, so that a test takes seconds rather than a minute: after
+/// 200 ms quiet, a second to answer.
+const SOON: Pings = Pings {
+    quiet: Duration::from_millis(200),
+    answer: Duration::from_secs(1),
+};
+
+/// How long each caller is watched: past [`SOON`]'s ping and the time to answer it twice
+/// over, so that a caller kept for it has had its pings answered, and one that answers
+/// none has been let go of.
+const WATCHED: Duration = Duration::from_secs(3);
+
+/// A service no caller here calls: each sends no request.
+#[derive(Clone)]
+struct Uncalled;
+
+impl NamedService for Uncalled {
+    const NAME: &'static str = "edgerush.test.v1.Uncalled";
+}
+
+impl tower_service::Service<http::Request<tonic::body::Body>> for Uncalled {
+    type Response = http::Response<tonic::body::Body>;
+    type Error = Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Infallible>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _request: http::Request<tonic::body::Body>) -> Self::Future {
+        std::future::ready(Ok(http::Response::new(tonic::body::Body::empty())))
+    }
+}
+
+/// HTTP/2's frame types and flag the callers read and send (RFC 9113 §6).
+const SETTINGS: u8 = 0x4;
+const PING: u8 = 0x6;
+const ACK: u8 = 0x1;
+
+/// What a caller saw of its connection while it was watched.
+#[derive(Debug)]
+struct Seen {
+    /// The pod's pings, answered or not.
+    pings: usize,
+    /// Whether the pod let the connection go.
+    ended: bool,
+}
+
+/// A caller on `stream`, watched for [`WATCHED`] or until the pod lets it go: it opens
+/// HTTP/2 and sends no request; if it `answers`, it answers the pod's settings and pings as
+/// any client's HTTP/2 does, and else it answers nothing and keeps the connection open, as
+/// one whose process has hung does, or, to the pod, one vanished.
+async fn caller(mut stream: impl AsyncRead + AsyncWrite + Unpin, answers: bool) -> Seen {
+    let mut pings = 0;
+    let ended = tokio::time::timeout(WATCHED, async {
+        stream
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+        stream.write_all(&header(0, SETTINGS, 0)).await.unwrap();
+        stream.flush().await.unwrap();
+        // Until the pod ends the connection, which is when a read fails.
+        loop {
+            let mut head = [0_u8; 9];
+            if stream.read_exact(&mut head).await.is_err() {
+                return;
+            }
+            let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+            let (kind, flags) = (head[3], head[4]);
+            let mut payload = vec![0_u8; usize::try_from(length).unwrap()];
+            if stream.read_exact(&mut payload).await.is_err() {
+                return;
+            }
+            let answer = match (kind, flags & ACK) {
+                (SETTINGS, 0) => header(0, SETTINGS, ACK).to_vec(),
+                (PING, 0) => {
+                    pings += 1;
+                    [&header(8, PING, ACK)[..], &payload].concat()
+                }
+                _ => continue,
+            };
+            if answers {
+                stream.write_all(&answer).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        }
+    })
+    .await
+    .is_ok();
+    Seen { pings, ended }
+}
+
+/// A frame's header on stream 0, of a payload `length` long.
+fn header(length: u32, kind: u8, flags: u8) -> [u8; 9] {
+    let [_, a, b, c] = length.to_be_bytes();
+    [a, b, c, kind, flags, 0, 0, 0, 0]
+}
+
+/// Two callers of a pod, each on a connection `dial` makes, watched side by side: one that
+/// stops answering is let go of, the other, answering, kept.
+async fn one_let_go_of_one_kept<T, D>(dial: impl Fn() -> D)
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+    D: Future<Output = T>,
+{
+    let (silent, answering) = (dial().await, dial().await);
+    let (silent, answering) = tokio::join!(caller(silent, false), caller(answering, true));
+    assert!(silent.ended, "{silent:?}");
+    assert!(silent.pings >= 1, "let go of without a ping: {silent:?}");
+    assert!(!answering.ended, "{answering:?}");
+    assert!(answering.pings >= 2, "not pinged again: {answering:?}");
+}
+
+/// Served with TLS, a pod lets go of a data plane that stops answering its pings without
+/// closing, and keeps one that answers them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn served_with_tls_a_caller_that_stops_answering_is_let_go_of() {
+    let authority = Authority::new("workloads");
+    let tls = PodTls::new(&PodCredentials {
+        certificate: authority.issue(&["127.0.0.1", PODS]),
+        authorities: authority.pem(),
+        trust_domain: TRUST.to_owned(),
+    })
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(serve_pinged(
+        listener,
+        watch::channel(Arc::new(tls)).1,
+        Handshakes::new(),
+        Uncalled,
+        |_refused| {},
+        std::future::pending(),
+        SOON,
+    ));
+    let plane = data_plane(
+        &authority.issue(&["data-plane", PLANE]),
+        &[authority.pem()],
+        PODS,
+    )
+    .unwrap();
+    one_let_go_of_one_kept(|| async {
+        let mut configured = plane.configure().unwrap();
+        // The pod is dialled at its IP, checked for the pods' ID alone, as a pod dials one.
+        configured.set_verify_hostname(false);
+        let socket = TcpStream::connect(address).await.unwrap();
+        tokio_boring::connect(configured, "127.0.0.1", socket)
+            .await
+            .unwrap()
+    })
+    .await;
+}
+
+/// Served plain, a pod lets go of a caller that stops answering its pings without closing,
+/// and keeps one that answers them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn served_plain_a_caller_that_stops_answering_is_let_go_of() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(serve_plain_pinged(
+        listener,
+        Uncalled,
+        std::future::pending(),
+        SOON,
+    ));
+    one_let_go_of_one_kept(|| async { TcpStream::connect(address).await.unwrap() }).await;
+}
