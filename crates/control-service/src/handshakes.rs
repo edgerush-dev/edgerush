@@ -26,21 +26,31 @@
 //! sending a near-largest certificate list, had it killed for memory; and a thread dialled
 //! past what it can do serves at its whole rate, ~775 handshakes a second, where it served a
 //! twentieth of that, its handshakes sharing it until all missed their callers' second.
+//!
+//! Each connection refused is counted by why ([`Why`]), and told as the process's other
+//! events that repeat are: the first of a why at once, then at most once a minute with how
+//! many since and the last caller ([`TOLD_AGAIN`]). A flood makes one a refusal, ~1,800 a
+//! second of callers that leave after their hello on the laptop's core, so that a line each
+//! would be a write a connection on the one thread, and would push out of the node's logs
+//! whatever came before them.
 
 use crate::accept;
 use crate::cpus::Quota;
-use boring::ssl::SslAcceptor;
+use boring::ssl::{ErrorCode, SslAcceptor};
+use boring::x509::X509VerifyError;
 use edgerush_telemetry::{Exposition, Kind};
 use socket2::{Domain, Protocol, Socket, Type};
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio_boring::SslStream;
+use tokio::time::Instant;
+use tokio_boring::{HandshakeError, SslStream};
 
 /// The most connections a listener holds in their handshake (decided, #832). Enough to keep
 /// its thread busy, the handshakes under way covering each other's round trips, and few
@@ -63,6 +73,233 @@ const DEEPEST: u64 = 512;
 
 /// The shallowest, whatever the quota.
 const SHALLOWEST: u64 = 64;
+
+/// How long after refusals of a why are told the next of it wait to be (decided, #832): the
+/// first at once, then at most once a minute with how many since and the last caller, as the
+/// process tells its other events that repeat. A caller misconfigured is still named within
+/// the minute, and a flood writes a line a minute.
+pub const TOLD_AGAIN: Duration = Duration::from_secs(60);
+
+/// Why a connection was refused, as refusals are counted and told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// Its handshake was not done within its callers' own time.
+    TimedOut,
+    /// Its caller closed or reset it before its handshake was done.
+    Closed,
+    /// It showed no certificate, or one its authorities do not vouch for.
+    Certificate,
+    /// Its certificate, vouched for, carries an ID the listener does not take.
+    Id,
+    /// Any other failure of its handshake: not TLS 1.3, no protocol in common, or not TLS.
+    Tls,
+}
+
+impl Why {
+    /// Every why, in the order the metrics show them.
+    const ALL: [Self; 5] = [
+        Self::TimedOut,
+        Self::Closed,
+        Self::Certificate,
+        Self::Id,
+        Self::Tls,
+    ];
+
+    /// Its name in the metrics' `why` label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TimedOut => "timed_out",
+            Self::Closed => "closed",
+            Self::Certificate => "certificate",
+            Self::Id => "id",
+            Self::Tls => "tls",
+        }
+    }
+
+    /// Where it is kept among [`Self::ALL`].
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Why a handshake failed as `error` says. A caller that left is taken first, as one
+    /// that leaves before showing its certificate has not had it checked either.
+    fn failed(error: &HandshakeError<TcpStream>) -> Self {
+        let Some(ssl) = error.ssl() else {
+            return Self::Tls;
+        };
+        let left = match error.code() {
+            Some(ErrorCode::ZERO_RETURN) => true,
+            // An end of file is no error of the socket's.
+            Some(ErrorCode::SYSCALL) => error.as_io_error().is_none_or(|error| {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                )
+            }),
+            _ => false,
+        };
+        if left {
+            return Self::Closed;
+        }
+        match ssl.verify_result() {
+            // The ID check refuses a chain vouched for with this (`tls::carrying`).
+            Err(X509VerifyError::APPLICATION_VERIFICATION) => Self::Id,
+            // Not checked: no certificate came, or the handshake failed before it did.
+            Ok(()) | Err(X509VerifyError::INVALID_CALL) => {
+                if reasons(error).any(|reason| reason == "PEER_DID_NOT_RETURN_A_CERTIFICATE") {
+                    Self::Certificate
+                } else {
+                    Self::Tls
+                }
+            }
+            Err(_) => Self::Certificate,
+        }
+    }
+}
+
+/// The reasons BoringSSL gives for `error`, by name.
+fn reasons(error: &HandshakeError<TcpStream>) -> impl Iterator<Item = &str> {
+    // Its source is the handshake's SSL error, which holds BoringSSL's error stack.
+    let source = std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref::<boring::ssl::Error>())
+        .and_then(boring::ssl::Error::ssl_error);
+    source
+        .into_iter()
+        .flat_map(|stack| stack.errors())
+        .filter_map(boring::error::Error::reason)
+}
+
+/// A connection refused, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// Why, as refusals are counted.
+    pub why: Why,
+    /// What is said of it.
+    pub said: String,
+}
+
+impl Refusal {
+    /// A refusal for `why`, `said` of it.
+    #[must_use]
+    pub fn new(why: Why, said: impl Into<String>) -> Self {
+        Self {
+            why,
+            said: said.into(),
+        }
+    }
+}
+
+/// Refusals told: the last of a why's since the last of it was told, where it came from, and
+/// how many.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    /// The last refused.
+    pub refusal: Refusal,
+    /// Where it came from.
+    pub peer: SocketAddr,
+    /// How many of its why were refused since the last told, it among them: one for the
+    /// first, told at once.
+    pub refused: u64,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            refusal: Refusal { why, said },
+            refused,
+            ..
+        } = self;
+        if *refused == 1 {
+            f.write_str(said)
+        } else {
+            let why = why.label();
+            write!(
+                f,
+                "the last of {refused} ({why}) in the last minute: {said}"
+            )
+        }
+    }
+}
+
+/// What comes of a refusal, as [`Telling`] has it.
+#[derive(Debug, PartialEq, Eq)]
+enum Telling {
+    /// Told now.
+    Now(Refused),
+    /// Held, to be told with the others of its why once they are due: at the time given, for
+    /// the first held since its why was told.
+    Held(Option<Instant>),
+}
+
+/// Of each why, when it was last told, and those refused since.
+#[derive(Debug, Default)]
+struct Tellings {
+    whys: [Untold; 5],
+}
+
+/// A why's refusals since it was last told.
+#[derive(Debug, Default)]
+struct Untold {
+    /// When the last of its why was told.
+    told: Option<Instant>,
+    /// How many were refused since.
+    since: u64,
+    /// The last of them, and where it came from.
+    last: Option<(Refusal, SocketAddr)>,
+}
+
+impl Untold {
+    /// Its refusals since it was last told, told at `now`.
+    fn tell(&mut self, now: Instant) -> Option<Refused> {
+        let (refusal, peer) = self.last.take()?;
+        let refused = std::mem::take(&mut self.since);
+        self.told = Some(now);
+        Some(Refused {
+            refusal,
+            peer,
+            refused,
+        })
+    }
+
+    /// Whether a refusal of its why at `now` waits for [`TOLD_AGAIN`] to pass.
+    fn recent(&self, now: Instant) -> bool {
+        self.told
+            .is_some_and(|told| now.duration_since(told) < TOLD_AGAIN)
+    }
+}
+
+impl Tellings {
+    /// What comes of `refusal`, from `peer` at `now`: told now if none of its why was within
+    /// [`TOLD_AGAIN`], with any held since; else held.
+    fn refused(&mut self, refusal: Refusal, peer: SocketAddr, now: Instant) -> Telling {
+        let untold = &mut self.whys[refusal.why.index()];
+        untold.since += 1;
+        untold.last = Some((refusal, peer));
+        if !untold.recent(now) {
+            return untold.tell(now).map_or(Telling::Held(None), Telling::Now);
+        }
+        // The first held since its why was told: the others are told with it when due.
+        let due = untold
+            .told
+            .filter(|_| untold.since == 1)
+            .map(|told| told + TOLD_AGAIN);
+        Telling::Held(due)
+    }
+
+    /// The refusals of `why` held since it was last told, if any, once [`TOLD_AGAIN`] has
+    /// passed at `now`.
+    fn due(&mut self, why: Why, now: Instant) -> Option<Refused> {
+        let untold = &mut self.whys[why.index()];
+        if untold.recent(now) {
+            return None;
+        }
+        untold.tell(now)
+    }
+}
 
 /// The backlog for a process granted `quota` of CPU time (decided, #832): 512 for each CPU,
 /// at most 512 and at least 64; 512 with no quota, as the thread then has a CPU of its own.
@@ -98,9 +335,9 @@ pub fn listen(address: SocketAddr, backlog: i32) -> io::Result<std::net::TcpList
     Ok(socket.into())
 }
 
-/// What a listener's handshakes come to, for its metrics: how many are under way, and how
-/// often it stopped accepting with the most under way, its next connections left in the
-/// kernel's backlog.
+/// What a listener's handshakes come to, for its metrics: how many are under way, how often
+/// it stopped accepting with the most under way, its next connections left in the kernel's
+/// backlog, and how many it refused, by why.
 #[derive(Debug)]
 pub struct Handshakes {
     /// A place for each connection in its handshake: taken before it is accepted, so that
@@ -108,6 +345,10 @@ pub struct Handshakes {
     places: Arc<Semaphore>,
     under_way: AtomicUsize,
     paused: AtomicU64,
+    /// Those refused, by why, in [`Why::ALL`]'s order.
+    refused: [AtomicU64; 5],
+    /// When each why's refusals were last told, and those since.
+    tellings: Mutex<Tellings>,
 }
 
 impl Handshakes {
@@ -123,7 +364,44 @@ impl Handshakes {
             places: Arc::new(Semaphore::new(most)),
             under_way: AtomicUsize::new(0),
             paused: AtomicU64::new(0),
+            refused: Default::default(),
+            tellings: Mutex::default(),
         })
+    }
+
+    /// The connections it refused for `why`.
+    #[must_use]
+    pub fn refused(&self, why: Why) -> u64 {
+        self.refused[why.index()].load(Ordering::Relaxed)
+    }
+
+    /// Counts `refusal`, from `peer`, and tells it to `told` as [`Tellings`] has it: now, or
+    /// with the others of its why once they are due.
+    fn refuse(self: &Arc<Self>, refusal: Refusal, peer: SocketAddr, told: &Arc<Told>) {
+        let why = refusal.why;
+        self.refused[why.index()].fetch_add(1, Ordering::Relaxed);
+        let telling = self.tellings().refused(refusal, peer, Instant::now());
+        match telling {
+            Telling::Now(refused) => told(refused),
+            Telling::Held(Some(due)) => {
+                let handshakes = Arc::clone(self);
+                let told = Arc::clone(told);
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(due).await;
+                    let due = handshakes.tellings().due(why, Instant::now());
+                    if let Some(refused) = due {
+                        told(refused);
+                    }
+                });
+            }
+            Telling::Held(None) => {}
+        }
+    }
+
+    /// Its tellings, as they are, should a thread have panicked holding them: what is lost
+    /// then is a count in a line of the log.
+    fn tellings(&self) -> MutexGuard<'_, Tellings> {
+        self.tellings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The connections in their handshake now, or secured and waiting to be handed on.
@@ -155,9 +433,10 @@ impl Handshakes {
 }
 
 /// The metrics of `listeners`' handshakes, each listener's with its labels, named from
-/// `prefix`: `<prefix>_handshakes`, those under way, and `<prefix>_accept_paused_total`, the
+/// `prefix`: `<prefix>_handshakes`, those under way; `<prefix>_accept_paused_total`, the
 /// times it stopped accepting with the most under way, its next connections left in the
-/// kernel's backlog.
+/// kernel's backlog; and `<prefix>_handshakes_refused_total`, the connections it refused, by
+/// why (`why`, [`Why::label`]).
 #[must_use]
 pub fn exposition(prefix: &str, listeners: &[(&[(&str, &str)], &Handshakes)]) -> String {
     let mut scrape = Exposition::new();
@@ -176,6 +455,18 @@ pub fn exposition(prefix: &str, listeners: &[(&[(&str, &str)], &Handshakes)]) ->
     scrape.family(&name, Kind::Counter, help);
     for (labels, handshakes) in listeners {
         scrape.sample(&name, labels, handshakes.paused());
+    }
+    let name = format!("{prefix}_handshakes_refused_total");
+    let help = "Connections refused in their handshake, or once secured, by why: timed_out, past \
+                their callers' own time; closed, by their caller; certificate, none or one not \
+                vouched for; id, one carrying an ID not taken; tls, any other failure of TLS.";
+    scrape.family(&name, Kind::Counter, help);
+    for (labels, handshakes) in listeners {
+        for why in Why::ALL {
+            let mut labelled = labels.to_vec();
+            labelled.push(("why", why.label()));
+            scrape.sample(&name, &labelled, handshakes.refused(why));
+        }
     }
     scrape.finish()
 }
@@ -215,25 +506,29 @@ impl Acceptor for SslAcceptor {
     }
 }
 
+/// Where refusals are told, as [`accept()`] tells them.
+pub type Told = dyn Fn(Refused) + Send + Sync;
+
 /// Takes each connection on `listener` through its handshake with the latest of `tls`,
 /// within `within`, its callers' own dial timeout, and hands each secured to `secured`, with
 /// the TLS it was secured with and where it came from: its future hands the connection on,
 /// or says why it is refused. One connection is taken a turn, and at most as many are under
 /// way as `handshakes` has places, from accept until handed on or refused; past that the
 /// next wait in the kernel's backlog. The handshakes run apart, so that one slow caller holds
-/// up no other. Each connection refused, in its handshake or by `secured`, goes to
-/// `refused`, with why.
+/// up no other. Each connection refused, in its handshake or by `secured`, is counted in
+/// `handshakes` by why, and told to `refused`: the first of a why at once, then at most once
+/// every [`TOLD_AGAIN`], the last with how many since.
 pub async fn accept<T, F, H>(
     listener: TcpListener,
     tls: watch::Receiver<Arc<T>>,
     within: Duration,
     handshakes: Arc<Handshakes>,
-    refused: Arc<dyn Fn(SocketAddr, String) + Send + Sync>,
+    refused: Arc<Told>,
     secured: F,
 ) where
     T: Acceptor,
     F: Fn(&T, SslStream<TcpStream>, SocketAddr) -> H + Send + Sync + 'static,
-    H: Future<Output = Result<(), String>> + Send + 'static,
+    H: Future<Output = Result<(), Refusal>> + Send + 'static,
 {
     let secured = Arc::new(secured);
     loop {
@@ -244,17 +539,18 @@ pub async fn accept<T, F, H>(
         let tls = tls.borrow().clone();
         let secured = Arc::clone(&secured);
         let refused = Arc::clone(&refused);
+        let handshakes = Arc::clone(&handshakes);
         tokio::spawn(async move {
             let handshake =
                 tokio::time::timeout(within, tokio_boring::accept(tls.acceptor(), socket));
             let handed = match handshake.await {
                 Ok(Ok(stream)) => secured(&tls, stream, peer).await,
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(_) => Err("the handshake took too long".to_owned()),
+                Ok(Err(error)) => Err(Refusal::new(Why::failed(&error), error.to_string())),
+                Err(_) => Err(Refusal::new(Why::TimedOut, "the handshake took too long")),
             };
             drop(place);
-            if let Err(why) = handed {
-                refused(peer, why);
+            if let Err(refusal) = handed {
+                handshakes.refuse(refusal, peer, &refused);
             }
         });
         // Every other task that is ready has its turn before the next connection is taken

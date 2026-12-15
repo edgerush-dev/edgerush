@@ -1,7 +1,7 @@
 //! The control plane's side: the server data planes dial.
 
 use crate::client::DIAL;
-use crate::handshakes::{self, Handshakes};
+use crate::handshakes::{self, Handshakes, Refused, Told};
 use crate::{Prost, Received, SERVICE, SUBSCRIBE};
 use boring::ssl::SslAcceptor;
 use edgerush_certificates::spiffe_id;
@@ -35,9 +35,10 @@ pub(crate) const WAITING: usize = 16;
 /// What the control plane hears of a data plane, for its caller to log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Heard {
-    /// A connection refused in the handshake: no certificate the authorities vouch for, or
-    /// not TLS 1.3, or not in time.
-    Refused(String),
+    /// Connections refused in the handshake: no certificate the authorities vouch for, or
+    /// not TLS 1.3, or not in time; told as [`handshakes::accept`] tells them, the address
+    /// given with it the last's.
+    Refused(Refused),
     /// A stream opened.
     Opened {
         /// What the data plane holds.
@@ -210,9 +211,9 @@ pub async fn serve(
     // Nothing is sent on it: each stream ends once it is dropped.
     let (stopping, stopped) = watch::channel(());
     let (secured, incoming) = mpsc::channel(WAITING);
-    let refused = {
+    let refused: Arc<Told> = {
         let heard = heard.clone();
-        Arc::new(move |peer, why| heard(peer, Heard::Refused(why)))
+        Arc::new(move |refused: Refused| heard(refused.peer, Heard::Refused(refused)))
     };
     let accepting = tokio::spawn(accept(listener, tls, handshakes, secured, refused));
     let service = Control {
@@ -237,14 +238,14 @@ pub async fn serve(
 
 /// Takes each connection through its handshake as [`handshakes::accept`] does, given its
 /// callers' own time to dial, [`DIAL`], each secured sent to `secured` with where it came
-/// from and the ID its certificate carries; a handshake that fails is handed to `refused`,
-/// with why.
+/// from and the ID its certificate carries; a handshake that fails is told to `refused`, as
+/// [`handshakes::accept`] tells it.
 pub(crate) async fn accept(
     listener: TcpListener,
     tls: watch::Receiver<Arc<SslAcceptor>>,
     handshakes: Arc<Handshakes>,
     secured: mpsc::Sender<Result<Secured, io::Error>>,
-    refused: Arc<dyn Fn(SocketAddr, String) + Send + Sync>,
+    refused: Arc<Told>,
 ) {
     let handed = move |_: &SslAcceptor, stream: SslStream<TcpStream>, address| {
         // Read once: its certificate is the handshake's, for the connection's life.

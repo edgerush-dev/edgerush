@@ -237,8 +237,8 @@ pub async fn serve_store(
     .await;
 }
 
-/// What a pod's listener's handshakes come to: those under way and the times it stopped
-/// accepting with the most under way.
+/// What a pod's listener's handshakes come to: those under way, the times it stopped
+/// accepting with the most under way, and the connections it refused, by why.
 #[must_use]
 pub fn render_handshakes(handshakes: &Handshakes) -> String {
     handshakes::exposition("edgerush_rate_limit_pod", &[(&[], handshakes)])
@@ -324,6 +324,12 @@ mod tests {
         );
         assert!(
             shown.contains("\nedgerush_rate_limit_pod_accept_paused_total 0\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(
+                "\nedgerush_rate_limit_pod_handshakes_refused_total{why=\"timed_out\"} 0\n"
+            ),
             "{shown}"
         );
     }

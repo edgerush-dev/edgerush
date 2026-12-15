@@ -1,7 +1,8 @@
 use super::*;
-use crate::{Credentials, SslConnector, acceptor, connector};
+use crate::{Credentials, SslConnector, acceptor, acceptor_of, connector};
+use boring::ssl::{SslMethod, SslVerifyMode, SslVersion};
 use edgerush_certificates::testing::Authority;
-use std::time::Instant;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -18,12 +19,17 @@ fn credentials(authority: &Authority, names: &[&str]) -> Credentials {
     }
 }
 
+/// How a listener of `authority`'s secures its connections.
+fn served(authority: &Authority) -> SslAcceptor {
+    acceptor(&credentials(authority, &[NAME])).unwrap()
+}
+
 /// A listener taking handshakes on a port of its own, and what came of them.
 struct Listening {
     address: SocketAddr,
     handshakes: Arc<Handshakes>,
-    /// Why each connection was refused.
-    refused: mpsc::UnboundedReceiver<String>,
+    /// The refusals told.
+    refused: mpsc::UnboundedReceiver<Refused>,
     /// Each connection secured, held so that it stays open.
     secured: mpsc::UnboundedReceiver<SslStream<TcpStream>>,
     _tls: watch::Sender<Arc<SslAcceptor>>,
@@ -40,20 +46,18 @@ impl Listening {
         refuse: Option<&'static str>,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        Self::on(listener, authority, most, within, refuse)
+        Self::on(listener, served(authority), most, within, refuse)
     }
 
     fn on(
         listener: TcpListener,
-        authority: &Authority,
+        acceptor: SslAcceptor,
         most: usize,
         within: Duration,
         refuse: Option<&'static str>,
     ) -> Self {
         let address = listener.local_addr().unwrap();
-        let (tls, accepting_with) = watch::channel(Arc::new(
-            acceptor(&credentials(authority, &[NAME])).unwrap(),
-        ));
+        let (tls, accepting_with) = watch::channel(Arc::new(acceptor));
         let handshakes = Handshakes::of(most);
         let (refusing, refused) = mpsc::unbounded_channel();
         let (securing, secured) = mpsc::unbounded_channel();
@@ -62,14 +66,14 @@ impl Listening {
             accepting_with,
             within,
             Arc::clone(&handshakes),
-            Arc::new(move |_peer, why| {
-                let _ = refusing.send(why);
+            Arc::new(move |refused| {
+                let _ = refusing.send(refused);
             }),
             move |_: &SslAcceptor, stream, _peer| {
                 let securing = securing.clone();
                 async move {
                     match refuse {
-                        Some(why) => Err(why.to_owned()),
+                        Some(why) => Err(Refusal::new(Why::Id, why)),
                         None => {
                             let _ = securing.send(stream);
                             Ok(())
@@ -88,12 +92,27 @@ impl Listening {
         }
     }
 
-    /// Why the next connection refused was, within a few seconds.
-    async fn refusal(&mut self) -> String {
+    /// The next refusal told, within a few seconds.
+    async fn refusal(&mut self) -> Refused {
         tokio::time::timeout(WAIT, self.refused.recv())
             .await
             .expect("nothing refused")
             .unwrap()
+    }
+
+    /// Waits until `refused` connections have been refused for `why`, within a few seconds.
+    async fn counted(&self, why: Why, refused: u64) {
+        let counted = tokio::time::timeout(WAIT, async {
+            while self.handshakes.refused(why) < refused {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        assert!(
+            counted.await.is_ok(),
+            "{} refused for {why:?}, not {refused}",
+            self.handshakes.refused(why)
+        );
+        assert_eq!(self.handshakes.refused(why), refused, "{why:?}");
     }
 
     /// Waits until `under_way` connections are under way, within a few seconds.
@@ -131,6 +150,22 @@ async fn dial(address: SocketAddr, tls: SslConnector) -> SslStream<TcpStream> {
         .unwrap()
 }
 
+/// A caller dialling `address` with `tls`, whatever comes of its handshake: its connection,
+/// should its side of the handshake be done, to be held open.
+async fn try_dial(address: SocketAddr, tls: SslConnector) -> Option<SslStream<TcpStream>> {
+    let socket = TcpStream::connect(address).await.unwrap();
+    let configured = tls.configure().unwrap();
+    tokio_boring::connect(configured, NAME, socket).await.ok()
+}
+
+/// A caller that trusts any listener, shows no certificate and speaks TLS up to `most`.
+fn anonymous(most: SslVersion) -> SslConnector {
+    let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+    builder.set_verify(SslVerifyMode::NONE);
+    builder.set_max_proto_version(Some(most)).unwrap();
+    builder.build()
+}
+
 #[test]
 fn the_backlog_is_512_a_cpu_at_most_512_and_at_least_64() {
     let cpus = |time| {
@@ -161,7 +196,7 @@ async fn a_listener_is_bound_as_asked_and_takes_connections() {
     let listener = TcpListener::from_std(listener).unwrap();
     let address = listener.local_addr().unwrap();
     let authority = Authority::new("stream");
-    let mut listening = Listening::on(listener, &authority, MOST, WAIT, None);
+    let mut listening = Listening::on(listener, served(&authority), MOST, WAIT, None);
     let _secured = dial(address, caller(&authority)).await;
     assert!(listening.secured.recv().await.is_some());
 }
@@ -173,9 +208,15 @@ async fn a_handshake_not_finished_in_time_is_refused_then() {
     let authority = Authority::new("stream");
     let within = Duration::from_millis(200);
     let mut listening = Listening::start(&authority, MOST, within, None).await;
-    let started = Instant::now();
+    let started = std::time::Instant::now();
     let _silent = TcpStream::connect(listening.address).await.unwrap();
-    assert_eq!(listening.refusal().await, "the handshake took too long");
+    let told = listening.refusal().await;
+    assert_eq!(
+        told.refusal,
+        Refusal::new(Why::TimedOut, "the handshake took too long")
+    );
+    assert_eq!(told.refused, 1);
+    assert_eq!(listening.handshakes.refused(Why::TimedOut), 1);
     assert!(started.elapsed() >= within, "{:?}", started.elapsed());
     listening.under_way(0).await;
 }
@@ -212,7 +253,7 @@ async fn past_the_most_under_way_the_next_waits_until_one_ends() {
         .await
         .expect("the one waiting was not taken once a place freed")
         .unwrap();
-    assert!(!listening.refusal().await.is_empty());
+    assert_eq!(listening.refusal().await.refusal.why, Why::Closed);
     assert!(listening.secured.recv().await.is_some());
 }
 
@@ -228,7 +269,7 @@ async fn one_connection_is_taken_a_turn() {
     let waiting: Vec<std::net::TcpStream> = (0..20)
         .map(|_| std::net::TcpStream::connect(address).unwrap())
         .collect();
-    let listening = Listening::on(listener, &authority, MOST, WAIT * 6, None);
+    let listening = Listening::on(listener, served(&authority), MOST, WAIT * 6, None);
     let mut seen = vec![listening.handshakes.under_way()];
     while seen.last() != Some(&waiting.len()) && seen.len() < 10_000 {
         tokio::task::yield_now().await;
@@ -246,7 +287,10 @@ async fn a_connection_refused_once_secured_is_said_and_frees_its_place() {
     let authority = Authority::new("stream");
     let mut listening = Listening::start(&authority, MOST, WAIT, Some("not served")).await;
     let _refused = dial(listening.address, caller(&authority)).await;
-    assert_eq!(listening.refusal().await, "not served");
+    assert_eq!(
+        listening.refusal().await.refusal,
+        Refusal::new(Why::Id, "not served")
+    );
     listening.under_way(0).await;
 }
 
@@ -257,6 +301,8 @@ fn each_listeners_handshakes_are_shown() {
     let peers = Handshakes::of(MOST);
     stream.paused.store(3, Ordering::Relaxed);
     peers.under_way.store(2, Ordering::Relaxed);
+    stream.refused[Why::TimedOut.index()].store(4, Ordering::Relaxed);
+    peers.refused[Why::Id.index()].store(5, Ordering::Relaxed);
     let of_stream: &[(&str, &str)] = &[("listener", "stream")];
     let of_peers: &[(&str, &str)] = &[("listener", "peers")];
     let shown = exposition(
@@ -286,5 +332,199 @@ fn each_listeners_handshakes_are_shown() {
     assert!(
         shown.contains("edgerush_test_accept_paused_total{listener=\"peers\"} 0\n"),
         "{shown}"
+    );
+    assert!(
+        shown.contains("# TYPE edgerush_test_handshakes_refused_total counter\n"),
+        "{shown}"
+    );
+    for (listener, why, refused) in [
+        ("stream", "timed_out", 4),
+        ("stream", "id", 0),
+        ("peers", "id", 5),
+        ("peers", "closed", 0),
+    ] {
+        let sample = format!(
+            "edgerush_test_handshakes_refused_total{{listener=\"{listener}\",why=\"{why}\"}} \
+             {refused}\n"
+        );
+        assert!(shown.contains(&sample), "{sample}: {shown}");
+    }
+    let reasons = shown
+        .matches("edgerush_test_handshakes_refused_total{")
+        .count();
+    assert_eq!(reasons, 2 * Why::ALL.len(), "{shown}");
+}
+
+/// Each connection refused is counted by why: its caller gone, not TLS 1.3, no certificate
+/// or one not vouched for, an ID not taken. The first of each why is told at once, and the
+/// next of it held.
+#[tokio::test]
+async fn each_refusal_is_counted_by_why() {
+    let authority = Authority::new("stream");
+    let mut listening = Listening::start(&authority, MOST, WAIT, None).await;
+    let address = listening.address;
+    // Gone before its hello.
+    drop(TcpStream::connect(address).await.unwrap());
+    listening.counted(Why::Closed, 1).await;
+    // Gone as TLS has a caller go, saying so first: an alert, close_notify, its connection
+    // held open.
+    let mut said = TcpStream::connect(address).await.unwrap();
+    said.write_all(&[21, 3, 3, 0, 2, 1, 0]).await.unwrap();
+    listening.counted(Why::Closed, 2).await;
+    // Not TLS.
+    let mut plain = TcpStream::connect(address).await.unwrap();
+    plain.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    listening.counted(Why::Tls, 1).await;
+    // Not TLS 1.3.
+    let _old = try_dial(address, anonymous(SslVersion::TLS1_2)).await;
+    listening.counted(Why::Tls, 2).await;
+    // Another authority's certificate.
+    let other = Authority::new("other");
+    let another_authoritys = Credentials {
+        certificate: other.issue(&["data-plane"]),
+        authorities: authority.pem(),
+    };
+    let _another = try_dial(address, connector(&another_authoritys).unwrap()).await;
+    listening.counted(Why::Certificate, 1).await;
+    // None.
+    let _none = try_dial(address, anonymous(SslVersion::TLS1_3)).await;
+    listening.counted(Why::Certificate, 2).await;
+    for why in [Why::Closed, Why::Tls, Why::Certificate] {
+        let told = listening.refusal().await;
+        assert_eq!((told.refusal.why, told.refused), (why, 1));
+    }
+    assert!(
+        listening.refused.try_recv().is_err(),
+        "a second of a why told"
+    );
+    for (why, refused) in [(Why::TimedOut, 0), (Why::Id, 0)] {
+        assert_eq!(listening.handshakes.refused(why), refused, "{why:?}");
+    }
+    drop((said, plain));
+}
+
+/// A listener that takes one ID alone refuses another's in the handshake, for its ID.
+#[tokio::test]
+async fn a_certificate_of_another_id_is_refused_for_its_id() {
+    const OWN: &str = "spiffe://edge.test/ns/edge/sa/edgerush-controller-edge";
+    const PLANE: &str = "spiffe://edge.test/ns/edge/sa/edgerush-proxy-web";
+    let authority = Authority::new("stream");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let own = acceptor_of(&credentials(&authority, &[NAME]), OWN).unwrap();
+    let mut listening = Listening::on(listener, own, MOST, WAIT, None);
+    let plane = connector(&credentials(&authority, &["data-plane", PLANE])).unwrap();
+    let _plane = try_dial(listening.address, plane).await;
+    listening.counted(Why::Id, 1).await;
+    assert_eq!(listening.refusal().await.refusal.why, Why::Id);
+    let _own = dial(
+        listening.address,
+        connector(&credentials(&authority, &[OWN])).unwrap(),
+    )
+    .await;
+    assert!(listening.secured.recv().await.is_some());
+    assert_eq!(listening.handshakes.refused(Why::Certificate), 0);
+}
+
+/// The first refusal of a why is told at once; those after it within the minute are held,
+/// and told together once the minute is up, the last with how many; each why apart.
+#[test]
+fn refusals_of_a_why_are_told_at_once_then_at_most_once_a_minute() {
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let peer = |port| SocketAddr::from(([10, 0, 0, 1], port));
+    let closed = |said: &str| Refusal::new(Why::Closed, said);
+    let refused = |said: &str, port, refused| Refused {
+        refusal: closed(said),
+        peer: peer(port),
+        refused,
+    };
+    let mut tellings = Tellings::default();
+    assert_eq!(
+        tellings.refused(closed("first"), peer(1), at(0)),
+        Telling::Now(refused("first", 1, 1))
+    );
+    // The next within the minute held, the first of them saying when they are due.
+    assert_eq!(
+        tellings.refused(closed("second"), peer(2), at(1)),
+        Telling::Held(Some(at(60)))
+    );
+    assert_eq!(
+        tellings.refused(closed("third"), peer(3), at(2)),
+        Telling::Held(None)
+    );
+    // Another why apart.
+    let timed_out = Refusal::new(Why::TimedOut, "too long");
+    assert!(matches!(
+        tellings.refused(timed_out, peer(4), at(3)),
+        Telling::Now(Refused { refused: 1, .. })
+    ));
+    assert_eq!(tellings.due(Why::Closed, at(59)), None);
+    assert_eq!(
+        tellings.due(Why::Closed, at(60)),
+        Some(refused("third", 3, 2))
+    );
+    assert_eq!(tellings.due(Why::Closed, at(60)), None);
+    assert_eq!(tellings.due(Why::TimedOut, at(60)), None);
+    // Held again, a minute from when the held were told.
+    assert_eq!(
+        tellings.refused(closed("fourth"), peer(5), at(61)),
+        Telling::Held(Some(at(120)))
+    );
+    // One past the minute is told at once, with any held not yet told.
+    assert_eq!(
+        tellings.refused(closed("fifth"), peer(6), at(200)),
+        Telling::Now(refused("fifth", 6, 2))
+    );
+    assert_eq!(tellings.due(Why::Closed, at(200)), None);
+    assert_eq!(
+        tellings.refused(closed("sixth"), peer(7), at(300)),
+        Telling::Now(refused("sixth", 7, 1))
+    );
+}
+
+/// Refusals held are told once their minute is up by the listener itself, with no later
+/// refusal to tell them.
+#[tokio::test(start_paused = true)]
+async fn refusals_held_are_told_once_their_minute_is_up() {
+    let handshakes = Handshakes::of(MOST);
+    let (telling, mut told) = mpsc::unbounded_channel();
+    let told_to: Arc<Told> = Arc::new(move |refused| {
+        let _ = telling.send(refused);
+    });
+    let peer = SocketAddr::from(([10, 0, 0, 1], 1));
+    let started = Instant::now();
+    for said in ["first", "second", "third"] {
+        handshakes.refuse(Refusal::new(Why::Closed, said), peer, &told_to);
+    }
+    assert_eq!(told.recv().await.unwrap().refusal.said, "first");
+    // Time stands still but for timers: waited past the minute, with none told, it fails.
+    let held = tokio::time::timeout(TOLD_AGAIN * 2, told.recv())
+        .await
+        .expect("the held not told")
+        .unwrap();
+    assert_eq!(started.elapsed(), TOLD_AGAIN);
+    assert_eq!((held.refusal.said.as_str(), held.refused), ("third", 2));
+    assert_eq!(handshakes.refused(Why::Closed), 3);
+}
+
+/// A refusal told alone is said as it was; those held, the last with how many and why.
+#[test]
+fn a_refusal_alone_is_said_as_it_was_and_those_held_with_how_many() {
+    let refusal = Refusal::new(Why::TimedOut, "the handshake took too long");
+    let peer = SocketAddr::from(([10, 0, 0, 1], 1));
+    let alone = Refused {
+        refusal: refusal.clone(),
+        peer,
+        refused: 1,
+    };
+    assert_eq!(alone.to_string(), "the handshake took too long");
+    let held = Refused {
+        refusal,
+        peer,
+        refused: 1_234,
+    };
+    assert_eq!(
+        held.to_string(),
+        "the last of 1234 (timed_out) in the last minute: the handshake took too long"
     );
 }
