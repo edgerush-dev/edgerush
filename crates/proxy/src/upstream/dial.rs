@@ -144,15 +144,32 @@ pub(crate) async fn connect_counted(
     Ok(Counted {
         stream,
         _file: file,
+        in_order: InOrder::default(),
     })
 }
 
 /// A connection to an upstream, its file counted against its worker's share until it is
-/// dropped. Dropped, it is let go of: given the user timeout as it closes (03 §9).
+/// dropped. Dropped, it is reset, unless whoever let go of it said it was closed in order
+/// (03 §9): a connection dropped part way through an exchange — given up on, shed, its
+/// client gone — would otherwise keep what the kernel holds for it behind a FIN, an orphan
+/// nothing counts, for as long as the upstream takes to read it or to be found gone.
 #[derive(Debug)]
 pub(crate) struct Counted {
     stream: TcpStream,
     _file: Descriptor,
+    in_order: InOrder,
+}
+
+/// Says a connection to an upstream is closed in order as it is dropped, rather than reset:
+/// a handle for whoever hands the connection on, h2, and alone learns how it ended.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InOrder(Rc<std::cell::Cell<bool>>);
+
+impl InOrder {
+    /// The connection is closed in order as it is dropped.
+    pub(crate) fn closes(&self) {
+        self.0.set(true);
+    }
 }
 
 impl Counted {
@@ -162,14 +179,34 @@ impl Counted {
         Self {
             stream,
             _file: Descriptor::uncounted(),
+            in_order: InOrder::default(),
         }
+    }
+
+    /// Whether it is closed in order as it is dropped, let go of with nothing owing on it,
+    /// rather than reset.
+    pub(crate) fn closes_in_order(&self, in_order: bool) {
+        self.in_order.0.set(in_order);
+    }
+
+    /// A handle that does the same once it has been handed on.
+    pub(crate) fn in_order(&self) -> InOrder {
+        self.in_order.clone()
     }
 }
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        // Closed in order, or reset, where the timeout changes nothing.
-        crate::sockets::let_go(socket2::SockRef::from(&self.stream));
+        #[cfg(test)]
+        let _recorded = ENDED.try_with(|ended| ended.borrow_mut().push(self.in_order.0.get()));
+        if self.in_order.0.get() {
+            // Given the user timeout as it closes, so that it does not keep what it holds
+            // for minutes behind an upstream that has gone.
+            crate::sockets::let_go(socket2::SockRef::from(&self.stream));
+        } else {
+            // Reset: the kernel frees what it holds at once, and the upstream hears of it.
+            let _abortive = self.stream.set_zero_linger();
+        }
     }
 }
 
@@ -295,6 +332,21 @@ pub(crate) fn hold_connects(address: SocketAddr, held: Option<std::time::Duratio
     });
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How every connection to an upstream dropped on this thread ended, in order: `true`
+    /// closed in order, `false` reset.
+    static ENDED: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How every connection to an upstream dropped on this thread since it last asked ended, in
+/// order: `true` closed in order, `false` reset. What a test reads to see which, the proxy
+/// keeping no handle on them, and a peer that has closed hearing neither.
+#[cfg(test)]
+pub(crate) fn ended() -> Vec<bool> {
+    ENDED.take()
+}
+
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
     /// The receive buffer of every connection this thread has made, as the kernel reports
@@ -417,25 +469,68 @@ mod tests {
         assert_eq!(receiving()[0], held, "as recorded for the tests");
     }
 
-    /// A connection to an upstream is given the user timeout as it is dropped, and not
-    /// before: read through a second handle on its socket, which outlives the drop.
+    /// A connection to an upstream and a second handle on its socket, which outlives the
+    /// connection's drop.
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_connection_dropped_is_given_the_user_timeout() {
+    fn handled() -> (Counted, std::net::TcpStream, std::net::TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
         let kept = stream.try_clone().unwrap();
         stream.set_nonblocking(true).unwrap();
         let counted = Counted::uncounted(TcpStream::from_std(stream).unwrap());
-        assert_eq!(
-            asked(socket2::SockRef::from(&kept)).1,
-            None,
-            "while it is used"
-        );
+        (counted, kept, peer)
+    }
+
+    /// A connection closed in order is given the user timeout as it is dropped, and not
+    /// before, and is not reset (03 §9).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connection_closed_in_order_is_given_the_user_timeout_as_it_is_dropped() {
+        let (counted, kept, _peer) = handled();
+        let kept = || socket2::SockRef::from(&kept);
+        assert_eq!(asked(kept()).1, None, "while it is used");
+        counted.closes_in_order(true);
         drop(counted);
-        assert_eq!(
-            asked(socket2::SockRef::from(&kept)).1,
-            Some(crate::sockets::USER_TIMEOUT)
-        );
+        assert_eq!(asked(kept()).1, Some(crate::sockets::USER_TIMEOUT));
+        assert_eq!(kept().linger().unwrap(), None);
+        assert_eq!(ended(), [true]);
+    }
+
+    /// A connection dropped otherwise — part way through an exchange — is reset as it is
+    /// (03 §9): no user timeout, which a reset makes pointless.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connection_dropped_otherwise_is_reset() {
+        let (counted, kept, _peer) = handled();
+        drop(counted);
+        let kept = || socket2::SockRef::from(&kept);
+        assert_eq!(kept().linger().unwrap(), Some(std::time::Duration::ZERO));
+        assert_eq!(asked(kept()).1, None);
+        assert_eq!(ended(), [false]);
+    }
+
+    /// What the upstream hears: an end from a connection closed in order, a reset from
+    /// one dropped otherwise, and one taken back out of order is reset again.
+    #[tokio::test]
+    async fn the_upstream_hears_an_end_or_a_reset() {
+        use std::io::Read;
+        let heard = |in_order: &[bool]| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let counted = Counted::uncounted(TcpStream::from_std(stream).unwrap());
+            for &in_order in in_order {
+                counted.closes_in_order(in_order);
+            }
+            drop(counted);
+            peer.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            peer.read(&mut [0; 1]).map_err(|error| error.kind())
+        };
+        assert_eq!(heard(&[true]), Ok(0));
+        assert_eq!(heard(&[]), Err(io::ErrorKind::ConnectionReset));
+        assert_eq!(heard(&[true, false]), Err(io::ErrorKind::ConnectionReset));
     }
 }

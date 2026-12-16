@@ -11,7 +11,7 @@ use crate::proxy_protocol;
 use crate::random::random;
 use crate::routed::Through;
 use crate::timers::Alarm;
-use crate::tunnel::{Bounds as TunnelBounds, carry};
+use crate::tunnel::{Bounds as TunnelBounds, Carried, carry};
 use crate::upstream::balancing::InFlight;
 use crate::upstream::destination::{Aside, ReuseIdentity};
 use crate::upstream::dial::{self, Receive};
@@ -285,6 +285,8 @@ impl Worker {
             [&connection.drain, &route],
         )
         .await;
+        // Ended other than by both sides closing, the backend's connection is reset (03 §9).
+        backend.closes_in_order(carried.how == Carried::Closed);
         if let Some(logging) = logging {
             logging.carried(carried, told);
         }

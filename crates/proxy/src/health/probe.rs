@@ -90,8 +90,11 @@ async fn over(mut socket: TcpStream, destination: &ReuseIdentity, probe: &Probe)
         let header = proxy_protocol::own(version, ours, theirs);
         socket.write_all(header.as_bytes()).await.ok()?;
     }
-    // The checker's, out of the process's reserve of files, not a worker's share.
+    // The checker's, out of the process's reserve of files, not a worker's share. Closed
+    // in order however the probe ends: it asks for one small answer, and a backend is not
+    // to hear of a reset at every probe.
     let socket = Counted::uncounted(socket);
+    socket.closes_in_order(true);
     let (socket, authority) = match destination.secure() {
         None => (Socket::Plain(socket), destination.address().to_string()),
         Some(secure) => (

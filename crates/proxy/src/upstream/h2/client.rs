@@ -13,7 +13,7 @@ use crate::descriptors::Descriptors;
 use crate::downstream::h2::writer::Outgoing;
 use crate::received::Received;
 use crate::upstream::destination::{Aside, ReuseIdentity};
-use crate::upstream::dial::{self, Counted, Receive};
+use crate::upstream::dial::{self, Counted, InOrder, Receive};
 use ::h2::client::{Connection, SendRequest};
 use edgerush_config::Keepalive;
 use std::cell::{Cell, RefCell};
@@ -117,6 +117,9 @@ struct Link {
     heard: Notify,
     /// Closed because the worker could not pay for what h2 held of its answers.
     shed: Cell<bool>,
+    /// Told where h2 ended the connection itself, which closes its socket in order rather
+    /// than resetting it (03 §9).
+    in_order: InOrder,
 }
 
 impl Link {
@@ -483,14 +486,17 @@ impl Client {
             connected.set(true);
             // Worth having, not worth refusing an upstream over.
             let _unset = socket.set_nodelay(true);
-            Some(match secure {
+            let in_order = socket.in_order();
+            let transport = match secure {
                 None => Transport::Plain(socket),
                 Some(secure) => {
                     Transport::Secured(secure.connect(socket, destination.tickets()).await.ok()?)
                 }
-            })
+            };
+            Some((transport, in_order))
         };
-        let Ok(Some(transport)) = tokio::time::timeout(settings.connect, opening).await else {
+        let Ok(Some((transport, in_order))) = tokio::time::timeout(settings.connect, opening).await
+        else {
             let why = match why.get() {
                 None => Failure::Exhausted,
                 Some(aside) => {
@@ -504,19 +510,25 @@ impl Client {
             return;
         };
         match transport {
-            Transport::Plain(socket) => self.handshaken(key, id, keepalive, socket).await,
-            Transport::Secured(socket) => self.handshaken(key, id, keepalive, socket).await,
+            Transport::Plain(socket) => {
+                self.handshaken(key, id, keepalive, socket, in_order).await;
+            }
+            Transport::Secured(socket) => {
+                self.handshaken(key, id, keepalive, socket, in_order).await;
+            }
         }
     }
 
     /// Runs HTTP/2's own handshake on `socket` for connection `id` to `key`, and drives
-    /// the connection, kept alive as `keepalive` says, until it ends.
+    /// the connection, kept alive as `keepalive` says, until it ends: closed in order, as
+    /// `in_order` is told, where h2 ended it, else reset.
     async fn handshaken<S>(
         self: Rc<Self>,
         key: u64,
         id: ConnectionId,
         keepalive: Option<Keepalive>,
         socket: S,
+        in_order: InOrder,
     ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
@@ -538,6 +550,7 @@ impl Client {
             ended: Cell::new(false),
             heard: Notify::new(),
             shed: Cell::new(false),
+            in_order,
         });
         self.links.borrow_mut().insert(id, Rc::clone(&link));
         self.event(|pool, now, actions| pool.opened(key, id, peer, now, actions));
@@ -548,7 +561,10 @@ impl Client {
         self.event(|pool, now, actions| pool.closed(key, id, now, actions));
     }
 
-    /// Drives the connection until it ends, telling the pool what only h2 sees on the way.
+    /// Drives the connection until it ends, telling the pool what only h2 sees on the way,
+    /// and the link's `in_order` where h2 ended it itself: said GOAWAY and shut the socket,
+    /// or found it failed. Let go of otherwise — shed, past its closing bound, or taken for
+    /// dead — with whatever is on it, it is reset (03 §9).
     async fn drive<S>(
         self: &Rc<Self>,
         key: u64,
@@ -616,6 +632,7 @@ impl Client {
                 return Poll::Ready(());
             }
             if let Poll::Ready(ended) = std::pin::Pin::new(&mut connection).poll(cx) {
+                link.in_order.closes();
                 // Told to calm down: its PINGs, gRPC says, were too many. The next
                 // connection to it waits twice as long between them.
                 if let Err(error) = ended

@@ -450,6 +450,23 @@ async fn answering(said: &'static [u8]) -> SocketAddr {
     address
 }
 
+/// A probe's connection is closed in order however the probe ends, answered or out of
+/// time: it asks for one small answer, and a backend is not to hear of a reset at every
+/// probe (03 §9).
+#[tokio::test]
+async fn a_probes_connection_is_closed_in_order_however_the_probe_ends() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let backend = answering(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+            assert!(probed(everything_config(backend), healthz()).await);
+            assert_eq!(crate::upstream::dial::ended(), [true], "answered");
+            assert!(!probed(everything_config(mute().await), healthz()).await);
+            assert_eq!(crate::upstream::dial::ended(), [true], "out of time");
+        })
+        .await;
+}
+
 /// An HTTP/1 probe is judged by the final answer, past any informational ones before
 /// it (RFC 9110 §15.2): Early Hints and then 200 passes, Early Hints and then 503 fails.
 #[tokio::test]

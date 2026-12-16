@@ -49,6 +49,11 @@ impl<S> Gathered<S> {
             unfinished: false,
         }
     }
+
+    /// The stream its writes go to.
+    pub(crate) fn get_ref(&self) -> &S {
+        &self.inner
+    }
 }
 
 impl<S: AsyncWrite + Unpin> Gathered<S> {

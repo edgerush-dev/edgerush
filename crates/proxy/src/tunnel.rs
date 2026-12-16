@@ -175,6 +175,12 @@ impl Switched {
             [drain, &route],
         )
         .await;
+        // Ended other than by both sides closing, the backend's connection is reset (03 §9).
+        if let Backend::Socket(socket) = &backend {
+            socket
+                .counted()
+                .closes_in_order(carried.how == Carried::Closed);
+        }
         // Load on its backend no longer, and a connection of its worker's no longer.
         drop(counted);
         drop(held);

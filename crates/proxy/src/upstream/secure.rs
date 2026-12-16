@@ -368,15 +368,30 @@ pub(crate) enum Socket {
     Secured(Gathered<SslStream<Counted>>),
 }
 
+impl Socket {
+    /// The connection it is over.
+    pub(crate) fn counted(&self) -> &Counted {
+        match self {
+            Self::Plain(socket) => socket,
+            Self::Secured(socket) => socket.get_ref().get_ref(),
+        }
+    }
+}
+
 impl Close for Socket {
     /// Over TLS, the closure alert, if the socket takes it at once; over TCP the close says
     /// it. Nothing waits: a waker that wakes nobody, as the question is only whether it can
-    /// go now.
+    /// go now. Closed in order, not reset (03 §9).
     fn close(self) {
+        self.counted().closes_in_order(true);
         if let Self::Secured(mut socket) = self {
             let mut context = Context::from_waker(Waker::noop());
             let _told = Pin::new(&mut socket).poll_shutdown(&mut context);
         }
+    }
+
+    fn idle(&self, idle: bool) {
+        self.counted().closes_in_order(idle);
     }
 }
 
@@ -849,6 +864,29 @@ mod tests {
     use super::{Stores, VerifiedName, carries, dns_matches};
     use boring::x509::X509;
     use std::sync::Arc;
+
+    /// A socket told it sits idle closes in order as it is dropped, as one the pool keeps
+    /// does when its worker ends; told it no longer does, taken out for an exchange, it is
+    /// reset (03 §9).
+    #[tokio::test]
+    async fn a_socket_sitting_idle_closes_in_order_and_one_taken_out_is_reset() {
+        use super::{Close, Counted, Socket};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let socket = || async move {
+            Socket::Plain(Counted::uncounted(
+                tokio::net::TcpStream::connect(at).await.unwrap(),
+            ))
+        };
+        let idle = socket().await;
+        idle.idle(true);
+        drop(idle);
+        let taken = socket().await;
+        taken.idle(true);
+        taken.idle(false);
+        drop(taken);
+        assert_eq!(crate::upstream::dial::ended(), [true, false]);
+    }
 
     /// Upstreams given the very same authorities, as every one trusting the system's is,
     /// share one read of them; what cannot be read is refused, and nothing kept of it.

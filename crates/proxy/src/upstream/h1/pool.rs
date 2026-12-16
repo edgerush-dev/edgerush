@@ -25,10 +25,15 @@ use tokio::time::Instant;
 /// that finished with nothing owing ([13 §6](../../../docs/13-http1-upstream.md)). Over
 /// TLS with a closure alert first — RFC 9112 §9.8: "Clients MUST send a closure alert
 /// before closing the connection" — tried once and never waited for, as HAProxy and Envoy
-/// close. A connection dropped part way through something is told nothing.
+/// close. A connection dropped part way through something is reset (03 §9).
 pub trait Close {
     /// Closes it.
     fn close(self);
+
+    /// Says whether it sits idle, kept: dropped while it does — the pool let go of with its
+    /// worker — it is closed in order, there being nothing owing on it; dropped once taken
+    /// out for an exchange, and before the exchange closes it or puts it back, it is reset.
+    fn idle(&self, _idle: bool) {}
 }
 
 /// A connection nobody is using, and what is known about it.
@@ -122,6 +127,7 @@ impl<S: Close> Pool<S> {
         while let Some(at) = self.destinations.get(&identity.key())?.newest {
             let connection = self.remove(at)?;
             if is_fit(&connection, now, limits) {
+                connection.socket.idle(false);
                 return Some((connection.socket, connection.opened));
             }
             connection.socket.close();
@@ -162,6 +168,7 @@ impl<S: Close> Pool<S> {
                 return Some(socket);
             }
         }
+        socket.idle(true);
         self.push(
             key,
             Idle {
@@ -459,12 +466,19 @@ mod tests {
         /// The tests' connections closed in good order on this thread, each test's on its
         /// own.
         static CLOSED: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+        /// What the tests' connections on this thread were told of sitting idle, in order.
+        static IDLE: RefCell<Vec<(i32, bool)>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// The tests' connections are numbers, and closing one notes it.
+    /// The tests' connections are numbers, and closing one, or telling it it sits idle or
+    /// not, notes it.
     impl Close for i32 {
         fn close(self) {
             CLOSED.with_borrow_mut(|closed| closed.push(self));
+        }
+
+        fn idle(&self, idle: bool) {
+            IDLE.with_borrow_mut(|told| told.push((*self, idle)));
         }
     }
 
@@ -556,6 +570,27 @@ mod tests {
         assert_eq!(pool.idle(), 1);
         assert_eq!(pool.take(&identity, &limits).map(|(s, _)| s), Some(7));
         assert_eq!(pool.idle(), 0, "it was left in as well as handed out");
+    }
+
+    /// A connection kept is told it sits idle, so that dropped there, with its worker, it
+    /// is closed in order; taken out for an exchange, it is told it no longer does, so that
+    /// dropped part way through the exchange it is reset (03 §9). One the pool refuses is
+    /// told nothing: the caller closes it.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_kept_is_told_it_sits_idle_until_it_is_taken_out() {
+        let keys = Keys::default();
+        let (_held, identity) = one(&keys);
+        let limits = H1Limits::default();
+        let mut pool = Pool::default();
+
+        assert!(pool.put(&identity, 7, Instant::now(), &limits).is_none());
+        assert_eq!(IDLE.take(), [(7, true)]);
+        assert_eq!(pool.take(&identity, &limits).map(|(s, _)| s), Some(7));
+        assert_eq!(IDLE.take(), [(7, false)]);
+        let opened = Instant::now();
+        tokio::time::advance(limits.max_age).await;
+        assert_eq!(pool.put(&identity, 8, opened, &limits), Some(8));
+        assert_eq!(IDLE.take(), []);
     }
 
     /// Taken out and not borrowed: what is handed out is gone from the pool, so there is

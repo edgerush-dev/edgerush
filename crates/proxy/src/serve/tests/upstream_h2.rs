@@ -1169,7 +1169,8 @@ async fn keepalive_pings_while_a_call_is_open_and_not_when_idle() {
 }
 
 /// A PING nobody answers in time takes its connection for dead: what is on it fails,
-/// and the next request goes on a new one.
+/// and the next request goes on a new one. Let go of with its call on it, the connection
+/// is reset (03 §9).
 #[tokio::test]
 async fn a_ping_nobody_answers_takes_its_connection_for_dead() {
     let local = tokio::task::LocalSet::new();
@@ -1189,6 +1190,7 @@ async fn a_ping_nobody_answers_takes_its_connection_for_dead() {
             );
             until(|| worker.h2_connections() == 0).await;
             assert!(pings.borrow().len() >= 2);
+            assert_eq!(crate::upstream::dial::ended(), [false]);
         })
         .await;
 }
