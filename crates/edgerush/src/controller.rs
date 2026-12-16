@@ -396,7 +396,8 @@ pub(crate) fn command(
     };
     let hooking = match (&options.webhook, certifying) {
         (Some(webhook), Some(certifying)) => {
-            let listener = match std::net::TcpListener::bind(webhook.listen) {
+            // Its backlog and its connections' receive buffer its own (#846).
+            let listener = match webhook::listen(webhook.listen) {
                 Ok(listener) => listener,
                 Err(error) => {
                     return writeln!(stderr, "error: {}: {error}", webhook.listen)
@@ -1050,12 +1051,13 @@ struct OwnPods {
 }
 
 /// The metrics read as they are asked, of what changes too often to hand on each change:
-/// the handshakes of the `stream`'s listener and of the replicas' (`peers`), and the
-/// readiness probe's connections (`probes`), each where it is served.
+/// the handshakes of the `stream`'s listener and of the replicas' (`peers`), the readiness
+/// probe's connections (`probes`) and the webhook's (`hooks`), each where it is served.
 fn read_as_asked(
     stream: Option<&Handshakes>,
     peers: Option<&Handshakes>,
     probes: Option<&health::Connections>,
+    hooks: Option<&webhook::Connections>,
 ) -> String {
     let of_stream: &[(&str, &str)] = &[("listener", "stream")];
     let of_peers: &[(&str, &str)] = &[("listener", "peers")];
@@ -1073,6 +1075,9 @@ fn read_as_asked(
     };
     if let Some(probes) = probes {
         read.push_str(&health::exposition("edgerush_control_plane", probes));
+    }
+    if let Some(hooks) = hooks {
+        read.push_str(&webhook::exposition("edgerush_control_plane", hooks));
     }
     read
 }
@@ -1187,24 +1192,29 @@ async fn control_until(
     // (#832).
     let stream_handshakes = Handshakes::new();
     let peers_handshakes = Handshakes::new();
-    // The readiness probe's connections, shown with them where it is answered (#844).
+    // The readiness probe's connections, shown with them where it is answered (#844), and
+    // the webhook's where it is served (#846).
     let probes = health::Connections::new();
+    let hooks = webhook::Connections::new();
     let read_as_asked = {
-        let (stream, peers, probes) = (
+        let (stream, peers, probes, hooks) = (
             Arc::clone(&stream_handshakes),
             Arc::clone(&peers_handshakes),
             Arc::clone(&probes),
+            Arc::clone(&hooks),
         );
-        let (streaming, sharing, probed) = (
+        let (streaming, sharing, probed, hooked) = (
             listeners.stream.is_some(),
             listeners.peers.is_some(),
             listeners.health.is_some(),
+            listeners.webhook.is_some(),
         );
         move || {
             read_as_asked(
                 streaming.then_some(&*stream),
                 sharing.then_some(&*peers),
                 probed.then_some(&*probes),
+                hooked.then_some(&*hooks),
             )
         }
     };
@@ -1630,7 +1640,7 @@ async fn control_until(
         let (stopping, stopped) = oneshot::channel::<()>();
         let (ending, ended) = oneshot::channel::<()>();
         hooked = Some((stopping, ended));
-        hook(hooking, planes.clone(), said, stopped, ending)?;
+        hook(hooking, hooks, planes.clone(), said, stopped, ending)?;
         let telling = Rc::clone(&say);
         tasks.push(tokio::task::spawn_local(async move {
             while let Some(line) = hearing.recv().await {
@@ -2073,9 +2083,10 @@ fn said_runs(pods: &watch::Sender<Pods>, runs: &Runs) {
 /// flood of reviews, which anyone in the cluster can send, costs only its answers: the
 /// IngressClasses followed on its own client, each review judged for the data plane the
 /// settings `planes` holds as it comes describe, and its certificate files read again, or
-/// each certificate the issuer signs taken, nothing answered until the first. What it says
-/// goes to `said`, a line each; it stops once `stop` is done, or dropped, and tells `ended`
-/// as it ends.
+/// each certificate the issuer signs taken, nothing answered until the first. Its
+/// connections are counted in `connections`. What it says goes to `said`, a line each, the
+/// connections it gives up among it; it stops once `stop` is done, or dropped, and tells
+/// `ended` as it ends.
 ///
 /// # Errors
 ///
@@ -2083,6 +2094,7 @@ fn said_runs(pods: &watch::Sender<Pods>, runs: &Runs) {
 /// its runtime cannot be started.
 fn hook(
     hooking: Hooking,
+    connections: Arc<webhook::Connections>,
     planes: watch::Receiver<Planes>,
     said: mpsc::UnboundedSender<String>,
     mut stop: oneshot::Receiver<()>,
@@ -2178,10 +2190,15 @@ fn hook(
                 };
                 match tokio::net::TcpListener::from_std(hooking.listener) {
                     Ok(listener) => {
+                        let giving_up = said.clone();
                         webhook::serve(
                             listener,
                             accepting,
                             Bounds::default(),
+                            connections,
+                            move |given_up| {
+                                let _gone = giving_up.send(given_up.to_string());
+                            },
                             move |body| {
                                 review(
                                     &planes.borrow(),

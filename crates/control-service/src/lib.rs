@@ -41,6 +41,8 @@ mod peers;
 pub mod preface;
 mod server;
 mod subscribe;
+mod taken;
+mod telling;
 mod tls;
 pub mod webhook;
 

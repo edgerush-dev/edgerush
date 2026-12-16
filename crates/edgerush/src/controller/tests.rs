@@ -2349,32 +2349,42 @@ async fn a_certificate_handed_out_expired_is_said_and_its_expiry_scraped() {
     );
 }
 
-/// What is read as the metrics are asked shows each listener's handshakes and the readiness
-/// probe's connections, each only where it is served.
+/// What is read as the metrics are asked shows each listener's handshakes, the readiness
+/// probe's connections and the webhook's, each only where it is served.
 #[test]
 fn only_what_is_served_is_read_as_the_metrics_are_asked() {
     let (stream, peers) = (Handshakes::new(), Handshakes::new());
     let probes = health::Connections::new();
-    assert_eq!(read_as_asked(None, None, None), "");
-    let read = read_as_asked(None, None, Some(&probes));
+    let hooks = webhook::Connections::new();
+    assert_eq!(read_as_asked(None, None, None, None), "");
+    let read = read_as_asked(None, None, Some(&probes), None);
     assert!(
         read.starts_with("# HELP edgerush_control_plane_readiness_connections "),
         "{read}"
     );
     assert!(!read.contains("handshakes"), "{read}");
-    let read = read_as_asked(Some(&stream), None, None);
+    assert!(!read.contains("webhook"), "{read}");
+    let read = read_as_asked(Some(&stream), None, None, None);
     assert!(
         read.contains("\nedgerush_control_plane_handshakes{listener=\"stream\"} 0\n"),
         "{read}"
     );
     assert!(!read.contains("peers"), "{read}");
     assert!(!read.contains("readiness"), "{read}");
-    let read = read_as_asked(Some(&stream), Some(&peers), Some(&probes));
+    let read = read_as_asked(None, None, None, Some(&hooks));
+    assert!(
+        read.starts_with("# HELP edgerush_control_plane_webhook_connections "),
+        "{read}"
+    );
+    assert!(!read.contains("readiness"), "{read}");
+    let read = read_as_asked(Some(&stream), Some(&peers), Some(&probes), Some(&hooks));
     for shown in [
         "\nedgerush_control_plane_handshakes{listener=\"stream\"} 0\n",
         "\nedgerush_control_plane_handshakes{listener=\"peers\"} 0\n",
         "\nedgerush_control_plane_readiness_connections 0\n",
         "\nedgerush_control_plane_readiness_connections_given_up_total 0\n",
+        "\nedgerush_control_plane_webhook_connections 0\n",
+        "\nedgerush_control_plane_webhook_connections_given_up_total{why=\"connections\"} 0\n",
     ] {
         assert!(read.contains(shown), "{shown}: {read}");
     }
@@ -2430,7 +2440,15 @@ async fn the_webhook_is_served_with_each_certificate_the_issuer_signs() {
     let (said, mut hearing) = mpsc::unbounded_channel();
     let (stopping, stop) = oneshot::channel();
     let (ending, ended) = oneshot::channel();
-    hook(hooking, planes, said, stop, ending).unwrap();
+    hook(
+        hooking,
+        webhook::Connections::new(),
+        planes,
+        said,
+        stop,
+        ending,
+    )
+    .unwrap();
     let service = "edgerush-controller-edge.edge.svc";
     assert!(
         !handshakes(&address, &authority, service).await,
@@ -2465,6 +2483,82 @@ async fn the_webhook_is_served_with_each_certificate_the_issuer_signs() {
             .any(|line| line == "the webhook's certificate is replaced"),
         "{lines:?}"
     );
+}
+
+/// With the most connections open, the webhook gives up the oldest for the next one taken,
+/// counts it, and says so in the control plane's lines (#846).
+#[tokio::test(flavor = "current_thread")]
+async fn the_webhook_says_each_connection_it_gives_up() {
+    let fake = cluster().await;
+    let authority = Authority::new("webhook");
+    let files = webhook_files("webhook-gives-up", &authority, "webhook.test");
+    let certificate = files.read().await.unwrap();
+    let listener = webhook::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.local_addr().unwrap();
+    let hooking = Hooking {
+        api: fake.client(
+            &token("controller-webhook-gives-up", "secret"),
+            Timing::default(),
+        ),
+        listener,
+        certifying: Certifying::Files {
+            files,
+            certificate,
+            reread: Duration::from_secs(60),
+        },
+    };
+    let connections = webhook::Connections::new();
+    let (_settings, planes) = watch::channel(Planes::new());
+    let (said, mut hearing) = mpsc::unbounded_channel();
+    let (stopping, stop) = oneshot::channel();
+    let (ending, ended) = oneshot::channel();
+    hook(
+        hooking,
+        Arc::clone(&connections),
+        planes,
+        said,
+        stop,
+        ending,
+    )
+    .unwrap();
+    // The most, each silent in its handshake, then one more: taken a few at a time, so that
+    // the backlog never fills.
+    let mut silent = Vec::new();
+    for taken in (32..=webhook::MOST).step_by(32) {
+        while silent.len() < taken {
+            silent.push(tokio::net::TcpStream::connect(address).await.unwrap());
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while connections.open() != taken {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} open, not {taken}", connections.open()));
+    }
+    let newer = tokio::net::TcpStream::connect(address).await.unwrap();
+    let from = newer.local_addr().unwrap();
+    let said = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = hearing.recv().await.unwrap();
+            if line.starts_with("the webhook gave up") {
+                return line;
+            }
+        }
+    })
+    .await
+    .expect("none said given up");
+    assert_eq!(
+        said,
+        format!(
+            "the webhook gave up its oldest connection for a newer one from {from}, with 256 \
+             open: a review under way on it is admitted unchecked"
+        )
+    );
+    assert_eq!(connections.given_up(webhook::Why::Connections), 1);
+    assert_eq!(connections.open(), webhook::MOST);
+    let _ = stopping.send(());
+    ended.await.unwrap();
 }
 
 /// The status line `/ready` at `address` is answered with, if it is answered.

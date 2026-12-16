@@ -38,6 +38,7 @@
 //! one among them, and nothing here can tell it apart.
 
 use crate::accept;
+use crate::taken::Taken;
 use bytes::Bytes;
 use edgerush_telemetry::{Exposition, Kind};
 use http::header::{ALLOW, HeaderValue};
@@ -46,7 +47,6 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
@@ -56,7 +56,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::task::JoinSet;
 
 /// Where a readiness probe asks whether the replica is ready.
 pub const PATH: &str = "/ready";
@@ -185,9 +185,8 @@ pub async fn serve(
     connections: Arc<Connections>,
     stop: impl Future<Output = ()>,
 ) {
-    let most = connections.most;
     let mut serving = JoinSet::new();
-    let mut taken = Taken::new(most);
+    let mut taken = Taken::new(connections.most);
     let mut stop = pin!(stop);
     loop {
         let socket = tokio::select! {
@@ -195,18 +194,10 @@ pub async fn serve(
             Some(_) = serving.join_next(), if !serving.is_empty() => continue,
             (socket, _) = accept::next(|| listener.accept()) => socket,
         };
-        // Those that have ended hold no place.
-        while serving.try_join_next().is_some() {}
         // With the most open, the oldest is given up for this one, and gone before this one
         // is served: never more than the most at once.
-        while serving.len() >= most {
-            if let Some(oldest) = taken.oldest_open() {
-                oldest.abort();
-                connections.given_up.fetch_add(1, Ordering::Relaxed);
-            }
-            // The one given up, or another that ended meanwhile: either way a place.
-            let _ended = serving.join_next().await;
-        }
+        let given_up = taken.room(&mut serving).await;
+        connections.given_up.fetch_add(given_up, Ordering::Relaxed);
         let _nodelay = socket.set_nodelay(true);
         let ready = ready.clone();
         let open = Open::new(&connections);
@@ -233,44 +224,6 @@ pub async fn serve(
         // Every other task that is ready has its turn before the next connection is taken:
         // this one above all, answered if its request came with it.
         tokio::task::yield_now().await;
-    }
-}
-
-/// The connections taken, oldest first, by which the oldest still open is found. One that
-/// has ended stays until it is come to, from the front or once there are twice the most:
-/// never more are kept than that.
-struct Taken {
-    most: usize,
-    order: VecDeque<AbortHandle>,
-}
-
-impl Taken {
-    /// Of a listener that has `most` open at once.
-    fn new(most: usize) -> Self {
-        Self {
-            most,
-            order: VecDeque::new(),
-        }
-    }
-
-    /// `connection` taken, the newest.
-    fn push(&mut self, connection: AbortHandle) {
-        // Those that ended behind an older one still open are let go of here: of those
-        // open there are no more than the most.
-        if self.order.len() >= self.most.saturating_mul(2) {
-            self.order.retain(|connection| !connection.is_finished());
-        }
-        self.order.push_back(connection);
-    }
-
-    /// The oldest still open, taken out with those before it that have ended.
-    fn oldest_open(&mut self) -> Option<AbortHandle> {
-        while let Some(connection) = self.order.pop_front() {
-            if !connection.is_finished() {
-                return Some(connection);
-            }
-        }
-        None
     }
 }
 

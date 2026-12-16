@@ -7,8 +7,11 @@ use edgerush_certificates::testing::Authority;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+
+/// Long enough for anything a test waits on to happen on a loaded machine.
+const WAIT: Duration = Duration::from_secs(10);
 
 /// A webhook serving on a port of its own, its answers each the length of the review it
 /// was sent, and how many it was asked to answer.
@@ -16,23 +19,48 @@ struct Webhook {
     address: String,
     tls: watch::Sender<Arc<SslAcceptor>>,
     asked: Arc<AtomicUsize>,
+    /// What its connections come to.
+    connections: Arc<Connections>,
+    /// The connections it gave up, as it told them.
+    told: mpsc::UnboundedReceiver<GivenUp>,
     stop: Option<oneshot::Sender<()>>,
     served: JoinHandle<()>,
 }
 
 impl Webhook {
     async fn start(authority: &Authority, bounds: Bounds) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_with(authority, bounds, MOST).await
+    }
+
+    /// With `most` connections at once.
+    async fn start_with(authority: &Authority, bounds: Bounds, most: usize) -> Self {
+        let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        Self::on(
+            TcpListener::from_std(listener).unwrap(),
+            authority,
+            bounds,
+            most,
+        )
+    }
+
+    /// On `listener`, which may have connections waiting already.
+    fn on(listener: TcpListener, authority: &Authority, bounds: Bounds, most: usize) -> Self {
         let address = listener.local_addr().unwrap().to_string();
         let acceptor = webhook_acceptor(&authority.issue(&["webhook.test"])).unwrap();
         let (tls, accepting) = watch::channel(Arc::new(acceptor));
         let asked = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&asked);
+        let connections = Connections::of(most);
+        let (telling, told) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel();
         let served = tokio::spawn(serve(
             listener,
             accepting,
             bounds,
+            Arc::clone(&connections),
+            move |given_up| {
+                let _ = telling.send(given_up);
+            },
             move |review| {
                 counted.fetch_add(1, Ordering::SeqCst);
                 Answer {
@@ -48,6 +76,8 @@ impl Webhook {
             address,
             tls,
             asked,
+            connections,
+            told,
             stop: Some(stop),
             served,
         }
@@ -55,6 +85,24 @@ impl Webhook {
 
     fn asked(&self) -> usize {
         self.asked.load(Ordering::SeqCst)
+    }
+
+    /// A connection that sends nothing, once it is taken: `open` are then open.
+    async fn idle(&self, open: usize) -> TcpStream {
+        let stream = TcpStream::connect(&self.address).await.unwrap();
+        self.until_open(open).await;
+        stream
+    }
+
+    /// Waits until `open` connections are open.
+    async fn until_open(&self, open: usize) {
+        tokio::time::timeout(WAIT, async {
+            while self.connections.open() != open {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} open, not {open}", self.connections.open()));
     }
 
     async fn stop(mut self) {
@@ -272,6 +320,8 @@ async fn an_answer_other_than_200_goes_as_plain_text() {
         listener,
         accepting,
         Bounds::default(),
+        Connections::new(),
+        |_| {},
         |_| Answer {
             status: StatusCode::SERVICE_UNAVAILABLE,
             body: b"not ready".to_vec(),
@@ -452,4 +502,247 @@ async fn stopping_ends_the_connections_still_open() {
         .await
         .expect("the connection was left open")
         .unwrap();
+}
+
+/// Whether `stream` is closed, by the webhook, within `within`: nothing more to read.
+async fn closed_within(stream: &mut TcpStream, within: Duration) -> bool {
+    let mut rest = Vec::new();
+    matches!(
+        tokio::time::timeout(within, stream.read_to_end(&mut rest)).await,
+        Ok(Ok(_))
+    )
+}
+
+/// Long enough for a connection that is to be closed to have been, and short enough to
+/// wait out for each one that is not.
+const STILL: Duration = Duration::from_millis(200);
+
+/// Whether `stream` is still open after [`STILL`], nothing read from it.
+async fn still_open(stream: &mut TcpStream) -> bool {
+    let mut byte = [0];
+    tokio::time::timeout(STILL, stream.read(&mut byte))
+        .await
+        .is_err()
+}
+
+/// With the most open, the next connection taken closes the oldest, whatever it is doing
+/// (here its handshake), and no other: never more than the most are open, and each one
+/// closed so is counted and told, with where the newer one came from.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_the_most_open_the_oldest_is_given_up_for_the_next_and_told() {
+    let authority = Authority::new("webhook");
+    let mut webhook = Webhook::start_with(&authority, Bounds::default(), 3).await;
+    let mut first = webhook.idle(1).await;
+    let mut second = webhook.idle(2).await;
+    let mut third = webhook.idle(3).await;
+    assert_eq!(webhook.connections.given_up(Why::Connections), 0);
+    assert!(still_open(&mut first).await);
+    let mut fourth = TcpStream::connect(&webhook.address).await.unwrap();
+    assert!(closed_within(&mut first, WAIT).await);
+    webhook.until_open(3).await;
+    assert_eq!(webhook.connections.given_up(Why::Connections), 1);
+    let told = tokio::time::timeout(WAIT, webhook.told.recv())
+        .await
+        .expect("not told")
+        .unwrap();
+    assert_eq!(
+        told,
+        GivenUp {
+            why: Why::Connections,
+            newer: fourth.local_addr().unwrap(),
+            given_up: 1,
+            most: 3,
+        }
+    );
+    for open in [&mut second, &mut third, &mut fourth] {
+        assert!(still_open(open).await);
+    }
+    // And the next the oldest then: the second.
+    let mut fifth = TcpStream::connect(&webhook.address).await.unwrap();
+    assert!(closed_within(&mut second, WAIT).await);
+    webhook.until_open(3).await;
+    assert_eq!(webhook.connections.given_up(Why::Connections), 2);
+    for open in [&mut third, &mut fourth, &mut fifth] {
+        assert!(still_open(open).await);
+    }
+    webhook.stop().await;
+}
+
+/// Connections held idle do not keep a review out: each newer one closes the oldest, and
+/// the review's, the newest, is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_connections_do_not_keep_a_review_out() {
+    let authority = Authority::new("webhook");
+    let webhook = Webhook::start_with(&authority, Bounds::default(), 8).await;
+    let mut idle = Vec::new();
+    for _ in 0..64 {
+        idle.push(TcpStream::connect(&webhook.address).await.unwrap());
+    }
+    let said = tokio::time::timeout(
+        Duration::from_secs(5),
+        http1(
+            &webhook.address,
+            &client(&authority, HTTP1),
+            &post(PATH, "{}"),
+        ),
+    )
+    .await
+    .expect("a review was kept out by idle connections");
+    assert!(said.starts_with("HTTP/1.1 200 OK\r\n"), "{said}");
+    assert!(webhook.connections.open() <= 8);
+    assert!(webhook.connections.given_up(Why::Connections) >= 56);
+    drop(idle);
+    webhook.stop().await;
+}
+
+/// Having taken a connection, it lets every other task that is ready have its turn before
+/// it takes the next: with many waiting in the backlog, another task sees them taken a few
+/// at a time, never all at once. On one thread, as the webhook is served; the runtime wakes
+/// the tasks that let others go first in turn, last first, so that between two turns of the
+/// one watching the loop may have had two, each taking one.
+#[tokio::test(flavor = "current_thread")]
+async fn one_connection_is_taken_a_turn() {
+    let authority = Authority::new("webhook");
+    let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.local_addr().unwrap();
+    // All waiting in the backlog before the first is taken.
+    let waiting: Vec<std::net::TcpStream> = (0..32)
+        .map(|_| std::net::TcpStream::connect(address).unwrap())
+        .collect();
+    let connections = Connections::of(MOST);
+    let watched = Arc::clone(&connections);
+    let watching = tokio::spawn(async move {
+        let mut seen = vec![watched.open()];
+        while watched.open() < 32 {
+            tokio::task::yield_now().await;
+            seen.push(watched.open());
+        }
+        seen
+    });
+    let acceptor = webhook_acceptor(&authority.issue(&["webhook.test"])).unwrap();
+    let (_tls, accepting) = watch::channel(Arc::new(acceptor));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = tokio::spawn(serve(
+        TcpListener::from_std(listener).unwrap(),
+        accepting,
+        Bounds::default(),
+        connections,
+        |_| {},
+        |_| unreachable!("no review is sent"),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let seen = tokio::time::timeout(WAIT, watching)
+        .await
+        .expect("never all taken")
+        .unwrap();
+    for turns in seen.windows(2) {
+        assert!(turns[1] <= turns[0] + 2, "taken in one turn: {turns:?}");
+    }
+    let _ = stop.send(());
+    served.await.unwrap();
+    drop(waiting);
+}
+
+/// Its listener gives each connection its receive buffer, which the kernel doubles on
+/// Linux.
+#[test]
+fn its_listener_gives_each_connection_its_receive_buffer() {
+    let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    listener.set_nonblocking(false).unwrap();
+    let _caller = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (taken, _) = listener.accept().unwrap();
+    let held = socket2::SockRef::from(&taken).recv_buffer_size().unwrap();
+    assert!(
+        (RECEIVE_BUFFER..=2 * RECEIVE_BUFFER).contains(&held),
+        "{held}"
+    );
+}
+
+/// Its connections are shown under the names its process gives them: those open, and those
+/// given up, by why.
+#[tokio::test(flavor = "multi_thread")]
+async fn its_connections_are_shown() {
+    let authority = Authority::new("webhook");
+    let webhook = Webhook::start_with(&authority, Bounds::default(), 2).await;
+    let _first = webhook.idle(1).await;
+    let _second = webhook.idle(2).await;
+    let _third = TcpStream::connect(&webhook.address).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while webhook.connections.given_up(Why::Connections) != 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    webhook.until_open(2).await;
+    assert_eq!(
+        exposition("edgerush_test", &webhook.connections),
+        "# HELP edgerush_test_webhook_connections Connections open on the admission webhook's \
+         listener, at most 2: with that many, the next one taken closes the oldest.\n\
+         # TYPE edgerush_test_webhook_connections gauge\n\
+         edgerush_test_webhook_connections 2\n\
+         # HELP edgerush_test_webhook_connections_given_up_total Connections on the admission \
+         webhook's listener it closed to make room, by why: connections, the oldest, to take a \
+         newer one with the most open. A review under way on one is admitted unchecked.\n\
+         # TYPE edgerush_test_webhook_connections_given_up_total counter\n\
+         edgerush_test_webhook_connections_given_up_total{why=\"connections\"} 1\n"
+    );
+    webhook.stop().await;
+}
+
+/// Connections given up are told as the handshakes' refusals are: the first at once, those
+/// after it within the minute held and told once it is up, by the listener itself, the last
+/// with how many.
+#[tokio::test(start_paused = true)]
+async fn those_given_up_are_told_at_once_then_at_most_once_a_minute() {
+    let connections = Connections::of(3);
+    let (telling, mut told) = mpsc::unbounded_channel();
+    let told_to: Arc<Told> = Arc::new(move |given_up| {
+        let _ = telling.send(given_up);
+    });
+    let newer = |port| SocketAddr::from(([10, 0, 0, 1], port));
+    let started = tokio::time::Instant::now();
+    for port in 1..=3 {
+        connections.give_up(Why::Connections, newer(port), &told_to);
+    }
+    let given_up = |port, given_up| GivenUp {
+        why: Why::Connections,
+        newer: newer(port),
+        given_up,
+        most: 3,
+    };
+    // At once: told before any other task has had a turn.
+    assert_eq!(told.try_recv(), Ok(given_up(1, 1)));
+    // Time stands still but for timers: waited past the minute, with none told, it fails.
+    let held = tokio::time::timeout(crate::telling::TOLD_AGAIN * 2, told.recv())
+        .await
+        .expect("the held not told");
+    assert_eq!(started.elapsed(), crate::telling::TOLD_AGAIN);
+    assert_eq!(held, Some(given_up(3, 2)));
+    assert_eq!(connections.given_up(Why::Connections), 3);
+}
+
+/// One given up told alone is said as it was; those held, the last with how many and why.
+#[test]
+fn one_given_up_alone_is_said_as_it_was_and_those_held_with_how_many() {
+    let mut given_up = GivenUp {
+        why: Why::Connections,
+        newer: SocketAddr::from(([10, 0, 0, 1], 4431)),
+        given_up: 1,
+        most: 256,
+    };
+    assert_eq!(
+        given_up.to_string(),
+        "the webhook gave up its oldest connection for a newer one from 10.0.0.1:4431, with 256 \
+         open: a review under way on it is admitted unchecked"
+    );
+    given_up.given_up = 1_234;
+    assert_eq!(
+        given_up.to_string(),
+        "the last of 1234 (connections) in the last minute: the webhook gave up its oldest \
+         connection for a newer one from 10.0.0.1:4431, with 256 open: a review under way on it \
+         is admitted unchecked"
+    );
 }

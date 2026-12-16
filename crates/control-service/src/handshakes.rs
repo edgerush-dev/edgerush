@@ -41,6 +41,7 @@
 use crate::accept;
 use crate::cpus::Quota;
 use crate::preface::{self, Prefaced};
+use crate::telling::{self, Tellings};
 use boring::ssl::{ErrorCode, SslAcceptor, SslRef};
 use boring::x509::X509VerifyError;
 use edgerush_telemetry::{Exposition, Kind};
@@ -49,7 +50,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -78,11 +79,7 @@ const DEEPEST: u64 = 512;
 /// The shallowest, whatever the quota.
 const SHALLOWEST: u64 = 64;
 
-/// How long after refusals of a why are told the next of it wait to be (decided, #832): the
-/// first at once, then at most once a minute with how many since and the last caller, as the
-/// process tells its other events that repeat. A caller misconfigured is still named within
-/// the minute, and a flood writes a line a minute.
-pub const TOLD_AGAIN: Duration = Duration::from_secs(60);
+pub use crate::telling::TOLD_AGAIN;
 
 /// Why a connection was refused, as refusals are counted and told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,82 +243,6 @@ impl fmt::Display for Refused {
     }
 }
 
-/// What comes of a refusal, as [`Telling`] has it.
-#[derive(Debug, PartialEq, Eq)]
-enum Telling {
-    /// Told now.
-    Now(Refused),
-    /// Held, to be told with the others of its why once they are due: at the time given, for
-    /// the first held since its why was told.
-    Held(Option<Instant>),
-}
-
-/// Of each why, when it was last told, and those refused since.
-#[derive(Debug, Default)]
-struct Tellings {
-    whys: [Untold; Why::ALL.len()],
-}
-
-/// A why's refusals since it was last told.
-#[derive(Debug, Default)]
-struct Untold {
-    /// When the last of its why was told.
-    told: Option<Instant>,
-    /// How many were refused since.
-    since: u64,
-    /// The last of them, and where it came from.
-    last: Option<(Refusal, SocketAddr)>,
-}
-
-impl Untold {
-    /// Its refusals since it was last told, told at `now`.
-    fn tell(&mut self, now: Instant) -> Option<Refused> {
-        let (refusal, peer) = self.last.take()?;
-        let refused = std::mem::take(&mut self.since);
-        self.told = Some(now);
-        Some(Refused {
-            refusal,
-            peer,
-            refused,
-        })
-    }
-
-    /// Whether a refusal of its why at `now` waits for [`TOLD_AGAIN`] to pass.
-    fn recent(&self, now: Instant) -> bool {
-        self.told
-            .is_some_and(|told| now.duration_since(told) < TOLD_AGAIN)
-    }
-}
-
-impl Tellings {
-    /// What comes of `refusal`, from `peer` at `now`: told now if none of its why was within
-    /// [`TOLD_AGAIN`], with any held since; else held.
-    fn refused(&mut self, refusal: Refusal, peer: SocketAddr, now: Instant) -> Telling {
-        let untold = &mut self.whys[refusal.why.index()];
-        untold.since += 1;
-        untold.last = Some((refusal, peer));
-        if !untold.recent(now) {
-            return untold.tell(now).map_or(Telling::Held(None), Telling::Now);
-        }
-        // The first held since its why was told: the others are told with it when due.
-        let due = untold
-            .told
-            .filter(|_| untold.since == 1)
-            .map(|told| told + TOLD_AGAIN);
-        Telling::Held(due)
-    }
-
-    /// The refusals of `why` held since it was last told, if any, once [`TOLD_AGAIN`] has
-    /// passed at `now`.
-    fn due(&mut self, why: Why, now: Instant) -> Option<Refused> {
-        let untold = &mut self.whys[why.index()];
-        if untold.recent(now) {
-            return None;
-        }
-        untold.tell(now)
-    }
-}
-
 /// The backlog for a process granted `quota` of CPU time (decided, #832): 512 for each CPU,
 /// at most 512 and at least 64; 512 with no quota, as the thread then has a CPU of its own.
 #[must_use]
@@ -356,8 +277,9 @@ pub struct Handshakes {
     paused: AtomicU64,
     /// Those refused, by why, in [`Why::ALL`]'s order.
     refused: [AtomicU64; Why::ALL.len()],
-    /// When each why's refusals were last told, and those since.
-    tellings: Mutex<Tellings>,
+    /// When each why's refusals were last told, and those since: the last, and where it
+    /// came from.
+    tellings: Arc<Mutex<Tellings<(Refusal, SocketAddr), { Why::ALL.len() }>>>,
 }
 
 impl Handshakes {
@@ -374,7 +296,7 @@ impl Handshakes {
             under_way: AtomicUsize::new(0),
             paused: AtomicU64::new(0),
             refused: Default::default(),
-            tellings: Mutex::default(),
+            tellings: Arc::default(),
         })
     }
 
@@ -386,31 +308,22 @@ impl Handshakes {
 
     /// Counts `refusal`, from `peer`, and tells it to `told` as [`Tellings`] has it: now, or
     /// with the others of its why once they are due.
-    fn refuse(self: &Arc<Self>, refusal: Refusal, peer: SocketAddr, told: &Arc<Told>) {
+    fn refuse(&self, refusal: Refusal, peer: SocketAddr, told: &Arc<Told>) {
         let why = refusal.why;
         self.refused[why.index()].fetch_add(1, Ordering::Relaxed);
-        let telling = self.tellings().refused(refusal, peer, Instant::now());
-        match telling {
-            Telling::Now(refused) => told(refused),
-            Telling::Held(Some(due)) => {
-                let handshakes = Arc::clone(self);
-                let told = Arc::clone(told);
-                tokio::spawn(async move {
-                    tokio::time::sleep_until(due).await;
-                    let due = handshakes.tellings().due(why, Instant::now());
-                    if let Some(refused) = due {
-                        told(refused);
-                    }
+        let told = Arc::clone(told);
+        telling::tell(
+            &self.tellings,
+            why.index(),
+            (refusal, peer),
+            move |(refusal, peer), refused| {
+                told(Refused {
+                    refusal,
+                    peer,
+                    refused,
                 });
-            }
-            Telling::Held(None) => {}
-        }
-    }
-
-    /// Its tellings, as they are, should a thread have panicked holding them: what is lost
-    /// then is a count in a line of the log.
-    fn tellings(&self) -> MutexGuard<'_, Tellings> {
-        self.tellings.lock().unwrap_or_else(PoisonError::into_inner)
+            },
+        );
     }
 
     /// The connections in their handshake now, their preface not yet come, or secured and
