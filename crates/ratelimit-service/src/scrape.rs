@@ -4,6 +4,12 @@
 //! peers' clocks, what it dropped and the table it follows. Each mode's own are named with
 //! it, beside the totals, never a label of theirs.
 //!
+//! Whoever reaches its listener can connect, so what its connections can make the pod hold
+//! is bounded as the control plane's metrics' are (`edgerush_control_service::metrics`,
+//! whose listener it has): ten served at once, each one scrape within five seconds, the
+//! next waiting in the listener's backlog until one ends, and a head of 8 KiB at the most
+//! (#844).
+//!
 //! Its readiness is not answered here: whoever reaches this listener can hold its few
 //! connections at once, and would keep the pod's readiness probe out with them (#830). The
 //! probe is answered on a listener of its own (`edgerush_control_service::health`).
@@ -15,6 +21,7 @@ use edgerush_cluster_asynchronous::TurnedAway;
 use edgerush_control_service::accept;
 use edgerush_control_service::handshakes::{self, Handshakes};
 use edgerush_control_service::health;
+use edgerush_control_service::metrics;
 use edgerush_telemetry::{Exposition, Kind};
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
@@ -28,8 +35,9 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-/// Scrapes served at once: more are closed as they come, as the data plane's are.
-const MOST: usize = 10;
+/// Scrapes served at once: the next waits in the listener's backlog until one ends, as a
+/// data plane's and the control plane's do.
+const MOST: usize = metrics::MOST;
 
 /// How long a scrape has, from its connection to its answer sent.
 const WITHIN: Duration = Duration::from_secs(5);
@@ -217,9 +225,9 @@ pub fn render_store(observed: Observed) -> String {
 }
 
 /// Serves a store `pod`'s scrape on `listener` for as long as it runs, `GET /metrics`, each
-/// connection one scrape, at most ten at once, each given five seconds; with its listener's
-/// `handshakes`, where it takes them, and its readiness probe's connections (`probes`),
-/// where it answers one.
+/// connection one scrape, at most ten at once, the next waiting for one to end, each given
+/// five seconds; with its listener's `handshakes`, where it takes them, and its readiness
+/// probe's connections (`probes`), where it answers one.
 pub async fn serve_store(
     listener: TcpListener,
     pod: StorePod,
@@ -258,8 +266,8 @@ pub fn render_handshakes(handshakes: &Handshakes) -> String {
 }
 
 /// Serves on `listener` the scrape `scraped` gives each request, none once its pod has
-/// stopped: `GET /metrics`, each connection one request, at most ten at once, each given
-/// five seconds.
+/// stopped: `GET /metrics`, each connection one request, its head `metrics::HEAD` bytes
+/// at the most, at most ten at once, each given five seconds.
 async fn serve_with<F, S>(listener: TcpListener, scraped: F)
 where
     F: Fn() -> S + Clone + Send + Sync + 'static,
@@ -267,13 +275,15 @@ where
 {
     let room = Arc::new(Semaphore::new(MOST));
     loop {
+        // With the most being served none is taken: the next waits in the backlog until
+        // one ends, so a flood here costs the pod's streams' thread nothing past them.
+        // The semaphore is never closed.
+        let Ok(permit) = Arc::clone(&room).acquire_owned().await else {
+            return;
+        };
         // A connection that cannot be taken, out of files most likely, is tried again only
         // after a pause, as on the pod's gRPC listener.
         let (stream, _) = accept::next(|| listener.accept()).await;
-        // Past the most at once, closed unanswered.
-        let Ok(permit) = Arc::clone(&room).try_acquire_owned() else {
-            continue;
-        };
         let scraped = scraped.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -285,6 +295,7 @@ where
             http1
                 .timer(TokioTimer::new())
                 .header_read_timeout(WITHIN)
+                .max_buf_size(metrics::HEAD)
                 .keep_alive(false);
             let serving = http1.serve_connection(TokioIo::new(stream), answering);
             let _ended = tokio::time::timeout(WITHIN, serving).await;
@@ -363,6 +374,65 @@ mod tests {
             shown.contains("\nedgerush_rate_limit_pod_readiness_connections_given_up_total 0\n"),
             "{shown}"
         );
+    }
+
+    /// The whole answer to `request`, sent to a scrape of `text` served on a listener of its
+    /// own, on a connection the server closes.
+    async fn answered(text: &'static str, request: String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(serve_with(listener, move || async move {
+            Some(text.to_owned())
+        }));
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        tokio::time::timeout(Duration::from_secs(10), stream.read_to_string(&mut answer))
+            .await
+            .expect("neither answered nor closed")
+            .unwrap();
+        serving.abort();
+        answer
+    }
+
+    /// A head past the longest is refused, 431, and its connection closed, where it was
+    /// read on to hyper's own bound, fifty times that; one within it is answered (#844).
+    #[tokio::test]
+    async fn a_head_past_the_longest_is_refused() {
+        let past = format!(
+            "GET /metrics HTTP/1.1\r\nhost: pod\r\nx-pad: {}",
+            "a".repeat(metrics::HEAD)
+        );
+        let answer = answered("a 1\n", past).await;
+        assert!(
+            answer.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+            "{answer}"
+        );
+        let within = format!(
+            "GET /metrics HTTP/1.1\r\nhost: pod\r\nx-pad: {}\r\n\r\n",
+            "a".repeat(metrics::HEAD - 100)
+        );
+        let answer = answered("a 1\n", within).await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert!(answer.ends_with("\r\n\r\na 1\n"), "{answer}");
+    }
+
+    /// The bound is on what is read, a request's head: a scrape many times as long is given
+    /// whole.
+    #[tokio::test]
+    async fn a_scrape_longer_than_a_head_is_given_whole() {
+        let text: &'static str = "a 1\n".repeat(16 * metrics::HEAD).leak();
+        let request = "GET /metrics HTTP/1.1\r\nhost: pod\r\n\r\n".to_owned();
+        let answer = answered(text, request).await;
+        assert!(
+            answer.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{}",
+            &answer[..64]
+        );
+        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body.len(), text.len());
+        assert!(body == text);
     }
 
     #[test]

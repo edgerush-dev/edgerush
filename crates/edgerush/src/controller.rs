@@ -419,8 +419,9 @@ pub(crate) fn command(
         }
         _ => None,
     };
+    // Its backlog and its connections' receive buffer the scrape's own (#844).
     let metrics = match options.metrics {
-        Some(address) => match std::net::TcpListener::bind(address) {
+        Some(address) => match metrics::listen(address) {
             Ok(listener) => Some(listener),
             Err(error) => return writeln!(stderr, "error: {address}: {error}").map_or(1, |()| 1),
         },

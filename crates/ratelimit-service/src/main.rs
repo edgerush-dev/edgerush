@@ -73,6 +73,7 @@ use edgerush_control_service::cpus::Quota;
 use edgerush_control_service::handshakes::{self, Handshakes};
 use edgerush_control_service::health;
 use edgerush_control_service::memory_limit::{self, Memory};
+use edgerush_control_service::metrics;
 use edgerush_control_service::open_files::{self, OpenFiles};
 use edgerush_control_service::reread;
 use edgerush_ratelimit_service::cluster::link::Dial;
@@ -309,11 +310,8 @@ async fn serve(
     // Its backlog what its one thread clears in about half a caller's second (#832).
     let listener = handshakes::listen(args.listen, handshakes::backlog(cpus.quota))?;
     let listener = TcpListener::from_std(listener)?;
-    let metrics = bound("metrics", args.metrics, |at| {
-        let listener = std::net::TcpListener::bind(at)?;
-        listener.set_nonblocking(true)?;
-        Ok(listener)
-    })?;
+    // Its backlog and its connections' receive buffer the control plane's metrics' (#844).
+    let metrics = bound("metrics", args.metrics, metrics::listen)?;
     // Its backlog and its connections' receive buffer the readiness probe's own (#844).
     let health = bound("readiness", args.health, health::listen)?;
     let (serving, dial) = match tls {
@@ -787,7 +785,8 @@ mod tests {
     /// Whoever reaches a pod's metrics can hold every connection they take at once, and
     /// leaves its readiness probe answered all the same, on a listener of its own: with the
     /// two on one, ten idle connections kept a healthy pod's probe out, and the pod out of
-    /// its Service (#830).
+    /// its Service (#830). A scrape that comes while they are held waits for one to end, as
+    /// a data plane's and the control plane's do, where it was closed unanswered (#844).
     #[tokio::test]
     async fn connections_held_on_its_metrics_leave_its_readiness_probe_answered() {
         let pod = lone(false);
@@ -807,21 +806,20 @@ mod tests {
             for _ in 0..10 {
                 held.push(tokio::net::TcpStream::connect(scraped_at).await.unwrap());
             }
-            // Its metrics have no room left: a scrape is closed unanswered.
-            assert_eq!(asked(scraped_at, "/metrics").await, None);
+            // Its metrics have no room left: a scrape waits, neither answered nor closed.
+            let mut waiting = std::pin::pin!(asked(scraped_at, "/metrics"));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), &mut waiting)
+                    .await
+                    .is_err(),
+                "a scrape past the most at once was answered or closed"
+            );
             // Its probe is answered: not ready, a pod no table names.
             assert_eq!(asked(probed_at, "/ready").await, Some(503));
-            // Let go of, its metrics are scraped again, and say nothing of its readiness.
+            // Let go of, the scrape that waited is answered, and says nothing of its
+            // readiness.
             drop(held);
-            let mut scraped = None;
-            for _ in 0..500 {
-                scraped = asked(scraped_at, "/metrics").await;
-                if scraped.is_some() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert_eq!(scraped, Some(200));
+            assert_eq!(waiting.await, Some(200));
             assert_eq!(asked(scraped_at, "/ready").await, Some(404));
             assert_eq!(asked(probed_at, "/metrics").await, Some(404));
         };

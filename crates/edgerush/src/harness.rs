@@ -29,7 +29,9 @@
 //! Unix has; a single worker has the port to itself and needs nothing of the kind, so
 //! that is the shape the harness runs in on Windows.
 
-use crate::bind::{Port, Refused, datagrams, listen, listen_both, listen_for_probes};
+use crate::bind::{
+    Port, Refused, datagrams, listen, listen_both, listen_for_probes, listen_for_scrapes,
+};
 use crate::config_file::Problems;
 use crate::config_file::{ConfigFile, Rejected};
 use crate::essential::{Ended, Essential, Told};
@@ -543,8 +545,15 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
             of_this_one.push(socket);
         }
     }
+    // Its backlog and its connections' receive buffer the scrape's own (#844).
     let metrics = metrics
-        .map(|address| open("metrics".to_owned(), address, Port::Own))
+        .map(|address| {
+            listen_for_scrapes(address).map_err(|error| Failure::Listen {
+                what: "metrics".to_owned(),
+                address,
+                error,
+            })
+        })
         .transpose()?;
 
     for listener in &bound {

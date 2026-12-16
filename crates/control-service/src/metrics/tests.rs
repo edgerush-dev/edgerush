@@ -221,3 +221,68 @@ async fn it_stops_when_told() {
         .unwrap();
     assert!(closed_within(&mut open, WAIT).await);
 }
+
+/// A head past the longest is refused, 431, and its connection closed, where it was read
+/// on to hyper's own bound, fifty times that; one within it is answered (#844).
+#[tokio::test]
+async fn a_head_past_the_longest_is_refused() {
+    let metrics = Metrics::start("a 1\n", Duration::from_secs(600)).await;
+    let mut stream = TcpStream::connect(&metrics.address).await.unwrap();
+    let head = format!(
+        "GET /metrics HTTP/1.1\r\nhost: metrics.test\r\nx-pad: {}",
+        "a".repeat(HEAD)
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    tokio::time::timeout(WAIT, stream.read_to_string(&mut answer))
+        .await
+        .expect("a head never ended was neither refused nor closed")
+        .unwrap();
+    assert!(
+        answer.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+        "{answer}"
+    );
+    let mut stream = TcpStream::connect(&metrics.address).await.unwrap();
+    let head = format!(
+        "GET /metrics HTTP/1.1\r\nhost: metrics.test\r\nconnection: close\r\nx-pad: {}\r\n\r\n",
+        "a".repeat(HEAD - 100)
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    tokio::time::timeout(WAIT, stream.read_to_string(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+}
+
+/// The bound is on what is read, a request's head: a text many times as long is given
+/// whole.
+#[tokio::test]
+async fn a_text_longer_than_a_head_is_given_whole() {
+    let text: &'static str = "a 1\n".repeat(16 * HEAD).leak();
+    let metrics = Metrics::start(text, DEADLINE).await;
+    let answer = metrics.ask("GET", PATH).await;
+    assert!(
+        answer.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{}",
+        &answer[..64]
+    );
+    let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+    assert_eq!(body.len(), text.len());
+    assert!(body == text);
+}
+
+/// Its listener gives each connection the small receive buffer, whatever the system's own.
+#[test]
+fn its_listener_gives_each_connection_the_small_receive_buffer() {
+    let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    listener.set_nonblocking(false).unwrap();
+    let _caller = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (taken, _) = listener.accept().unwrap();
+    let held = socket2::SockRef::from(&taken).recv_buffer_size().unwrap();
+    assert!(
+        (RECEIVE_BUFFER..=2 * RECEIVE_BUFFER).contains(&held),
+        "{held}"
+    );
+}

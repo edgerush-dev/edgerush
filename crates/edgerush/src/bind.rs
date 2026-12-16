@@ -36,6 +36,16 @@ pub(crate) fn listen_for_probes(address: SocketAddr) -> io::Result<TcpListener> 
     listening(address, Port::Own, BACKLOG, Some(RECEIVE_BUFFER))
 }
 
+/// Listens on `address`, a port of its own, for scrapes of the metrics (08 §4): as
+/// [`listen`] does, with the backlog and the connections' receive buffer the control
+/// plane's metrics have ([`edgerush_control_service::metrics`]), so that one that sends
+/// what nobody reads, taken or waiting behind the ten served, holds little of the kernel's
+/// memory (#844).
+pub(crate) fn listen_for_scrapes(address: SocketAddr) -> io::Result<TcpListener> {
+    use edgerush_control_service::metrics::{BACKLOG, RECEIVE_BUFFER};
+    listening(address, Port::Own, BACKLOG, Some(RECEIVE_BUFFER))
+}
+
 /// A socket listening on `address` with a backlog of `backlog`, and `receive` bytes asked
 /// for as its connections' receive buffer where one is given.
 fn listening(
@@ -240,6 +250,20 @@ mod tests {
         let other = listen("127.0.0.1:0".parse().unwrap(), Port::Own).unwrap();
         let held = receive_buffer_of_one_taken(&other);
         assert!(held >= 32 * 1024, "{held}");
+    }
+
+    /// The scrapes' listener gives each connection the metrics' small receive buffer, on
+    /// IPv4 and IPv6 alike as every listener here.
+    #[test]
+    fn the_scrapes_listener_gives_its_connections_the_small_receive_buffer() {
+        use edgerush_control_service::metrics::RECEIVE_BUFFER;
+        let scrapes = listen_for_scrapes("[::]:0".parse().unwrap()).unwrap();
+        TcpStream::connect(("::1", port_of(&scrapes))).unwrap();
+        let held = receive_buffer_of_one_taken(&scrapes);
+        assert!(
+            (RECEIVE_BUFFER..=2 * RECEIVE_BUFFER).contains(&held),
+            "{held}"
+        );
     }
 
     #[test]

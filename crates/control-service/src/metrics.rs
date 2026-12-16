@@ -6,7 +6,11 @@
 //! Anyone in the cluster can reach it, so what a client can make it hold is bounded, as the
 //! data plane's scrape is: [`MOST`] connections at once, the next waiting in the backlog
 //! until one ends, and each request's head within a deadline, the wait for the next one
-//! on a connection kept open included.
+//! on a connection kept open included. A head is [`HEAD`] bytes at the most, a longer one
+//! answered 431 and closed, and its listener ([`listen`]) keeps a backlog of [`BACKLOG`]
+//! and gives each connection a receive buffer of [`RECEIVE_BUFFER`] bytes, so that one
+//! that sends what nobody reads, taken or still waiting to be, holds ~7 KiB of the
+//! kernel's memory where it held 123 KiB (#844).
 
 use crate::accept;
 use bytes::Bytes;
@@ -17,6 +21,8 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::convert::Infallible;
+use std::io;
+use std::net::SocketAddr;
 use std::pin::pin;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -33,6 +39,29 @@ pub const MOST: usize = 10;
 /// How long a request's head may take to come, the wait for it on a connection kept open
 /// included: a scraper asks well within it, every 15 s to a minute, or connects again.
 pub const DEADLINE: Duration = Duration::from_secs(10);
+
+/// The longest head a request may have, in bytes (decided, #844): the least hyper takes. A
+/// scraper's is under 1 KiB, 2 KiB with a token.
+pub const HEAD: usize = 8192;
+
+/// The receive buffer asked for on the listener, in bytes, and so each connection's
+/// (decided, #844): room for a scraper's head in one window.
+pub const RECEIVE_BUFFER: usize = 4096;
+
+/// The listener's backlog: a scraper or two each keep a connection, so more than a few
+/// waiting behind [`MOST`] served are not scrapers.
+pub const BACKLOG: i32 = 16;
+
+/// Listens for scrapes on `address`, for this server, a rate-limiting pod's or a data
+/// plane's own: a backlog of [`BACKLOG`], and each connection's receive buffer
+/// [`RECEIVE_BUFFER`] ([`listen`](crate::listening::listen)).
+///
+/// # Errors
+///
+/// When the socket cannot be made, bound or listened on.
+pub fn listen(address: SocketAddr) -> io::Result<std::net::TcpListener> {
+    crate::listening::listen(address, BACKLOG, Some(RECEIVE_BUFFER))
+}
 
 /// The Prometheus text format, as its scrapers ask to be told.
 const TEXT_FORMAT: HeaderValue =
@@ -71,6 +100,7 @@ pub async fn serve(
             let _ended = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(deadline)
+                .max_buf_size(HEAD)
                 .serve_connection(TokioIo::new(socket), service)
                 .await;
         });
