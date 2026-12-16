@@ -1250,6 +1250,7 @@ async fn a_websocket_waits_for_an_http2_backends_settings() {
                     let Ok(mut connection) = builder.handshake::<_, Bytes>(late).await else {
                         return;
                     };
+                    let mut open = Vec::new();
                     while let Some(Ok((request, mut respond))) = connection.accept().await {
                         let _told = saw.send(
                             request
@@ -1258,7 +1259,12 @@ async fn a_websocket_waits_for_an_http2_backends_settings() {
                                 .map(|protocol| protocol.as_str().to_owned()),
                         );
                         let ok = http::Response::builder().status(200).body(()).unwrap();
-                        let _sending = respond.send_response(ok, false);
+                        // Kept open, as a WebSocket's backend keeps it: h2 cancels a stream
+                        // whose handles are all dropped, a tunnel ended by failure resets
+                        // its client (03 §9), and Windows throws away a 101 not yet read.
+                        if let Ok(sending) = respond.send_response(ok, false) {
+                            open.push((request, sending));
+                        }
                     }
                 });
             }

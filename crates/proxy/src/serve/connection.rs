@@ -217,9 +217,10 @@ impl Worker {
                 // handshake's may still be on its way: let go of (03 §9).
                 crate::sockets::let_go(socket2::SockRef::from(&stream));
                 drop(stream);
-            } else if connection.cut.get() {
-                // An answer cut after its head went: a reset tells its client so, where an
-                // orderly close could pass for its end.
+            } else if connection.resets.get() {
+                // Given up on part way through an answer: a reset frees what the kernel
+                // holds at once (03 §9), and tells its client the answer is unfinished,
+                // where an orderly close could pass for its end (13 §7).
                 linger::reset(stream);
             } else {
                 // Dropped with bytes the client sent still unread — the rest of an upload

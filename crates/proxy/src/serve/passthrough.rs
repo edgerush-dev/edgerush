@@ -69,8 +69,14 @@ impl Worker {
                 logging.as_deref_mut(),
             )
             .await;
-        // Let go of, as it closes (03 §9); its backend's as that is dropped.
-        crate::sockets::let_go(socket2::SockRef::from(&client));
+        // Ended by failure, storage or the drain, the client is reset as it closes, as its
+        // backend is: the kernel frees what it holds at once. Otherwise let go of, as it
+        // closes (03 §9).
+        if matches!(ended, Tunnel::Failed | Tunnel::Exhausted | Tunnel::Drained) {
+            let _abortive = client.set_zero_linger();
+        } else {
+            crate::sockets::let_go(socket2::SockRef::from(&client));
+        }
         self.tunnel_ended(listener, ended, logging);
         drop(connection);
     }

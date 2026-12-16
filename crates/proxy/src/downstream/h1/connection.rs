@@ -178,10 +178,12 @@ pub(crate) enum Ended {
     /// The answer's body failed after its head had gone, and the client was left with a
     /// message it can tell is unfinished.
     Cut,
-    /// The worker could not pay for what the connection needed to read (14 §8). Before a
-    /// request reaches the core no upstream is asked; after, its exchange goes with the
-    /// connection.
+    /// The worker could not pay for what a request under way needed — to read its body,
+    /// or to queue its answer — and its exchange goes with the connection (14 §8).
     Exhausted,
+    /// The worker could not pay for a block to read the next request's head into (14 §8):
+    /// no request was under way, and no upstream had been asked.
+    ExhaustedBetween,
     /// A WebSocket's 101 was written, and the connection was carried to its backend until
     /// the tunnel ended as this says ([19 §5](../../../../docs/19-websocket.md)).
     Switched(Carried),
@@ -200,7 +202,33 @@ impl Ended {
                 clock,
                 Clock::FirstRequest | Clock::NextHead | Clock::KeepAlive
             ),
-            Self::Gone | Self::Cut | Self::Exhausted | Self::Switched(_) => false,
+            Self::Gone
+            | Self::Cut
+            | Self::Exhausted
+            | Self::ExhaustedBetween
+            | Self::Switched(_) => false,
+        }
+    }
+
+    /// Whether the connection is reset as it closes rather than closed in order or
+    /// lingered on: given up on part way through an answer — cut after its head, its client
+    /// taking nothing for the write bound, still under way at the drain's bound, or short of
+    /// storage — or carried to a WebSocket's backend until the tunnel failed, ran short of
+    /// storage or was drained (03 §9). The kernel frees what it holds at once, and the
+    /// reset takes nothing the client could use: what it was being sent was unfinished.
+    pub(crate) fn resets(self) -> bool {
+        match self {
+            Self::Cut | Self::Exhausted => true,
+            Self::TimedOut(clock) => matches!(clock, Clock::WriteIdle | Clock::Drained),
+            Self::Switched(carried) => matches!(
+                carried,
+                Carried::Failed | Carried::Exhausted | Carried::Drained
+            ),
+            Self::Closed
+            | Self::Answered
+            | Self::Refused(_)
+            | Self::Gone
+            | Self::ExhaustedBetween => false,
         }
     }
 }
@@ -1226,6 +1254,9 @@ where
             // is written.
             let error = match connection.read_head(limits, drain, draining.as_mut()).await {
                 Ok(read) => break 'read read,
+                // Short of storage before a request is under way: nothing of an answer
+                // goes with the connection.
+                Err(Ok(Ended::Exhausted)) => break 'serving Ended::ExhaustedBetween,
                 Err(Ok(ended)) => break 'serving ended,
                 Err(Err(error)) => error,
             };
@@ -3443,8 +3474,41 @@ mod tests {
         assert_eq!(ended, Ended::Closed);
     }
 
+    /// A connection is reset as it closes only where it was given up on part way through an
+    /// answer, or carried to a WebSocket's backend until the tunnel failed, ran short or was
+    /// drained (03 §9); never where it ended in order, nor with nothing under way.
+    #[test]
+    fn only_a_connection_given_up_on_part_way_is_reset() {
+        for ended in [
+            Ended::Cut,
+            Ended::Exhausted,
+            Ended::TimedOut(Clock::WriteIdle),
+            Ended::TimedOut(Clock::Drained),
+            Ended::Switched(Carried::Failed),
+            Ended::Switched(Carried::Exhausted),
+            Ended::Switched(Carried::Drained),
+        ] {
+            assert!(ended.resets(), "{ended:?}");
+        }
+        for ended in [
+            Ended::Closed,
+            Ended::Answered,
+            Ended::Gone,
+            Ended::ExhaustedBetween,
+            Ended::TimedOut(Clock::FirstRequest),
+            Ended::TimedOut(Clock::NextHead),
+            Ended::TimedOut(Clock::KeepAlive),
+            Ended::TimedOut(Clock::BodyIdle),
+            Ended::Switched(Carried::Closed),
+            Ended::Switched(Carried::Idle),
+        ] {
+            assert!(!ended.resets(), "{ended:?}");
+        }
+    }
+
     /// A worker that cannot pay for a block to read a head into closes the connection:
-    /// nothing is answered and the core is never asked (14 §8).
+    /// nothing is answered and the core is never asked (14 §8). No request was under way,
+    /// so the connection is not reset for it (03 §9).
     #[tokio::test]
     async fn a_head_the_worker_cannot_pay_to_read_closes_the_connection_unasked() {
         let (blocks, _storage) = blocks_within(0);
@@ -3457,7 +3521,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(ended, Ended::Exhausted);
+        assert_eq!(ended, Ended::ExhaustedBetween);
         let mut received = Vec::new();
         client.read_to_end(&mut received).await.unwrap();
         assert!(

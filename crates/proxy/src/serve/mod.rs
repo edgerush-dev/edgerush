@@ -39,7 +39,7 @@ use crate::downstream::h2;
 use crate::downstream::h3::listener as h3_listener;
 pub use crate::downstream::h3::listener::Forwarding;
 use crate::drain::Drain;
-use crate::forwarding::{Asked, Client};
+use crate::forwarding::{Asked, Client, Cut};
 use crate::gathered::Gathered;
 use crate::grpc::answer::{Answered as GrpcAnswered, Count};
 use crate::grpc::call::Call;
@@ -655,8 +655,8 @@ where
         &slots,
     )
     .await;
-    if ended == h1::Ended::Cut {
-        connection.cut.set(true);
+    if ended.resets() {
+        connection.resets.set(true);
     }
     // A head refused before the core had a request has a record of what is known of it
     // (21 §4); the server closes the connection after it.
@@ -748,6 +748,7 @@ async fn serve_h2<S>(
     let date = Rc::new(move || dating.date.get());
     let cutting = Rc::clone(&client);
     let refusing = Rc::clone(&client);
+    let resetting = Rc::clone(&ours);
     let respond = Rc::new(move |request: Request<RequestBody>, interim| {
         asking.set(true);
         Rc::clone(&ours.worker).handle(listener, Rc::clone(&client), request, Some(interim))
@@ -773,6 +774,11 @@ async fn serve_h2<S>(
             cutting.cut(why);
             if let Some(counters) = worker.proxy.metrics.listener(listener) {
                 counters.closed(why);
+            }
+            // Shed for storage, or still under way at the drain's bound: reset as it closes,
+            // its answers unfinished (03 §9).
+            if matches!(why, Cut::Exhausted | Cut::Drained) {
+                resetting.resets.set(true);
             }
         },
         // A stream the worker could not pay for a task for, answered by the driver: counted
@@ -1356,9 +1362,10 @@ struct Connection {
     drain: Rc<Drain>,
     /// Over HTTP/1, what the answer in hand is to be counted as.
     owed: Owed,
-    /// Over HTTP/1, an answer was cut after its head went: the connection is reset rather
-    /// than closed in order (13 §7).
-    cut: Cell<bool>,
+    /// It was given up on part way through an answer, or a WebSocket it carried ended by
+    /// failure, storage or the drain: reset as it closes rather than closed in order or
+    /// lingered on (03 §9, 13 §7).
+    resets: Cell<bool>,
     /// Its file, counted against the worker's share (03 §9).
     _file: crate::descriptors::Descriptor,
 }
@@ -1393,7 +1400,7 @@ impl Connection {
             listener,
             drain,
             owed: Owed::default(),
-            cut: Cell::new(false),
+            resets: Cell::new(false),
             _file,
         }
     }
