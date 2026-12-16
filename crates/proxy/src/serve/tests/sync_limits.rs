@@ -2498,6 +2498,57 @@ async fn a_reload_lets_go_of_the_old_limiter_and_its_streams() {
         .await;
 }
 
+/// A reload that changes only the details of the section's TLS keeps the process and every
+/// connection open to the pods, the checks' and the workers', so that a renewed certificate
+/// does not have each worker dial every pod again (GitHub #847): only the connections dialled
+/// after it show the new certificate. One that leaves TLS starts the process afresh, as its
+/// streams dial otherwise.
+#[tokio::test]
+async fn a_renewed_certificate_keeps_the_connections_and_shows_on_the_next() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let authority = Authority::new("workloads");
+            let (_store, relay) = behind_a_relay(Some(secured_pods(&authority))).await;
+            let (upstream, _) = counting_upstream().await;
+            let plain = synchronous_in(
+                everything_config(upstream),
+                &[("per-client", 100)],
+                std::slice::from_ref(&relay.address),
+                200,
+                "deny",
+            );
+            let showing = |id: &str| {
+                let shown = authority.issue(&["plane", id]);
+                service_tls(plain.clone(), &authority.pem(), POD_ID, shown)
+            };
+            let (proxy, _, fronts) = serving_behind(&showing(PLANE_ID), 2, &relay).await;
+            let mut first = connected(&fronts[..1]).await;
+            assert_eq!(statuses(&send_round(&mut first, 1).await), [200]);
+            assert_eq!(relay.accepted(), 2, "the checks' and the first worker's");
+            let process = proxy.sync_limits().1.unwrap();
+            let kept = || Arc::ptr_eq(&process, &proxy.sync_limits().1.unwrap());
+            // Renewed: asked on the same connections, none dialled or ended.
+            proxy.reload(compile(&showing(PLANE_ID)).unwrap()).unwrap();
+            assert!(kept(), "kept");
+            assert_eq!(statuses(&send_round(&mut first, 1).await), [200]);
+            assert_eq!(relay.accepted(), 2, "none dialled");
+            assert!(!relay.has_ended(0) && !relay.has_ended(1), "none ended");
+            // Renewed with one the pods refuse: the second worker's first connection shows
+            // it and is refused, while the first worker is answered on its own still.
+            let other = "spiffe://cluster.test/ns/edge/sa/other";
+            proxy.reload(compile(&showing(other)).unwrap()).unwrap();
+            assert!(kept(), "kept");
+            let mut second = connected(&fronts[1..]).await;
+            assert_eq!(statuses(&send_round(&mut second, 1).await), [503]);
+            assert_eq!(statuses(&send_round(&mut first, 1).await), [200]);
+            // TLS left: afresh.
+            proxy.reload(compile(&plain).unwrap()).unwrap();
+            assert!(!kept(), "afresh");
+        })
+        .await;
+}
+
 /// The name of the metric of the times a worker gave a connection to the pod at `address`
 /// up for a new one.
 fn reconnects(address: &str) -> String {
