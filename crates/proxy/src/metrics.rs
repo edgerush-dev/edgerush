@@ -2143,6 +2143,15 @@ impl Metrics {
             scrape.sample(name, &labels, self.handshakes.of(resumed));
         }
 
+        let name = "edgerush_upstream_receive_buffer_bytes";
+        let help = "What an HTTP/1 upstream or a tunnel's backend may send each connection \
+                    ahead of the gateway reading it, which the kernel takes twice in memory: \
+                    1 MiB, or the node's net.core.rmem_max where that is less, and 0 off \
+                    Linux, where none is held.";
+        scrape.family(name, Kind::Gauge, help);
+        let held = crate::sockets::receive_buffer().unwrap_or(0);
+        scrape.sample(name, &[], held as u64);
+
         let name = "edgerush_upstream_exchanges_active";
         let help = "Exchanges a worker has in hand, as its last sweep found them.";
         scrape.family(name, Kind::Gauge, help);
@@ -2396,6 +2405,22 @@ mod tests {
             .filter(|line| line.starts_with("# HELP") && line.contains("  "))
             .collect();
         assert!(broken.is_empty(), "{broken:#?}");
+    }
+
+    /// What the node allows an upstream socket held to the receive buffer, as read back at
+    /// the start (03 §9).
+    #[test]
+    fn a_scrape_shows_the_receive_buffer_the_node_allows() {
+        let scrape = metrics().render(&[], &[], &[]);
+        let held = crate::sockets::receive_buffer().unwrap_or(0);
+        #[cfg(target_os = "linux")]
+        assert!(held > 0);
+        assert!(
+            scrape.contains(&format!(
+                "\n# TYPE edgerush_upstream_receive_buffer_bytes gauge\nedgerush_upstream_receive_buffer_bytes {held}\n"
+            )),
+            "{scrape}"
+        );
     }
 
     #[test]

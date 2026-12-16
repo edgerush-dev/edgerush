@@ -654,6 +654,10 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
             crate::limits::described_memory(memory, keys, limits.storage)
         ),
     );
+    let receive_buffer = edgerush_proxy::sockets::receive_buffer();
+    if let Some(said) = edgerush_proxy::sockets::described_receive_buffer(receive_buffer) {
+        say(stderr, format_args!("{said}"));
+    }
 
     let streamed = match first_ran {
         Some(ran) => {

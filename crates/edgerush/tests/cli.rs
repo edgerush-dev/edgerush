@@ -188,6 +188,21 @@ fn proxy_limits_locally_and_says_when_limits_are_off() -> io::Result<()> {
     Ok(())
 }
 
+/// The start says what the node allows an upstream socket's receive buffer, read back as
+/// this process reads it (03 §9).
+#[cfg(target_os = "linux")]
+#[test]
+fn proxy_says_what_the_node_allows_upstream_receive_buffers() -> io::Result<()> {
+    let one = upstream("one")?;
+    let file = scratch("receive-buffer.yaml");
+    std::fs::write(&file, config("127.0.0.1:0", "up", Some(one)))?;
+    let mut harness = Harness::start(&["--config", &file, "--workers", "1"])?;
+    let given = edgerush_proxy::sockets::receive_buffer();
+    let said = edgerush_proxy::sockets::described_receive_buffer(given).expect("held on Linux");
+    assert_eq!(harness.wait_for("upstream receive buffers: "), said);
+    Ok(())
+}
+
 #[test]
 fn proxy_does_not_start_when_a_port_is_taken() -> io::Result<()> {
     let taken = TcpListener::bind("127.0.0.1:0")?;

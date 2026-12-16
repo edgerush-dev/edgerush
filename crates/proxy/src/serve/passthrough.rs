@@ -14,7 +14,7 @@ use crate::timers::Alarm;
 use crate::tunnel::{Bounds as TunnelBounds, carry};
 use crate::upstream::balancing::InFlight;
 use crate::upstream::destination::{Aside, ReuseIdentity};
-use crate::upstream::dial;
+use crate::upstream::dial::{self, Receive};
 use crate::upstream::h1::blocks::Block;
 use crate::upstream::h1::exchange::ExchangeError;
 use edgerush_config::Destination;
@@ -203,7 +203,7 @@ impl Worker {
         // connection's task makes room for (14 §3).
         let connected = Box::pin(connect_within(
             self.limits.connect,
-            dial::connect_counted(endpoint.address(), &self.files),
+            dial::connect_counted(endpoint.address(), Receive::Held, &self.files),
         ));
         let mut backend = match connected.await {
             Ok(backend) => backend,

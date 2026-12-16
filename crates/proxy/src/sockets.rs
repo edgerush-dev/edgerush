@@ -16,8 +16,17 @@
 //! carries on a socket: there it would end connections the proxy's own bounds keep, a slow
 //! stream through a loss of signal among them, which TCP would carry on with.
 //!
-//! Linux only; elsewhere nothing is asked. A socket that refuses either goes without it, as
-//! it would on a kernel that has neither.
+//! **The receive buffer** (`SO_RCVBUF`), on an HTTP/1 upstream's socket and a tunnel's
+//! backend's, before it connects: what the upstream may send ahead of the proxy reading it,
+//! which the proxy reads only as fast as its client takes it, is held to 1 MiB rather than
+//! grown by the kernel to `tcp_rmem`'s maximum. Not an HTTP/2 upstream's: h2 holds what each
+//! stream is sent within the stream's window, in its own buffers, and all a worker's streams
+//! to an upstream share one connection, which a fixed buffer would hold to 1 MiB a round
+//! trip together. The node's `net.core.rmem_max`, which the pod cannot raise, may allow less:
+//! what it allows is taken, and said at the start.
+//!
+//! Linux only; elsewhere nothing is asked. A socket that refuses any of them goes without
+//! it, as it would on a kernel that has none.
 
 use socket2::SockRef;
 #[cfg(target_os = "linux")]
@@ -37,6 +46,12 @@ pub const MARK: u32 = 16 * 1024;
 #[cfg(target_os = "linux")]
 pub(crate) const USER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What an upstream socket held to it may be sent ahead of the proxy reading it, which the
+/// kernel doubles for its own bookkeeping: 1 MiB, 2 MiB of memory. A download is held to
+/// this a round trip: no slower from an upstream in the cluster than the kernel's own
+/// growing buffer, ~50 MB/s from one 20 ms away.
+pub const RECEIVE_BUFFER: usize = 1024 * 1024;
+
 /// Gives `socket` the mark: a socket made to connect to an upstream, or one listened on,
 /// whose connections the kernel gives it as it accepts them.
 pub fn mark(socket: SockRef<'_>) {
@@ -53,6 +68,84 @@ pub(crate) fn let_go(socket: SockRef<'_>) {
     let _untimed = socket.set_tcp_user_timeout(Some(USER_TIMEOUT));
     #[cfg(not(target_os = "linux"))]
     let _ = socket;
+}
+
+/// Holds `socket`'s receive buffer to [`RECEIVE_BUFFER`], or to what the node's
+/// `net.core.rmem_max` allows: before it connects, so that the window it offers is scaled
+/// for that buffer.
+pub(crate) fn hold_receive(socket: SockRef<'_>) {
+    #[cfg(target_os = "linux")]
+    let _unheld = socket.set_recv_buffer_size(RECEIVE_BUFFER);
+    #[cfg(not(target_os = "linux"))]
+    let _ = socket;
+}
+
+/// What a socket held to [`RECEIVE_BUFFER`] may be sent ahead on this node: all of it, or
+/// the node's `net.core.rmem_max` where that is less. Read back once in the process's life
+/// from a socket made for it, since the pod cannot see the node's sysctl. Nothing off
+/// Linux, where none is held, or where no socket could be made.
+pub fn receive_buffer() -> Option<usize> {
+    static GIVEN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *GIVEN.get_or_init(receive_buffer_read_back)
+}
+
+/// [`receive_buffer`], read back from a socket made for it.
+#[cfg(target_os = "linux")]
+fn receive_buffer_read_back() -> Option<usize> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let tcp = |domain| Socket::new(domain, Type::STREAM, Some(Protocol::TCP));
+    let socket = tcp(Domain::IPV4).or_else(|_| tcp(Domain::IPV6)).ok()?;
+    hold_receive(SockRef::from(&socket));
+    // The kernel reports twice what it allowed.
+    socket.recv_buffer_size().ok().map(|held| held / 2)
+}
+
+/// Nothing is held off Linux.
+#[cfg(not(target_os = "linux"))]
+const fn receive_buffer_read_back() -> Option<usize> {
+    None
+}
+
+/// What the start says of upstream sockets' receive buffers, `given` being
+/// [`receive_buffer`]'s: what the node allows, and where that is less than asked, the
+/// sysctl and the value that would allow it all. Nothing where none is held.
+pub fn described_receive_buffer(given: Option<usize>) -> Option<String> {
+    const KIB: usize = 1024;
+    let given = given?;
+    let size = if given % (KIB * KIB) == 0 {
+        format!("{} MiB", given / (KIB * KIB))
+    } else {
+        format!("{} KiB", given / KIB)
+    };
+    Some(if given >= RECEIVE_BUFFER {
+        format!("upstream receive buffers: {size}, HTTP/1's and tunnels'")
+    } else {
+        format!(
+            "upstream receive buffers: {size} of the {} MiB asked, HTTP/1's and tunnels': the node's net.core.rmem_max is {given}, and {RECEIVE_BUFFER} would allow it all",
+            RECEIVE_BUFFER / (KIB * KIB)
+        )
+    })
+}
+
+#[cfg(test)]
+mod said {
+    use super::*;
+
+    /// The start says what the node allows; where that is less than asked, it names the
+    /// sysctl, what it is, and what would allow it all.
+    #[test]
+    fn the_start_says_what_the_node_allows_upstream_receive_buffers() {
+        assert_eq!(
+            described_receive_buffer(Some(RECEIVE_BUFFER)).unwrap(),
+            "upstream receive buffers: 1 MiB, HTTP/1's and tunnels'"
+        );
+        // A kernel before 6.18 that its image leaves as it is.
+        assert_eq!(
+            described_receive_buffer(Some(212_992)).unwrap(),
+            "upstream receive buffers: 208 KiB of the 1 MiB asked, HTTP/1's and tunnels': the node's net.core.rmem_max is 212992, and 1048576 would allow it all"
+        );
+        assert_eq!(described_receive_buffer(None), None);
+    }
 }
 
 #[cfg(test)]
@@ -95,5 +188,29 @@ mod tests {
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (accepted, _) = listener.accept().unwrap();
         assert_eq!(asked(SockRef::from(&accepted)), (MARK, None));
+    }
+
+    /// What this machine's `net.core.rmem_max` allows of [`RECEIVE_BUFFER`]: the test runs
+    /// where the sysctl can be read, as a pod cannot.
+    fn allowed() -> usize {
+        let most = std::fs::read_to_string("/proc/sys/net/core/rmem_max").unwrap();
+        RECEIVE_BUFFER.min(most.trim().parse().unwrap())
+    }
+
+    #[test]
+    fn a_socket_held_has_the_receive_buffer_the_node_allows() {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        hold_receive(SockRef::from(&socket));
+        assert_eq!(socket.recv_buffer_size().unwrap(), 2 * allowed());
+    }
+
+    #[test]
+    fn the_receive_buffer_read_back_is_what_the_node_allows() {
+        assert_eq!(receive_buffer(), Some(allowed()));
     }
 }

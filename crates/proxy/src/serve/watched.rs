@@ -24,7 +24,7 @@
 use super::Admitted;
 use crate::descriptors::Descriptors;
 use crate::upstream::destination::ReuseIdentity;
-use crate::upstream::dial::{self, Counted, Unconnected};
+use crate::upstream::dial::{self, Counted, Receive, Unconnected};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::future::{Future, poll_fn};
@@ -232,7 +232,7 @@ impl<'a> Connecting<'a> {
         let files = Rc::clone(files);
         Self {
             connect: Some(Box::pin(async move {
-                dial::connect_counted(address, &files).await
+                dial::connect_counted(address, Receive::Held, &files).await
             })),
             identity,
             deadline,

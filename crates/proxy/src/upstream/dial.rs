@@ -81,20 +81,46 @@ pub fn connect_failed(error: io::Error) -> Unconnected {
     }
 }
 
-/// Connects to `address`.
+/// How much an upstream may send a connection ahead of the proxy reading it (03 §9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Receive {
+    /// Held to the receive buffer: a connection whose answers the proxy reads only as fast
+    /// as its client takes them, an HTTP/1 upstream's or a tunnel's backend's.
+    Held,
+    /// The kernel's own, grown as the proxy reads: an HTTP/2 upstream's, whose every stream
+    /// h2 holds to its window in buffers of its own, and a health probe's, which reads a
+    /// head and closes.
+    Autotuned,
+}
+
+/// Connects to `address`, its receive buffer the kernel's own.
 ///
 /// # Errors
 ///
 /// [`Unconnected`], saying whose the failure is.
 pub async fn connect(address: SocketAddr) -> Result<TcpStream, Unconnected> {
+    connect_receiving(address, Receive::Autotuned).await
+}
+
+/// Connects to `address`, its receive buffer as `receive` says, set before the connect.
+async fn connect_receiving(
+    address: SocketAddr,
+    receive: Receive,
+) -> Result<TcpStream, Unconnected> {
     #[cfg(test)]
     if let Some(held) = HELD.with_borrow(|held| held.get(&address).copied()) {
         tokio::time::sleep(held).await;
     }
-    socket(address)?
-        .connect(address)
-        .await
-        .map_err(connect_failed)
+    let socket = socket(address)?;
+    if receive == Receive::Held {
+        crate::sockets::hold_receive(socket2::SockRef::from(&socket));
+    }
+    let stream = socket.connect(address).await.map_err(connect_failed)?;
+    #[cfg(all(test, target_os = "linux"))]
+    if let Ok(size) = socket2::SockRef::from(&stream).recv_buffer_size() {
+        RECEIVING.with_borrow_mut(|receiving| receiving.push(size));
+    }
+    Ok(stream)
 }
 
 /// The same, for a worker, counted against its share of the open files (03 §9): a socket
@@ -106,6 +132,7 @@ pub async fn connect(address: SocketAddr) -> Result<TcpStream, Unconnected> {
 /// As [`connect`], and [`Unconnected::Short`] past the worker's share.
 pub(crate) async fn connect_counted(
     address: SocketAddr,
+    receive: Receive,
     files: &Rc<Descriptors>,
 ) -> Result<Counted, Unconnected> {
     let Some(file) = files.take() else {
@@ -113,7 +140,7 @@ pub(crate) async fn connect_counted(
             "the worker's share of open files is spent",
         )));
     };
-    let stream = connect(address).await?;
+    let stream = connect_receiving(address, receive).await?;
     Ok(Counted {
         stream,
         _file: file,
@@ -268,6 +295,21 @@ pub(crate) fn hold_connects(address: SocketAddr, held: Option<std::time::Duratio
     });
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// The receive buffer of every connection this thread has made, as the kernel reports
+    /// it once connected, in order.
+    static RECEIVING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The receive buffer of every connection this thread has made since it last asked, as the
+/// kernel reports it once connected, in order: what a test reads to see which connections
+/// were held, the proxy keeping no handle on them it could read.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn receiving() -> Vec<usize> {
+    RECEIVING.take()
+}
+
 #[cfg(test)]
 thread_local! {
     /// The endpoints a UDP connect this thread makes cannot reach.
@@ -355,6 +397,24 @@ mod tests {
             asked(socket2::SockRef::from(&stream)),
             (crate::sockets::MARK, None)
         );
+    }
+
+    /// A connection held has the receive buffer the node allows, set before it connected;
+    /// one autotuned has the kernel's own.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connection_held_has_the_receive_buffer_and_one_autotuned_the_kernels_own() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let held = 2 * crate::sockets::receive_buffer().unwrap();
+        let size = |stream: &TcpStream| socket2::SockRef::from(stream).recv_buffer_size().unwrap();
+        let stream = connect_receiving(address, Receive::Held).await.unwrap();
+        assert_eq!(size(&stream), held);
+        let stream = connect_receiving(address, Receive::Autotuned)
+            .await
+            .unwrap();
+        assert_ne!(size(&stream), held);
+        assert_eq!(receiving()[0], held, "as recorded for the tests");
     }
 
     /// A connection to an upstream is given the user timeout as it is dropped, and not

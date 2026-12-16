@@ -13,7 +13,7 @@ use crate::descriptors::Descriptors;
 use crate::downstream::h2::writer::Outgoing;
 use crate::received::Received;
 use crate::upstream::destination::{Aside, ReuseIdentity};
-use crate::upstream::dial::{self, Counted};
+use crate::upstream::dial::{self, Counted, Receive};
 use ::h2::client::{Connection, SendRequest};
 use edgerush_config::Keepalive;
 use std::cell::{Cell, RefCell};
@@ -469,7 +469,11 @@ impl Client {
         // What it is set aside for if it did not: out of connect time unless told otherwise.
         let why = Cell::new(Some(Aside::Connect));
         let opening = async {
-            let socket = match dial::connect_counted(address, &self.files).await {
+            // Autotuned: h2 holds each stream to its window in buffers of its own, and a
+            // fixed buffer would hold all of a worker's streams here to it a round trip
+            // together (03 §9).
+            let connect = dial::connect_counted(address, Receive::Autotuned, &self.files);
+            let socket = match connect.await {
                 Ok(socket) => socket,
                 Err(unconnected) => {
                     why.set(unconnected.aside());
