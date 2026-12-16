@@ -844,10 +844,14 @@ impl Proxy {
         }
         retiring.retire();
         // A thread kept keeps the keys it holds, now within this config's bound (06 §8), and
-        // dials the pods with this config's certificate from now on.
+        // dials the pods with this config's certificate from now on; so does a synchronous
+        // mode's process kept.
         if let (Some(hub), Some(service)) = (&hub, snapshot.config.rate_limit_service()) {
             hub.set_capacity(self.key_cap.of(service.max_key_bytes));
             hub.set_tls(snapshot.service_tls.clone());
+        }
+        if let Some(synchronous) = &synchronous {
+            synchronous.set_tls(snapshot.service_tls.clone());
         }
         // Before any request of it can make a record, or be counted.
         self.logs.commit(prepared);

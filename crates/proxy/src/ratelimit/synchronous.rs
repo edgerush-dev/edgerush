@@ -97,8 +97,9 @@ pub(crate) struct Process {
     unreachable: Arc<Sharded<[Counter; 3]>>,
     /// The process's own keys, with `when_unreachable: local`.
     local: Option<Arc<LocalKeys>>,
-    /// What its streams dial the pods with, if with TLS.
-    tls: Option<watch::Receiver<SslConnector>>,
+    /// What its streams dial the pods with, if with TLS: the latest, each stream taking it
+    /// when it is opened ([`set_tls`](Self::set_tls)).
+    tls: Option<watch::Sender<SslConnector>>,
     workers: NonZeroUsize,
 }
 
@@ -234,8 +235,7 @@ impl Process {
             ),
             local,
             config,
-            // Fixed for its life: a reload that changes it starts another.
-            tls: tls.map(|tls| watch::channel(tls).1),
+            tls: tls.map(|tls| watch::channel(tls).0),
             workers,
         });
         for seed in &process.config.addresses {
@@ -244,9 +244,44 @@ impl Process {
         Ok(process)
     }
 
-    /// Whether it asks as `config` says, so that a reload saying the same keeps it.
+    /// Whether it asks as `config` says, so that a reload saying the same keeps it. Another
+    /// certificate, other authorities or another pods' ID is no change, as the asynchronous
+    /// mode's thread takes them (`Hub::serves`): its next streams are dialled with them
+    /// ([`set_tls`](Self::set_tls)), so that a renewed certificate does not have every worker
+    /// dial every pod again (GitHub #847). TLS taken up or dropped is a change.
     pub(crate) fn is_for(&self, config: &CompiledSynchronous) -> bool {
-        self.config == *config
+        // Every field named, so that one added is weighed here.
+        let CompiledSynchronous {
+            addresses,
+            key_secret,
+            timeout,
+            when_unreachable,
+            timeouts_before_reconnect,
+            check_interval,
+            check_timeout,
+            check_misses,
+            max_key_bytes,
+            tls,
+        } = config;
+        let running = &self.config;
+        running.addresses == *addresses
+            && running.key_secret == *key_secret
+            && running.timeout == *timeout
+            && running.when_unreachable == *when_unreachable
+            && running.timeouts_before_reconnect == *timeouts_before_reconnect
+            && running.check_interval == *check_interval
+            && running.check_timeout == *check_timeout
+            && running.check_misses == *check_misses
+            && running.max_key_bytes == *max_key_bytes
+            && running.tls.is_some() == tls.is_some()
+    }
+
+    /// What its streams dial the pods with from now on, for a reload that keeps it: those
+    /// open keep what they were opened with.
+    pub(crate) fn set_tls(&self, tls: Option<SslConnector>) {
+        if let (Some(dialling), Some(tls)) = (&self.tls, tls) {
+            dialling.send_replace(tls);
+        }
     }
 
     /// The seeds and members met, a lock poisoned taken as it was: what it guards is a map
@@ -311,7 +346,7 @@ impl Process {
     fn dial(&self) -> Dial {
         self.tls
             .as_ref()
-            .map_or(Dial::Plain, |tls| Dial::Secured(tls.clone()))
+            .map_or(Dial::Plain, |tls| Dial::Secured(tls.subscribe()))
     }
 
     /// Counts an ask of `member` that ended as `how`: a count, which nothing is decided by.
@@ -1883,7 +1918,10 @@ mod tests {
         Answered, Checked, Gone, Health, Misses, Process, SENDS_A_KEY, SyncLimiter, To, giving_back,
     };
     use edgerush_cluster::Table;
-    use edgerush_config::{CompiledSynchronous, KeySecret, WhenUnreachable};
+    use edgerush_config::{
+        Certificate, CompiledServiceTls, CompiledSynchronous, KeySecret, NamedCertificate,
+        WhenUnreachable,
+    };
     use edgerush_ratelimit_service::cluster::plane::{
         Answer, GIVE_BACK_AGAIN, GIVE_BACK_LATER, GIVE_BACK_SENDS,
     };
@@ -1917,6 +1955,45 @@ mod tests {
         let after = Process::new(config(30), 1 << 20, one, None, Some(&before), None).unwrap();
         assert!(after.member_at("rl-0:7000", Some(7)).health.is_down());
         assert!(!after.member_at("rl-1:7000", Some(8)).health.is_down());
+    }
+
+    /// A reload that changes only the details of its TLS — the certificate shown, the
+    /// authorities trusted, the pods' ID — asks as before, so that a renewed certificate does
+    /// not have every worker dial every pod again (GitHub #847). One that turns TLS on or
+    /// off, or changes anything else, does not.
+    #[test]
+    fn only_another_certificate_or_trust_asks_as_before() {
+        fn secured(chain: &str, authority: &str, pod_id: &str) -> CompiledSynchronous {
+            CompiledSynchronous {
+                tls: Some(CompiledServiceTls {
+                    authorities: vec![authority.to_owned()],
+                    pod_id: pod_id.to_owned(),
+                    certificate: NamedCertificate {
+                        name: "plane".to_owned(),
+                        certificate: Certificate {
+                            chain: chain.to_owned(),
+                            key: "key".to_owned(),
+                        },
+                    },
+                }),
+                ..config(20)
+            }
+        }
+        let one = NonZeroUsize::MIN;
+        let running = Process::new(secured("a", "ca", "pods"), 1 << 20, one, None, None, None);
+        let running = running.unwrap();
+        assert!(running.is_for(&secured("a", "ca", "pods")));
+        assert!(running.is_for(&secured("renewed", "ca", "pods")));
+        assert!(running.is_for(&secured("a", "another ca", "pods")));
+        assert!(running.is_for(&secured("a", "ca", "other pods")));
+        assert!(!running.is_for(&config(20)), "plain");
+        let slower = CompiledSynchronous {
+            timeout: Duration::from_millis(30),
+            ..secured("renewed", "ca", "pods")
+        };
+        assert!(!running.is_for(&slower));
+        let plain = Process::new(config(20), 1 << 20, one, None, None, None).unwrap();
+        assert!(!plain.is_for(&secured("a", "ca", "pods")), "secured");
     }
 
     /// A process whose checking thread cannot build its runtime is not started: with no
