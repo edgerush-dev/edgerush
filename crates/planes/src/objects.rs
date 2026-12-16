@@ -124,6 +124,12 @@ pub const PROXY_HEALTH_PORT: u16 = 19081;
 /// drain and exit: the proxy's own drain, 29 s, and the flush of its access logs after it
 /// (03 §10).
 const PROXY_DRAIN_SECONDS: i64 = 30;
+/// What a data plane's pod has `net.ipv4.tcp_rmem` be in its network namespace: a TCP
+/// socket's receive buffer starts at 32 KiB, not the kernel's 128 KiB, and a socket the proxy
+/// is not reading holds its whole buffer, which stays at that first size until it is read.
+/// The least and the most are current kernels' own, so autotuning grows a buffer from there
+/// as before (03 §9).
+pub const PROXY_TCP_RMEM: &str = "4096 32768 33554432";
 
 /// The port the control plane serves its data planes' streams on.
 const STREAM_PORT: i32 = 9443;
@@ -1164,12 +1170,18 @@ pub fn for_data_plane(
                     service_account_name: Some(name.clone()),
                     // Its wait, then its drain.
                     termination_grace_period_seconds: Some(delay + PROXY_DRAIN_SECONDS),
-                    // Run as nobody, it binds the ports its listeners state, 80 among them
-                    // (05 §2).
-                    security_context: Some(pod_security(Some(vec![Sysctl {
-                        name: "net.ipv4.ip_unprivileged_port_start".to_owned(),
-                        value: "0".to_owned(),
-                    }]))),
+                    // Run as nobody, it binds the ports its listeners state, 80 among them;
+                    // its sockets' receive buffers start small (05 §2).
+                    security_context: Some(pod_security(Some(vec![
+                        Sysctl {
+                            name: "net.ipv4.ip_unprivileged_port_start".to_owned(),
+                            value: "0".to_owned(),
+                        },
+                        Sysctl {
+                            name: "net.ipv4.tcp_rmem".to_owned(),
+                            value: PROXY_TCP_RMEM.to_owned(),
+                        },
+                    ]))),
                     // Spread evenly over the zones: zone preference keeps a request among
                     // its pod's zone's backends (05 §5).
                     topology_spread_constraints: Some(vec![TopologySpreadConstraint {

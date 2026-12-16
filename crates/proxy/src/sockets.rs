@@ -25,6 +25,12 @@
 //! trip together. The node's `net.core.rmem_max`, which the pod cannot raise, may allow less:
 //! what it allows is taken, and said at the start.
 //!
+//! **The first receive size**, which every other TCP socket's buffer starts at, a client's
+//! above all: a data plane's pod sets `net.ipv4.tcp_rmem` so that it is 32 KiB rather than the
+//! kernel's 128 KiB, as nothing in the process can. A socket nobody reads holds its whole
+//! buffer, and that is the first size until it is read. The start says what this network
+//! namespace has, which elsewhere (host networking, a standalone run) is the node's.
+//!
 //! Linux only; elsewhere nothing is asked. A socket that refuses any of them goes without
 //! it, as it would on a kernel that has none.
 
@@ -51,6 +57,11 @@ pub(crate) const USER_TIMEOUT: Duration = Duration::from_secs(30);
 /// this a round trip: no slower from an upstream in the cluster than the kernel's own
 /// growing buffer, ~50 MB/s from one 20 ms away.
 pub const RECEIVE_BUFFER: usize = 1024 * 1024;
+
+/// What a TCP socket's receive buffer starts at in a data plane's pod, which sets
+/// `net.ipv4.tcp_rmem` to have it so: 32 KiB, a quarter of the kernel's own, for 15–30 ms
+/// once on an upload over 64 KiB from a client 20–100 ms away, while autotuning grows it.
+pub const FIRST_RECEIVE: usize = 32 * 1024;
 
 /// Gives `socket` the mark: a socket made to connect to an upstream, or one listened on,
 /// whose connections the kernel gives it as it accepts them.
@@ -92,9 +103,7 @@ pub fn receive_buffer() -> Option<usize> {
 /// [`receive_buffer`], read back from a socket made for it.
 #[cfg(target_os = "linux")]
 fn receive_buffer_read_back() -> Option<usize> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let tcp = |domain| Socket::new(domain, Type::STREAM, Some(Protocol::TCP));
-    let socket = tcp(Domain::IPV4).or_else(|_| tcp(Domain::IPV6)).ok()?;
+    let socket = probe()?;
     hold_receive(SockRef::from(&socket));
     // The kernel reports twice what it allowed.
     socket.recv_buffer_size().ok().map(|held| held / 2)
@@ -106,23 +115,77 @@ const fn receive_buffer_read_back() -> Option<usize> {
     None
 }
 
+/// What a TCP socket's receive buffer starts at in this network namespace, which a socket
+/// nobody reads holds until it is read: `net.ipv4.tcp_rmem`'s second value,
+/// [`FIRST_RECEIVE`] in a data plane's pod. Read once in the process's life from a socket
+/// made for it, which starts there. Nothing off Linux, or where no socket could be made.
+pub fn first_receive() -> Option<usize> {
+    static FIRST: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *FIRST.get_or_init(first_receive_read_back)
+}
+
+/// [`first_receive`], read back from a socket made for it, as the kernel gave it: a size
+/// it gives, not one asked, is not doubled.
+#[cfg(target_os = "linux")]
+fn first_receive_read_back() -> Option<usize> {
+    probe()?.recv_buffer_size().ok()
+}
+
+/// Off Linux, the kernel's sizes are not the ones the proxy counts with.
+#[cfg(not(target_os = "linux"))]
+const fn first_receive_read_back() -> Option<usize> {
+    None
+}
+
+/// A TCP socket made to read back what the kernel gives one: IPv4's, or IPv6's on a host
+/// without IPv4.
+#[cfg(target_os = "linux")]
+fn probe() -> Option<socket2::Socket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let tcp = |domain| Socket::new(domain, Type::STREAM, Some(Protocol::TCP));
+    tcp(Domain::IPV4).or_else(|_| tcp(Domain::IPV6)).ok()
+}
+
+/// `bytes` as the start says a buffer's size: in MiB where it is whole MiB, else in KiB.
+fn size(bytes: usize) -> String {
+    const KIB: usize = 1024;
+    if bytes.is_multiple_of(KIB * KIB) {
+        format!("{} MiB", bytes / (KIB * KIB))
+    } else {
+        format!("{} KiB", bytes / KIB)
+    }
+}
+
 /// What the start says of upstream sockets' receive buffers, `given` being
 /// [`receive_buffer`]'s: what the node allows, and where that is less than asked, the
 /// sysctl and the value that would allow it all. Nothing where none is held.
 pub fn described_receive_buffer(given: Option<usize>) -> Option<String> {
-    const KIB: usize = 1024;
     let given = given?;
-    let size = if given % (KIB * KIB) == 0 {
-        format!("{} MiB", given / (KIB * KIB))
-    } else {
-        format!("{} KiB", given / KIB)
-    };
+    let held = size(given);
     Some(if given >= RECEIVE_BUFFER {
-        format!("upstream receive buffers: {size}, HTTP/1's and tunnels'")
+        format!("upstream receive buffers: {held}, HTTP/1's and tunnels'")
     } else {
         format!(
-            "upstream receive buffers: {size} of the {} MiB asked, HTTP/1's and tunnels': the node's net.core.rmem_max is {given}, and {RECEIVE_BUFFER} would allow it all",
-            RECEIVE_BUFFER / (KIB * KIB)
+            "upstream receive buffers: {held} of the {} asked, HTTP/1's and tunnels': the node's net.core.rmem_max is {given}, and {RECEIVE_BUFFER} would allow it all",
+            size(RECEIVE_BUFFER)
+        )
+    })
+}
+
+/// What the start says of the other sockets' receive buffers, `first` being
+/// [`first_receive`]'s: the size they start at, and where that is not a data plane's pod's,
+/// the sysctl it comes from and what the pod sets. Nothing off Linux.
+pub fn described_first_receive(first: Option<usize>) -> Option<String> {
+    let first = first?;
+    let said = format!(
+        "client and HTTP/2 upstream receive buffers: {} at first",
+        size(first)
+    );
+    Some(if first == FIRST_RECEIVE {
+        said
+    } else {
+        format!(
+            "{said}: net.ipv4.tcp_rmem's second value in this network namespace is {first}, and a data plane's pod sets {FIRST_RECEIVE}"
         )
     })
 }
@@ -145,6 +208,22 @@ mod said {
             "upstream receive buffers: 208 KiB of the 1 MiB asked, HTTP/1's and tunnels': the node's net.core.rmem_max is 212992, and 1048576 would allow it all"
         );
         assert_eq!(described_receive_buffer(None), None);
+    }
+
+    /// The start says the size the other sockets' buffers start at; where it is not a data
+    /// plane's pod's, it names the sysctl, what it is, and what the pod sets.
+    #[test]
+    fn the_start_says_what_the_other_receive_buffers_start_at() {
+        assert_eq!(
+            described_first_receive(Some(FIRST_RECEIVE)).unwrap(),
+            "client and HTTP/2 upstream receive buffers: 32 KiB at first"
+        );
+        // The kernel's own, as on a standalone run or with host networking.
+        assert_eq!(
+            described_first_receive(Some(131_072)).unwrap(),
+            "client and HTTP/2 upstream receive buffers: 128 KiB at first: net.ipv4.tcp_rmem's second value in this network namespace is 131072, and a data plane's pod sets 32768"
+        );
+        assert_eq!(described_first_receive(None), None);
     }
 }
 
@@ -212,5 +291,14 @@ mod tests {
     #[test]
     fn the_receive_buffer_read_back_is_what_the_node_allows() {
         assert_eq!(receive_buffer(), Some(allowed()));
+    }
+
+    /// The first size read back is `net.ipv4.tcp_rmem`'s second value here: the test runs
+    /// where the sysctl can be read.
+    #[test]
+    fn the_first_receive_size_read_back_is_the_namespaces() {
+        let rmem = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_rmem").unwrap();
+        let second = rmem.split_whitespace().nth(1).unwrap().parse().unwrap();
+        assert_eq!(first_receive(), Some(second));
     }
 }

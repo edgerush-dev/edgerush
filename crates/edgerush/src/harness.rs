@@ -658,6 +658,10 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
     if let Some(said) = edgerush_proxy::sockets::described_receive_buffer(receive_buffer) {
         say(stderr, format_args!("{said}"));
     }
+    let first_receive = edgerush_proxy::sockets::first_receive();
+    if let Some(said) = edgerush_proxy::sockets::described_first_receive(first_receive) {
+        say(stderr, format_args!("{said}"));
+    }
 
     let streamed = match first_ran {
         Some(ran) => {
@@ -2012,6 +2016,15 @@ mod tests {
 
     fn parsed(args: &[&str]) -> Result<Parsed, UsageError> {
         parse(args.iter().map(ToString::to_string))
+    }
+
+    /// The first receive size the start takes for a data plane's pod's is the one the
+    /// operator has the pod set.
+    #[test]
+    fn the_start_expects_the_first_receive_size_the_pod_sets() {
+        let rmem = edgerush_planes::objects::PROXY_TCP_RMEM;
+        let second: usize = rmem.split(' ').nth(1).unwrap().parse().unwrap();
+        assert_eq!(second, edgerush_proxy::sockets::FIRST_RECEIVE);
     }
 
     #[test]

@@ -186,6 +186,8 @@ spec:
         sysctls:
         - name: net.ipv4.ip_unprivileged_port_start
           value: "0"
+        - name: net.ipv4.tcp_rmem
+          value: 4096 32768 33554432
       serviceAccountName: edgerush-proxy-web
       terminationGracePeriodSeconds: 60
       topologySpreadConstraints:
@@ -494,6 +496,8 @@ spec:
         sysctls:
         - name: net.ipv4.ip_unprivileged_port_start
           value: "0"
+        - name: net.ipv4.tcp_rmem
+          value: 4096 32768 33554432
       serviceAccountName: edgerush-proxy-api
       terminationGracePeriodSeconds: 60
       topologySpreadConstraints:

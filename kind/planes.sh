@@ -17,6 +17,8 @@
 #     field, and, dropped, declared again of other shards; and RateLimitPolicies on each
 #     level, whole and by section, of limits, of ignore alone, of both, of either beside
 #     the other empty, and of ["*"];
+#   - a data plane's pods, as a golden case's proxy Deployment states them, are admitted,
+#     and within Pod Security's restricted level, the sysctls they set among it;
 #   - each resource the CRDs' schema and CEL rules are to refuse is refused, and says why:
 #     a name that is no DNS label or too long for its Service's, a watch scope's selector
 #     without Selector or Selector without one, no replicas, a DataPlane with neither
@@ -219,6 +221,24 @@ for case in crates/planes/tests/golden/*/; do
     done
     admitted "the golden case $(basename "$case")" "$(cat "$case/resource.yaml")"
 done
+
+# The data plane's pods as the operator writes them, a golden case's proxy Deployment put in
+# a namespace held to Pod Security's restricted level: admitted, and nothing in it warned
+# of, the sysctls the pod sets among it (05 §2). One function writes every data plane's
+# pod, its security context and sysctls the same whatever the DataPlane, so one case judges
+# them all. Pod Security refuses only pods; of a Deployment it warns.
+k create namespace pod-security >/dev/null
+k label namespace pod-security pod-security.kubernetes.io/enforce=restricted \
+    pod-security.kubernetes.io/warn=restricted >/dev/null
+documents=$(mktemp -d)
+csplit -s -z -f "$documents/" crates/planes/tests/golden/a-data-plane-serving-ingress/objects.yaml \
+    '/^---$/' '{*}'
+deployment=$(sed 's/^  namespace: .*/  namespace: pod-security/' \
+    "$(grep -lx 'kind: Deployment' "$documents"/*)")
+rm -r "$documents"
+out=$(k apply --dry-run=server -f - <<<"$deployment" 2>&1) || fail "a data plane's pods are refused: $out"
+[[ $out != *PodSecurity* ]] || fail "a data plane's pods are beyond Pod Security's restricted level: $out"
+pass "a data plane's pods are admitted, within Pod Security's restricted level"
 
 # What the ControlPlane's rules refuse.
 refused "a ControlPlane whose name is no DNS label" "must be a DNS label" "$(control_plane pay.ments)"
