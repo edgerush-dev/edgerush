@@ -2,8 +2,8 @@
 # What the install ships, judged by a real API server in a kind cluster (docs/05 §1, §2;
 # docs/10): the ControlPlane, DataPlane, PlatformDefaults, RateLimitPolicy and AuthPolicy CRDs, the five
 # ClusterRoles and the admission policies, on a control plane's Services, on what it writes beyond its own
-# namespace, on generated DataPlanes and on a DataPlane's and a rate-limiting service's key cap, applied as a
-# user would; beside Gateway API's CRDs, which the golden cases' Gateways need.
+# namespace, on generated DataPlanes, on a DataPlane's and a rate-limiting service's key cap and on
+# requests above their limits, applied as a user would; beside Gateway API's CRDs, which the golden cases' Gateways need.
 #
 #   kind/planes.sh 1.37          make the cluster, run every check, delete the cluster
 #   KEEP=1 kind/planes.sh 1.37   the same, the cluster left for a look
@@ -27,17 +27,20 @@
 #     path, a LoadBalancer's fields on another type, and, on an update, a LoadBalancer's
 #     class changed; a rate-limiting service of no pods, of no shards or more than a pod
 #     takes, of fewer than no copies, whose keys may take nothing, or whose key cap is more
-#     than half its memory limit, in any of the ways a limit is written, and, on an update,
+#     than half its memory limit, in any of the ways a limit is written, or asking for more
+#     of a resource than its limit of it (by an admission policy), and, on an update,
 #     its shards changed or left to their default; a PlatformDefaults not named default,
 #     an allowance of a selector of no requirement, for ControlPlanes or for what they
 #     watch, with a selector where it takes none or none where it takes one, of a scope it
-#     cannot allow, or of an operator Kubernetes does not have; a DataPlane naming a
+#     cannot allow, or of an operator Kubernetes does not have; a Gateway-first entry
+#     requesting more of a resource than its limit of it (by an admission policy); a DataPlane naming a
 #     Gateway beside a gateway or ingress of its own; a Gateway-first entry holding
 #     ingress, or two entries of one class; a key fetch's host in upper case, of a port,
 #     its wildcard not leftmost or alone, a host twice or more than 64, or plain http of a
 #     value other than Allow; rate limiting of a mode the DataPlane does not
 #     take or of none, a bound on keys with it disabled or that, with half as much again,
-#     its memory limit cannot hold (by an admission policy), the synchronous mode without how
+#     its memory limit cannot hold (by an admission policy), a request of a resource above
+#     its limit of it, however each is written (by another), the synchronous mode without how
 #     a request waits or that given in another mode, a wait without what decides an owner
 #     unheard, that in lower case, or of no time, a reconnect after no timeout, a wait
 #     without how pods are checked, checks of no interval, of no time, marking a pod down
@@ -246,6 +249,18 @@ admitted "a service's bound on keys at half its memory limit, in bytes" "$(servi
 refused "a service's bound on keys past half its memory limit" "at most half" "$(service_capped 512Mi 268435457)"
 refused "a service's bound on keys past half its memory limit, in bytes" "at most half" "$(service_capped 536870912 268435457)"
 refused "a service's bound on keys past half its memory limit, quoted bytes" "at most half" "$(service_capped '"536870912"' 268435457)"
+# `service_sized <resources>`: a rate-limiting service whose pods have those resources. A
+# request is at most its limit (05 §1), as an admission policy has it: the API server
+# refuses a pod asking for more than it may use. Waited for as the key cap's policy is.
+service_sized() { serving "{ resources: $1 }"; }
+for _ in $(seq 30); do
+    k apply --dry-run=server -f - <<<"$(service_sized '{ requests: { memory: 2Gi }, limits: { memory: 1Gi } }')" >/dev/null 2>&1 || break
+    sleep 2
+done
+admitted "a service's requests at their limits" "$(service_sized '{ requests: { cpu: "2", memory: 1Gi }, limits: { cpu: 2000m, memory: 1024Mi } }')"
+admitted "a service's request of one resource and limit of another" "$(service_sized '{ requests: { cpu: "64" }, limits: { memory: 1Gi } }')"
+refused "a service's memory request above its limit" "above it: memory" "$(service_sized '{ requests: { cpu: "2", memory: 2Gi }, limits: { memory: 1Gi } }')"
+refused "a service's CPU request above its limit, in bare integers" "above it: cpu" "$(service_sized '{ requests: { cpu: 3 }, limits: { cpu: 2 } }')"
 
 # What the PlatformDefaults' rules admit and refuse.
 platform_defaults() {
@@ -285,6 +300,25 @@ refused "a Gateway-first entry holding ingress" "unknown field" "$(platform_defa
       dataPlane: { ingress: { httpPort: 80, httpsPort: 443 } }')"
 refused "two Gateway-first entries of one class" "Duplicate value" "$(platform_defaults default 'spec:
   gatewayClasses: [{ name: payments }, { name: payments }]')"
+# `entries_sized <resources>`: PlatformDefaults of two Gateway-first entries, the second,
+# of class payments, with those resources. An entry's requests are held to their limits as
+# a DataPlane's are (05 §1), by an admission policy of its own, waited for as the others.
+entries_sized() {
+    platform_defaults default "spec:
+  gatewayClasses:
+    - name: web
+      dataPlane: { resources: { requests: { cpu: 500m }, limits: { cpu: '1' } } }
+    - name: payments
+      dataPlane: { resources: $1 }"
+}
+for _ in $(seq 30); do
+    k apply --dry-run=server -f - <<<"$(entries_sized '{ requests: { cpu: 3200m }, limits: { cpu: "3" } }')" >/dev/null 2>&1 || break
+    sleep 2
+done
+admitted "Gateway-first entries' requests at or below their limits" "$(entries_sized '{ requests: { cpu: 3200m, memory: 1Gi }, limits: { cpu: 3500m, memory: 1Gi } }')"
+admitted "a Gateway-first entry's request of one resource and limit of another" "$(entries_sized '{ requests: { cpu: "64" }, limits: { memory: 1Gi } }')"
+refused "a Gateway-first entry's CPU request above its limit" "not so of: payments" "$(entries_sized '{ requests: { cpu: 3200m }, limits: { cpu: "3" } }')"
+refused "a Gateway-first entry's memory request above its limit, in bytes" "not so of: payments" "$(entries_sized '{ requests: { memory: 1073741825 }, limits: { memory: 1Gi } }')"
 # `key_fetch <keyFetch>`: PlatformDefaults of that key fetch.
 key_fetch() { platform_defaults default "spec: { keyFetch: $1 }"; }
 admitted "PlatformDefaults of a key fetch's list and plain http" "$(key_fetch "{ hosts: [keycloak.auth.svc, '*.okta.com'], plainHttp: Allow }")"
@@ -390,6 +424,28 @@ admitted "a bound on keys its memory limit, in bytes, holds with half as much ag
 refused "a bound on keys its memory limit cannot hold with half as much again" "half as much again" "$(capped 512Mi 357913942)"
 refused "a bound on keys its memory limit, in bytes, cannot hold with half as much again" "half as much again" "$(capped 536870912 357913942)"
 refused "a bound on keys its memory limit, quoted bytes, cannot hold with half as much again" "half as much again" "$(capped '"536870912"' 357913942)"
+# `sized <resources>`: a DataPlane of Ingress whose pods have those resources. A request is
+# at most its limit (05 §1), as an admission policy has it: the API server refuses a pod
+# asking for more than it may use, and with it the Deployment the operator writes. Waited
+# for as the key cap's policy is.
+sized() {
+    data_plane public "  ingress: { httpPort: 80, httpsPort: 443 }
+  resources: $1"
+}
+for _ in $(seq 30); do
+    k apply --dry-run=server -f - <<<"$(sized '{ requests: { cpu: 3200m }, limits: { cpu: "3" } }')" >/dev/null 2>&1 || break
+    sleep 2
+done
+admitted "requests at their limits, however each is written" "$(sized '{ requests: { cpu: 3, memory: 1Gi, ephemeral-storage: "1073741824" }, limits: { cpu: 3000m, memory: 1024Mi, ephemeral-storage: 1Gi } }')"
+admitted "a CPU request below its limit and above it rounded down" "$(sized '{ requests: { cpu: 3200m }, limits: { cpu: 3500m } }')"
+admitted "a request of one resource and a limit of another" "$(sized '{ requests: { cpu: "64" }, limits: { memory: 1Gi } }')"
+admitted "requests of no limit" "$(sized '{ requests: { cpu: "64", memory: 64Gi } }')"
+admitted "limits of no request" "$(sized '{ limits: { cpu: "2", memory: 1Gi } }')"
+refused "a CPU request above its limit" "above it: cpu" "$(sized '{ requests: { cpu: 3200m }, limits: { cpu: "3" } }')"
+refused "a memory request above its limit" "above it: memory" "$(sized '{ requests: { cpu: "1", memory: 2Gi }, limits: { cpu: "2", memory: 1Gi } }')"
+refused "a request above its limit, in bare integers" "above it: memory" "$(sized '{ requests: { memory: 1073741825 }, limits: { memory: 1073741824 } }')"
+refused "a request in bytes above its limit as a quantity" "above it: memory" "$(sized '{ requests: { memory: 1073741825 }, limits: { memory: 1Gi } }')"
+refused "a request of another resource above its limit" "above it: ephemeral-storage" "$(sized '{ requests: { ephemeral-storage: 2Gi }, limits: { ephemeral-storage: 1Gi } }')"
 refused "the synchronous mode without how a request waits" "synchronous must be given" "$(limiting '{ mode: Synchronous }')"
 refused "how a request waits for its owner, in another mode" "synchronous must be given" "$(limiting "{ mode: Asynchronous, synchronous: $waits }")"
 refused "a synchronous wait without what decides an owner unheard" "spec.rateLimiting.synchronous.whenUnreachable" "$(limiting '{ mode: Synchronous, synchronous: { timeoutMs: 20, healthCheck: { intervalMs: 100, timeoutMs: 1000, misses: 3 } } }')"

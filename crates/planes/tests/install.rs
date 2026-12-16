@@ -3,7 +3,8 @@
 //! the port; the five ClusterRoles the operator binds, the control plane's rights on RateLimitPolicies
 //! among them, the admission policies on a control plane's
 //! Services, as the code names them, on generated DataPlanes, as `operator.yaml` names
-//! the operator's ServiceAccount, and on a DataPlane's key cap; and the operator itself,
+//! the operator's ServiceAccount, on a DataPlane's key cap, and on requests above their
+//! limits; and the operator itself,
 //! which grants by binding those five alone.
 
 #![allow(
@@ -479,6 +480,83 @@ fn the_service_key_cap_policy_judges_every_control_plane_stating_a_cap_and_a_lim
         rule.operations.as_deref(),
         Some(&["CREATE".to_owned(), "UPDATE".to_owned()][..])
     );
+}
+
+/// The resources' policies judge every DataPlane, PlatformDefaults and ControlPlane written
+/// that could state a request above its limit, by whomever, the operator among them: a
+/// pod asking for more than it may use is refused whoever wrote its resources (#856).
+#[test]
+fn the_resources_policies_judge_each_kind_stating_requests_beside_limits_and_are_bound() {
+    let policies = admission_policies();
+    let shipped: Vec<Admission> = serde_saphyr::from_multiple(&read("admission.yaml")).unwrap();
+    for (name, kind, states) in [
+        (
+            "edgerush-data-plane-resources",
+            "dataplanes",
+            "spec.resources.requests",
+        ),
+        (
+            "edgerush-platform-defaults-resources",
+            "platformdefaults",
+            "spec.gatewayClasses",
+        ),
+        (
+            "edgerush-rate-limiting-service-resources",
+            "controlplanes",
+            "service.resources.requests",
+        ),
+    ] {
+        let (_, conditions) = policies
+            .iter()
+            .find(|(policy, _)| policy == name)
+            .unwrap_or_else(|| panic!("the policy {name}"));
+        let [condition] = conditions.as_slice() else {
+            panic!("one condition: {conditions:?}");
+        };
+        assert!(condition.contains(states), "{name}: {condition}");
+        assert!(!condition.contains("userInfo"), "{name}: whoever writes it");
+        let spec = shipped
+            .iter()
+            .find_map(|object| match object {
+                Admission::ValidatingAdmissionPolicy(policy)
+                    if policy.metadata.name.as_deref() == Some(name) =>
+                {
+                    policy.spec.as_ref()
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}'s spec"));
+        assert_eq!(spec.failure_policy.as_deref(), Some("Fail"), "{name}");
+        let rules = spec
+            .match_constraints
+            .as_ref()
+            .and_then(|constraints| constraints.resource_rules.as_deref())
+            .unwrap_or_else(|| panic!("{name}'s rules"));
+        let [rule] = rules else {
+            panic!("one rule: {rules:?}");
+        };
+        assert_eq!(rule.resources.as_deref(), Some(&[kind.to_owned()][..]));
+        assert_eq!(
+            rule.operations.as_deref(),
+            Some(&["CREATE".to_owned(), "UPDATE".to_owned()][..])
+        );
+        // Each compares a request with the limit of its own name, as quantities.
+        let judged: Vec<&str> = spec
+            .variables
+            .iter()
+            .flatten()
+            .map(|variable| variable.expression.as_str())
+            .collect();
+        let [above] = judged.as_slice() else {
+            panic!("one variable: {judged:?}");
+        };
+        assert!(
+            above.contains("requests[name]")
+                && above.contains("limits[name]")
+                && above.contains("isGreaterThan"),
+            "{name}: {above}"
+        );
+    }
 }
 
 #[test]
