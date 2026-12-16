@@ -1,11 +1,16 @@
 //! The admission webhook's listener ([04 §3](../../../docs/04-control-plane.md)): HTTPS,
 //! its client asked for no certificate, as the API server presents none unless it is set up
-//! to, over HTTP/2 or HTTP/1.1. Each review, a `POST` to [`PATH`], is handed to the caller
-//! to answer: this knows nothing of what a review says.
+//! to, over HTTP/1.1 alone. Each review, a `POST` to [`PATH`], is handed to the caller to
+//! answer: this knows nothing of what a review says.
 //!
-//! Anyone in the cluster can reach it, so what a client can make it hold is bounded: a
-//! handshake within the API server's own wait, then [`Bounds`]. Whatever goes wrong with one
-//! connection is that connection's alone, and said to no one.
+//! HTTP/1.1 is all the API server speaks to a webhook behind a Service: it offers nothing
+//! else by ALPN. HTTP/2 would let one connection hold a body for each of its requests at
+//! once, hundreds of them, and keep a silent connection for ever (#846).
+//!
+//! Anyone in the cluster can reach it, so what one connection can make it hold is bounded:
+//! a handshake within the API server's own wait, a head of [`HEAD`] bytes, then
+//! [`Bounds`]. How many connections it holds is not, yet (#846). Whatever goes wrong with
+//! one connection is that connection's alone, and said to no one.
 
 use crate::accept;
 use boring::ssl::SslAcceptor;
@@ -15,7 +20,7 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::convert::Infallible;
 use std::pin::pin;
 use std::sync::Arc;
@@ -32,6 +37,12 @@ pub const PATH: &str = "/validate";
 /// on. Not the other listeners' bounds (#832): anyone finishes a handshake here, so what
 /// needs a bound is how many connections it holds (#846).
 const HANDSHAKE: Duration = Duration::from_secs(10);
+
+/// The longest head a request may have, in bytes (#846): the least hyper takes. A longer
+/// one is answered 431 and its connection closed. The API server's is a few hundred bytes,
+/// a few KiB with a token its admission config gives it; hyper's own default, 408 KiB,
+/// was held by every connection that sent one.
+pub const HEAD: usize = 8192;
 
 /// What a request may make the webhook hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,21 +104,14 @@ pub async fn serve(
             let Ok(Ok(stream)) = handshake.await else {
                 return;
             };
-            let h2 = stream.ssl().selected_alpn_protocol() == Some(b"h2");
-            let io = TokioIo::new(stream);
             let service = service_fn(move |request| respond(Arc::clone(&answer), bounds, request));
             // An error is the connection's end, whoever ended it.
-            if h2 {
-                let _ended = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                    .serve_connection(io, service)
-                    .await;
-            } else {
-                let _ended = hyper::server::conn::http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(bounds.deadline)
-                    .serve_connection(io, service)
-                    .await;
-            }
+            let _ended = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(bounds.deadline)
+                .max_buf_size(HEAD)
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
         });
     }
 }

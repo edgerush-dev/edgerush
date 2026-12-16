@@ -84,6 +84,8 @@ fn client(authority: &Authority, alpn: &[u8]) -> SslConnector {
 
 const HTTP1: &[u8] = b"\x08http/1.1";
 const H2: &[u8] = b"\x02h2";
+/// As curl and Go's clients offer: HTTP/2 first.
+const H2_THEN_HTTP1: &[u8] = b"\x02h2\x08http/1.1";
 
 async fn secured(
     address: &str,
@@ -122,53 +124,8 @@ fn post(path: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// The status, content type and body of `body` posted over HTTP/2.
-async fn h2(
-    address: &str,
-    tls: &SslConnector,
-    method: Method,
-    path: &str,
-    body: &[u8],
-) -> (StatusCode, String, String) {
-    let stream = secured(address, tls, "webhook.test").await.unwrap();
-    assert_eq!(stream.ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
-    let (mut client, connection) = ::h2::client::handshake(stream).await.unwrap();
-    let connected = tokio::spawn(connection);
-    let request = Request::builder()
-        .method(method)
-        .uri(format!("https://webhook.test{path}"))
-        .body(())
-        .unwrap();
-    let (response, mut sending) = client.send_request(request, false).unwrap();
-    // The webhook may answer before it reads the body, as it answers a method it does not
-    // serve, and end the stream: the body then has nowhere to go, and the answer is what is
-    // tested. A body that should have arrived and did not fails on the answer instead.
-    let _unless_answered_first = sending.send_data(Bytes::copy_from_slice(body), true);
-    let response = tokio::time::timeout(Duration::from_secs(5), response)
-        .await
-        .expect("no answer")
-        .unwrap();
-    let status = response.status();
-    let kind = response.headers()[CONTENT_TYPE]
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let mut received = response.into_body();
-    let mut read = Vec::new();
-    while let Some(data) = received.data().await {
-        let data = data.unwrap();
-        received
-            .flow_control()
-            .release_capacity(data.len())
-            .unwrap();
-        read.extend_from_slice(&data);
-    }
-    connected.abort();
-    (status, kind, String::from_utf8(read).unwrap())
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn a_review_posted_is_answered_as_the_caller_says_over_http1_or_http2() {
+async fn a_review_posted_is_answered_as_the_caller_says() {
     let authority = Authority::new("webhook");
     let webhook = Webhook::start(&authority, Bounds::default()).await;
     let said = http1(
@@ -194,19 +151,77 @@ async fn a_review_posted_is_answered_as_the_caller_says_over_http1_or_http2() {
         .await;
         assert!(said.ends_with("{\"length\":2}"), "{said}");
     }
-    let (status, kind, body) = h2(
+    assert_eq!(webhook.asked(), 3);
+    webhook.stop().await;
+}
+
+/// HTTP/2 is never chosen, whatever a client offers: one that offers it beside HTTP/1.1 has
+/// HTTP/1.1, one that offers it alone has nothing named, and is spoken HTTP/1.1 to, so that
+/// its HTTP/2 is never served (#846).
+#[tokio::test(flavor = "multi_thread")]
+async fn http2_is_never_chosen_whatever_is_offered() {
+    let authority = Authority::new("webhook");
+    let webhook = Webhook::start(&authority, Bounds::default()).await;
+    let chosen = secured(
         &webhook.address,
-        &client(&authority, H2),
-        Method::POST,
-        PATH,
-        b"{\"b\":22}",
+        &client(&authority, H2_THEN_HTTP1),
+        "webhook.test",
+    )
+    .await
+    .unwrap()
+    .ssl()
+    .selected_alpn_protocol()
+    .map(<[u8]>::to_vec);
+    assert_eq!(chosen.as_deref(), Some(&b"http/1.1"[..]));
+    let said = http1(
+        &webhook.address,
+        &client(&authority, H2_THEN_HTTP1),
+        &post(PATH, "{}"),
     )
     .await;
-    assert_eq!(
-        (status, kind.as_str(), body.as_str()),
-        (StatusCode::OK, "application/json", "{\"length\":8}")
+    assert!(said.ends_with("{\"length\":2}"), "{said}");
+    let alone = secured(&webhook.address, &client(&authority, H2), "webhook.test")
+        .await
+        .unwrap();
+    assert_eq!(alone.ssl().selected_alpn_protocol(), None);
+    drop(alone);
+    // HTTP/2 spoken all the same, its preface and a request: never answered as one, and the
+    // connection closed.
+    let said = http1(
+        &webhook.address,
+        &client(&authority, H2),
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00",
+    )
+    .await;
+    assert!(!said.contains(" 200 "), "{said:?}");
+    assert_eq!(webhook.asked(), 1);
+    webhook.stop().await;
+}
+
+/// A head of [`HEAD`] bytes is read; one longer is answered 431, never handed on, and the
+/// connection closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_past_its_bound_is_refused_and_never_handed_on() {
+    let authority = Authority::new("webhook");
+    let webhook = Webhook::start(&authority, Bounds::default()).await;
+    let tls = client(&authority, HTTP1);
+    let head = |padding: usize| {
+        format!(
+            "POST {PATH} HTTP/1.1\r\nhost: webhook.test\r\nx-padding: {}\r\n\
+             content-length: 2\r\nconnection: close\r\n\r\n{{}}",
+            "p".repeat(padding)
+        )
+        .into_bytes()
+    };
+    // Well within it, as a token an admission config gives the API server can make one.
+    let said = http1(&webhook.address, &tls, &head(HEAD / 2)).await;
+    assert!(said.ends_with("{\"length\":2}"), "{said}");
+    let said = http1(&webhook.address, &tls, &head(HEAD)).await;
+    assert!(
+        said.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+        "{said}"
     );
-    assert_eq!(webhook.asked(), 4);
+    assert_eq!(webhook.asked(), 1);
     webhook.stop().await;
 }
 
@@ -291,15 +306,13 @@ async fn another_path_or_method_is_no_review_and_never_handed_on() {
         said.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
         "{said}"
     );
-    let (status, ..) = h2(
-        &webhook.address,
-        &client(&authority, H2),
-        Method::PUT,
-        PATH,
-        b"{}",
-    )
-    .await;
-    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let put = b"PUT /validate HTTP/1.1\r\nhost: webhook.test\r\ncontent-length: 2\r\n\
+                connection: close\r\n\r\n{}";
+    let said = http1(&webhook.address, &tls, put).await;
+    assert!(
+        said.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+        "{said}"
+    );
     assert_eq!(webhook.asked(), 0);
     webhook.stop().await;
 }
@@ -347,15 +360,6 @@ async fn a_body_over_the_bound_is_refused_and_never_handed_on() {
         said.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
         "{said}"
     );
-    let (status, ..) = h2(
-        &webhook.address,
-        &client(&authority, H2),
-        Method::POST,
-        PATH,
-        over.as_bytes(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(webhook.asked(), 1);
     webhook.stop().await;
 }
@@ -423,18 +427,29 @@ async fn its_client_needs_no_certificate_and_one_replaced_serves_the_next_connec
 async fn stopping_ends_the_connections_still_open() {
     let authority = Authority::new("webhook");
     let webhook = Webhook::start(&authority, Bounds::default()).await;
-    // An HTTP/2 connection, kept open, as the API server keeps its own.
-    let stream = secured(&webhook.address, &client(&authority, H2), "webhook.test")
+    // A connection kept open once answered, as the API server keeps its own.
+    let mut stream = secured(&webhook.address, &client(&authority, HTTP1), "webhook.test")
         .await
         .unwrap();
-    let (_client, connection) = ::h2::client::handshake(stream).await.unwrap();
-    let connected = tokio::spawn(connection);
+    let kept =
+        format!("POST {PATH} HTTP/1.1\r\nhost: webhook.test\r\ncontent-length: 2\r\n\r\n{{}}");
+    stream.write_all(kept.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let mut buffer = [0; 4096];
+    while !answer.ends_with(b"{\"length\":2}") {
+        let count = stream.read(&mut buffer).await.unwrap();
+        assert!(count > 0, "closed before its answer");
+        answer.extend_from_slice(&buffer[..count]);
+    }
+    let connected = tokio::spawn(async move {
+        // Until the webhook ends it, with TLS's goodbye or without.
+        while let Ok(1..) = stream.read(&mut buffer).await {}
+    });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!connected.is_finished());
     webhook.stop().await;
     tokio::time::timeout(Duration::from_secs(5), connected)
         .await
         .expect("the connection was left open")
-        .unwrap()
-        .unwrap_or_default();
+        .unwrap();
 }

@@ -43,8 +43,9 @@ pub enum TlsError {
 /// HTTP/2, as gRPC is spoken, in ALPN's form.
 const H2: &[u8] = b"\x02h2";
 
-/// HTTP/2, then HTTP/1.1, in ALPN's form: what the webhook speaks, as its client offers.
-const H2_OR_H1: &[u8] = b"\x02h2\x08http/1.1";
+/// HTTP/1.1 in ALPN's form: all the webhook speaks, and all the API server offers a
+/// webhook behind a Service (#846).
+const HTTP1: &[u8] = b"\x08http/1.1";
 
 /// The control plane's TLS: it refuses a data plane without a certificate its authorities
 /// vouch for.
@@ -138,8 +139,7 @@ fn carrying(peer: &str) -> impl Fn(bool, &mut X509StoreContextRef) -> bool + Sen
 }
 
 /// The admission webhook's TLS: it asks its client for no certificate, as the API server
-/// presents none unless it is set up to (04 §3), and speaks HTTP/2 or HTTP/1.1, as it is
-/// offered.
+/// presents none unless it is set up to (04 §3), and speaks HTTP/1.1 alone.
 ///
 /// # Errors
 ///
@@ -149,9 +149,10 @@ pub fn webhook_acceptor(certificate: &Certificate) -> Result<SslAcceptor, TlsErr
     let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).map_err(setup)?;
     presenting(&mut builder, certificate)?;
     builder.set_verify(SslVerifyMode::NONE);
-    // A client that offers neither is spoken HTTP/1.1 to, as one that offers nothing is.
+    // A client that offers only something else, HTTP/2 among them, has no protocol named
+    // and is spoken HTTP/1.1 to, as one that offers nothing is.
     builder.set_alpn_select_callback(|_ssl, offered| {
-        select_next_proto(H2_OR_H1, offered).ok_or(AlpnError::NOACK)
+        select_next_proto(HTTP1, offered).ok_or(AlpnError::NOACK)
     });
     Ok(builder.build())
 }
