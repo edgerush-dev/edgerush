@@ -323,3 +323,133 @@ metadata:
 spec:
   policyName: edgerush-rate-limiting-service-key-cap
   validationActions: [Deny]
+---
+# A DataPlane's pods ask for no more of a resource than their limit of it (docs/05 §1):
+# the API server refuses a pod whose request is above its limit, so the Deployment the
+# operator writes for such a DataPlane would be refused, and it would get no pods. Here
+# for the reason the key cap's policy is: the CRD's CEL rules cannot read a quantity.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: edgerush-data-plane-resources
+  labels: { app.kubernetes.io/part-of: edgerush }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [gateway.edgerush.dev]
+        apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE]
+        resources: [dataplanes]
+  matchConditions:
+    - name: requests-beside-limits
+      expression: >-
+        has(object.spec.resources) && has(object.spec.resources.requests) &&
+        has(object.spec.resources.limits)
+  variables:
+    # Each resource requested above its limit; a quantity, or a bare integer, read as one.
+    - name: above
+      expression: >-
+        object.spec.resources.requests.filter(name, name in object.spec.resources.limits &&
+        quantity(string(object.spec.resources.requests[name])).isGreaterThan(quantity(string(object.spec.resources.limits[name]))))
+  validations:
+    - expression: size(variables.above) == 0
+      message: each of resources.requests must be at most its limit in resources.limits
+      messageExpression: "'each of resources.requests must be at most its limit in resources.limits; above it: ' + variables.above.join(', ')"
+      reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: edgerush-data-plane-resources
+  labels: { app.kubernetes.io/part-of: edgerush }
+spec:
+  policyName: edgerush-data-plane-resources
+  validationActions: [Deny]
+---
+# A Gateway-first entry's dataPlane is what a DataPlane generated for a Gateway of its
+# class starts from (docs/05 §4), so its requests are held to their limits as a DataPlane's
+# are, above: the operator's write of a DataPlane made from an entry that is not would be
+# refused, which only the operator's log would say.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: edgerush-platform-defaults-resources
+  labels: { app.kubernetes.io/part-of: edgerush }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [gateway.edgerush.dev]
+        apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE]
+        resources: [platformdefaults]
+  matchConditions:
+    - name: gateway-first-entries
+      expression: has(object.spec) && has(object.spec.gatewayClasses)
+  variables:
+    # Each class whose entry requests a resource above its limit.
+    - name: above
+      expression: >-
+        object.spec.gatewayClasses.filter(entry, has(entry.dataPlane) && has(entry.dataPlane.resources) &&
+        has(entry.dataPlane.resources.requests) && has(entry.dataPlane.resources.limits) &&
+        entry.dataPlane.resources.requests.exists(name, name in entry.dataPlane.resources.limits &&
+        quantity(string(entry.dataPlane.resources.requests[name])).isGreaterThan(quantity(string(entry.dataPlane.resources.limits[name])))))
+        .map(entry, entry.name)
+  validations:
+    - expression: size(variables.above) == 0
+      message: each of a gatewayClasses entry's dataPlane.resources.requests must be at most its limit in resources.limits
+      messageExpression: "'each of a gatewayClasses entry\\'s dataPlane.resources.requests must be at most its limit in resources.limits; not so of: ' + variables.above.join(', ')"
+      reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: edgerush-platform-defaults-resources
+  labels: { app.kubernetes.io/part-of: edgerush }
+spec:
+  policyName: edgerush-platform-defaults-resources
+  validationActions: [Deny]
+---
+# A rate-limiting service's pods ask for no more of a resource than their limit of it
+# either (docs/05 §1): its Deployment would be refused as a DataPlane's would, above.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: edgerush-rate-limiting-service-resources
+  labels: { app.kubernetes.io/part-of: edgerush }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [gateway.edgerush.dev]
+        apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE]
+        resources: [controlplanes]
+  matchConditions:
+    - name: requests-beside-limits
+      expression: >-
+        has(object.spec.rateLimiting) && has(object.spec.rateLimiting.service) &&
+        has(object.spec.rateLimiting.service.resources) &&
+        has(object.spec.rateLimiting.service.resources.requests) &&
+        has(object.spec.rateLimiting.service.resources.limits)
+  variables:
+    # Each resource requested above its limit; a quantity, or a bare integer, read as one.
+    - name: above
+      expression: >-
+        object.spec.rateLimiting.service.resources.requests.filter(name, name in object.spec.rateLimiting.service.resources.limits &&
+        quantity(string(object.spec.rateLimiting.service.resources.requests[name])).isGreaterThan(quantity(string(object.spec.rateLimiting.service.resources.limits[name]))))
+  validations:
+    - expression: size(variables.above) == 0
+      message: each of rateLimiting.service.resources.requests must be at most its limit in resources.limits
+      messageExpression: "'each of rateLimiting.service.resources.requests must be at most its limit in resources.limits; above it: ' + variables.above.join(', ')"
+      reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: edgerush-rate-limiting-service-resources
+  labels: { app.kubernetes.io/part-of: edgerush }
+spec:
+  policyName: edgerush-rate-limiting-service-resources
+  validationActions: [Deny]

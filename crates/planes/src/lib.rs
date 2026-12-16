@@ -7,9 +7,9 @@
 //! ClusterRoles, the only rights the operator ever grants, by `bind` (05 §2); the
 //! admission policies, that refuse `externalIPs` on a Service a control plane writes, any
 //! Service or Secret it writes beyond its own namespace that is not its own, a
-//! generated DataPlane written by anyone but the operator, and a DataPlane whose key cap
-//! its memory limit cannot hold; and the operator itself, its
-//! rights and its Deployment. The
+//! generated DataPlane written by anyone but the operator, a DataPlane whose key cap
+//! its memory limit cannot hold, and pods' resources requesting more than their limit;
+//! and the operator itself, its rights and its Deployment. The
 //! CRDs are written by hand, and the types here are written from them by `edgerush-crdgen`,
 //! as Gateway API's are ([02 §7](../../../docs/02-architecture.md)); the DataPlane's
 //! `spec.gateway` holds the Gateway's own fields, copied from Gateway API's CRD, and a
