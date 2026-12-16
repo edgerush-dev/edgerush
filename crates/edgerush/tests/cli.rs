@@ -1235,6 +1235,37 @@ fn what_every_worker_counts_is_added_up_in_one_scrape() -> io::Result<()> {
     Ok(())
 }
 
+/// A data plane that answers a readiness probe shows the probe's connections in its scrape,
+/// though a thread of their own counts them (#844).
+#[test]
+fn the_readiness_probes_connections_are_in_the_scrape() -> io::Result<()> {
+    let file = scratch("probes-scraped.yaml");
+    std::fs::write(&file, config("127.0.0.1:0", "up", None))?;
+    let mut harness = Harness::start(&[
+        "--config",
+        &file,
+        "--workers",
+        "1",
+        "--health",
+        "127.0.0.1:0",
+        "--metrics",
+        "127.0.0.1:0",
+    ])?;
+    let health = harness.address_after("readiness is on ");
+    let metrics = harness.address_after("metrics are on ");
+    assert!(matches!(status(health, "/ready")?, 200 | 503));
+    let scrape = get(metrics, "/metrics")?;
+    assert!(
+        scrape.contains("\n# TYPE edgerush_readiness_connections gauge\n"),
+        "{scrape}"
+    );
+    assert!(
+        scrape.contains("\nedgerush_readiness_connections_given_up_total 0\n"),
+        "{scrape}"
+    );
+    Ok(())
+}
+
 /// Told to stop, the harness drains (03 §10): a request under way is answered, saying the
 /// connection closes; nothing new is taken; and the process exits once the last
 /// connection has gone.

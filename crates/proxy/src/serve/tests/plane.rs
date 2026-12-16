@@ -29,6 +29,25 @@ fn filed_under(proxy: &Proxy, upstream: usize) -> u64 {
         .key()
 }
 
+/// What the process counts outside the data plane is written at the end of every scrape, as
+/// it is when the scrape is asked; the first given stays.
+#[test]
+fn what_the_process_counts_beside_it_ends_every_scrape() {
+    let proxy = Proxy::new(upstreams(&[("web", "127.0.0.1:1")]), NonZeroUsize::MIN).unwrap();
+    let own = proxy.metrics();
+    assert!(!own.contains("beside"), "{own}");
+    let counted = Arc::new(std::sync::atomic::AtomicU64::new(3));
+    let read = Arc::clone(&counted);
+    proxy.show_beside(move || {
+        let counted = read.load(std::sync::atomic::Ordering::Relaxed);
+        format!("edgerush_beside_total {counted}\n")
+    });
+    assert_eq!(proxy.metrics(), format!("{own}edgerush_beside_total 3\n"));
+    counted.store(4, std::sync::atomic::Ordering::Relaxed);
+    proxy.show_beside(|| "edgerush_another_total 1\n".to_owned());
+    assert_eq!(proxy.metrics(), format!("{own}edgerush_beside_total 4\n"));
+}
+
 /// Reconciling happens where a config is published, so a real reload keeps what has
 /// not changed and retires what has gone — not only the reconciler asked on its own.
 #[test]

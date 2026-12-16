@@ -23,7 +23,8 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 prost.workspace = true
-# The listeners that take handshakes, bound with a backlog of their own (`handshakes`, #832).
+# The listeners bound with a backlog of their own (`listening`; #832), and the readiness
+# probe's with a receive buffer of its own (#844).
 socket2.workspace = true
 thiserror.workspace = true
 # "macros": a stream waits on the offers, the data plane and the control plane's stopping

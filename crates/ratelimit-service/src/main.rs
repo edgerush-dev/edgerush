@@ -309,8 +309,13 @@ async fn serve(
     // Its backlog what its one thread clears in about half a caller's second (#832).
     let listener = handshakes::listen(args.listen, handshakes::backlog(cpus.quota))?;
     let listener = TcpListener::from_std(listener)?;
-    let metrics = bound("metrics", args.metrics).await?;
-    let health = bound("readiness", args.health).await?;
+    let metrics = bound("metrics", args.metrics, |at| {
+        let listener = std::net::TcpListener::bind(at)?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    })?;
+    // Its backlog and its connections' receive buffer the readiness probe's own (#844).
+    let health = bound("readiness", args.health, health::listen)?;
     let (serving, dial) = match tls {
         Some((serving, dialling)) => (Some(serving), Dial::Secured(dialling)),
         None => (None, Dial::Plain),
@@ -350,12 +355,17 @@ async fn serve(
     stop.run(pod).await
 }
 
-/// A listener for `what` at `at`, if the file says one, said as it is opened.
-async fn bound(what: &str, at: Option<SocketAddr>) -> std::io::Result<Option<TcpListener>> {
+/// A listener for `what` at `at`, if the file says one, opened by `listen` and said as it
+/// is.
+fn bound(
+    what: &str,
+    at: Option<SocketAddr>,
+    listen: impl FnOnce(SocketAddr) -> std::io::Result<std::net::TcpListener>,
+) -> std::io::Result<Option<TcpListener>> {
     let Some(at) = at else {
         return Ok(None);
     };
-    let listener = TcpListener::bind(at).await?;
+    let listener = TcpListener::from_std(listen(at)?)?;
     eprintln!("edgerush-ratelimit-service: {what} on {at}");
     Ok(Some(listener))
 }
@@ -378,17 +388,26 @@ impl Running {
     /// stop: it then hands its shards on while it still serves, and stops once drained. A
     /// store's task that ends untold ends it too, failed ([`until_ended`]).
     async fn run(self, pod: StorePod) -> Result<(), Box<dyn std::error::Error>> {
+        // Its readiness probe's connections, shown with its metrics where it answers one.
+        let probes = self.health.as_ref().map(|_| health::Connections::new());
         if let Some(listener) = self.metrics {
             // Its handshakes shown where it takes them, served with TLS.
             let handshakes = self.serving.as_ref().map(|_| Arc::clone(&self.handshakes));
-            tokio::spawn(scrape::serve_store(listener, pod.clone(), handshakes));
+            let probes = probes.clone();
+            tokio::spawn(scrape::serve_store(
+                listener,
+                pod.clone(),
+                handshakes,
+                probes,
+            ));
         }
-        if let Some(listener) = self.health {
+        if let (Some(listener), Some(probes)) = (self.health, probes) {
             // Answered as its store's task last said, for as long as the process runs.
             tokio::spawn(health::serve(
                 listener,
                 pod.readiness(),
                 health::DEADLINE,
+                probes,
                 std::future::pending(),
             ));
         }

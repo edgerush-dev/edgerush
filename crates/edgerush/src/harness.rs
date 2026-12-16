@@ -29,7 +29,7 @@
 //! Unix has; a single worker has the port to itself and needs nothing of the kind, so
 //! that is the shape the harness runs in on Windows.
 
-use crate::bind::{Port, Refused, datagrams, listen, listen_both};
+use crate::bind::{Port, Refused, datagrams, listen, listen_both, listen_for_probes};
 use crate::config_file::Problems;
 use crate::config_file::{ConfigFile, Rejected};
 use crate::essential::{Ended, Essential, Told};
@@ -430,15 +430,19 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
     // Before anything is waited for, the first config above all, so that a probe is
     // answered 503 meanwhile rather than refused, and a port that is taken stops the process
     // before it has waited for anything.
-    let ready = match health {
+    let (ready, probes) = match health {
         Some(address) => {
-            let socket = open("readiness".to_owned(), address, Port::Own)?;
+            let socket = listen_for_probes(address).map_err(|error| Failure::Listen {
+                what: "readiness".to_owned(),
+                address,
+                error,
+            })?;
             let address = socket.local_addr().map_err(Failure::Runtime)?;
-            let ready = readiness(socket, &stopping).map_err(Failure::Runtime)?;
+            let (ready, probes) = readiness(socket, &stopping).map_err(Failure::Runtime)?;
             say(stderr, format_args!("readiness is on {address}"));
-            Some(ready)
+            (Some(ready), Some(probes))
         }
-        None => None,
+        None => (None, None),
     };
     let mut gateway: Vec<std::net::IpAddr> = Vec::new();
     // Where the stream, if the config comes from one, hears what is served of its listeners.
@@ -504,6 +508,11 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
             error,
         })?;
     let _first = logged.set(Arc::clone(&proxy));
+    // The readiness probe's connections, which its own thread counts, in every scrape (#844).
+    if let Some(probes) = probes {
+        proxy
+            .show_beside(move || edgerush_control_service::health::exposition("edgerush", &probes));
+    }
     // Before anything is discovered or resolved, so that nothing is sent to these first.
     let pod_ips = std::env::var("POD_IPS").ok();
     let mut denied = denied(
@@ -1544,17 +1553,23 @@ fn scrapes(
 /// Answers readiness probes on `socket` ([`edgerush_control_service::health`]), on a small
 /// runtime and a thread of their own, as scrapes are, so that a worker saturated with
 /// requests cannot make the data plane look unready; 503 until the sender returned says
-/// otherwise. Told on `tell` if it ever ends ([`crate::essential`]).
+/// otherwise, and what its connections come to. Told on `tell` if it ever ends
+/// ([`crate::essential`]).
 fn readiness(
     socket: std::net::TcpListener,
     tell: &Sender<Told>,
-) -> io::Result<tokio::sync::watch::Sender<bool>> {
+) -> io::Result<(
+    tokio::sync::watch::Sender<bool>,
+    Arc<edgerush_control_service::health::Connections>,
+)> {
     let runtime = Builder::new_current_thread().enable_all().build()?;
     // The socket is handed to the runtime that is entered, as the scrapes' is.
     let entered = runtime.enter();
     let socket = TcpListener::from_std(socket)?;
     drop(entered);
     let (ready, answered) = tokio::sync::watch::channel(false);
+    let connections = edgerush_control_service::health::Connections::new();
+    let counted = Arc::clone(&connections);
     let tell = tell.clone();
     thread::Builder::new()
         .name("readiness".to_owned())
@@ -1564,11 +1579,12 @@ fn readiness(
                 socket,
                 answered,
                 edgerush_control_service::health::DEADLINE,
+                counted,
                 std::future::pending(),
             ));
             essential.finished();
         })?;
-    Ok(ready)
+    Ok((ready, connections))
 }
 
 /// Probes the upstreams that ask for health checks, on a runtime and a thread of their

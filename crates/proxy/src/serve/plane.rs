@@ -119,6 +119,16 @@ impl std::fmt::Debug for Egress {
     }
 }
 
+/// What writes, at each scrape, what the process counts outside the data plane
+/// ([`Proxy::show_beside`]).
+pub(crate) struct Beside(Box<dyn Fn() -> String + Send + Sync>);
+
+impl std::fmt::Debug for Beside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Beside").finish_non_exhaustive()
+    }
+}
+
 /// Each upstream's endpoints, by position, and the addresses refused it, by position.
 #[derive(PartialEq, Eq)]
 struct Endpointed {
@@ -675,7 +685,16 @@ impl Proxy {
             namespaces,
             names,
             denied: Mutex::default(),
+            beside: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Has `shown` written at the end of every scrape from now on: what the data plane's
+    /// process counts outside it, its readiness probe's connections, in the Prometheus text
+    /// format, families no scrape of the data plane's own has. Asked at each scrape's
+    /// rendering, away from the workers. The first given stays: a second is not taken.
+    pub fn show_beside(&self, shown: impl Fn() -> String + Send + Sync + 'static) {
+        let _first = self.beside.set(Beside(Box::new(shown)));
     }
 
     /// The listeners' slots, each named by the listener whose sockets it holds, if one's
@@ -1256,6 +1275,9 @@ impl Proxy {
             if let Some(synchronous) = synchronous {
                 scrape.push_str(&synchronous.render_stats());
             }
+        }
+        if let Some(Beside(shown)) = self.beside.get() {
+            scrape.push_str(&shown());
         }
         scrape
     }

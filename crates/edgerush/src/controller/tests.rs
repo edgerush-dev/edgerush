@@ -2307,7 +2307,7 @@ async fn a_certificate_handed_out_expired_is_said_and_its_expiry_scraped() {
             stream: None,
             webhook: None,
             metrics: Some(listener),
-            health: None,
+            health: Some(health::listen("127.0.0.1:0".parse().unwrap()).unwrap()),
             peers: None,
         },
         move |lines| {
@@ -2338,6 +2338,46 @@ async fn a_certificate_handed_out_expired_is_said_and_its_expiry_scraped() {
         ),
         "{scraped}"
     );
+    // Its readiness probe's connections, where it answers one (#844).
+    assert!(
+        scraped.contains("\nedgerush_control_plane_readiness_connections 0\n"),
+        "{scraped}"
+    );
+    assert!(
+        scraped.contains("\nedgerush_control_plane_readiness_connections_given_up_total 0\n"),
+        "{scraped}"
+    );
+}
+
+/// What is read as the metrics are asked shows each listener's handshakes and the readiness
+/// probe's connections, each only where it is served.
+#[test]
+fn only_what_is_served_is_read_as_the_metrics_are_asked() {
+    let (stream, peers) = (Handshakes::new(), Handshakes::new());
+    let probes = health::Connections::new();
+    assert_eq!(read_as_asked(None, None, None), "");
+    let read = read_as_asked(None, None, Some(&probes));
+    assert!(
+        read.starts_with("# HELP edgerush_control_plane_readiness_connections "),
+        "{read}"
+    );
+    assert!(!read.contains("handshakes"), "{read}");
+    let read = read_as_asked(Some(&stream), None, None);
+    assert!(
+        read.contains("\nedgerush_control_plane_handshakes{listener=\"stream\"} 0\n"),
+        "{read}"
+    );
+    assert!(!read.contains("peers"), "{read}");
+    assert!(!read.contains("readiness"), "{read}");
+    let read = read_as_asked(Some(&stream), Some(&peers), Some(&probes));
+    for shown in [
+        "\nedgerush_control_plane_handshakes{listener=\"stream\"} 0\n",
+        "\nedgerush_control_plane_handshakes{listener=\"peers\"} 0\n",
+        "\nedgerush_control_plane_readiness_connections 0\n",
+        "\nedgerush_control_plane_readiness_connections_given_up_total 0\n",
+    ] {
+        assert!(read.contains(shown), "{shown}: {read}");
+    }
 }
 
 /// Whether a TLS connection to the webhook at `address`, trusting `authority`, is made to

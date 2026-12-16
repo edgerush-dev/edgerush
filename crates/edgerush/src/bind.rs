@@ -23,6 +23,27 @@ pub(crate) enum Port {
 /// well, so that `[::]` is every address whatever the host's default
 /// (`net.ipv6.bindv6only`) says.
 pub(crate) fn listen(address: SocketAddr, port: Port) -> io::Result<TcpListener> {
+    listening(address, port, BACKLOG, None)
+}
+
+/// Listens on `address`, a port of its own, for the readiness probe
+/// ([`edgerush_control_service::health`], 03 §10): as [`listen`] does, with the probe's own
+/// backlog and its connections' receive buffer, which they have from the listener as they
+/// come, so that one that sends what nobody reads holds little of the kernel's memory
+/// (#844).
+pub(crate) fn listen_for_probes(address: SocketAddr) -> io::Result<TcpListener> {
+    use edgerush_control_service::health::{BACKLOG, RECEIVE_BUFFER};
+    listening(address, Port::Own, BACKLOG, Some(RECEIVE_BUFFER))
+}
+
+/// A socket listening on `address` with a backlog of `backlog`, and `receive` bytes asked
+/// for as its connections' receive buffer where one is given.
+fn listening(
+    address: SocketAddr,
+    port: Port,
+    backlog: i32,
+    receive: Option<usize>,
+) -> io::Result<TcpListener> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::STREAM,
@@ -39,9 +60,13 @@ pub(crate) fn listen(address: SocketAddr, port: Port) -> io::Result<TcpListener>
     if port == Port::Shared {
         share(&socket)?;
     }
+    // Before it listens: a connection has what its listener had as it came.
+    if let Some(receive) = receive {
+        socket.set_recv_buffer_size(receive)?;
+    }
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
-    socket.listen(BACKLOG)?;
+    socket.listen(backlog)?;
     Ok(socket.into())
 }
 
@@ -189,6 +214,32 @@ mod tests {
     fn an_ipv4_address_is_listened_on_as_it_is() {
         let socket = listen("127.0.0.1:0".parse().unwrap(), Port::Own).unwrap();
         TcpStream::connect(("127.0.0.1", port_of(&socket))).unwrap();
+    }
+
+    /// What a connection `socket` takes has as its receive buffer.
+    fn receive_buffer_of_one_taken(socket: &TcpListener) -> usize {
+        socket.set_nonblocking(false).unwrap();
+        let _caller = TcpStream::connect(("127.0.0.1", port_of(socket))).unwrap();
+        let (taken, _) = socket.accept().unwrap();
+        socket2::SockRef::from(&taken).recv_buffer_size().unwrap()
+    }
+
+    /// The readiness probe's listener gives each connection the probe's small receive
+    /// buffer (the kernel keeps twice what is asked for on Linux), on IPv4 and IPv6 alike
+    /// as every listener here; another listener's connections have the system's own.
+    #[test]
+    fn the_probes_listener_gives_its_connections_the_small_receive_buffer() {
+        use edgerush_control_service::health::RECEIVE_BUFFER;
+        let probes = listen_for_probes("[::]:0".parse().unwrap()).unwrap();
+        TcpStream::connect(("::1", port_of(&probes))).unwrap();
+        let held = receive_buffer_of_one_taken(&probes);
+        assert!(
+            (RECEIVE_BUFFER..=2 * RECEIVE_BUFFER).contains(&held),
+            "{held}"
+        );
+        let other = listen("127.0.0.1:0".parse().unwrap(), Port::Own).unwrap();
+        let held = receive_buffer_of_one_taken(&other);
+        assert!(held >= 32 * 1024, "{held}");
     }
 
     #[test]

@@ -1832,18 +1832,30 @@ async fn a_pods_readiness_and_scrape_are_served_as_its_store_has_them() {
     let addresses = unformed(&mut cluster, 1..=3).await;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let scraped_at = listener.local_addr().unwrap();
-    tokio::spawn(scrape::serve_store(listener, cluster.pod(1).clone(), None));
+    let probes = health::Connections::new();
+    tokio::spawn(scrape::serve_store(
+        listener,
+        cluster.pod(1).clone(),
+        None,
+        Some(Arc::clone(&probes)),
+    ));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let at = listener.local_addr().unwrap();
     tokio::spawn(health::serve(
         listener,
         cluster.pod(1).readiness(),
         health::DEADLINE,
+        probes,
         std::future::pending(),
     ));
     assert_eq!(get(at, "/ready").await.map(|(status, _)| status), Some(503));
     let (status, scraped) = get(scraped_at, "/metrics").await.unwrap();
     assert_eq!(status, 200);
+    // Its readiness probe's connections beside its store's own (#844).
+    assert!(
+        scraped.contains("\nedgerush_rate_limit_pod_readiness_connections_given_up_total 0\n"),
+        "{scraped}"
+    );
     assert!(
         scraped.contains("edgerush_rate_limit_pod_serving 0\n"),
         "{scraped}"

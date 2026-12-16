@@ -433,6 +433,9 @@ pub struct Proxy {
     /// The addresses discovered or resolved that are not sent to, beside the ranges none
     /// is, and who is told of each as it comes to be refused ([`Proxy::deny`]).
     denied: std::sync::Mutex<plane::Egress>,
+    /// What its process counts outside it, written at the end of every scrape
+    /// ([`Proxy::show_beside`]).
+    beside: std::sync::OnceLock<plane::Beside>,
 }
 
 /// What a data plane's rate-limiting keys may hold: the cap where its config leaves it to

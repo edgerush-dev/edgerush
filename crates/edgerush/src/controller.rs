@@ -426,8 +426,9 @@ pub(crate) fn command(
         },
         None => None,
     };
+    // Its backlog and its connections' receive buffer the readiness probe's own (#844).
     let health = match options.health {
-        Some(address) => match std::net::TcpListener::bind(address) {
+        Some(address) => match health::listen(address) {
             Ok(listener) => Some(listener),
             Err(error) => return writeln!(stderr, "error: {address}: {error}").map_or(1, |()| 1),
         },
@@ -1047,6 +1048,34 @@ struct OwnPods {
     control_plane: String,
 }
 
+/// The metrics read as they are asked, of what changes too often to hand on each change:
+/// the handshakes of the `stream`'s listener and of the replicas' (`peers`), and the
+/// readiness probe's connections (`probes`), each where it is served.
+fn read_as_asked(
+    stream: Option<&Handshakes>,
+    peers: Option<&Handshakes>,
+    probes: Option<&health::Connections>,
+) -> String {
+    let of_stream: &[(&str, &str)] = &[("listener", "stream")];
+    let of_peers: &[(&str, &str)] = &[("listener", "peers")];
+    let mut shown = Vec::new();
+    if let Some(stream) = stream {
+        shown.push((of_stream, stream));
+    }
+    if let Some(peers) = peers {
+        shown.push((of_peers, peers));
+    }
+    let mut read = if shown.is_empty() {
+        String::new()
+    } else {
+        handshakes::exposition("edgerush_control_plane", &shown)
+    };
+    if let Some(probes) = probes {
+        read.push_str(&health::exposition("edgerush_control_plane", probes));
+    }
+    read
+}
+
 /// What the control plane serves, besides writing status.
 struct Listeners {
     /// The config stream, if it is served.
@@ -1157,27 +1186,25 @@ async fn control_until(
     // (#832).
     let stream_handshakes = Handshakes::new();
     let peers_handshakes = Handshakes::new();
-    let handshakes_shown = {
-        let (stream, peers) = (
+    // The readiness probe's connections, shown with them where it is answered (#844).
+    let probes = health::Connections::new();
+    let read_as_asked = {
+        let (stream, peers, probes) = (
             Arc::clone(&stream_handshakes),
             Arc::clone(&peers_handshakes),
+            Arc::clone(&probes),
         );
-        let (streaming, sharing) = (listeners.stream.is_some(), listeners.peers.is_some());
+        let (streaming, sharing, probed) = (
+            listeners.stream.is_some(),
+            listeners.peers.is_some(),
+            listeners.health.is_some(),
+        );
         move || {
-            let of_stream: &[(&str, &str)] = &[("listener", "stream")];
-            let of_peers: &[(&str, &str)] = &[("listener", "peers")];
-            let mut shown = Vec::new();
-            if streaming {
-                shown.push((of_stream, &*stream));
-            }
-            if sharing {
-                shown.push((of_peers, &*peers));
-            }
-            if shown.is_empty() {
-                String::new()
-            } else {
-                handshakes::exposition("edgerush_control_plane", &shown)
-            }
+            read_as_asked(
+                streaming.then_some(&*stream),
+                sharing.then_some(&*peers),
+                probed.then_some(&*probes),
+            )
         }
     };
     // The data planes' settings, as they are or as their DataPlanes say them. Held for as
@@ -1309,6 +1336,7 @@ async fn control_until(
                 listener,
                 ready,
                 health::DEADLINE,
+                probes,
                 async move {
                     let _ = stopped.await;
                 },
@@ -1325,7 +1353,7 @@ async fn control_until(
             tokio::spawn(metrics::serve(
                 listener,
                 exposition,
-                handshakes_shown,
+                read_as_asked,
                 metrics::DEADLINE,
                 async move {
                     let _ = stopped.await;

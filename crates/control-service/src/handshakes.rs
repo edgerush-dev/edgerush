@@ -39,7 +39,6 @@ use crate::cpus::Quota;
 use boring::ssl::{ErrorCode, SslAcceptor};
 use boring::x509::X509VerifyError;
 use edgerush_telemetry::{Exposition, Kind};
-use socket2::{Domain, Protocol, Socket, Type};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -320,19 +319,7 @@ pub fn backlog(quota: Option<Quota>) -> i32 {
 ///
 /// When the socket cannot be made, bound or listened on.
 pub fn listen(address: SocketAddr, backlog: i32) -> io::Result<std::net::TcpListener> {
-    let socket = Socket::new(
-        Domain::for_address(address),
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )?;
-    // On Windows the option means something else, two processes on one port, and std leaves
-    // it alone there too.
-    #[cfg(unix)]
-    socket.set_reuse_address(true)?;
-    socket.bind(&address.into())?;
-    socket.listen(backlog)?;
-    socket.set_nonblocking(true)?;
-    Ok(socket.into())
+    crate::listening::listen(address, backlog, None)
 }
 
 /// What a listener's handshakes come to, for its metrics: how many are under way, how often

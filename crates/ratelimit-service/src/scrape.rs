@@ -14,6 +14,7 @@ use bytes::Bytes;
 use edgerush_cluster_asynchronous::TurnedAway;
 use edgerush_control_service::accept;
 use edgerush_control_service::handshakes::{self, Handshakes};
+use edgerush_control_service::health;
 use edgerush_telemetry::{Exposition, Kind};
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
@@ -217,24 +218,36 @@ pub fn render_store(observed: Observed) -> String {
 
 /// Serves a store `pod`'s scrape on `listener` for as long as it runs, `GET /metrics`, each
 /// connection one scrape, at most ten at once, each given five seconds; with its listener's
-/// `handshakes`, where it takes them.
+/// `handshakes`, where it takes them, and its readiness probe's connections (`probes`),
+/// where it answers one.
 pub async fn serve_store(
     listener: TcpListener,
     pod: StorePod,
     handshakes: Option<Arc<Handshakes>>,
+    probes: Option<Arc<health::Connections>>,
 ) {
     serve_with(listener, move || {
         let pod = pod.clone();
-        let handshakes = handshakes.clone();
+        let (handshakes, probes) = (handshakes.clone(), probes.clone());
         async move {
-            let observed = pod.observed().await.map(render_store)?;
-            Some(match handshakes {
-                Some(handshakes) => observed + &render_handshakes(&handshakes),
-                None => observed,
-            })
+            let mut scrape = pod.observed().await.map(render_store)?;
+            if let Some(handshakes) = handshakes {
+                scrape.push_str(&render_handshakes(&handshakes));
+            }
+            if let Some(probes) = probes {
+                scrape.push_str(&render_probes(&probes));
+            }
+            Some(scrape)
         }
     })
     .await;
+}
+
+/// What a pod's readiness probe's connections come to: those open, and those closed
+/// unanswered to make room for newer ones (#844).
+#[must_use]
+pub fn render_probes(probes: &health::Connections) -> String {
+    health::exposition("edgerush_rate_limit_pod", probes)
 }
 
 /// What a pod's listener's handshakes come to: those under way, the times it stopped
@@ -330,6 +343,24 @@ mod tests {
             shown.contains(
                 "\nedgerush_rate_limit_pod_handshakes_refused_total{why=\"timed_out\"} 0\n"
             ),
+            "{shown}"
+        );
+    }
+
+    /// A pod's readiness probe's connections under its own names (#844).
+    #[test]
+    fn a_pods_readiness_connections_are_shown_under_its_own_names() {
+        let shown = render_probes(&health::Connections::new());
+        assert!(
+            shown.contains("# TYPE edgerush_rate_limit_pod_readiness_connections gauge\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("\nedgerush_rate_limit_pod_readiness_connections 0\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("\nedgerush_rate_limit_pod_readiness_connections_given_up_total 0\n"),
             "{shown}"
         );
     }
