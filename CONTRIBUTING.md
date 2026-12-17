@@ -49,6 +49,10 @@ Windows too, which works for development but is not a recommended path.
   there, and a scratch path named by the process ID must start empty: Windows soon gives a
   finished process's ID to the next. A test that has to run with nothing beside it says so
   in `check.sh`, as the rate-limiting service's `cluster` tests do.
+- **A test that runs for 5 minutes is ended and fails** (`.config/nextest.toml`), so that
+  one waiting for good is named instead of holding the run. Give every wait in a test a
+  time limit of its own, which fails sooner and says what it waited for. The cluster
+  simulator's tests have 20 minutes; a test that needs longer than 5 says so in that file.
 - **Never weaken, skip or delete a test** to make something pass. If a test is wrong, say
   why in the commit and fix it on purpose.
 - **A benchmark for code on the request path**, written with it.

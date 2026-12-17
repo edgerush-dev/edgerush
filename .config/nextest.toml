@@ -1,0 +1,16 @@
+# cargo-nextest's settings; check.sh runs the workspace's tests with it.
+
+[profile.default]
+# A test still running after 5 minutes is ended and fails, named in the log with what it
+# had printed. nextest by itself only marks such a test slow and waits: a test reading
+# from a connection that never answers held a run, and the machine, for hours. The
+# slowest healthy test outside the override below takes under 2 minutes on the slowest
+# machine that runs these.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# The cluster simulator's tests are long by design: on the slowest machine the longest
+# takes 7 to 8 minutes. They use no sockets and no real time, so they cannot wait on
+# something that never comes; 20 minutes bounds one that never ends.
+[[profile.default.overrides]]
+filter = 'package(edgerush-cluster-sim)'
+slow-timeout = { period = "60s", terminate-after = 20 }
