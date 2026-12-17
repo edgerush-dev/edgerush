@@ -246,38 +246,6 @@ async fn many_come_and_gone_behind_an_old_one_leave_it_open() {
     assert!(still_open(&mut old).await);
 }
 
-/// What is kept of the connections taken is never more than twice the most, however many
-/// end behind an older one still open; and the oldest still open is found past those that
-/// ended before it, in the order they came.
-#[tokio::test]
-async fn what_is_kept_of_those_taken_is_bounded() {
-    let mut tasks = JoinSet::new();
-    let mut taken = Taken::new(4);
-    let ended = tasks.spawn(async {});
-    while !ended.is_finished() {
-        tokio::task::yield_now().await;
-    }
-    taken.push(ended);
-    let old = tasks.spawn(std::future::pending::<()>());
-    let old_id = old.id();
-    taken.push(old);
-    for _ in 0..100 {
-        let ended = tasks.spawn(async {});
-        while !ended.is_finished() {
-            tokio::task::yield_now().await;
-        }
-        taken.push(ended);
-        assert!(taken.order.len() <= 8, "{}", taken.order.len());
-    }
-    let newer = tasks.spawn(std::future::pending::<()>());
-    let newer_id = newer.id();
-    taken.push(newer);
-    assert_eq!(taken.oldest_open().map(|open| open.id()), Some(old_id));
-    assert_eq!(taken.oldest_open().map(|open| open.id()), Some(newer_id));
-    assert!(taken.oldest_open().is_none());
-    assert!(taken.order.is_empty());
-}
-
 /// A connection whose request came with it is answered before a later one can close it,
 /// even where one alone may be open: each connection taken has its turn before the next
 /// is.

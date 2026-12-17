@@ -43,6 +43,8 @@ pub mod preface;
 mod server;
 pub mod stopping;
 mod subscribe;
+mod taken;
+mod telling;
 mod tls;
 pub mod webhook;
 

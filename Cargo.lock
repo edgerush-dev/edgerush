@@ -386,7 +386,6 @@ dependencies = [
  "edgerush-control-stream",
  "edgerush-telemetry",
  "futures-core",
- "h2",
  "http",
  "http-body-util",
  "hyper",

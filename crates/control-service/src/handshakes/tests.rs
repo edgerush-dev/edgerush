@@ -6,6 +6,7 @@ use edgerush_certificates::testing::Authority;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 /// Long enough for anything a test waits on to happen on a loaded machine.
 const WAIT: Duration = Duration::from_secs(10);
@@ -567,63 +568,6 @@ async fn a_certificate_of_another_id_is_refused_for_its_id() {
     .await;
     assert!(listening.secured.recv().await.is_some());
     assert_eq!(listening.handshakes.refused(Why::Certificate), 0);
-}
-
-/// The first refusal of a why is told at once; those after it within the minute are held,
-/// and told together once the minute is up, the last with how many; each why apart.
-#[test]
-fn refusals_of_a_why_are_told_at_once_then_at_most_once_a_minute() {
-    let start = Instant::now();
-    let at = |seconds| start + Duration::from_secs(seconds);
-    let peer = |port| SocketAddr::from(([10, 0, 0, 1], port));
-    let closed = |said: &str| Refusal::new(Why::Closed, said);
-    let refused = |said: &str, port, refused| Refused {
-        refusal: closed(said),
-        peer: peer(port),
-        refused,
-    };
-    let mut tellings = Tellings::default();
-    assert_eq!(
-        tellings.refused(closed("first"), peer(1), at(0)),
-        Telling::Now(refused("first", 1, 1))
-    );
-    // The next within the minute held, the first of them saying when they are due.
-    assert_eq!(
-        tellings.refused(closed("second"), peer(2), at(1)),
-        Telling::Held(Some(at(60)))
-    );
-    assert_eq!(
-        tellings.refused(closed("third"), peer(3), at(2)),
-        Telling::Held(None)
-    );
-    // Another why apart.
-    let timed_out = Refusal::new(Why::TimedOut, "too long");
-    assert!(matches!(
-        tellings.refused(timed_out, peer(4), at(3)),
-        Telling::Now(Refused { refused: 1, .. })
-    ));
-    assert_eq!(tellings.due(Why::Closed, at(59)), None);
-    assert_eq!(
-        tellings.due(Why::Closed, at(60)),
-        Some(refused("third", 3, 2))
-    );
-    assert_eq!(tellings.due(Why::Closed, at(60)), None);
-    assert_eq!(tellings.due(Why::TimedOut, at(60)), None);
-    // Held again, a minute from when the held were told.
-    assert_eq!(
-        tellings.refused(closed("fourth"), peer(5), at(61)),
-        Telling::Held(Some(at(120)))
-    );
-    // One past the minute is told at once, with any held not yet told.
-    assert_eq!(
-        tellings.refused(closed("fifth"), peer(6), at(200)),
-        Telling::Now(refused("fifth", 6, 2))
-    );
-    assert_eq!(tellings.due(Why::Closed, at(200)), None);
-    assert_eq!(
-        tellings.refused(closed("sixth"), peer(7), at(300)),
-        Telling::Now(refused("sixth", 7, 1))
-    );
 }
 
 /// Refusals held are told once their minute is up by the listener itself, with no later
