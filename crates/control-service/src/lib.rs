@@ -17,7 +17,8 @@
 //! listeners whose callers show a certificate take their handshakes, [`handshakes`], with
 //! a backlog from the CPU time the process is granted, [`cpus`], each connection's HTTP/2
 //! preface waited for within it, [`preface`]; how long a gRPC server told to stop waits for
-//! its connections, [`stopping`]; and the memory limit the
+//! its connections, [`stopping`]; what a stream ends with when its caller's next message
+//! cannot be read, [`reading`]; how each tells what repeats, [`telling`]; and the memory limit the
 //! data plane and the rate-limiting service size their keys by, [`memory_limit`].
 
 use bytes::Buf;
@@ -40,11 +41,12 @@ pub mod metrics;
 pub mod open_files;
 mod peers;
 pub mod preface;
+pub mod reading;
 mod server;
 pub mod stopping;
 mod subscribe;
 mod taken;
-mod telling;
+pub mod telling;
 mod tls;
 pub mod webhook;
 
@@ -107,9 +109,10 @@ impl<E, D: prost::Message + Default> Decoder for Prost<E, D> {
 
     fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<D>, Status> {
         let length = src.remaining();
+        // `INTERNAL`, as gRPC says a message that does not parse (`reading`).
         D::decode(src.copy_to_bytes(length))
             .map(Some)
-            .map_err(|error| Status::invalid_argument(error.to_string()))
+            .map_err(|error| Status::internal(error.to_string()))
     }
 }
 

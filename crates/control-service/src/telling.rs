@@ -2,8 +2,8 @@
 //! kind at once, then at most once every [`TOLD_AGAIN`], the last with how many since. A
 //! flood makes thousands of one kind a second, so that a line each would be a write each on
 //! the thread that serves, and would push out of the node's logs whatever came before them.
-//! The handshakes' refusals are told so (#832), and the connections the webhook gives up
-//! (#846).
+//! The handshakes' refusals are told so (#832), the connections the webhook gives up
+//! (#846), and the messages a rate-limiting service pod's streams refuse (#867).
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -28,7 +28,7 @@ pub(crate) enum Telling<T> {
 
 /// Of each of `N` kinds, when it was last told, and those since: the last of them, a `T`.
 #[derive(Debug)]
-pub(crate) struct Tellings<T, const N: usize> {
+pub struct Tellings<T, const N: usize> {
     kinds: [Untold<T>; N],
 }
 
@@ -106,8 +106,8 @@ impl<T, const N: usize> Tellings<T, N> {
 
 /// Tells `last`, of the kind `kind`, to `told` as `tellings` have it: now, or with the
 /// others of its kind once they are due, by a timer of its own on the runtime, so that
-/// those held are told with no later one to tell them.
-pub(crate) fn tell<T, const N: usize>(
+/// those held are told with no later one to tell them: on a Tokio runtime.
+pub fn tell<T, const N: usize>(
     tellings: &Arc<Mutex<Tellings<T, N>>>,
     kind: usize,
     last: T,

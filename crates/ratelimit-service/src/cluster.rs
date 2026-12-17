@@ -5,6 +5,7 @@
 //!   message too long for one is sent in.
 //! - [`pod`]: a pod of the store on sockets, and its gRPC server.
 //! - [`link`]: what a pod sends to one peer, and how it dials it.
+//! - [`refusals`]: the messages a pod's streams refused, counted and told.
 //! - [`mode`]: what a pod on sockets needs of the mode it runs, for both modes.
 //! - [`settings`]: what a pod runs the store with, from its file, and its member id.
 //! - [`forming`]: forming the cluster before Kubernetes, as the bench's example program does.
@@ -16,5 +17,6 @@ pub mod link;
 pub mod mode;
 pub mod plane;
 pub mod pod;
+pub mod refusals;
 pub mod settings;
 pub mod wire;

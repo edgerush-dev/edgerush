@@ -62,8 +62,8 @@ use tonic::Status;
 use tonic::server::NamedService;
 use tonic::transport::server::{Connected, TcpConnectInfo};
 
-/// Who called, as a connection served with TLS tells each of its requests. A connection
-/// served plain tells none.
+/// Who called, as a connection served with TLS tells each of its requests ([`Called`]). A
+/// connection served plain tells none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
     /// A data plane of the pod's ControlPlane: its certificate carries a data plane's ID of
@@ -121,15 +121,37 @@ pub fn role(id: &str, domain: &str) -> Option<Caller> {
     }
 }
 
+/// Who called and where from, as a connection served with TLS tells each of its requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Called {
+    /// Who.
+    pub caller: Caller,
+    /// The address its connection came from, if the socket says.
+    pub peer: Option<SocketAddr>,
+}
+
+/// Where the caller of a request is, as its connection told the request's `extensions`,
+/// served with TLS or plain.
+pub(crate) fn peer(extensions: &http::Extensions) -> Option<SocketAddr> {
+    match extensions.get::<Called>() {
+        Some(called) => called.peer,
+        None => extensions
+            .get::<TcpConnectInfo>()
+            .and_then(TcpConnectInfo::remote_addr),
+    }
+}
+
 /// Refuses `request` unless its caller is `allowed`, or it says no caller, as a request on
 /// a connection served plain does.
 pub(crate) fn refused<B>(request: &http::Request<B>, allowed: Caller) -> Option<Status> {
-    match request.extensions().get::<Caller>() {
-        Some(caller) if *caller != allowed => Some(Status::permission_denied(match allowed {
-            Caller::DataPlane => "only a data plane may call this",
-            Caller::Pod => "only a service pod may call this",
-            Caller::Controller => "only the controller may call this",
-        })),
+    match request.extensions().get::<Called>() {
+        Some(Called { caller, .. }) if *caller != allowed => {
+            Some(Status::permission_denied(match allowed {
+                Caller::DataPlane => "only a data plane may call this",
+                Caller::Pod => "only a service pod may call this",
+                Caller::Controller => "only the controller may call this",
+            }))
+        }
         _ => None,
     }
 }
@@ -600,10 +622,13 @@ impl AsyncWrite for Plain {
 }
 
 impl Connected for Secured {
-    type ConnectInfo = Caller;
+    type ConnectInfo = Called;
 
-    fn connect_info(&self) -> Caller {
-        self.caller
+    fn connect_info(&self) -> Called {
+        Called {
+            caller: self.caller,
+            peer: self.stream.get_ref().get_ref().peer_addr().ok(),
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! A pod of the store's (`cluster`) metrics served at `/metrics` where its file says, in the
 //! text format a data plane's scrape uses: whether it serves, its keys and what they hold
 //! against what they may (06 §8), each mode's keys beside them and what each mode counts, its
-//! peers' clocks, what it dropped and the table it follows. Each mode's own are named with
+//! peers' clocks, what it dropped, the messages it refused and the table it follows. Each mode's own are named with
 //! it, beside the totals, never a label of theirs.
 //!
 //! Whoever reaches its listener can connect, so what its connections can make the pod hold
@@ -22,6 +22,7 @@ use edgerush_control_service::accept;
 use edgerush_control_service::handshakes::{self, Handshakes};
 use edgerush_control_service::health;
 use edgerush_control_service::metrics;
+use edgerush_control_service::reading::Why;
 use edgerush_telemetry::{Exposition, Kind};
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
@@ -127,7 +128,7 @@ fn render_kind(scrape: &mut Exposition, mode: &str, counted: KindCounted) {
 
 /// The text of a store pod's scrape, of what `observed` says of it: whether it serves, its keys
 /// and those it owns against their cap, what its mode counts, its peers' clocks, what its
-/// sending dropped, and the table it follows.
+/// sending dropped, the messages its streams refused, and the table it follows.
 #[must_use]
 pub fn render_store(observed: Observed) -> String {
     let mut scrape = Exposition::new();
@@ -194,6 +195,18 @@ pub fn render_store(observed: Observed) -> String {
         ("too_long", dropped.too_long),
     ] {
         scrape.sample(name, &[("why", why)], count);
+    }
+    let name = "edgerush_rate_limit_pod_messages_refused_total";
+    let help = "Messages its streams refused, a data plane's or another pod's, their stream \
+                ended with why: too_long, longer than a call takes; undecodable, not the \
+                message their stream carries. None of EdgeRush's own callers sends either.";
+    scrape.family(name, Kind::Counter, help);
+    let refused = observed.refused;
+    for (why, count) in [
+        (Why::TooLong, refused.too_long),
+        (Why::Undecodable, refused.undecodable),
+    ] {
+        scrape.sample(name, &[("why", why.label())], count);
     }
     let name = "edgerush_rate_limit_pod_store_busy_seconds_total";
     let help = "Seconds the pod's store spent taking messages, requests and ticks rather than \
@@ -332,6 +345,7 @@ where
 mod tests {
     use super::*;
     use crate::cluster::link::Dropped;
+    use crate::cluster::refusals::Refused;
     use edgerush_cluster_asynchronous::Turned;
 
     /// A pod's handshakes under its own names, beside its other metrics (#832).
@@ -456,6 +470,10 @@ mod tests {
                 lost: 2,
                 too_long: 1,
             },
+            refused: Refused {
+                too_long: 8,
+                undecodable: 9,
+            },
             mode: BothCounted {
                 decided_from_copy: 6,
                 ..BothCounted::default()
@@ -482,6 +500,9 @@ mod tests {
             "edgerush_rate_limit_messages_dropped_total{why=\"full\"} 3\n",
             "edgerush_rate_limit_messages_dropped_total{why=\"lost\"} 2\n",
             "edgerush_rate_limit_messages_dropped_total{why=\"too_long\"} 1\n",
+            "edgerush_rate_limit_pod_messages_refused_total{why=\"too_long\"} 8\n",
+            "edgerush_rate_limit_pod_messages_refused_total{why=\"undecodable\"} 9\n",
+            "# TYPE edgerush_rate_limit_pod_messages_refused_total counter\n",
             "edgerush_rate_limit_pod_store_busy_seconds_total 1.5\n",
             "# TYPE edgerush_rate_limit_pod_store_busy_seconds_total counter\n",
             "edgerush_rate_limit_pod_streams_waiting_seconds_total 0.25\n",

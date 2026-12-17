@@ -35,6 +35,8 @@ pub fn plane(method: &str) -> Option<PlaneServer> {
 
 /// One of the data planes' streams: what goes up it and down it, as the pod's messages.
 pub trait Stream: Send + 'static {
+    /// Its method's path, as gRPC calls it.
+    const PATH: &'static str;
     /// What a data plane sends up it.
     type Asking: prost::Message + Default + Send + 'static;
     /// What it is told down it.
@@ -75,6 +77,7 @@ pub struct Decide;
 pub struct Exchange;
 
 impl Stream for Decide {
+    const PATH: &'static str = DECIDE;
     type Asking = Asking;
     type Telling = Telling;
 
@@ -101,6 +104,7 @@ impl Stream for Decide {
 }
 
 impl Stream for Exchange {
+    const PATH: &'static str = EXCHANGE;
     type Asking = asynchronous::Batch;
     type Telling = asynchronous::Answering;
 

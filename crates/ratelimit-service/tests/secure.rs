@@ -22,7 +22,7 @@ use edgerush_control_service::handshakes::{Handshakes, Refusal, Refused, Why};
 use edgerush_ratelimit_service::cluster::link::Dial;
 use edgerush_ratelimit_service::cluster::pod::{StorePod, StoreServer, ask, decide_stream};
 use edgerush_ratelimit_service::grpc::{Client, Error};
-use edgerush_ratelimit_service::secure::{self, Caller, PodCredentials, PodTls, role};
+use edgerush_ratelimit_service::secure::{self, Called, Caller, PodCredentials, PodTls, role};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -528,7 +528,8 @@ where
         .body(tonic::body::Body::empty())
         .unwrap();
     if let Some(caller) = caller {
-        request.extensions_mut().insert(caller);
+        let called = Called { caller, peer: None };
+        request.extensions_mut().insert(called);
     }
     let response = server.call(request).await.unwrap();
     tonic::Status::from_header_map(response.headers()).map(|status| status.code())
