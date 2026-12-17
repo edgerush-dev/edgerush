@@ -613,10 +613,11 @@ spec:
                             rule: "!has(self.max) || self.max >= self.min"
                         resources:
                           description: |-
-                            Resources is each proxy's compute resources. The proxy runs a request
-                            worker for each CPU requested, rounded up; with a CPU limit, no more than the
-                            limit rounded down, and at least one. A CPU limit is not recommended:
-                            throttling hurts tail latency.
+                            Resources is each proxy's compute resources, of cpu, memory and
+                            ephemeral-storage alone, none negative: a proxy uses no other. The proxy
+                            runs a request worker for each CPU requested, rounded up; with a CPU limit,
+                            no more than the limit rounded down, and at least one. A CPU limit is not
+                            recommended: throttling hurts tail latency.
                           properties:
                             limits:
                               additionalProperties:
@@ -627,7 +628,13 @@ spec:
                                   ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                                 x-kubernetes-int-or-string: true
                               description: Limits is the most of each resource a proxy may use.
+                              maxProperties: 3
                               type: object
+                              x-kubernetes-validations:
+                              - message: each resource must be cpu, memory or ephemeral-storage
+                                rule: self.all(name, name in ['cpu', 'memory', 'ephemeral-storage'])
+                              - message: each quantity must not be negative
+                                rule: "self.all(name, type(self[name]) == string ? !self[name].startsWith('-') : self[name] >= 0)"
                             requests:
                               additionalProperties:
                                 anyOf:
@@ -637,7 +644,13 @@ spec:
                                   ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                                 x-kubernetes-int-or-string: true
                               description: Requests is how much of each resource a proxy is given.
+                              maxProperties: 3
                               type: object
+                              x-kubernetes-validations:
+                              - message: each resource must be cpu, memory or ephemeral-storage
+                                rule: self.all(name, name in ['cpu', 'memory', 'ephemeral-storage'])
+                              - message: each quantity must not be negative
+                                rule: "self.all(name, type(self[name]) == string ? !self[name].startsWith('-') : self[name] >= 0)"
                           type: object
                         service:
                           default:
