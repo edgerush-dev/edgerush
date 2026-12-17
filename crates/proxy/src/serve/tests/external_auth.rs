@@ -361,10 +361,10 @@ async fn a_service_that_cannot_decide_refuses_the_request() {
             assert!(heads.borrow().is_empty(), "a refused request went upstream");
 
             // A service that is not there: given time enough for its refusal to be heard,
-            // which Windows takes seconds to report on a port nothing listens on.
-            let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let nowhere = gone.local_addr().unwrap();
-            drop(gone);
+            // which Windows takes seconds to report on a port nothing listens on. Its port is
+            // held, never listened on, until the test ends: let go of, it could be given to
+            // whatever asks for a port next, the worker's own front among them.
+            let (_held, nowhere) = refusing();
             let config = asking(upstream, nowhere, "timeout_ms: 10000", "");
             let (front, worker) = serving_config(&config).await;
             let answer = h1_answer(front, &get("/", "")).await;

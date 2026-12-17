@@ -329,9 +329,11 @@ async fn a_certificate_not_trusted_or_not_the_hosts_fails() {
 #[tokio::test]
 async fn nothing_listening_is_a_failure_to_connect() {
     let authority = Authority::new("issuers");
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    // Held, bound and never listening, until the test ends: a port let go of could be given
+    // to whatever asks for one next, and answer.
+    let held = tokio::net::TcpSocket::new_v4().unwrap();
+    held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = held.local_addr().unwrap().port();
     let uri = format!("https://127.0.0.1:{port}/");
     let failed = fetcher(&authority)
         .fetch(&uri, &none_refused, false)

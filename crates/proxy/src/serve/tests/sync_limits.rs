@@ -835,10 +835,8 @@ async fn an_owner_out_of_reach_is_allowed_or_denied_as_said() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let closed = {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                listener.local_addr().unwrap().to_string()
-            };
+            let (_held, closed) = refusing();
+            let closed = closed.to_string();
             // Accepts and says nothing.
             let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let silent_address = silent.local_addr().unwrap().to_string();
@@ -1934,10 +1932,8 @@ async fn with_local_an_owner_out_of_reach_is_decided_by_the_process_buckets() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let closed = {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                listener.local_addr().unwrap().to_string()
-            };
+            let (_held, closed) = refusing();
+            let closed = closed.to_string();
             let (upstream, _) = counting_upstream().await;
             let config = quick_checks(synchronous_in(
                 everything_config(upstream),
@@ -2009,10 +2005,8 @@ async fn with_local_an_owner_out_of_reach_decides_a_rolling_window_locally() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let closed = {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                listener.local_addr().unwrap().to_string()
-            };
+            let (_held, closed) = refusing();
+            let closed = closed.to_string();
             let (upstream, _) = counting_upstream().await;
             let mut config = synchronous_in(
                     everything_config(upstream),
@@ -2151,10 +2145,8 @@ async fn the_local_buckets_are_swept() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let closed = {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                listener.local_addr().unwrap().to_string()
-            };
+            let (_held, closed) = refusing();
+            let closed = closed.to_string();
             let (upstream, _) = counting_upstream().await;
             let mut config = synchronous_in(
                     everything_config(upstream),

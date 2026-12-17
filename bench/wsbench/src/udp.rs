@@ -55,7 +55,12 @@ const FIRST_SOURCE: Ipv4Addr = Ipv4Addr::new(127, 20, 0, 1);
 
 /// The echo backend: `tasks` of them reading the one socket.
 pub(super) async fn serve(address: SocketAddr, tasks: usize) -> io::Result<()> {
-    let socket = Arc::new(UdpSocket::bind(address).await?);
+    serve_on(UdpSocket::bind(address).await?, tasks).await
+}
+
+/// The echo backend on a socket already bound: `tasks` of them reading it.
+async fn serve_on(socket: UdpSocket, tasks: usize) -> io::Result<()> {
+    let socket = Arc::new(socket);
     let serving: Vec<_> = (0..tasks.max(1))
         .map(|_| tokio::spawn(echoing(Arc::clone(&socket))))
         .collect();
@@ -383,11 +388,11 @@ mod tests {
     #[test]
     fn clients_are_echoed_by_the_backend() {
         runtime().block_on(async {
-            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let address = probe.local_addr().unwrap();
-            drop(probe);
-            tokio::spawn(serve(address, 2));
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Bound here and handed over, never let go of: a port let go of could be given
+            // to whatever asks for one next before the backend binds it.
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = socket.local_addr().unwrap();
+            tokio::spawn(serve_on(socket, 2));
             let busy = echo(address, 4, 0.3, 64, None).await;
             assert_eq!(busy.failed, 0);
             assert!(busy.took.len() > 4, "{}", busy.took.len());
