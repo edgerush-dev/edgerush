@@ -24,6 +24,7 @@ use edgerush_control_service::health;
 use edgerush_control_service::metrics;
 use edgerush_control_service::reading::Why;
 use edgerush_control_service::stalls::{self, Stalls};
+use edgerush_control_service::streams;
 use edgerush_telemetry::{Exposition, Kind};
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
@@ -255,6 +256,7 @@ pub async fn serve_store(
         let (handshakes, stalls, probes) = (handshakes.clone(), stalls.clone(), probes.clone());
         async move {
             let mut scrape = pod.observed().await.map(render_store)?;
+            scrape.push_str(&render_streams(pod.streams()));
             if let Some(handshakes) = handshakes {
                 scrape.push_str(&render_handshakes(&handshakes));
             }
@@ -280,6 +282,12 @@ pub fn render_probes(probes: &health::Connections) -> String {
 #[must_use]
 pub fn render_stalls(stalls: &Stalls) -> String {
     stalls::exposition("edgerush_rate_limit_pod", &[(&[], stalls)])
+}
+
+/// The data planes' streams a pod refused as their connection held its one already (#858).
+#[must_use]
+pub fn render_streams(refused: &streams::Refused) -> String {
+    streams::exposition("edgerush_rate_limit_pod", &[(&[], refused)])
 }
 
 /// What a pod's listener's handshakes come to: those under way, the times it stopped
@@ -393,6 +401,20 @@ mod tests {
         );
         assert!(
             shown.contains("\nedgerush_rate_limit_pod_connections_stalled_total 0\n"),
+            "{shown}"
+        );
+    }
+
+    /// The data planes' streams a pod refused, under its own name (#858).
+    #[test]
+    fn a_pods_streams_refused_are_shown_under_its_own_name() {
+        let shown = render_streams(&streams::Refused::new());
+        assert!(
+            shown.contains("# TYPE edgerush_rate_limit_pod_streams_refused_total counter\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("\nedgerush_rate_limit_pod_streams_refused_total 0\n"),
             "{shown}"
         );
     }

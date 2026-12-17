@@ -11,7 +11,6 @@
 
 use edgerush_certificates::testing::Authority;
 use edgerush_config::HarnessFile;
-use edgerush_control_service::handshakes::Handshakes;
 use edgerush_control_service::stalls::{self, Stalls};
 use edgerush_control_service::{Credentials, Heard, Served, acceptor, serve};
 use edgerush_control_stream::{Listening, Offer, Versions};
@@ -859,7 +858,7 @@ fn proxy_serves_what_its_control_plane_sends_and_follows_it() -> io::Result<()> 
         serve(
             listener,
             accepting,
-            Handshakes::new(),
+            edgerush_control_service::ListenerCounts::default(),
             Stalls::new(stalls::WITHIN, |_| {}),
             offered_rx,
             addresses,
@@ -1114,7 +1113,7 @@ fn readiness_waits_for_the_first_config_that_runs_and_holds_after() -> io::Resul
         serve(
             listener,
             accepting,
-            Handshakes::new(),
+            edgerush_control_service::ListenerCounts::default(),
             Stalls::new(stalls::WITHIN, |_| {}),
             offered_rx,
             addresses,

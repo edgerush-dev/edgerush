@@ -75,6 +75,8 @@ struct Plane {
     /// The gateway's addresses: none known until they are, known to be none at the start.
     gateway: watch::Sender<Option<Arc<[IpAddr]>>>,
     tls: watch::Sender<Arc<SslAcceptor>>,
+    /// The streams it refused as their connection held its one.
+    streams: Arc<streams::Refused>,
     stop: Option<oneshot::Sender<()>>,
     served: JoinHandle<Result<Option<stopping::Left>, ServeError>>,
 }
@@ -134,10 +136,14 @@ impl Plane {
         let (gateway, addresses) = watch::channel::<Option<Arc<[IpAddr]>>>(Some(Arc::from([])));
         let (said, heard) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel::<()>();
+        let streams = streams::Refused::new();
         let served = tokio::spawn(serve(
             listener,
             accepting,
-            handshakes::Handshakes::new(),
+            ListenerCounts {
+                handshakes: handshakes::Handshakes::new(),
+                streams: Arc::clone(&streams),
+            },
             stalls,
             offered,
             addresses,
@@ -154,6 +160,7 @@ impl Plane {
             offers,
             gateway,
             tls,
+            streams,
             stop: Some(stop),
             served,
         }
@@ -736,6 +743,86 @@ async fn ended_on(plane: &Plane, tls: &SslConnector, said: Vec<Vec<u8>>) -> toni
     tokio::time::timeout(Duration::from_secs(5), refused)
         .await
         .expect("not refused")
+}
+
+/// A connection holds one stream (#858): a second on it is refused with a status, counted
+/// and told, the first served on; once the first has ended the connection's next is served.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_stream_on_a_connection_is_refused() {
+    let authority = Authority::new("stream");
+    let offer = Offer::new(&config(80), None, &mut Versions::new(7)).unwrap();
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), Some(offer)).await;
+    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{}", plane.address))
+        .unwrap()
+        .connect_with_connector(client::Dialler::new(&plane.address, "control.test", &tls))
+        .await
+        .unwrap();
+    // Each stream on the one connection, opened with what a data plane of this build says.
+    let open = async || {
+        let mut grpc = tonic::client::Grpc::new(channel.clone());
+        grpc.ready().await.unwrap();
+        let (up, sending) = mpsc::channel(1);
+        let hello = wire::Hello {
+            held: None,
+            config_version: CONFIG_VERSION,
+            oldest_config_version: CONFIG_VERSION,
+        };
+        up.send(wire::FromDataPlane {
+            said: Some(wire::Said::Hello(hello)),
+        })
+        .await
+        .unwrap();
+        let opened = grpc.streaming(
+            tonic::Request::new(Received(sending)),
+            http::uri::PathAndQuery::from_static(SUBSCRIBE),
+            Prost::<wire::FromDataPlane, wire::ToDataPlane>::default(),
+        );
+        let opened = tokio::time::timeout(Duration::from_secs(5), opened)
+            .await
+            .expect("no answer");
+        opened.map(|response| (up, response.into_inner()))
+    };
+    let (up, mut first) = open().await.expect("the first is served");
+    assert!(matches!(plane.next().await, Heard::Opened { .. }));
+    let second = open().await.expect_err("the second is refused");
+    assert_eq!(second.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(plane.streams.count(), 1);
+    assert!(
+        matches!(plane.next().await, Heard::Second(second) if second.refused == 1),
+        "told at once"
+    );
+    // The first is served on: it is sent what is offered.
+    let sent = tokio::time::timeout(Duration::from_secs(5), first.message())
+        .await
+        .expect("nothing sent");
+    assert!(sent.unwrap().is_some());
+    // Ended, it gives the connection's one stream back.
+    drop((up, first));
+    assert_eq!(plane.next().await, Heard::Closed(None));
+    let _third = open().await.expect("the next is served");
+    assert!(matches!(plane.next().await, Heard::Opened { .. }));
+    assert_eq!(plane.streams.count(), 1);
+    plane.signal();
+    plane.join().await;
+}
+
+/// The stream tells each connection, in its settings, the streams it may have open at once
+/// (#858): tonic's server left to itself states none, and takes any number.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_is_told_the_streams_it_may_have_open() {
+    let authority = Authority::new("stream");
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), None).await;
+    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
+    let socket = tokio::net::TcpStream::connect(&plane.address)
+        .await
+        .unwrap();
+    let secured = tokio_boring::connect(tls.configure().unwrap(), "control.test", socket)
+        .await
+        .unwrap();
+    assert_eq!(streams::told(secured).await, Some(streams::MOST));
+    plane.signal();
+    plane.join().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

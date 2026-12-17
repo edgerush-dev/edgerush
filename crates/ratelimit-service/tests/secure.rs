@@ -533,8 +533,7 @@ where
         .body(tonic::body::Body::empty())
         .unwrap();
     if let Some(caller) = caller {
-        let called = Called { caller, peer: None };
-        request.extensions_mut().insert(called);
+        request.extensions_mut().insert(Called::from(caller));
     }
     let response = server.call(request).await.unwrap();
     tonic::Status::from_header_map(response.headers()).map(|status| status.code())

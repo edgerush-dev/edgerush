@@ -5,11 +5,10 @@
 //! endpoints, and follows the leader's, each taken into the snapshot it translates from.
 
 use edgerush_certificates::authority::Written;
-use edgerush_control_service::handshakes::Handshakes;
 use edgerush_control_service::stalls::Stalls;
 use edgerush_control_service::{
-    Credentials, Followed, ServeError, SslConnector, Unfollowed, acceptor_of, connector_to,
-    follow_peer, serve_peers,
+    Credentials, Followed, ListenerCounts, ServeError, SslConnector, Unfollowed, acceptor_of,
+    connector_to, follow_peer, serve_peers,
 };
 use edgerush_controller::own_pods::Replica;
 use edgerush_controller::snapshot::{Snapshot, SnapshotError};
@@ -62,17 +61,17 @@ pub(super) fn leader_at(
 
 /// Serves `snapshot` on `listener` until `stop`, with each certificate the issuer signs on
 /// `signed`, from the first: nothing is served until it signs one, and each after it takes
-/// the next connection. Only the control plane's own `id` is taken, its handshakes counted in
-/// `handshakes`, its connections let go of for their writes in `stalls`. What is heard is
-/// said to `say`, and so are the connections it did not wait for as it stopped
-/// (`edgerush_control_service::stopping`).
+/// the next connection. Only the control plane's own `id` is taken, its handshakes and the
+/// streams it refuses counted in `counts`, its connections let go of for their writes in
+/// `stalls`. What is heard is said to `say`, and so are the connections it did not wait
+/// for as it stopped (`edgerush_control_service::stopping`).
 #[expect(
     clippy::too_many_arguments,
     reason = "each a part of serving the replicas, as the controller holds them"
 )]
 pub(super) async fn serve_snapshot(
     listener: TcpListener,
-    handshakes: Arc<Handshakes>,
+    counts: ListenerCounts,
     stalls: Arc<Stalls>,
     mut signed: watch::Receiver<Option<Credentials>>,
     id: String,
@@ -122,7 +121,7 @@ pub(super) async fn serve_snapshot(
     let left = serve_peers(
         listener,
         accepting,
-        handshakes,
+        counts,
         stalls,
         snapshot,
         |snapshot: &Snapshot, version| snapshot.encode(version).map_err(|error| error.to_string()),
@@ -142,6 +141,7 @@ pub(super) async fn serve_snapshot(
 fn said_of(peer: SocketAddr, followed: &Followed) -> String {
     match followed {
         Followed::Refused(why) => format!("replica {peer} refused: {why}"),
+        Followed::Second(second) => format!("replica {peer} refused {second}"),
         Followed::Asked { version, written } => format!(
             "replica {peer} follows this one's snapshot, at config version {written} (it reads {version})"
         ),

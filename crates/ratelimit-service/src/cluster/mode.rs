@@ -11,6 +11,7 @@ use edgerush_cluster::NodeId;
 use edgerush_cluster_asynchronous::{Message as AsyncMessage, TurnedAway};
 use edgerush_cluster_modes::{Message as BothMessage, Pod as BothPod, Value as BothValue};
 use edgerush_cluster_synchronous::Message as SyncMessage;
+use edgerush_control_service::streams::Held;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -21,7 +22,7 @@ pub const EXCHANGE: &str = "/edgerush.cluster.v1.Cluster/Exchange";
 pub type Served = Pin<Box<dyn Future<Output = http::Response<tonic::body::Body>> + Send>>;
 
 /// How a pod serves one of the data planes' streams: the call, served as the stream's.
-pub type PlaneServer = fn(StorePod, http::Request<tonic::body::Body>) -> Served;
+pub type PlaneServer = fn(StorePod, http::Request<tonic::body::Body>, Option<Held>) -> Served;
 
 /// The data planes' stream of `method`, if it is one, as the pod serves it: each mode's.
 #[must_use]

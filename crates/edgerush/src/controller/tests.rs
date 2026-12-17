@@ -2349,16 +2349,16 @@ async fn a_certificate_handed_out_expired_is_said_and_its_expiry_scraped() {
     );
 }
 
-/// What is read as the metrics are asked shows each listener's handshakes and the
-/// connections it let go of for their writes, the readiness probe's connections and the
-/// webhook's, each only where it is served.
+/// What is read as the metrics are asked shows each listener's handshakes, the streams it
+/// refused and the connections it let go of for their writes, the readiness probe's
+/// connections and the webhook's, each only where it is served.
 #[test]
 fn only_what_is_served_is_read_as_the_metrics_are_asked() {
-    let (stream, peers) = (Handshakes::new(), Handshakes::new());
+    let (stream, peers) = (ListenerCounts::default(), ListenerCounts::default());
     let stalls = || Stalls::new(edgerush_control_service::stalls::WITHIN, |_| {});
     let (stream_stalls, peers_stalls) = (stalls(), stalls());
-    let stream = (&*stream, &*stream_stalls);
-    let peers = (&*peers, &*peers_stalls);
+    let stream = (&stream, &*stream_stalls);
+    let peers = (&peers, &*peers_stalls);
     let probes = health::Connections::new();
     let hooks = webhook::Connections::new();
     assert_eq!(read_as_asked(None, None, None, None), "");
@@ -2395,6 +2395,8 @@ fn only_what_is_served_is_read_as_the_metrics_are_asked() {
         "\nedgerush_control_plane_handshakes{listener=\"peers\"} 0\n",
         "\nedgerush_control_plane_connections_stalled_total{listener=\"stream\"} 0\n",
         "\nedgerush_control_plane_connections_stalled_total{listener=\"peers\"} 0\n",
+        "\nedgerush_control_plane_streams_refused_total{listener=\"stream\"} 0\n",
+        "\nedgerush_control_plane_streams_refused_total{listener=\"peers\"} 0\n",
         "\nedgerush_control_plane_readiness_connections 0\n",
         "\nedgerush_control_plane_readiness_connections_given_up_total 0\n",
         "\nedgerush_control_plane_webhook_connections 0\n",

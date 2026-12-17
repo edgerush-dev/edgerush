@@ -49,6 +49,7 @@ use edgerush_control_service::stalls::Watched;
 /// [`serve_plain`] count them.
 pub use edgerush_control_service::stalls::{Stalled, Stalls};
 use edgerush_control_service::stopping::{self, Counted, Left, Open};
+use edgerush_control_service::streams::{self, One};
 use edgerush_control_service::{
     Credentials, FilesError, Reread, TlsError, accept, acceptor, connector_to,
 };
@@ -141,17 +142,31 @@ pub fn role(id: &str, domain: &str) -> Option<Caller> {
     }
 }
 
-/// Who called and where from, as a connection served with TLS tells each of its requests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a connection tells each of its requests: who called and where from, and the one
+/// stream it may hold for a data plane (#858).
+#[derive(Debug, Clone, Default)]
 pub struct Called {
-    /// Who.
-    pub caller: Caller,
+    /// Who, where it is served with TLS: none on a connection served plain.
+    pub caller: Option<Caller>,
     /// The address its connection came from, if the socket says.
     pub peer: Option<SocketAddr>,
+    /// The connection's one stream, for a data plane's.
+    pub stream: One,
+}
+
+impl From<Caller> for Called {
+    /// A connection of `caller`'s, served with TLS, from no address known.
+    fn from(caller: Caller) -> Self {
+        Self {
+            caller: Some(caller),
+            ..Self::default()
+        }
+    }
 }
 
 /// Where the caller of a request is, as its connection told the request's `extensions`,
-/// served with TLS or plain.
+/// served with TLS or plain; or as tonic's own listener told them, where a pod is served
+/// on one.
 pub(crate) fn peer(extensions: &http::Extensions) -> Option<SocketAddr> {
     match extensions.get::<Called>() {
         Some(called) => called.peer,
@@ -164,14 +179,16 @@ pub(crate) fn peer(extensions: &http::Extensions) -> Option<SocketAddr> {
 /// Refuses `request` unless its caller is `allowed`, or it says no caller, as a request on
 /// a connection served plain does.
 pub(crate) fn refused<B>(request: &http::Request<B>, allowed: Caller) -> Option<Status> {
-    match request.extensions().get::<Called>() {
-        Some(Called { caller, .. }) if *caller != allowed => {
-            Some(Status::permission_denied(match allowed {
-                Caller::DataPlane => "only a data plane may call this",
-                Caller::Pod => "only a service pod may call this",
-                Caller::Controller => "only the controller may call this",
-            }))
-        }
+    let caller = request
+        .extensions()
+        .get::<Called>()
+        .and_then(|called| called.caller);
+    match caller {
+        Some(caller) if caller != allowed => Some(Status::permission_denied(match allowed {
+            Caller::DataPlane => "only a data plane may call this",
+            Caller::Pod => "only a service pod may call this",
+            Caller::Controller => "only the controller may call this",
+        })),
         _ => None,
     }
 }
@@ -369,9 +386,10 @@ struct Pings {
 }
 
 impl Pings {
-    /// gRPC's server, pinging its connections so.
+    /// gRPC's server, pinging its connections so, each held to the streams a connection may
+    /// open ([`streams`]).
     fn server(self) -> tonic::transport::Server {
-        tonic::transport::Server::builder()
+        streams::bounded(tonic::transport::Server::builder())
             .http2_keepalive_interval(Some(self.quiet))
             .http2_keepalive_timeout(Some(self.answer))
     }
@@ -459,7 +477,11 @@ where
                 peer,
                 Some(Arc::from(caller.named())),
             ),
-            caller,
+            called: Called {
+                caller: Some(caller),
+                peer: Some(peer),
+                stream: One::default(),
+            },
             _counted: counting.one(),
         };
         async move {
@@ -569,6 +591,11 @@ where
                 if let Ok(Ok(stream)) = tokio::time::timeout_at(due, preface::read(socket)).await {
                     let one = Plain {
                         stream: Watched::new(stream, stalls, peer, None),
+                        called: Called {
+                            caller: None,
+                            peer: Some(peer),
+                            stream: One::default(),
+                        },
                         _counted: counting.one(),
                     };
                     let _stopped = taken.send(Ok(one)).await;
@@ -599,24 +626,26 @@ impl<T> futures_core::Stream for Incoming<T> {
 /// A caller's connection, its handshake done and its preface come, its writes watched.
 struct Secured {
     stream: Watched<Prefaced<SslStream<TcpStream>>>,
-    caller: Caller,
+    /// Who called and where from, and the connection's one stream for a data plane.
+    called: Called,
     /// Its place among the server's open connections, given up as the server drops it.
     _counted: Counted,
 }
 
-/// A connection served plain, its preface come, its writes watched: told, as the socket
-/// would have told it, where it came from, and no caller.
+/// A connection served plain, its preface come, its writes watched: told no caller, where
+/// it came from, and its one stream for a data plane.
 struct Plain {
     stream: Watched<Prefaced<TcpStream>>,
+    called: Called,
     /// Its place among the server's open connections, given up as the server drops it.
     _counted: Counted,
 }
 
 impl Connected for Plain {
-    type ConnectInfo = TcpConnectInfo;
+    type ConnectInfo = Called;
 
-    fn connect_info(&self) -> TcpConnectInfo {
-        self.stream.get_ref().get_ref().connect_info()
+    fn connect_info(&self) -> Called {
+        self.called.clone()
     }
 }
 
@@ -664,10 +693,7 @@ impl Connected for Secured {
     type ConnectInfo = Called;
 
     fn connect_info(&self) -> Called {
-        Called {
-            caller: self.caller,
-            peer: self.stream.get_ref().get_ref().get_ref().peer_addr().ok(),
-        }
+        self.called.clone()
     }
 }
 

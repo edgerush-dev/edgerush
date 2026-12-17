@@ -12,11 +12,12 @@
 //! and the follower is handed its bytes.
 
 use crate::client::{DIAL, Dialler, error_chain};
-use crate::handshakes::{Handshakes, Refused, Told};
+use crate::handshakes::{Refused, Told};
 use crate::server::{Peer, WAITING, accept};
 use crate::stalls::Stalls;
 use crate::stopping::{self, Left, Open};
-use crate::{Prost, Received, ServeError};
+use crate::streams::{self, Second};
+use crate::{ListenerCounts, Prost, Received, ServeError};
 use boring::ssl::{SslAcceptor, SslConnector};
 use edgerush_control_stream::{CONFIG_VERSION, ConfigVersion, OLDEST_CONFIG_VERSION};
 use http::uri::PathAndQuery;
@@ -75,6 +76,9 @@ pub enum Followed {
     /// not the control plane's own identity, or not TLS 1.3, or not in time; told as
     /// [`accept`](crate::handshakes::accept) tells them, the address given with it the last's.
     Refused(Refused),
+    /// Streams refused as their connection held its one already, told as
+    /// [`streams::Refused`] tells them.
+    Second(Second),
     /// A follower asked, at its config version, and is written at another, older, if this
     /// replica is.
     Asked {
@@ -97,11 +101,12 @@ type Write<S> = dyn Fn(&S, ConfigVersion) -> Result<Vec<u8>, String> + Send + Sy
 /// `write` writes it for the follower's version, and what is heard of each goes to `heard`,
 /// with its address. Each connection takes the latest of `tls`, which is to take the
 /// control plane's own identity alone, so that certificates replaced serve the next, and
-/// its handshake as the stream's does, counted in `handshakes`; one whose socket takes
+/// its handshake as the stream's does, counted in `counts`; one whose socket takes
 /// nothing written to it for as long as `stalls` gives it is let go of, counted and told
-/// there ([`crate::stalls`]). Streams end as it stops, and its connections are given a
-/// follower's own time to dial, 5 s, to end after them ([`stopping`]): those it did not
-/// wait for, if a caller held any open.
+/// there ([`crate::stalls`]). A connection holds one stream, as each follower dials one
+/// for its own: a second is refused, and counted in `counts` too ([`streams`]). Streams
+/// end as it stops, and its connections are given a follower's own time to dial, 5 s, to
+/// end after them ([`stopping`]): those it did not wait for, if a caller held any open.
 ///
 /// # Errors
 ///
@@ -113,7 +118,7 @@ type Write<S> = dyn Fn(&S, ConfigVersion) -> Result<Vec<u8>, String> + Send + Sy
 pub async fn serve_peers<S: Send + Sync + 'static>(
     listener: TcpListener,
     tls: watch::Receiver<Arc<SslAcceptor>>,
-    handshakes: Arc<Handshakes>,
+    counts: ListenerCounts,
     stalls: Arc<Stalls>,
     snapshots: watch::Receiver<Option<Arc<S>>>,
     write: impl Fn(&S, ConfigVersion) -> Result<Vec<u8>, String> + Send + Sync + 'static,
@@ -128,6 +133,10 @@ pub async fn serve_peers<S: Send + Sync + 'static>(
         let heard = heard.clone();
         Arc::new(move |refused: Refused| heard(refused.peer, Followed::Refused(refused)))
     };
+    let ListenerCounts {
+        handshakes,
+        streams,
+    } = counts;
     let open = Open::new();
     let accepting = tokio::spawn(accept(
         listener,
@@ -143,6 +152,7 @@ pub async fn serve_peers<S: Send + Sync + 'static>(
         write: Arc::new(write),
         stopped,
         heard,
+        streams,
     };
     let (stop, told) = stopping::telling(async move {
         stop.await;
@@ -150,7 +160,7 @@ pub async fn serve_peers<S: Send + Sync + 'static>(
         // server's own shutdown, which waits for them, can end.
         drop(ending);
     });
-    let served = tonic::transport::Server::builder()
+    let served = streams::bounded(tonic::transport::Server::builder())
         .http2_keepalive_interval(Some(KEEPALIVE))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
         .serve_with_incoming_shutdown(service, Received(incoming), stop);
@@ -173,6 +183,7 @@ struct Peers<S> {
     write: Arc<Write<S>>,
     stopped: watch::Receiver<()>,
     heard: Arc<dyn Fn(SocketAddr, Followed) + Send + Sync>,
+    streams: Arc<streams::Refused>,
 }
 
 impl<S> Clone for Peers<S> {
@@ -182,6 +193,7 @@ impl<S> Clone for Peers<S> {
             write: self.write.clone(),
             stopped: self.stopped.clone(),
             heard: self.heard.clone(),
+            streams: self.streams.clone(),
         }
     }
 }
@@ -227,13 +239,21 @@ impl<S: Send + Sync + 'static> tonic::server::ServerStreamingService<Follow> for
     fn call(&mut self, request: Request<Follow>) -> Self::Future {
         let peers = self.0.clone();
         Box::pin(async move {
-            let address = request
+            let peer = request
                 .extensions()
                 .get::<Peer>()
-                .map(|peer| peer.address)
+                .cloned()
                 .ok_or_else(|| Status::internal("a connection without its address"))?;
+            let address = peer.address;
             let follow = request.into_inner();
             let heard = peers.heard.clone();
+            let second = {
+                let heard = heard.clone();
+                move |second| heard(address, Followed::Second(second))
+            };
+            let held = peers
+                .streams
+                .take(Some(&peer.stream), Some(address), second)?;
             let (sent, sending) = mpsc::channel(WAITING);
             // Refused down the stream, as the config stream refuses: a call that fails is
             // the replica unreachable, as one whose certificate TLS 1.3 refuses only once
@@ -255,6 +275,8 @@ impl<S: Send + Sync + 'static> tonic::server::ServerStreamingService<Follow> for
             );
             tokio::spawn(async move {
                 let closed = followed(peers, version, sent).await;
+                // The connection's one stream is given back before this one is said closed.
+                drop(held);
                 heard(address, Followed::Closed(closed));
             });
             Ok(Response::new(Received(sending)))

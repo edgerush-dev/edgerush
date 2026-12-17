@@ -26,6 +26,8 @@ struct Replica {
     /// The config versions each snapshot was written at.
     written: mpsc::UnboundedReceiver<u32>,
     snapshots: watch::Sender<Option<Arc<Vec<u8>>>>,
+    /// The streams it refused as their connection held its one.
+    streams: Arc<streams::Refused>,
     stop: Option<oneshot::Sender<()>>,
     served: JoinHandle<Result<Option<Left>, ServeError>>,
 }
@@ -48,10 +50,14 @@ impl Replica {
         let (said, heard) = mpsc::unbounded_channel();
         let (wrote, written) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel::<()>();
+        let streams = streams::Refused::new();
         let served = tokio::spawn(serve_peers(
             listener,
             accepting,
-            Handshakes::new(),
+            ListenerCounts {
+                streams: Arc::clone(&streams),
+                ..ListenerCounts::default()
+            },
             stalls,
             taken,
             move |snapshot: &Vec<u8>, version: ConfigVersion| {
@@ -70,6 +76,7 @@ impl Replica {
             heard,
             written,
             snapshots,
+            streams,
             stop: Some(stop),
             served,
         }
@@ -289,6 +296,56 @@ async fn a_follower_outside_the_window_is_refused() {
     assert!(replica.written.try_recv().is_err());
 }
 
+/// A connection holds one stream (#858): a second on it is refused with a status, counted
+/// and told, the first served on; once the first has ended the connection's next is served.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_stream_on_a_connection_is_refused() {
+    let authority = Authority::new("edge");
+    let own = credentials(&authority, OWN);
+    let mut replica = Replica::start(&own, Some(b"first"));
+    let tls = connector_to(&own, OWN).unwrap();
+    let channel = Endpoint::from_shared(format!("http://{}", replica.address))
+        .unwrap()
+        .connect_with_connector(Dialler::new(&replica.address, NAME, &tls))
+        .await
+        .unwrap();
+    // Each stream on the one connection, asking as a follower of this build does.
+    let open = async || {
+        let mut grpc = tonic::client::Grpc::new(channel.clone());
+        grpc.ready().await.unwrap();
+        let opened = grpc.server_streaming(
+            Request::new(this_build()),
+            PathAndQuery::from_static(FOLLOW),
+            Prost::<Follow, Part>::default(),
+        );
+        let opened = tokio::time::timeout(Duration::from_secs(5), opened)
+            .await
+            .expect("no answer");
+        opened.map(tonic::Response::into_inner)
+    };
+    let mut first = open().await.expect("the first is served");
+    assert!(matches!(replica.next().await, Followed::Asked { .. }));
+    let second = open().await.expect_err("the second is refused");
+    assert_eq!(second.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(replica.streams.count(), 1);
+    assert!(
+        matches!(replica.next().await, Followed::Second(second) if second.refused == 1),
+        "told at once"
+    );
+    // The first is served on: it is sent the snapshot.
+    let sent = tokio::time::timeout(Duration::from_secs(5), first.message())
+        .await
+        .expect("nothing sent");
+    assert!(sent.unwrap().is_some());
+    // Ended, it gives the connection's one stream back.
+    drop(first);
+    assert!(matches!(replica.next().await, Followed::Closed(_)));
+    let _third = open().await.expect("the next is served");
+    assert!(matches!(replica.next().await, Followed::Asked { .. }));
+    assert_eq!(replica.streams.count(), 1);
+    replica.stop().await;
+}
+
 /// The authority vouches for a data plane too: its certificate is refused all the same,
 /// in the handshake, as no data plane reads a replica's snapshots.
 #[tokio::test(flavor = "multi_thread")]
@@ -353,6 +410,23 @@ async fn a_follower_gone_is_let_go() {
         Followed::Closed("the follower is gone".to_owned())
     );
     replica.stop().await;
+}
+
+/// A replica tells each connection, in its settings, the streams it may have open at once
+/// (#858): tonic's server left to itself states none, and takes any number.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_is_told_the_streams_it_may_have_open() {
+    let authority = Authority::new("replicas");
+    let own = credentials(&authority, OWN);
+    let replica = Replica::start(&own, None);
+    let tls = connector_to(&own, OWN).unwrap();
+    let socket = tokio::net::TcpStream::connect(&replica.address)
+        .await
+        .unwrap();
+    let secured = tokio_boring::connect(tls.configure().unwrap(), NAME, socket)
+        .await
+        .unwrap();
+    assert_eq!(streams::told(secured).await, Some(streams::MOST));
 }
 
 /// A follower that opens HTTP/2 and then answers nothing, as one whose node is lost, would

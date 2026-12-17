@@ -6,6 +6,7 @@ use crate::preface::Prefaced;
 use crate::reading;
 use crate::stalls::{Stalls, Watched};
 use crate::stopping::{self, Counted, Left, Open};
+use crate::streams::{self, One, Second};
 use crate::{Prost, Received, SERVICE, SUBSCRIBE};
 use boring::ssl::{SslAcceptor, SslRef};
 use edgerush_certificates::spiffe_id;
@@ -43,6 +44,9 @@ pub enum Heard {
     /// not TLS 1.3, or not in time, HTTP/2's preface included; told as
     /// [`handshakes::accept`] tells them, the address given with it the last's.
     Refused(Refused),
+    /// Streams refused as their connection held its one already, told as
+    /// [`streams::Refused`] tells them.
+    Second(Second),
     /// A stream opened.
     Opened {
         /// What the data plane holds.
@@ -182,6 +186,26 @@ impl Served {
     }
 }
 
+/// What one of the control plane's gRPC listeners counts, for its metrics: its handshakes
+/// (#832), and the streams it refused as their connection held its one already (#858).
+#[derive(Debug, Clone)]
+pub struct ListenerCounts {
+    /// Its handshakes.
+    pub handshakes: Arc<Handshakes>,
+    /// The streams it refused.
+    pub streams: Arc<streams::Refused>,
+}
+
+impl Default for ListenerCounts {
+    /// A listener's, nothing counted yet.
+    fn default() -> Self {
+        Self {
+            handshakes: Handshakes::new(),
+            streams: streams::Refused::new(),
+        }
+    }
+}
+
 /// Why the server stopped other than as asked.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -197,11 +221,12 @@ pub enum ServeError {
 /// however long that takes, so that one reconnecting keeps those it holds (03 §6). A data plane `served` does not serve is refused, with
 /// why, as it dials or once `served` no longer serves it. Each connection takes the latest
 /// of `tls`, so that certificates replaced serve the next, and its handshake as
-/// [`handshakes`] has it, counted in `handshakes`; one whose socket takes nothing written
+/// [`handshakes`] has it, counted in `counts`; one whose socket takes nothing written
 /// to it for as long as `stalls` gives it is let go of, counted and told there
-/// ([`crate::stalls`]). Streams end as it stops, and its connections are given a data
-/// plane's own time to dial, 5 s, to end after them ([`stopping`]): those it did not wait
-/// for, if a caller held any open.
+/// ([`crate::stalls`]). A connection holds one stream, as each data plane dials one for
+/// its own: a second is refused, and counted in `counts` too ([`streams`]). Streams end as
+/// it stops, and its connections are given a data plane's own time to dial, 5 s, to end
+/// after them ([`stopping`]): those it did not wait for, if a caller held any open.
 ///
 /// # Errors
 ///
@@ -213,7 +238,7 @@ pub enum ServeError {
 pub async fn serve(
     listener: TcpListener,
     tls: watch::Receiver<Arc<SslAcceptor>>,
-    handshakes: Arc<Handshakes>,
+    counts: ListenerCounts,
     stalls: Arc<Stalls>,
     served: watch::Receiver<Served>,
     gateway: watch::Receiver<Option<Arc<[IpAddr]>>>,
@@ -228,6 +253,10 @@ pub async fn serve(
         let heard = heard.clone();
         Arc::new(move |refused: Refused| heard(refused.peer, Heard::Refused(refused)))
     };
+    let ListenerCounts {
+        handshakes,
+        streams,
+    } = counts;
     let open = Open::new();
     let accepting = tokio::spawn(accept(
         listener,
@@ -243,6 +272,7 @@ pub async fn serve(
         gateway,
         stopped,
         heard,
+        streams,
     };
     let (stop, told) = stopping::telling(async move {
         stop.await;
@@ -250,7 +280,7 @@ pub async fn serve(
         // the server's own shutdown, which waits for them, can end.
         drop(ending);
     });
-    let served = tonic::transport::Server::builder()
+    let served = streams::bounded(tonic::transport::Server::builder())
         .http2_keepalive_interval(Some(KEEPALIVE))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
         .serve_with_incoming_shutdown(service, Received(incoming), stop);
@@ -290,7 +320,11 @@ pub(crate) async fn accept(
         let caller = id.as_deref().map(Arc::from);
         let one = Secured {
             stream: Watched::new(stream, Arc::clone(&stalls), address, caller),
-            peer: Peer { address, id },
+            peer: Peer {
+                address,
+                id,
+                stream: One::default(),
+            },
             _counted: open.one(),
         };
         async move {
@@ -308,12 +342,13 @@ pub(crate) struct Secured {
     _counted: Counted,
 }
 
-/// Where a peer dialled from, and the ID its certificate carries, if one, as each of its
-/// requests carries them.
+/// Where a peer dialled from, the ID its certificate carries, if one, and its connection's
+/// one stream, as each of its requests carries them.
 #[derive(Debug, Clone)]
 pub(crate) struct Peer {
     pub(crate) address: SocketAddr,
     id: Option<String>,
+    pub(crate) stream: One,
 }
 
 impl Connected for Secured {
@@ -359,6 +394,7 @@ struct Control {
     gateway: watch::Receiver<Option<Arc<[IpAddr]>>>,
     stopped: watch::Receiver<()>,
     heard: Arc<dyn Fn(SocketAddr, Heard) + Send + Sync>,
+    streams: Arc<streams::Refused>,
 }
 
 impl NamedService for Control {
@@ -410,11 +446,20 @@ impl tonic::server::StreamingService<wire::FromDataPlane> for Subscribe {
                 .get::<Peer>()
                 .cloned()
                 .ok_or_else(|| Status::internal("a connection without its address"))?;
+            let address = peer.address;
+            let second = {
+                let heard = control.heard.clone();
+                move |second| heard(address, Heard::Second(second))
+            };
+            let held = control
+                .streams
+                .take(Some(&peer.stream), Some(address), second)?;
             let (sent, sending) = mpsc::channel(WAITING);
             tokio::spawn(async move {
                 let heard = control.heard.clone();
-                let address = peer.address;
                 let closed = subscribed(control, peer, request.into_inner(), sent).await;
+                // The connection's one stream is given back before this one is said closed.
+                drop(held);
                 heard(address, Heard::Closed(closed));
             });
             Ok(Response::new(Received(sending)))
@@ -435,8 +480,11 @@ async fn subscribed(
         mut gateway,
         mut stopped,
         heard,
+        streams: _,
     } = control;
-    let Peer { address: peer, id } = peer;
+    let Peer {
+        address: peer, id, ..
+    } = peer;
     // Nothing is heard of a data plane not served, nor sent to it.
     let unserved = served.borrow().offer_to(id.as_deref()).err();
     if let Some(unserved) = unserved {

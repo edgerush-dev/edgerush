@@ -8,13 +8,14 @@ use bytes::Bytes;
 use edgerush_certificates::authority::{Kind, Written};
 use edgerush_config::{Certificate, Config};
 use edgerush_control_service::cpus;
-use edgerush_control_service::handshakes::{self, Handshakes};
+use edgerush_control_service::handshakes;
 use edgerush_control_service::open_files::{self, OpenFiles};
 use edgerush_control_service::stalls::{self, Stalls};
+use edgerush_control_service::streams;
 use edgerush_control_service::webhook::{self, Bounds};
 use edgerush_control_service::{
-    CertificateFiles, Credentials, Files, FilesError, Heard, Served, SslAcceptor, acceptor, reread,
-    serve, webhook_acceptor,
+    CertificateFiles, Credentials, Files, FilesError, Heard, ListenerCounts, Served, SslAcceptor,
+    acceptor, reread, serve, webhook_acceptor,
 };
 use edgerush_control_service::{health, metrics};
 use edgerush_control_stream::{Offer, OfferError, Versions};
@@ -1052,21 +1053,22 @@ struct OwnPods {
 }
 
 /// The metrics read as they are asked, of what changes too often to hand on each change:
-/// the handshakes of the `stream`'s listener and of the replicas' (`peers`), and the
-/// connections each let go of for their writes, the readiness probe's connections
-/// (`probes`) and the webhook's (`hooks`), each where it is served.
+/// the handshakes of the `stream`'s listener and of the replicas' (`peers`), each with the
+/// streams it refused and the connections it let go of for their writes, the readiness
+/// probe's connections (`probes`) and the webhook's (`hooks`), each where it is served.
 fn read_as_asked(
-    stream: Option<(&Handshakes, &Stalls)>,
-    peers: Option<(&Handshakes, &Stalls)>,
+    stream: Option<(&ListenerCounts, &Stalls)>,
+    peers: Option<(&ListenerCounts, &Stalls)>,
     probes: Option<&health::Connections>,
     hooks: Option<&webhook::Connections>,
 ) -> String {
     let of_stream: &[(&str, &str)] = &[("listener", "stream")];
     let of_peers: &[(&str, &str)] = &[("listener", "peers")];
-    let (mut shaken, mut stalled) = (Vec::new(), Vec::new());
+    let (mut shaken, mut refused, mut stalled) = (Vec::new(), Vec::new(), Vec::new());
     for (labels, listener) in [(of_stream, stream), (of_peers, peers)] {
-        if let Some((handshakes, stalls)) = listener {
-            shaken.push((labels, handshakes));
+        if let Some((counts, stalls)) = listener {
+            shaken.push((labels, &*counts.handshakes));
+            refused.push((labels, &*counts.streams));
             stalled.push((labels, stalls));
         }
     }
@@ -1075,6 +1077,7 @@ fn read_as_asked(
     } else {
         let mut read = handshakes::exposition("edgerush_control_plane", &shaken);
         read.push_str(&stalls::exposition("edgerush_control_plane", &stalled));
+        read.push_str(&streams::exposition("edgerush_control_plane", &refused));
         read
     };
     if let Some(probes) = probes {
@@ -1192,10 +1195,10 @@ async fn control_until(
     };
     let scope = options.scope;
     let mut tasks = Vec::new();
-    // The stream's and the replicas' handshakes, shown with the metrics where each listens
-    // (#832).
-    let stream_handshakes = Handshakes::new();
-    let peers_handshakes = Handshakes::new();
+    // The stream's and the replicas' handshakes (#832) and the streams each refused (#858),
+    // shown with the metrics where each listens.
+    let stream_counts = ListenerCounts::default();
+    let peers_counts = ListenerCounts::default();
     // The connections each let go of for their writes, shown with them, and said as the
     // process says its other events, on its own thread, where `say` lives (#868).
     let (stalled, mut stalling) = mpsc::unbounded_channel::<String>();
@@ -1220,8 +1223,8 @@ async fn control_until(
     let hooks = webhook::Connections::new();
     let read_as_asked = {
         let (stream, peers, probes, hooks) = (
-            (Arc::clone(&stream_handshakes), Arc::clone(&stream_stalls)),
-            (Arc::clone(&peers_handshakes), Arc::clone(&peers_stalls)),
+            (stream_counts.clone(), Arc::clone(&stream_stalls)),
+            (peers_counts.clone(), Arc::clone(&peers_stalls)),
             Arc::clone(&probes),
             Arc::clone(&hooks),
         );
@@ -1233,8 +1236,8 @@ async fn control_until(
         );
         move || {
             read_as_asked(
-                streaming.then_some((&*stream.0, &*stream.1)),
-                sharing.then_some((&*peers.0, &*peers.1)),
+                streaming.then_some((&stream.0, &*stream.1)),
+                sharing.then_some((&peers.0, &*peers.1)),
                 probed.then_some(&*probes),
                 hooked.then_some(&*hooks),
             )
@@ -1472,7 +1475,7 @@ async fn control_until(
                         tokio::spawn(serve(
                             listener,
                             tls.subscribe(),
-                            stream_handshakes,
+                            stream_counts,
                             stream_stalls,
                             offered,
                             addresses,
@@ -1521,7 +1524,7 @@ async fn control_until(
                             stopping,
                             tokio::task::spawn_local(peers::serve_snapshot(
                                 listener,
-                                Arc::clone(&peers_handshakes),
+                                peers_counts.clone(),
                                 Arc::clone(&peers_stalls),
                                 credentials.clone(),
                                 peers.id.clone(),
@@ -1588,7 +1591,7 @@ async fn control_until(
                     served = Some((
                         stopping,
                         tokio::task::spawn_local(async move {
-                            let (handshakes, stalls) = (stream_handshakes, stream_stalls);
+                            let (counts, stalls) = (stream_counts, stream_stalls);
                             // The first it can serve with: one it cannot is said, and the
                             // next waited for.
                             let tls = loop {
@@ -1618,7 +1621,7 @@ async fn control_until(
                                 }
                             });
                             serve(
-                                listener, accepting, handshakes, stalls, offered, addresses, hear,
+                                listener, accepting, counts, stalls, offered, addresses, hear,
                                 until,
                             )
                             .await
@@ -2094,7 +2097,7 @@ impl Ran {
 fn ran(peer: SocketAddr, heard: &Heard) -> Option<Ran> {
     let pod = peer.ip();
     match heard {
-        Heard::Refused(_) => None,
+        Heard::Refused(_) | Heard::Second(_) => None,
         // What it serves of the config it holds comes in a report after.
         Heard::Opened { held, .. } => Some(Ran::Runs {
             pod,
@@ -2406,6 +2409,7 @@ fn replaced(
 fn told_of(peer: SocketAddr, heard: &Heard) -> String {
     let what = match heard {
         Heard::Refused(why) => format!("refused in the handshake: {why}"),
+        Heard::Second(second) => format!("refused {second}"),
         Heard::Opened {
             held,
             version,

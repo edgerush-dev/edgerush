@@ -52,11 +52,12 @@ use super::wire::{
     asynchronous, both,
 };
 use crate::grpc::{Boxed, Client, MAX_MESSAGE, Prost, limited};
-use crate::secure::{self, Caller, refused};
+use crate::secure::{self, Called, Caller, refused};
 use edgerush_cluster::{
     Builder, Built, Config, DroppedShard, Message, Node, NodeId, Stamp, Table, Time, Work,
 };
 use edgerush_cluster_modes::{Message as PodMessage, Pod, Value as PodValue};
+use edgerush_control_service::streams::{self, Held, Second};
 use http::uri::PathAndQuery;
 use prost::Message as _;
 use std::collections::BTreeMap;
@@ -341,6 +342,8 @@ pub struct StorePod {
     skewed: Arc<AtomicUsize>,
     load: Arc<Load>,
     ready: watch::Receiver<bool>,
+    /// The data planes' streams refused as their connection held its one already (#858).
+    streams: Arc<streams::Refused>,
 }
 
 impl Clone for StorePod {
@@ -354,6 +357,7 @@ impl Clone for StorePod {
             skewed: Arc::clone(&self.skewed),
             load: Arc::clone(&self.load),
             ready: self.ready.clone(),
+            streams: Arc::clone(&self.streams),
         }
     }
 }
@@ -491,6 +495,7 @@ impl StorePod {
             skewed: Arc::clone(&skewed),
             load: Arc::clone(&load),
             ready,
+            streams: streams::Refused::new(),
         };
         let running = Running {
             node,
@@ -540,6 +545,13 @@ impl StorePod {
     #[must_use]
     pub fn refused(&self) -> Refused {
         self.refusals.refused()
+    }
+
+    /// The data planes' streams it refused as their connection held its one already: a data
+    /// plane's connection is opened for the one stream it carries (#858).
+    #[must_use]
+    pub fn streams(&self) -> &streams::Refused {
+        &self.streams
     }
 
     /// How many peers' wall clocks its store finds off from its own past `skew_warning` now:
@@ -1561,19 +1573,21 @@ async fn take_all(
 }
 
 /// Serves a data plane's call on stream `S`, by `pod`: the stream's server for [`plane`].
+/// `held` is its connection's one stream, kept until this one has ended.
 pub(crate) fn serve_plane<S: Stream>(
     pod: StorePod,
     request: http::Request<tonic::body::Body>,
+    held: Option<Held>,
 ) -> Served {
     Box::pin(async move {
         let mut grpc = limited(Prost::<S::Telling, S::Asking>::default());
-        grpc.streaming(PlaneCall::<S>(pod, PhantomData), request)
+        grpc.streaming(PlaneCall::<S>(pod, held, PhantomData), request)
             .await
     })
 }
 
-/// A data plane's stream `S`: one client of the pod's.
-struct PlaneCall<S>(StorePod, PhantomData<fn() -> S>);
+/// A data plane's stream `S`: one client of the pod's, with its connection's one stream.
+struct PlaneCall<S>(StorePod, Option<Held>, PhantomData<fn() -> S>);
 
 impl<S: Stream> tonic::server::StreamingService<S::Asking> for PlaneCall<S> {
     type Response = S::Telling;
@@ -1585,6 +1599,7 @@ impl<S: Stream> tonic::server::StreamingService<S::Asking> for PlaneCall<S> {
         let reader = pod
             .refusals
             .reader(S::PATH, secure::peer(request.extensions()));
+        let held = self.1.take();
         Box::pin(async move {
             let client = pod
                 .client()
@@ -1594,25 +1609,36 @@ impl<S: Stream> tonic::server::StreamingService<S::Asking> for PlaneCall<S> {
                 client,
                 request.into_inner(),
                 reader,
+                held,
             )))
         })
     }
 }
 
 /// A data plane's stream `S` served as `client`, `asked` what it asks, read as `reader` has
-/// it: what is to be written to it, at most [`TELLING_WAITING`] waiting.
+/// it: what is to be written to it, at most [`TELLING_WAITING`] waiting. `held`, its
+/// connection's one stream, is given back once it has ended.
 fn data_plane_stream<S, A>(
     client: StoreClient,
     asked: A,
     reader: Reader,
+    held: Option<Held>,
 ) -> Received<Result<S::Telling, Status>>
 where
     S: Stream,
     A: futures_core::Stream<Item = Result<S::Asking, Status>> + Unpin + Send + 'static,
 {
     let (telling, told) = mpsc::channel(TELLING_WAITING);
-    tokio::spawn(serve_data_plane::<S, A>(client, asked, reader, telling));
+    tokio::spawn(async move {
+        serve_data_plane::<S, A>(client, asked, reader, telling).await;
+        drop(held);
+    });
     Received(told)
+}
+
+/// Says in the log the data planes' streams refused as their connection held its one.
+fn say_second(second: Second) {
+    eprintln!("edgerush-ratelimit-service: a data plane refused {second}");
 }
 
 /// Serves one data plane's stream `S` as `client`: what it asks handed to the pod, and what
@@ -1743,7 +1769,15 @@ impl tower_service::Service<http::Request<tonic::body::Body>> for StoreServer {
                 return Ok(status.into_http());
             }
             if let Some(serve) = plane {
-                return Ok(serve(pod, request).await);
+                // A data plane's connection holds one stream: a second is refused.
+                let one = request
+                    .extensions()
+                    .get::<Called>()
+                    .map(|called| &called.stream);
+                return Ok(match pod.streams.take(one, None, say_second) {
+                    Ok(held) => serve(pod, request, held).await,
+                    Err(status) => status.into_http(),
+                });
             }
             Ok(match request.uri().path() {
                 path @ (super::link::COORDINATE | super::link::PEER) => {
@@ -1789,6 +1823,81 @@ mod tests {
     use super::*;
     use edgerush_cluster::ms;
     use edgerush_cluster_synchronous::Message as ModeMessage;
+
+    /// A data plane's connection holds one stream (#858): a second on it, of either mode, is
+    /// refused with a status and counted, and a pod's own stream on the connection is held
+    /// to no such one; once the first has ended the next is served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_data_planes_second_stream_on_a_connection_is_refused() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let pod = StorePod::spawn(
+            1,
+            address.clone(),
+            edgerush_cluster::Config::defaults(),
+            Dial::Plain,
+            Vec::new(),
+        )
+        .unwrap();
+        tokio::spawn(crate::secure::serve_plain(
+            listener,
+            crate::secure::Stalls::new(edgerush_control_service::stalls::WITHIN, |_| {}),
+            StoreServer::new(pod.clone()),
+            std::future::pending(),
+        ));
+        let channel = link::channel(&address, &Dial::Plain, None).unwrap();
+        // Each stream on the one connection: a data plane's on `method`.
+        let open = async |method: &'static str| {
+            let mut grpc = tonic::client::Grpc::new(channel.clone());
+            grpc.ready().await.unwrap();
+            let (up, asked) = mpsc::channel::<Asking>(1);
+            let opened = grpc.streaming(
+                Request::new(Received(asked)),
+                PathAndQuery::from_static(method),
+                Prost::<Asking, Telling>::default(),
+            );
+            let opened = tokio::time::timeout(Duration::from_secs(5), opened)
+                .await
+                .expect("no answer");
+            opened.map(|response| (up, response.into_inner()))
+        };
+        let first = open(DECIDE).await.expect("the first is served");
+        for method in [DECIDE, EXCHANGE] {
+            let second = open(method).await.expect_err("the second is refused");
+            assert_eq!(second.code(), tonic::Code::ResourceExhausted, "{method}");
+        }
+        assert_eq!(pod.streams().count(), 2);
+        // A pod's stream on the connection is held to no such one: this one gets as far as
+        // being refused for carrying no hello.
+        let mut grpc = tonic::client::Grpc::new(channel.clone());
+        grpc.ready().await.unwrap();
+        let (_up, pieces) = mpsc::channel::<Piece>(1);
+        let opened = grpc.streaming(
+            Request::new(Received(pieces)),
+            PathAndQuery::from_static(link::PEER),
+            Prost::<Piece, Empty>::default(),
+        );
+        let opened = tokio::time::timeout(Duration::from_secs(5), opened)
+            .await
+            .expect("no answer");
+        let peers = opened.map(|_served| ()).expect_err("no hello");
+        assert_eq!(peers.code(), tonic::Code::InvalidArgument);
+        assert_eq!(pod.streams().count(), 2);
+        // Ended, the first gives the connection's one stream back: the next is served,
+        // once the pod has seen the first end.
+        drop(first);
+        let next = async {
+            loop {
+                if let Ok(next) = open(EXCHANGE).await {
+                    break next;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let _next = tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .expect("the connection's stream was not given back");
+    }
 
     fn hello(from: NodeId, shards: u32) -> Hello {
         Hello {
@@ -1956,7 +2065,7 @@ mod tests {
             asked: Some(wire::Asked::Check(wire::Check { id: 9 })),
         };
         let Received(mut written) =
-            data_plane_stream::<Decide, _>(client, Asks([request, check].into()), reader());
+            data_plane_stream::<Decide, _>(client, Asks([request, check].into()), reader(), None);
         let wait = Duration::from_secs(1);
         let first = tokio::time::timeout(wait, received.recv()).await.unwrap();
         assert!(matches!(first, Some(Command::Ask(asker, _)) if asker == id));
@@ -2021,7 +2130,7 @@ mod tests {
         for answer in 0..waiting {
             running.answer(id, reply(answer));
         }
-        let Received(written) = data_plane_stream::<Decide, _>(client, Quiet, reader());
+        let Received(written) = data_plane_stream::<Decide, _>(client, Quiet, reader(), None);
         let handed = tokio::time::timeout(Duration::from_secs(1), async {
             while written.len() < TELLING_WAITING {
                 tokio::task::yield_now().await;
@@ -2083,7 +2192,7 @@ mod tests {
             let said = error.message().to_owned();
             let reader = refusals.reader(DECIDE, None);
             let Received(mut written) =
-                data_plane_stream::<Decide, _>(client, Unread(Some(error)), reader);
+                data_plane_stream::<Decide, _>(client, Unread(Some(error)), reader, None);
             let ended = tokio::time::timeout(Duration::from_secs(1), written.recv())
                 .await
                 .expect("nothing said")

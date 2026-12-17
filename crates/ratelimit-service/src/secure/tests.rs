@@ -120,6 +120,46 @@ async fn caller(mut stream: impl AsyncRead + AsyncWrite + Unpin, answers: bool) 
     Seen { pings, ended }
 }
 
+/// A pod tells each connection, in its settings, the streams it may have open at once
+/// (#858): tonic's server left to itself states none, and takes any number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_is_told_the_streams_it_may_have_open() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(serve_plain(
+        listener,
+        unwatched(),
+        Uncalled,
+        std::future::pending(),
+    ));
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(PREFACE).await.unwrap();
+    stream.write_all(&header(0, SETTINGS, 0)).await.unwrap();
+    stream.flush().await.unwrap();
+    let settings = async {
+        loop {
+            let mut head = [0_u8; 9];
+            stream.read_exact(&mut head).await.unwrap();
+            let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+            let mut payload = vec![0_u8; usize::try_from(length).unwrap()];
+            stream.read_exact(&mut payload).await.unwrap();
+            if (head[3], head[4] & ACK) == (SETTINGS, 0) {
+                break payload;
+            }
+        }
+    };
+    let settings = tokio::time::timeout(Duration::from_secs(5), settings)
+        .await
+        .expect("no settings");
+    // Each setting is its number, then its value: 3 is the streams open at once (RFC 9113
+    // §6.5.2).
+    let (settings, _) = settings.as_chunks::<6>();
+    let most = settings.iter().find_map(|&[high, low, a, b, c, d]| {
+        ([high, low] == [0, 3]).then(|| u32::from_be_bytes([a, b, c, d]))
+    });
+    assert_eq!(most, Some(streams::MOST));
+}
+
 /// A frame's header on stream 0, of a payload `length` long.
 fn header(length: u32, kind: u8, flags: u8) -> [u8; 9] {
     let [_, a, b, c] = length.to_be_bytes();
