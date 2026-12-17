@@ -2385,6 +2385,7 @@ fn only_what_is_served_is_read_as_the_metrics_are_asked() {
         "\nedgerush_control_plane_readiness_connections_given_up_total 0\n",
         "\nedgerush_control_plane_webhook_connections 0\n",
         "\nedgerush_control_plane_webhook_connections_given_up_total{why=\"connections\"} 0\n",
+        "\nedgerush_control_plane_webhook_connections_given_up_total{why=\"bodies\"} 0\n",
     ] {
         assert!(read.contains(shown), "{shown}: {read}");
     }

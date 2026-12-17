@@ -29,28 +29,22 @@ struct Webhook {
 
 impl Webhook {
     async fn start(authority: &Authority, bounds: Bounds) -> Self {
-        Self::start_with(authority, bounds, MOST).await
+        Self::start_with(authority, bounds, Connections::new()).await
     }
 
-    /// With `most` connections at once.
-    async fn start_with(authority: &Authority, bounds: Bounds, most: usize) -> Self {
+    /// With `connections`' bounds.
+    async fn start_with(
+        authority: &Authority,
+        bounds: Bounds,
+        connections: Arc<Connections>,
+    ) -> Self {
         let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
-        Self::on(
-            TcpListener::from_std(listener).unwrap(),
-            authority,
-            bounds,
-            most,
-        )
-    }
-
-    /// On `listener`, which may have connections waiting already.
-    fn on(listener: TcpListener, authority: &Authority, bounds: Bounds, most: usize) -> Self {
+        let listener = TcpListener::from_std(listener).unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let acceptor = webhook_acceptor(&authority.issue(&["webhook.test"])).unwrap();
         let (tls, accepting) = watch::channel(Arc::new(acceptor));
         let asked = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&asked);
-        let connections = Connections::of(most);
         let (telling, told) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel();
         let served = tokio::spawn(serve(
@@ -103,6 +97,18 @@ impl Webhook {
         })
         .await
         .unwrap_or_else(|_| panic!("{} open, not {open}", self.connections.open()));
+    }
+
+    /// Waits until `reading` bodies are being read.
+    async fn until_reading(&self, reading: usize) {
+        let now = || self.connections.reading().order.len();
+        tokio::time::timeout(WAIT, async {
+            while now() != reading {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} being read, not {reading}", now()));
     }
 
     async fn stop(mut self) {
@@ -513,6 +519,23 @@ async fn closed_within(stream: &mut TcpStream, within: Duration) -> bool {
     )
 }
 
+/// What `stream`, over TLS, was sent before the webhook closed it, if it did within
+/// `within`: with TLS's goodbye or without, as a connection given up has none.
+async fn secured_closed_within(
+    stream: &mut tokio_boring::SslStream<TcpStream>,
+    within: Duration,
+) -> Option<Vec<u8>> {
+    let mut said = Vec::new();
+    let mut buffer = [0; 4096];
+    let closed = async {
+        while let Ok(count @ 1..) = stream.read(&mut buffer).await {
+            said.extend_from_slice(&buffer[..count]);
+        }
+    };
+    tokio::time::timeout(within, closed).await.ok()?;
+    Some(said)
+}
+
 /// Long enough for a connection that is to be closed to have been, and short enough to
 /// wait out for each one that is not.
 const STILL: Duration = Duration::from_millis(200);
@@ -531,7 +554,8 @@ async fn still_open(stream: &mut TcpStream) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn at_the_most_open_the_oldest_is_given_up_for_the_next_and_told() {
     let authority = Authority::new("webhook");
-    let mut webhook = Webhook::start_with(&authority, Bounds::default(), 3).await;
+    let mut webhook =
+        Webhook::start_with(&authority, Bounds::default(), Connections::of(3, BODIES)).await;
     let mut first = webhook.idle(1).await;
     let mut second = webhook.idle(2).await;
     let mut third = webhook.idle(3).await;
@@ -573,7 +597,8 @@ async fn at_the_most_open_the_oldest_is_given_up_for_the_next_and_told() {
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_connections_do_not_keep_a_review_out() {
     let authority = Authority::new("webhook");
-    let webhook = Webhook::start_with(&authority, Bounds::default(), 8).await;
+    let webhook =
+        Webhook::start_with(&authority, Bounds::default(), Connections::of(8, BODIES)).await;
     let mut idle = Vec::new();
     for _ in 0..64 {
         idle.push(TcpStream::connect(&webhook.address).await.unwrap());
@@ -595,6 +620,129 @@ async fn idle_connections_do_not_keep_a_review_out() {
     webhook.stop().await;
 }
 
+/// A request whose body has started and not all come: a review of 1 KiB, its first byte
+/// sent.
+fn started() -> String {
+    format!("POST {PATH} HTTP/1.1\r\nhost: webhook.test\r\ncontent-length: 1024\r\n\r\nx")
+}
+
+/// The rest of [`started`]'s body.
+fn rest() -> String {
+    "x".repeat(1023)
+}
+
+/// What the webhook answers on `stream` once the rest of its body is sent.
+async fn answered(stream: &mut tokio_boring::SslStream<TcpStream>) -> String {
+    stream.write_all(rest().as_bytes()).await.unwrap();
+    let mut said = Vec::new();
+    let mut buffer = [0; 4096];
+    tokio::time::timeout(WAIT, async {
+        while !said.ends_with(b"{\"length\":1024}") {
+            let count = stream.read(&mut buffer).await.unwrap();
+            assert!(count > 0, "closed before its answer");
+            said.extend_from_slice(&buffer[..count]);
+        }
+    })
+    .await
+    .expect("not answered");
+    String::from_utf8_lossy(&said).into_owned()
+}
+
+/// With the most bodies being read, the next body to start closes the connection of the one
+/// that started first, and no other: counted and told, with where the newer body came from.
+/// The others' reviews are answered once their bodies come.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_the_most_bodies_read_the_first_ones_connection_is_given_up_and_told() {
+    let authority = Authority::new("webhook");
+    // Bodies given far longer than the test waits, so that only a newer body ends one.
+    let bounds = Bounds {
+        deadline: WAIT * 6,
+        ..Bounds::default()
+    };
+    let mut webhook = Webhook::start_with(&authority, bounds, Connections::of(MOST, 2)).await;
+    let tls = client(&authority, HTTP1);
+    let mut reading = Vec::new();
+    for count in 1..=2 {
+        let mut stream = secured(&webhook.address, &tls, "webhook.test")
+            .await
+            .unwrap();
+        stream.write_all(started().as_bytes()).await.unwrap();
+        webhook.until_reading(count).await;
+        reading.push(stream);
+    }
+    assert_eq!(webhook.connections.given_up(Why::Bodies), 0);
+    let mut third = secured(&webhook.address, &tls, "webhook.test")
+        .await
+        .unwrap();
+    third.write_all(started().as_bytes()).await.unwrap();
+    // Closed with no answer: its review is the API server's to admit.
+    assert_eq!(
+        secured_closed_within(&mut reading[0], WAIT).await,
+        Some(Vec::new())
+    );
+    webhook.until_reading(2).await;
+    assert_eq!(webhook.connections.given_up(Why::Bodies), 1);
+    assert_eq!(webhook.connections.given_up(Why::Connections), 0);
+    let told = tokio::time::timeout(WAIT, webhook.told.recv())
+        .await
+        .expect("not told")
+        .unwrap();
+    assert_eq!(
+        told,
+        GivenUp {
+            why: Why::Bodies,
+            newer: third.get_ref().local_addr().unwrap(),
+            given_up: 1,
+            most: 2,
+        }
+    );
+    for stream in [&mut reading[1], &mut third] {
+        let said = answered(stream).await;
+        assert!(said.starts_with("HTTP/1.1 200 OK\r\n"), "{said}");
+    }
+    webhook.until_reading(0).await;
+    assert_eq!(webhook.asked(), 2);
+    webhook.stop().await;
+}
+
+/// A review of a few KiB comes whole and is read in the turn its head is: never among the
+/// bodies being read while another task has its turn, so none of a burst of them gives
+/// another up, one body read at a time though. On one thread, as the webhook is served.
+#[tokio::test(flavor = "current_thread")]
+async fn a_review_of_a_few_kib_is_never_counted_across_a_turn() {
+    let authority = Authority::new("webhook");
+    let webhook =
+        Webhook::start_with(&authority, Bounds::default(), Connections::of(MOST, 1)).await;
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watching = {
+        let (connections, done) = (Arc::clone(&webhook.connections), Arc::clone(&done));
+        tokio::spawn(async move {
+            let mut most = 0;
+            while !done.load(Ordering::SeqCst) {
+                most = most.max(connections.reading().order.len());
+                tokio::task::yield_now().await;
+            }
+            most
+        })
+    };
+    let tls = client(&authority, HTTP1);
+    let review = post(PATH, &"x".repeat(4096));
+    let mut reviews = JoinSet::new();
+    for _ in 0..32 {
+        let (address, tls, review) = (webhook.address.clone(), tls.clone(), review.clone());
+        reviews.spawn(async move { http1(&address, &tls, &review).await });
+    }
+    while let Some(said) = reviews.join_next().await {
+        let said = said.unwrap();
+        assert!(said.ends_with("{\"length\":4096}"), "{said}");
+    }
+    done.store(true, Ordering::SeqCst);
+    assert_eq!(watching.await.unwrap(), 0, "counted across a turn");
+    assert_eq!(webhook.connections.given_up(Why::Bodies), 0);
+    assert_eq!(webhook.asked(), 32);
+    webhook.stop().await;
+}
+
 /// Having taken a connection, it lets every other task that is ready have its turn before
 /// it takes the next: with many waiting in the backlog, another task sees them taken a few
 /// at a time, never all at once. On one thread, as the webhook is served; the runtime wakes
@@ -609,7 +757,7 @@ async fn one_connection_is_taken_a_turn() {
     let waiting: Vec<std::net::TcpStream> = (0..32)
         .map(|_| std::net::TcpStream::connect(address).unwrap())
         .collect();
-    let connections = Connections::of(MOST);
+    let connections = Connections::new();
     let watched = Arc::clone(&connections);
     let watching = tokio::spawn(async move {
         let mut seen = vec![watched.open()];
@@ -665,7 +813,8 @@ fn its_listener_gives_each_connection_its_receive_buffer() {
 #[tokio::test(flavor = "multi_thread")]
 async fn its_connections_are_shown() {
     let authority = Authority::new("webhook");
-    let webhook = Webhook::start_with(&authority, Bounds::default(), 2).await;
+    let webhook =
+        Webhook::start_with(&authority, Bounds::default(), Connections::of(2, BODIES)).await;
     let _first = webhook.idle(1).await;
     let _second = webhook.idle(2).await;
     let _third = TcpStream::connect(&webhook.address).await.unwrap();
@@ -685,9 +834,12 @@ async fn its_connections_are_shown() {
          edgerush_test_webhook_connections 2\n\
          # HELP edgerush_test_webhook_connections_given_up_total Connections on the admission \
          webhook's listener it closed to make room, by why: connections, the oldest, to take a \
-         newer one with the most open. A review under way on one is admitted unchecked.\n\
+         newer one with the most open; bodies, the one whose body started first, to read a \
+         newer body with the most being read. A review under way on one is admitted \
+         unchecked.\n\
          # TYPE edgerush_test_webhook_connections_given_up_total counter\n\
-         edgerush_test_webhook_connections_given_up_total{why=\"connections\"} 1\n"
+         edgerush_test_webhook_connections_given_up_total{why=\"connections\"} 1\n\
+         edgerush_test_webhook_connections_given_up_total{why=\"bodies\"} 0\n"
     );
     webhook.stop().await;
 }
@@ -697,7 +849,7 @@ async fn its_connections_are_shown() {
 /// with how many.
 #[tokio::test(start_paused = true)]
 async fn those_given_up_are_told_at_once_then_at_most_once_a_minute() {
-    let connections = Connections::of(3);
+    let connections = Connections::of(3, BODIES);
     let (telling, mut told) = mpsc::unbounded_channel();
     let told_to: Arc<Told> = Arc::new(move |given_up| {
         let _ = telling.send(given_up);
@@ -744,5 +896,23 @@ fn one_given_up_alone_is_said_as_it_was_and_those_held_with_how_many() {
         "the last of 1234 (connections) in the last minute: the webhook gave up its oldest \
          connection for a newer one from 10.0.0.1:4431, with 256 open: a review under way on it \
          is admitted unchecked"
+    );
+    let mut given_up = GivenUp {
+        why: Why::Bodies,
+        newer: SocketAddr::from(([10, 0, 0, 1], 4431)),
+        given_up: 1,
+        most: 4,
+    };
+    assert_eq!(
+        given_up.to_string(),
+        "the webhook gave up the connection of the oldest body it was reading for a newer body \
+         from 10.0.0.1:4431, with 4 being read: the review it carried is admitted unchecked"
+    );
+    given_up.given_up = 56;
+    assert_eq!(
+        given_up.to_string(),
+        "the last of 56 (bodies) in the last minute: the webhook gave up the connection of the \
+         oldest body it was reading for a newer body from 10.0.0.1:4431, with 4 being read: the \
+         review it carried is admitted unchecked"
     );
 }

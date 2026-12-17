@@ -20,6 +20,13 @@
 //!   unchecked, rather than after its whole wait. Each given up is counted, and told as the
 //!   handshakes' refusals are: the first at once, then at most once a minute with how many
 //!   since ([`GivenUp`]).
+//! - **At most [`BODIES`] bodies read at once, the oldest's connection given up for the
+//!   next**: with that many being read, the next body to start closes the connection of the
+//!   one that started first, so that bodies hold that many times [`Bounds`]' most at the
+//!   most, however many connections send them. A review of a few KiB comes whole and is read
+//!   in the turn its head is, never counted while another task has its turn: those counted
+//!   are the large, read over several round trips. Each given up is counted and told as
+//!   above.
 //! - **One new connection a turn**: having taken one, the loop lets every other task that is
 //!   ready have its turn first, so that a flood delays the reviews under way by one
 //!   connection's work at the most, never stops them.
@@ -28,8 +35,8 @@
 //!   holds ~31 KiB of the kernel's memory, where one whose bodies were read fast could grow
 //!   its buffer to the node's most, 6 MiB by the kernel's default, and then hold it.
 //!
-//! How many bodies are read at once is not bounded yet (#846). Whatever goes wrong with one
-//! connection is that connection's alone, and said to no one.
+//! Whatever else goes wrong with one connection is that connection's alone, and said to no
+//! one.
 
 use crate::accept;
 use crate::taken::Taken;
@@ -43,16 +50,17 @@ use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
 /// Where reviews are sent: the path the webhook's registration names.
@@ -78,6 +86,14 @@ pub const HEAD: usize = 8192;
 /// not answered waited out the API server's wait in the kernel's queue, as many with 64 or
 /// 1,024 as with 256.
 pub const MOST: usize = 256;
+
+/// The most bodies read at once (decided, #846): with that many being read, the next to
+/// start closes the connection of the one that started first. Each holds [`Bounds`]' most
+/// at the most, 4 MiB: 16 MiB, beside the connections' 17.5 MiB ([`MOST`]). A review of a
+/// few KiB comes whole and is read in the turn its head is, so it is never among them while
+/// another task has its turn; four large reviews at once is more than `kubectl apply` or a
+/// GitOps sync sends of objects that size.
+pub const BODIES: usize = 4;
 
 /// The receive buffer asked for on the listener, in bytes, and so each connection's
 /// (decided, #846): a review of a few KiB in one window, one of 3 MiB read in ~0.3 s at a
@@ -138,17 +154,21 @@ type Answers = Arc<dyn Fn(&[u8]) -> Answer + Send + Sync>;
 pub enum Why {
     /// The oldest open, for a newer one with [`MOST`] open.
     Connections,
+    /// The one whose body started first of those being read, for a newer body with
+    /// [`BODIES`] being read.
+    Bodies,
 }
 
 impl Why {
     /// Every why, in the order the metrics show them.
-    const ALL: [Self; 1] = [Self::Connections];
+    const ALL: [Self; 2] = [Self::Connections, Self::Bodies];
 
     /// Its name in the metrics' `why` label.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Connections => "connections",
+            Self::Bodies => "bodies",
         }
     }
 
@@ -164,12 +184,13 @@ impl Why {
 pub struct GivenUp {
     /// Why.
     pub why: Why,
-    /// Where the connection came from that the last was given up for.
+    /// Where the connection came from that the last was given up for: the newer one, or the
+    /// one with the newer body.
     pub newer: SocketAddr,
     /// How many of its why were given up since the last told, it among them: one for the
     /// first, told at once.
     pub given_up: u64,
-    /// The most connections open at once.
+    /// The most at once of its why: connections open, or bodies being read.
     pub most: usize,
 }
 
@@ -185,11 +206,19 @@ impl fmt::Display for GivenUp {
             let why = why.label();
             write!(f, "the last of {given_up} ({why}) in the last minute: ")?;
         }
-        write!(
-            f,
-            "the webhook gave up its oldest connection for a newer one from {newer}, with \
-             {most} open: a review under way on it is admitted unchecked"
-        )
+        match why {
+            Why::Connections => write!(
+                f,
+                "the webhook gave up its oldest connection for a newer one from {newer}, with \
+                 {most} open: a review under way on it is admitted unchecked"
+            ),
+            Why::Bodies => write!(
+                f,
+                "the webhook gave up the connection of the oldest body it was reading for a \
+                 newer body from {newer}, with {most} being read: the review it carried is \
+                 admitted unchecked"
+            ),
+        }
     }
 }
 
@@ -197,31 +226,45 @@ impl fmt::Display for GivenUp {
 pub type Told = dyn Fn(GivenUp) + Send + Sync;
 
 /// What the webhook's connections come to, for its metrics: how many are open, and how
-/// many it gave up, by why.
+/// many it gave up, by why; and the bodies being read on them.
 #[derive(Debug)]
 pub struct Connections {
     /// The most open at once.
     most: usize,
     open: AtomicUsize,
+    /// The most bodies read at once.
+    bodies: usize,
+    /// The bodies being read, the first to start first.
+    reading: Mutex<Reading>,
     /// Those given up, by why, in [`Why::ALL`]'s order.
-    given_up: [AtomicU64; 1],
+    given_up: [AtomicU64; 2],
     /// When each why's were last told, and those since: where the last's newer one came
     /// from.
-    tellings: Arc<Mutex<Tellings<SocketAddr, 1>>>,
+    tellings: Arc<Mutex<Tellings<SocketAddr, 2>>>,
+}
+
+/// The bodies being read, the first to start first: each its number, and its connection's
+/// end.
+#[derive(Debug, Default)]
+struct Reading {
+    next: u64,
+    order: VecDeque<(u64, Arc<Notify>)>,
 }
 
 impl Connections {
-    /// The webhook's, [`MOST`] at once.
+    /// The webhook's, [`MOST`] at once, [`BODIES`] read at once.
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Self::of(MOST)
+        Self::of(MOST, BODIES)
     }
 
-    /// The webhook's, `most` at once, never fewer than one.
-    fn of(most: usize) -> Arc<Self> {
+    /// The webhook's, `most` at once, `bodies` read at once, never fewer than one of each.
+    fn of(most: usize, bodies: usize) -> Arc<Self> {
         Arc::new(Self {
             most: most.max(1),
             open: AtomicUsize::new(0),
+            bodies: bodies.max(1),
+            reading: Mutex::default(),
             given_up: Default::default(),
             tellings: Arc::default(),
         })
@@ -243,7 +286,11 @@ impl Connections {
     /// as [`Tellings`] has it: now, or with the others of its why once they are due.
     fn give_up(&self, why: Why, newer: SocketAddr, told: &Arc<Told>) {
         self.given_up[why.index()].fetch_add(1, Ordering::Relaxed);
-        let (told, most) = (Arc::clone(told), self.most);
+        let most = match why {
+            Why::Connections => self.most,
+            Why::Bodies => self.bodies,
+        };
+        let told = Arc::clone(told);
         telling::tell(
             &self.tellings,
             why.index(),
@@ -257,6 +304,56 @@ impl Connections {
                 });
             },
         );
+    }
+
+    /// A body starts to be read, on the connection from `peer` that `end` ends: with the most
+    /// being read, the connection of the one that started first is ended for it, counted and
+    /// told to `told`. It is counted being read until what is returned is dropped.
+    fn start(self: &Arc<Self>, end: &Arc<Notify>, peer: SocketAddr, told: &Arc<Told>) -> Body {
+        let mut reading = self.reading();
+        let mut given_up = 0;
+        while reading.order.len() >= self.bodies {
+            if let Some((_, oldest)) = reading.order.pop_front() {
+                oldest.notify_one();
+                given_up += 1;
+            }
+        }
+        let number = reading.next;
+        reading.next += 1;
+        reading.order.push_back((number, Arc::clone(end)));
+        drop(reading);
+        for _ in 0..given_up {
+            self.give_up(Why::Bodies, peer, told);
+        }
+        Body {
+            connections: Arc::clone(self),
+            number,
+        }
+    }
+
+    /// The bodies being read, as they are, should a thread have panicked holding them.
+    fn reading(&self) -> MutexGuard<'_, Reading> {
+        self.reading.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A body counted being read until it is dropped.
+struct Body {
+    connections: Arc<Connections>,
+    number: u64,
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        let mut reading = self.connections.reading();
+        // Gone already if a newer body gave its connection up.
+        if let Some(at) = reading
+            .order
+            .iter()
+            .position(|(one, _)| *one == self.number)
+        {
+            reading.order.remove(at);
+        }
     }
 }
 
@@ -277,8 +374,9 @@ pub fn exposition(prefix: &str, connections: &Connections) -> String {
     scrape.sample(&name, &[], connections.open());
     let name = format!("{prefix}_webhook_connections_given_up_total");
     let help = "Connections on the admission webhook's listener it closed to make room, by \
-                why: connections, the oldest, to take a newer one with the most open. A \
-                review under way on one is admitted unchecked.";
+                why: connections, the oldest, to take a newer one with the most open; bodies, \
+                the one whose body started first, to read a newer body with the most being \
+                read. A review under way on one is admitted unchecked.";
     scrape.family(&name, Kind::Counter, help);
     for why in Why::ALL {
         scrape.sample(&name, &[("why", why.label())], connections.given_up(why));
@@ -306,8 +404,10 @@ impl Drop for Open {
 /// each request held to `bounds`. Each connection takes the latest of `tls`, so that a
 /// certificate replaced serves the next. One connection is taken a turn, and at most as
 /// many are open as `connections` allows: with that many, the next one taken closes the
-/// oldest, counted there and told to `told`: the first of a why at once, then at most once
-/// a minute, the last with how many since. Connections still open end as it stops.
+/// oldest. At most as many bodies are read at once as it allows too: with that many being
+/// read, the next to start closes the connection of the one that started first. Each closed
+/// so is counted there and told to `told`: the first of a why at once, then at most once a
+/// minute, the last with how many since. Connections still open end as it stops.
 pub async fn serve(
     listener: TcpListener,
     tls: watch::Receiver<Arc<SslAcceptor>>,
@@ -337,6 +437,13 @@ pub async fn serve(
         let acceptor = tls.borrow().clone();
         let answer = Arc::clone(&answer);
         let open = Open::new(&connections);
+        let end = Arc::new(Notify::new());
+        let counted = Counted {
+            connections: Arc::clone(&connections),
+            end: Arc::clone(&end),
+            peer,
+            told: Arc::clone(&told),
+        };
         let connection = serving.spawn(async move {
             let _open = open;
             let handshake =
@@ -344,14 +451,20 @@ pub async fn serve(
             let Ok(Ok(stream)) = handshake.await else {
                 return;
             };
-            let service = service_fn(move |request| respond(Arc::clone(&answer), bounds, request));
-            // An error is the connection's end, whoever ended it.
-            let _ended = hyper::server::conn::http1::Builder::new()
+            let service = service_fn(move |request| {
+                respond(Arc::clone(&answer), bounds, counted.clone(), request)
+            });
+            let served = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(bounds.deadline)
                 .max_buf_size(HEAD)
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
+                .serve_connection(TokioIo::new(stream), service);
+            // An error is the connection's end, whoever ended it; and a newer body ends it,
+            // its own the first to start of those being read.
+            tokio::select! {
+                _ended = served => {}
+                () = end.notified() => {}
+            }
         });
         taken.push(connection);
         // Every other task that is ready has its turn before the next connection is taken.
@@ -359,10 +472,22 @@ pub async fn serve(
     }
 }
 
+/// Where a connection's bodies are counted being read, and how one is given up for a newer.
+#[derive(Clone)]
+struct Counted {
+    connections: Arc<Connections>,
+    /// The connection's end.
+    end: Arc<Notify>,
+    /// Where the connection came from.
+    peer: SocketAddr,
+    told: Arc<Told>,
+}
+
 /// The answer to one request.
 async fn respond(
     answer: Answers,
     bounds: Bounds,
+    counted: Counted,
     request: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     if request.uri().path() != PATH {
@@ -371,6 +496,11 @@ async fn respond(
     if request.method() != Method::POST {
         return Ok(plain(StatusCode::METHOD_NOT_ALLOWED, "a review is POSTed"));
     }
+    // Counted from its start until it is read, or given up: within this turn for one that
+    // came whole.
+    let reading = counted
+        .connections
+        .start(&counted.end, counted.peer, &counted.told);
     let body = Limited::new(request.into_body(), bounds.most).collect();
     let body = match tokio::time::timeout(bounds.deadline, body).await {
         Ok(Ok(collected)) => collected.to_bytes(),
@@ -383,6 +513,7 @@ async fn respond(
         Ok(Err(_)) => return Ok(plain(StatusCode::BAD_REQUEST, "the body was cut short")),
         Err(_) => return Ok(plain(StatusCode::REQUEST_TIMEOUT, "the body took too long")),
     };
+    drop(reading);
     let answered = answer(&body);
     let kind = if answered.status == StatusCode::OK {
         "application/json"
