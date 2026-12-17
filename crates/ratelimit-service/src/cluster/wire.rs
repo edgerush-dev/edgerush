@@ -2138,6 +2138,12 @@ impl Joining {
         }
     }
 
+    /// How many bytes it holds of a message not yet whole.
+    #[must_use]
+    pub const fn held(&self) -> usize {
+        self.held.len()
+    }
+
     /// Takes `piece`: the whole message, once its last piece is in.
     ///
     /// # Errors

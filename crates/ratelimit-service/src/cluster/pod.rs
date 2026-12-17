@@ -57,6 +57,7 @@ use edgerush_cluster::{
     Builder, Built, Config, DroppedShard, Message, Node, NodeId, Stamp, Table, Time, Work,
 };
 use edgerush_cluster_modes::{Message as PodMessage, Pod, Value as PodValue};
+use edgerush_control_service::account::held::{Counted, Ended, Holds, Stream as Holding};
 use edgerush_control_service::streams::{self, Held, Second};
 use http::uri::PathAndQuery;
 use prost::Message as _;
@@ -346,6 +347,8 @@ pub struct StorePod {
     ready: watch::Receiver<bool>,
     /// The data planes' streams refused as their connection held its one already (#858).
     streams: Arc<streams::Refused>,
+    /// The bytes its streams hold for their callers, counted against their most (#858).
+    holds: Arc<Holds>,
 }
 
 impl Clone for StorePod {
@@ -361,6 +364,7 @@ impl Clone for StorePod {
             load: Arc::clone(&self.load),
             ready: self.ready.clone(),
             streams: Arc::clone(&self.streams),
+            holds: Arc::clone(&self.holds),
         }
     }
 }
@@ -501,6 +505,7 @@ impl StorePod {
             load: Arc::clone(&load),
             ready,
             streams: streams::Refused::new(),
+            holds: Holds::new(crate::connections::held_bytes(None), say_ended),
         };
         let running = Running {
             node,
@@ -558,6 +563,23 @@ impl StorePod {
     #[must_use]
     pub fn streams(&self) -> &streams::Refused {
         &self.streams
+    }
+
+    /// The bytes its streams hold for their callers, a message not yet whole or pieces being
+    /// joined, counted against the most they may: past it the stream that has held its own
+    /// the longest is ended (#858).
+    #[must_use]
+    pub fn holds(&self) -> &Arc<Holds> {
+        &self.holds
+    }
+
+    /// It, its streams' bytes held to `limit` in all, where a pod is otherwise sized as one
+    /// with no memory limit (`connections::held_bytes`): for a handle no stream is served
+    /// from yet.
+    #[must_use]
+    pub fn held_to(mut self, limit: u64) -> Self {
+        self.holds = Holds::new(limit, say_ended);
+        self
     }
 
     /// How many peers' wall clocks its store finds off from its own past `skew_warning` now:
@@ -1513,6 +1535,8 @@ struct StreamCall {
     kind: Kind,
     /// Its method's path.
     path: &'static str,
+    /// Its hold in the pod's account, which its body counts in too.
+    holding: Holding,
 }
 
 impl tonic::server::StreamingService<Piece> for StreamCall {
@@ -1523,6 +1547,7 @@ impl tonic::server::StreamingService<Piece> for StreamCall {
     fn call(&mut self, request: Request<Streaming<Piece>>) -> Self::Future {
         let pod = self.pod.clone();
         let kind = self.kind;
+        let holding = self.holding.clone();
         let reader = pod
             .refusals
             .reader(self.path, secure::peer(request.extensions()));
@@ -1536,7 +1561,9 @@ impl tonic::server::StreamingService<Piece> for StreamCall {
             pod.greet(&hello).await?;
             let (ended, ending) = mpsc::channel(1);
             let pieces = request.into_inner();
-            tokio::spawn(take_all(pod, kind, hello.from, pieces, reader, ended));
+            tokio::spawn(take_all(
+                pod, kind, hello.from, pieces, reader, holding, ended,
+            ));
             Ok(Response::new(Received(ending)))
         })
     }
@@ -1545,13 +1572,16 @@ impl tonic::server::StreamingService<Piece> for StreamCall {
 /// Takes the messages on one stream from `from`, each put together from its pieces and handed
 /// to the pod, until the stream ends, or carries a message longer than a receiver takes or
 /// from another sender, or a piece that cannot be read, which ends it with why, counted and
-/// told as `reader` has it.
+/// told as `reader` has it. The pieces joined, and a message whole until the pod has taken
+/// it, are held in the pod's account as `holding`, with what its body leaves under way: one
+/// hold, since the message's first piece (#858).
 async fn take_all(
     pod: StorePod,
     kind: Kind,
     from: NodeId,
     mut pieces: Streaming<Piece>,
     reader: Reader,
+    holding: Holding,
     ended: mpsc::Sender<Result<Empty, Status>>,
 ) {
     let mut joining = Joining::new(MAX_MESSAGE);
@@ -1566,7 +1596,10 @@ async fn take_all(
         };
         let encoded = match joining.take(&piece) {
             Ok(Some(encoded)) => encoded,
-            Ok(None) => continue,
+            Ok(None) => {
+                holding.keeps(bytes(joining.held()));
+                continue;
+            }
             Err(too_long) => {
                 let _gone = ended
                     .send(Err(Status::resource_exhausted(too_long.to_string())))
@@ -1574,6 +1607,9 @@ async fn take_all(
                 return;
             }
         };
+        // Whole, and held until the pod has taken it: decoded, it is no smaller, and the
+        // bytes it is decoded from are let go of once it is.
+        holding.keeps(bytes(encoded.len()));
         let decoded: Result<(NodeId, PodMessage), Invalid> = match kind {
             Kind::Peer => ToPeer::<Both>::decode(encoded.as_slice())
                 .map_err(|_| Invalid::Missing)
@@ -1582,8 +1618,10 @@ async fn take_all(
                 .map_err(|_| Invalid::Missing)
                 .and_then(both::mode_from_copy),
         };
+        drop(encoded);
         // A message the mode or its store cannot use is dropped whole, as a message lost.
         let Ok((sender, message)) = decoded else {
+            holding.keeps(0);
             continue;
         };
         if sender != from {
@@ -1594,10 +1632,53 @@ async fn take_all(
                 .await;
             return;
         }
-        if !pod.receive(from, message).await {
+        let taken = pod.receive(from, message).await;
+        holding.keeps(0);
+        if !taken {
             return;
         }
     }
+}
+
+/// `length`, as an account counts it.
+fn bytes(length: usize) -> u64 {
+    u64::try_from(length).unwrap_or(u64::MAX)
+}
+
+/// Says in the log the streams ended as the bytes held for callers were at their most.
+fn say_ended(ended: Ended) {
+    eprintln!("edgerush-ratelimit-service: {ended}");
+}
+
+/// The path of the pod's own method that `path` is, to name a stream by where it is told;
+/// any other is none of its calls.
+fn method(path: &str) -> &'static str {
+    [
+        DECIDE,
+        EXCHANGE,
+        link::COORDINATE,
+        link::PEER,
+        link::COPY,
+        GREET,
+        CONTROL,
+    ]
+    .into_iter()
+    .find(|&known| known == path)
+    .unwrap_or("another call")
+}
+
+/// `request`, its body counted in `pod`'s account as it passes to tonic, and its stream's
+/// hold there: what a caller sends of a message and does not finish is held, and bounded,
+/// where tonic alone would keep it out of sight (#858).
+fn counting(
+    pod: &StorePod,
+    request: http::Request<tonic::body::Body>,
+) -> (http::Request<tonic::body::Body>, Holding) {
+    let call = method(request.uri().path());
+    let holding = pod.holds.stream(call, secure::peer(request.extensions()));
+    let body = holding.clone();
+    let request = request.map(|read| tonic::body::Body::new(Counted::new(read, body)));
+    (request, holding)
 }
 
 /// Serves a data plane's call on stream `S`, by `pod`: the stream's server for [`plane`].
@@ -1796,6 +1877,7 @@ impl tower_service::Service<http::Request<tonic::body::Body>> for StoreServer {
             if let Some(status) = refused(&request, caller) {
                 return Ok(status.into_http());
             }
+            let (request, holding) = counting(&pod, request);
             if let Some(serve) = plane {
                 // A data plane's connection holds one stream: a second is refused.
                 let one = request
@@ -1819,6 +1901,7 @@ impl tower_service::Service<http::Request<tonic::body::Body>> for StoreServer {
                         pod,
                         kind: Kind::Peer,
                         path,
+                        holding,
                     };
                     grpc.streaming(call, request).await
                 }
@@ -1828,6 +1911,7 @@ impl tower_service::Service<http::Request<tonic::body::Body>> for StoreServer {
                         pod,
                         kind: Kind::Copy,
                         path: super::link::COPY,
+                        holding,
                     };
                     grpc.streaming(call, request).await
                 }
@@ -2253,6 +2337,11 @@ mod tests {
 
     /// A pod of one, serving plain on a socket: its address, and the pod.
     async fn served() -> (String, StorePod) {
+        served_held_to(crate::connections::held_bytes(None)).await
+    }
+
+    /// [`served`], its streams' bytes held to `limit` in all.
+    async fn served_held_to(limit: u64) -> (String, StorePod) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let pod = StorePod::spawn(
@@ -2262,7 +2351,8 @@ mod tests {
             Dial::Plain,
             Vec::new(),
         )
-        .unwrap();
+        .unwrap()
+        .held_to(limit);
         let server = StoreServer::new(pod.clone());
         tokio::spawn(async move {
             let incoming = tonic::transport::server::TcpIncoming::from(listener);
@@ -2315,6 +2405,155 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), ended)
             .await
             .expect("not ended")
+    }
+
+    /// A stream on `path` to the pod at `address`, on a connection of its own, sent the
+    /// first `sent` bytes of a message of `declared` and then nothing: what feeds its body,
+    /// kept to hold the stream open, and what the pod ends it with.
+    async fn short_of_its_end(
+        address: &str,
+        path: &'static str,
+        declared: u32,
+        sent: usize,
+    ) -> (
+        mpsc::Sender<Result<hyper::body::Frame<bytes::Bytes>, Status>>,
+        tokio::task::JoinHandle<Status>,
+    ) {
+        use http_body_util::BodyExt;
+        let mut channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        // As it is on the wire: a flag, its length, and what there is of it.
+        let mut message = vec![0];
+        message.extend_from_slice(&declared.to_be_bytes());
+        message.resize(sent, 7);
+        let (feed, fed) = mpsc::channel(4);
+        feed.send(Ok(hyper::body::Frame::data(message.into())))
+            .await
+            .unwrap();
+        let body = http_body_util::StreamBody::new(Received(fed));
+        let request = http::Request::post(format!("http://{address}{path}"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(tonic::body::Body::new(body))
+            .unwrap();
+        std::future::poll_fn(|cx| tower_service::Service::poll_ready(&mut channel, cx))
+            .await
+            .unwrap();
+        let answered = tower_service::Service::call(&mut channel, request);
+        let ended = tokio::spawn(async move {
+            let response = match answered.await {
+                Ok(response) => response,
+                Err(error) => return Status::from_error(Box::new(error)),
+            };
+            if let Some(status) = Status::from_header_map(response.headers()) {
+                return status;
+            }
+            match response.into_body().collect().await {
+                Ok(read) => read
+                    .trailers()
+                    .and_then(Status::from_header_map)
+                    .unwrap_or_else(|| Status::unknown("ended with no status")),
+                Err(status) => status,
+            }
+        });
+        (feed, ended)
+    }
+
+    /// Waits until `met`, at most five seconds: `what` it waited for, if it never was.
+    async fn until(what: &str, met: impl Fn() -> bool) {
+        let waited = tokio::time::timeout(Duration::from_secs(5), async {
+            while !met() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        assert!(waited.await.is_ok(), "never: {what}");
+    }
+
+    /// On real sockets, what has come of a message a caller sends and does not finish is
+    /// held in the pod's account, and once the account is past its most the stream that
+    /// has held its own the longest is ended with `RESOURCE_EXHAUSTED` and why, counted
+    /// apart from the messages refused; the stream whose bytes came last is kept (#858).
+    /// Tonic keeps those bytes out of sight: 127 such streams had a pod of 512 MiB killed.
+    #[tokio::test]
+    async fn a_stream_holding_a_message_back_is_ended_once_it_is_the_longest_held() {
+        let (address, pod) = served_held_to(1_000).await;
+        let (_first_fed, first) = short_of_its_end(&address, EXCHANGE, 900, 600).await;
+        until("the first held", || pod.holds().held() == 600).await;
+        let (_second_fed, mut second) = short_of_its_end(&address, DECIDE, 900, 600).await;
+        let ended = tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("not ended")
+            .unwrap();
+        assert_eq!(ended.code(), tonic::Code::ResourceExhausted, "{ended}");
+        assert!(
+            ended.message().contains("held its own the longest"),
+            "{ended}"
+        );
+        assert_eq!(pod.holds().ended(), 1);
+        assert_eq!(pod.holds().held(), 600, "the newcomer's");
+        assert_eq!(pod.refused(), Refused::default(), "a message refused");
+        // None held is ended but for room: the newcomer stays.
+        let kept = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+        assert!(kept.is_err(), "the newcomer was ended: {kept:?}");
+    }
+
+    /// So are the pieces of a message being joined: held for their sender with the piece
+    /// under way, one hold since the message's first piece, and their stream ended once it
+    /// is the longest held and the account past its most (#858).
+    #[tokio::test]
+    async fn pieces_being_joined_are_held_and_their_stream_ended_for_room() {
+        let (address, pod) = served_held_to(1_000).await;
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut grpc = tonic::client::Grpc::new(channel);
+        grpc.ready().await.unwrap();
+        let (up, sending) = mpsc::channel(4);
+        for _ in 0..2 {
+            let piece = Piece {
+                part: vec![7; 400].into(),
+                more: true,
+            };
+            up.send(piece).await.unwrap();
+        }
+        let mut request = Request::new(Received(sending));
+        let said = hello(2, u32::from(Config::defaults().shards)).encode_to_vec();
+        let said = tonic::metadata::MetadataValue::from_bytes(&said);
+        request.metadata_mut().insert_bin(HELLO, said);
+        let joining = tokio::spawn(async move {
+            let codec = Prost::<Piece, Empty>::default();
+            let path = PathAndQuery::from_static(link::PEER);
+            let mut down = match grpc.streaming(request, path, codec).await {
+                Ok(response) => response.into_inner(),
+                Err(status) => return status,
+            };
+            loop {
+                match down.message().await {
+                    Ok(Some(Empty {})) => {}
+                    Ok(None) => return Status::ok("ended as if all were well"),
+                    Err(status) => return status,
+                }
+            }
+        });
+        until("two pieces joined", || pod.holds().held() == 800).await;
+        let (_fed, _other) = short_of_its_end(&address, EXCHANGE, 900, 300).await;
+        let ended = tokio::time::timeout(Duration::from_secs(5), joining)
+            .await
+            .expect("not ended")
+            .unwrap();
+        assert_eq!(ended.code(), tonic::Code::ResourceExhausted, "{ended}");
+        assert!(
+            ended.message().contains("held its own the longest"),
+            "{ended}"
+        );
+        assert_eq!(pod.holds().ended(), 1);
+        until("its pieces let go of", || pod.holds().held() == 300).await;
+        drop(up);
     }
 
     /// One byte that starts no field: a message it is read as does not decode.

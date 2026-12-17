@@ -32,6 +32,7 @@ use tonic::Status;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 
 pub mod accept;
+pub mod account;
 mod client;
 pub mod cpus;
 mod files;

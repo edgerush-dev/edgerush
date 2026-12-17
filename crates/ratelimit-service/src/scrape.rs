@@ -21,6 +21,7 @@ use crate::secure::Listening;
 use bytes::Bytes;
 use edgerush_cluster_asynchronous::TurnedAway;
 use edgerush_control_service::accept;
+use edgerush_control_service::account::held::{self, Holds};
 use edgerush_control_service::handshakes::{self, Handshakes};
 use edgerush_control_service::health;
 use edgerush_control_service::metrics;
@@ -261,6 +262,7 @@ pub async fn serve_store(
         async move {
             let mut scrape = pod.observed().await.map(render_store)?;
             scrape.push_str(&render_streams(pod.streams()));
+            scrape.push_str(&render_held(pod.holds()));
             scrape.push_str(&render_connections(&listening.connections));
             if listening.connections.is_secured() {
                 scrape.push_str(&render_handshakes(&listening.handshakes));
@@ -289,6 +291,13 @@ pub fn render_probes(probes: &health::Connections) -> String {
 #[must_use]
 pub fn render_stalls(stalls: &Stalls) -> String {
     stalls::exposition("edgerush_rate_limit_pod", &[(&[], stalls)])
+}
+
+/// What a pod's streams hold for their callers, the most they may, and the streams ended at
+/// it (#858): the most shown as it follows the pod's memory limit, and is in no file.
+#[must_use]
+pub fn render_held(holds: &Holds) -> String {
+    held::exposition("edgerush_rate_limit_pod", &[(&[], holds)])
 }
 
 /// The data planes' streams a pod refused as their connection held its one already (#858).
@@ -490,6 +499,21 @@ mod tests {
             "{shown}"
         );
         assert_eq!(shown.matches("why=").count(), 1, "{shown}");
+    }
+
+    /// What a pod's streams hold for their callers, under its own names (#858).
+    #[test]
+    fn what_a_pods_streams_hold_is_shown_under_its_own_names() {
+        let shown = render_held(&Holds::new(32 << 20, |_| {}));
+        for line in [
+            "# TYPE edgerush_rate_limit_pod_stream_bytes gauge\n",
+            "\nedgerush_rate_limit_pod_stream_bytes 0\n",
+            "\nedgerush_rate_limit_pod_stream_bytes_most 33554432\n",
+            "# TYPE edgerush_rate_limit_pod_streams_ended_total counter\n",
+            "\nedgerush_rate_limit_pod_streams_ended_total 0\n",
+        ] {
+            assert!(shown.contains(line), "{line}: {shown}");
+        }
     }
 
     /// The data planes' streams a pod refused, under its own name (#858).

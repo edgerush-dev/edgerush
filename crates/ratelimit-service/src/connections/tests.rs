@@ -21,6 +21,21 @@ fn the_data_planes_most_follows_the_memory_limit() {
     }
 }
 
+/// What a pod's streams may hold for their callers is a sixteenth of its memory limit, a pod
+/// of 512 MiB's where it has none, and never under 16 MiB.
+#[test]
+fn the_bytes_streams_may_hold_follow_the_memory_limit() {
+    for (memory, most) in [
+        (Some(64 * MIB), 16 * MIB),
+        (Some(256 * MIB), 16 * MIB),
+        (Some(512 * MIB), 32 * MIB),
+        (Some(2048 * MIB), 128 * MIB),
+        (None, 32 * MIB),
+    ] {
+        assert_eq!(held_bytes(memory), most, "{memory:?}");
+    }
+}
+
 /// The store's own most is six a pod in the table and sixteen over, never under 32.
 #[test]
 fn the_stores_own_most_follows_its_table() {

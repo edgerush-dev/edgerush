@@ -42,6 +42,8 @@ rustix.workspace = true
 
 [dev-dependencies]
 edgerush-certificates = { workspace = true, features = ["testing"] }
+# The account of bytes streams hold, and gRPC's framing, held to their properties.
+proptest.workspace = true
 # The configs sent, read as the development harness reads one.
 serde-saphyr.workspace = true
 # "test-util": a stopped clock, so that the pauses after failed accepts are timed exactly.

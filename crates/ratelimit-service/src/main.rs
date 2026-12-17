@@ -81,6 +81,7 @@ use edgerush_control_service::stopping::Left;
 use edgerush_ratelimit_service::cluster::link::Dial;
 use edgerush_ratelimit_service::cluster::pod::{StorePod, StoreServer};
 use edgerush_ratelimit_service::cluster::settings::member_id;
+use edgerush_ratelimit_service::connections;
 use edgerush_ratelimit_service::scrape;
 use edgerush_ratelimit_service::secure::{self, PodFiles, PodTls};
 use edgerush_ratelimit_service::service_file::{PodSettings, described, parsed};
@@ -343,13 +344,15 @@ async fn serve(
     // pod.
     node.set_forwarding(true);
     node.set_forwarder_decides(store.forwarder_decides);
+    // What its streams may hold for their callers follows its memory limit (#858).
+    let held = connections::held_bytes(memory.bytes());
     let (pod, threads) = match layout {
         Layout::One => (
-            StorePod::start(node, store.address, dial, store.seeds)?,
+            StorePod::start(node, store.address, dial, store.seeds)?.held_to(held),
             "one thread".to_owned(),
         ),
         Layout::Apart => (
-            StorePod::start_apart(node, store.address, dial, store.seeds)?,
+            StorePod::start_apart(node, store.address, dial, store.seeds)?.held_to(held),
             "its store's thread and one for its streams".to_owned(),
         ),
     };

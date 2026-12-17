@@ -59,6 +59,22 @@ pub fn store(pods: usize) -> usize {
     pods.saturating_mul(A_POD).saturating_add(OVER).max(LEAST)
 }
 
+/// The share of a pod's memory limit the bytes its streams hold for their callers may come
+/// to (decided, #858): a sixteenth, out of the half its keys' cap leaves.
+const HELD_SHARE: u64 = 16;
+
+/// The least those bytes may be held to, whatever the limit: a pod replaced in a store of
+/// three may honestly hold 10 MiB of them, each peer's copy joined and a piece under way.
+const LEAST_HELD: u64 = 16 << 20;
+
+/// The most bytes the streams of a pod of memory limit `memory` may hold for their callers
+/// (`edgerush_control_service::account`): a sixteenth of it, a pod of 512 MiB's with no
+/// limit, and never under 16 MiB.
+#[must_use]
+pub fn held_bytes(memory: Option<u64>) -> u64 {
+    (memory.unwrap_or(WITHOUT_LIMIT) / HELD_SHARE).max(LEAST_HELD)
+}
+
 /// What kind a connection is, as its most is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
