@@ -76,6 +76,7 @@ use edgerush_control_service::memory_limit::{self, Memory};
 use edgerush_control_service::metrics;
 use edgerush_control_service::open_files::{self, OpenFiles};
 use edgerush_control_service::reread;
+use edgerush_control_service::stopping::Left;
 use edgerush_ratelimit_service::cluster::link::Dial;
 use edgerush_ratelimit_service::cluster::pod::{StorePod, StoreServer};
 use edgerush_ratelimit_service::cluster::settings::member_id;
@@ -415,7 +416,12 @@ impl Running {
             let _gone = said.send(until_ended(&ending, stopped()).await);
         };
         let service = StoreServer::new(pod);
-        serve_on(self.listener, self.serving, self.handshakes, service, stop).await?;
+        let left = serve_on(self.listener, self.serving, self.handshakes, service, stop).await?;
+        // A caller that had not ended its connection a call's time after being told to
+        // (#857): vanished, or holding it open.
+        if let Some(left) = left {
+            eprintln!("edgerush-ratelimit-service: {left}");
+        }
         if ended.await == Ok(Ended::StoreGone) {
             return Err("its store's task ended without being told to stop".into());
         }
@@ -473,14 +479,15 @@ async fn secured(
 }
 
 /// Serves `service` on `listener` until `stop` resolves: with TLS if given, its handshakes
-/// counted in `handshakes`, else plain.
+/// counted in `handshakes`, else plain. The connections it did not wait for as it stopped,
+/// if any ([`secure::serve`]).
 async fn serve_on<S>(
     listener: TcpListener,
     tls: Option<watch::Receiver<Arc<PodTls>>>,
     handshakes: Arc<Handshakes>,
     service: S,
     stop: impl Future<Output = ()> + Send,
-) -> Result<(), tonic::transport::Error>
+) -> Result<Option<Left>, tonic::transport::Error>
 where
     S: tower_service::Service<
             http::Request<tonic::body::Body>,

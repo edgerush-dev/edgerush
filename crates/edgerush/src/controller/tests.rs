@@ -2906,3 +2906,41 @@ fn the_leaders_config_kept_is_offered_as_a_translation_is() {
     assert_eq!(offered_to(WEB), Some(version));
     assert_eq!(offered_to(API), None, "offered to another");
 }
+
+/// The stream's server and the replicas' are both told to stop before either is waited
+/// for, so that the time each gives its connections to end is waited once (#857): the first
+/// here ends only once the second has been told, which it never is if the first is waited
+/// for before it.
+#[tokio::test]
+async fn two_servers_are_told_to_stop_before_either_is_waited_for() {
+    let (stop_first, first_told) = oneshot::channel::<()>();
+    let (stop_second, second_told) = oneshot::channel::<()>();
+    let (hearing, heard) = oneshot::channel::<()>();
+    let first = tokio::spawn(async move {
+        let _ = first_told.await;
+        let _ = heard.await;
+        "first"
+    });
+    let second = tokio::spawn(async move {
+        let _ = second_told.await;
+        let _ = hearing.send(());
+        "second"
+    });
+    let both = stop_both(Some((stop_first, first)), Some((stop_second, second)));
+    let ended = tokio::time::timeout(Duration::from_secs(5), both)
+        .await
+        .expect("the second was not told while the first was waited for");
+    assert_eq!(ended, (Some("first"), Some("second")));
+
+    // One that is not served has nothing to end with, and the other is stopped all the same.
+    let (stop, told) = oneshot::channel::<()>();
+    let only = tokio::spawn(async move {
+        let _ = told.await;
+        "only"
+    });
+    let ended = stop_both(None::<Stopped<()>>, Some((stop, only)));
+    let ended = tokio::time::timeout(Duration::from_secs(5), ended)
+        .await
+        .expect("not stopped");
+    assert_eq!(ended, (None, Some("only")));
+}

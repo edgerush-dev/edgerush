@@ -16,7 +16,8 @@
 //! [`open_files`], and pause after a connection it could not take, [`accept`]; how the
 //! listeners whose callers show a certificate take their handshakes, [`handshakes`], with
 //! a backlog from the CPU time the process is granted, [`cpus`], each connection's HTTP/2
-//! preface waited for within it, [`preface`]; and the memory limit the
+//! preface waited for within it, [`preface`]; how long a gRPC server told to stop waits for
+//! its connections, [`stopping`]; and the memory limit the
 //! data plane and the rate-limiting service size their keys by, [`memory_limit`].
 
 use bytes::Buf;
@@ -40,6 +41,7 @@ pub mod open_files;
 mod peers;
 pub mod preface;
 mod server;
+pub mod stopping;
 mod subscribe;
 mod tls;
 pub mod webhook;
