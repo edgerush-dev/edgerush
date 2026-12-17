@@ -280,7 +280,8 @@ enum Command {
     Ask(NodeId, PodMessage),
     /// A client's check: answered as the task takes it, behind what was sent before it.
     Check(oneshot::Sender<()>),
-    /// Drain, and say so by dropping the sender once stopped.
+    /// Drain, and say so by sending once stopped: a sender dropped unsent, by a task gone
+    /// with a panic or stopped, says it did not drain.
     Drain(oneshot::Sender<()>),
     /// A part of a whole copy its store handed out, built on its [`BUILDING`] thread.
     Built(Built<PodValue>),
@@ -633,12 +634,15 @@ impl StorePod {
 
     /// Drains it: its store hands its shards on and leaves the voting set, and once drained
     /// the pod stops, its streams first sending what they hold, for at most
-    /// [`STREAMS_IDLE`]. Returns once it has stopped.
-    pub async fn drain(&self) {
+    /// [`STREAMS_IDLE`]. Returns once it has stopped: whether drained, which it is not if
+    /// its store's task ended first, gone with a panic or stopped (#878).
+    #[must_use]
+    pub async fn drain(&self) -> bool {
         let (stopped, stopping) = oneshot::channel();
-        if self.commands.send(Command::Drain(stopped)).await.is_ok() {
-            let _stopped = stopping.await;
+        if self.commands.send(Command::Drain(stopped)).await.is_err() {
+            return false;
         }
+        stopping.await.is_ok()
     }
 
     /// Stops it, as a pod gone: its store ticks and answers no more, and its links are
@@ -1007,7 +1011,7 @@ impl Running {
     }
 
     /// Stops it, drained, once its links have sent what they hold, or after
-    /// [`STREAMS_IDLE`] whatever is left, and then tells those waiting.
+    /// [`STREAMS_IDLE`] whatever is left, and then tells those waiting that it drained.
     async fn stop_drained(mut self) {
         let mut closing: Vec<Tasks> = std::mem::take(&mut self.links)
             .into_values()
@@ -1020,7 +1024,11 @@ impl Running {
         };
         let _late = tokio::time::timeout(STREAMS_IDLE, idle).await;
         drop(closing);
+        let drains = std::mem::take(&mut self.drains);
         drop(self);
+        for drained in drains {
+            let _gone = drained.send(());
+        }
     }
 
     /// Holds `out`, each message for its client or peer, until it hands over.
