@@ -16,11 +16,13 @@
 //! the API server refuses is told so too ([`conditions_after`]): `Programmed` false,
 //! `NoResources`, where there is none, no controller serving it; and, where there is one,
 //! served as last applied, a condition of EdgeRush's own beside its controller's,
-//! [`NOT_APPLIED`]. Once allowed and its DataPlane applied, or no longer applied, a Gateway
-//! has the operator's conditions taken back, for its controller to write. A generated
-//! DataPlane whose Gateway has moved to another class is another name, so it is deleted,
-//! and the Gateway gets another; one whose Gateway is deleted goes with it, by its owner
-//! reference.
+//! [`NOT_APPLIED`]. So is one whose generated DataPlane's name another DataPlane holds,
+//! never taken over: `Programmed` false, `NoResources`, naming whose it is, unless it is on
+//! its way out ([`Holder::Leaving`]), waited for. Once allowed and its DataPlane applied, or
+//! no longer applied, a Gateway has the operator's conditions taken back, for its
+//! controller to write. A generated DataPlane whose Gateway has moved to another class is
+//! another name, so it is deleted, and the Gateway gets another; one whose Gateway is
+//! deleted goes with it, by its owner reference.
 //!
 //! A generated DataPlane is told apart by its owner, its Gateway, and its name, which that
 //! Gateway's name and class make: the shipped admission policy lets no one but the
@@ -121,13 +123,30 @@ impl Refusal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Applied {
     /// Nothing refused: applied, or as it was last applied, nothing of it changed since,
-    /// or not the operator's to apply, one of its name not its own or being deleted.
+    /// or one of its name on its way out waited for ([`Holder::Leaving`]).
     Done,
     /// There was none, and the API server refused it, as said.
     NotCreated(String),
     /// There is one, served as last applied, and the API server refused it as it now is,
     /// as said.
     NotUpdated(String),
+    /// One of its name is another's, left alone: generated for the Gateway named, or
+    /// written by hand where none is ([`Holder::Other`]).
+    Taken(Option<String>),
+}
+
+/// Whose the DataPlane of the name a Gateway's generated one takes is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Holder {
+    /// The Gateway's own, owned by it: applied.
+    Own,
+    /// On its way out, whoever's: being deleted, or owned by Gateways alone, none of them
+    /// there any more, which Kubernetes' garbage collector deletes it for. Waited for,
+    /// nothing said: the Gateway's own is made once it is gone.
+    Leaving,
+    /// Another's, never taken over (05 §2): generated for the Gateway named, or written by
+    /// hand where none is, as only the operator writes a DataPlane naming a Gateway.
+    Other(Option<String>),
 }
 
 /// What a step does for Gateway-first.
@@ -233,11 +252,11 @@ pub fn generation<'a>(
 /// The conditions the operator is to write of `gateway`'s status, its generated DataPlane
 /// `applied` so, at `now`, where they are not what it holds of the operator's: none, to take
 /// those back, where it is applied; `Programmed` false, [`NO_RESOURCES`], where none could
-/// be created, its `Accepted` left as it is, as no controller has judged its listeners; and
-/// [`NOT_APPLIED`] where the one there could not be applied, its `Programmed` its
-/// controller's, which serves it as last applied. Each says what the API server answered,
-/// and keeps the time of the one it holds of its type and status. `None` where it holds
-/// them already.
+/// be created, or one of its name is another's, its `Accepted` left as it is, as no
+/// controller has judged its listeners; and [`NOT_APPLIED`] where the one there could not
+/// be applied, its `Programmed` its controller's, which serves it as last applied. Each
+/// says what the API server answered, or whose the one of its name is, and keeps the time
+/// of the one it holds of its type and status. `None` where it holds them already.
 #[must_use]
 pub fn conditions_after(
     gateway: &Gateway,
@@ -274,6 +293,25 @@ pub fn conditions_after(
             ),
             now,
         )],
+        Applied::Taken(generated_for) => {
+            let holder = generated_for.as_ref().map_or_else(
+                || "a DataPlane written by hand".to_owned(),
+                |other| format!("the DataPlane generated for Gateway {namespace}/{other}"),
+            );
+            vec![condition(
+                gateway,
+                PROGRAMMED,
+                false,
+                NO_RESOURCES,
+                &format!(
+                    "{NOT_CREATED}DataPlane {namespace}/{data_plane}, the name of the one \
+                     generated for it from its class's PlatformDefaults entry, is held by \
+                     {holder}, which the operator does not take over. Delete that DataPlane, \
+                     or write this Gateway under another name, for one to be made."
+                ),
+                now,
+            )]
+        }
     };
     let held = held(gateway);
     let stale = held
@@ -281,6 +319,44 @@ pub fn conditions_after(
         .filter(|condition| is_ours(condition))
         .any(|condition| !wanted.iter().any(|wanted| wanted.type_ == condition.type_));
     (stale || differs(held, &wanted)).then_some(wanted)
+}
+
+/// Whose `there`, the DataPlane of the name `gateway`'s generated one takes, is, of
+/// `gateways`, every Gateway in the cluster.
+#[must_use]
+pub fn holder(there: &DataPlane, gateway: &Gateway, gateways: &[Gateway]) -> Holder {
+    if there.metadata.deletion_timestamp.is_some() {
+        return Holder::Leaving;
+    }
+    let owners = there
+        .metadata
+        .owner_references
+        .as_deref()
+        .unwrap_or_default();
+    let own = owners
+        .iter()
+        .any(|owner| Some(owner.uid.as_str()) == gateway.metadata.uid.as_deref());
+    if own {
+        return Holder::Own;
+    }
+    let orphaned = !owners.is_empty()
+        && owners.iter().all(|owner| {
+            owner.kind == "Gateway"
+                && owner.api_version.starts_with("gateway.networking.k8s.io/")
+                && !gateways
+                    .iter()
+                    .any(|other| other.metadata.uid.as_deref() == Some(owner.uid.as_str()))
+        });
+    if orphaned {
+        return Holder::Leaving;
+    }
+    Holder::Other(
+        there
+            .spec
+            .gateway_ref
+            .as_ref()
+            .map(|named| named.name.clone()),
+    )
 }
 
 /// Whether `data_plane` is the one the operator generated for a Gateway of `gateways` as

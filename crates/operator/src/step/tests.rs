@@ -2354,17 +2354,20 @@ async fn a_gateway_written_alone_gets_its_data_plane_applied_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_data_plane_of_the_name_its_gateway_does_not_own_is_left_alone() {
+async fn a_data_plane_of_the_name_its_gateway_does_not_own_is_left_alone_and_the_gateway_told() {
     let (fake, api) = cluster(|_, _| None).await;
     let said = Said::default();
     let mut operator = Operator::new(install());
     let mut theirs = data_plane();
     theirs.metadata.name = Some("web-edge".to_owned());
-    let seen = gateway_first_seen(vec![gateway_alone(serde_json::json!({}))], vec![theirs]);
+    let seen = gateway_first_seen(
+        vec![gateway_alone(serde_json::json!({}))],
+        vec![theirs.clone()],
+    );
     assert!(!operator.step(&api, &seen, &time(0), &said.say()).await);
+    let asked = fake.seen();
     assert!(
-        !fake
-            .seen()
+        !asked
             .iter()
             .any(|asked| asked.path.starts_with(GENERATED) && asked.body.contains("gatewayRef")),
         "taken over"
@@ -2373,6 +2376,120 @@ async fn a_data_plane_of_the_name_its_gateway_does_not_own_is_left_alone() {
         said.any("DataPlane edge/web-edge: not generated for Gateway edge/web"),
         "{:?}",
         said.0
+    );
+    assert_eq!(
+        status_written(&asked, GATEWAY),
+        conditions_of(&[("Programmed", "False", "NoResources")])
+    );
+    let message = conditions_written(&asked, GATEWAY)[0]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(message.contains("DataPlane edge/web-edge"), "{message}");
+    assert!(message.contains("written by hand"), "{message}");
+    // Its status saying so: nothing written of it again.
+    let mut held = gateway_alone(serde_json::json!({}));
+    held.status = Some(
+        serde_json::from_value(
+            serde_json::json!({ "conditions": conditions_written(&asked, GATEWAY) }),
+        )
+        .unwrap(),
+    );
+    let (fake, api) = cluster(|_, _| None).await;
+    let seen = gateway_first_seen(vec![held.clone()], vec![theirs]);
+    assert!(!operator.step(&api, &seen, &time(1), &said.say()).await);
+    assert!(
+        !fake
+            .seen()
+            .iter()
+            .any(|asked| asked.path.starts_with(GATEWAY)),
+        "{:?}",
+        writes(&fake.seen())
+    );
+    // Deleted: its own made, and the operator's condition taken back.
+    let (fake, api) = cluster(|_, _| None).await;
+    let seen = gateway_first_seen(vec![held], Vec::new());
+    assert!(operator.step(&api, &seen, &time(2), &said.say()).await);
+    let asked = fake.seen();
+    assert!(
+        asked.iter().any(
+            |asked| asked.method == "PATCH" && asked.path.starts_with(&format!("{GENERATED}?"))
+        ),
+        "not made"
+    );
+    assert!(conditions_written(&asked, GATEWAY).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_data_plane_of_its_name_generated_for_another_gateway_is_named_to_it() {
+    let (fake, api) = cluster(|_, _| None).await;
+    let said = Said::default();
+    let mut operator = Operator::new(install());
+    // ControlPlanes `c` and `b-c`, of whose classes Gateway `a-b` of `c` and Gateway `a` of
+    // `b-c` take one name, `a-b-c`.
+    let control_plane_named = |name: &str| {
+        let mut control_plane = control_plane("Same");
+        control_plane.metadata.name = Some(name.to_owned());
+        control_plane.metadata.uid = Some(format!("{name}-uid"));
+        control_plane
+    };
+    let class_named = |name: &str| -> GatewayClass {
+        serde_json::from_value(serde_json::json!({
+            "metadata": { "name": name, "labels": control_plane_labels("edge", name) },
+            "spec": { "controllerName": "edgerush.dev/gateway-controller" },
+        }))
+        .unwrap()
+    };
+    let gateway_named = |name: &str, class: &str| {
+        let mut gateway = gateway_alone(serde_json::json!({}));
+        gateway.metadata.name = Some(name.to_owned());
+        gateway.metadata.uid = Some(format!("{name}-uid"));
+        gateway.spec.gateway_class_name = class.to_owned();
+        gateway
+    };
+    let first = gateway_named("a-b", "c");
+    let second = gateway_named("a", "b-c");
+    let theirs = generated_for(&first);
+    assert_eq!(theirs.metadata.name.as_deref(), Some("a-b-c"));
+    let seen = Seen {
+        platform_defaults: Some(
+            serde_json::from_value(serde_json::json!({
+                "metadata": { "name": "default" },
+                "spec": { "gatewayClasses": [
+                    { "name": "c", "dataPlane": {} }, { "name": "b-c", "dataPlane": {} },
+                ] },
+            }))
+            .unwrap(),
+        ),
+        control_planes: vec![control_plane_named("c"), control_plane_named("b-c")],
+        gateway_classes: vec![class_named("c"), class_named("b-c")],
+        gateways: vec![first, second],
+        data_planes: vec![theirs],
+        ..gateway_first_seen(Vec::new(), Vec::new())
+    };
+    assert!(!operator.step(&api, &seen, &time(0), &said.say()).await);
+    let asked = fake.seen();
+    let second = "/apis/gateway.networking.k8s.io/v1/namespaces/edge/gateways/a";
+    assert_eq!(
+        status_written(&asked, second),
+        conditions_of(&[("Programmed", "False", "NoResources")])
+    );
+    let message = conditions_written(&asked, second)[0]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(message.contains("DataPlane edge/a-b-c"), "{message}");
+    assert!(
+        message.contains("generated for Gateway edge/a-b"),
+        "{message}"
+    );
+    // The first's kept, as its own.
+    assert!(
+        !writes(&asked)
+            .iter()
+            .any(|write| write.starts_with("DELETE") && write.contains("/dataplanes/")),
+        "{:?}",
+        writes(&asked)
     );
 }
 
@@ -2565,7 +2682,8 @@ async fn a_generated_data_plane_refused_as_it_is_updated_has_its_gateway_told_be
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_gateway_whose_data_plane_is_not_the_operators_to_apply_has_its_conditions_taken_back() {
+async fn a_data_plane_of_its_name_on_its_way_out_is_waited_for_and_the_gateways_conditions_taken_back()
+ {
     let said = Said::default();
     let mut operator = Operator::new(install());
     // Told before that its DataPlane could not be applied.
@@ -2578,20 +2696,31 @@ async fn a_gateway_whose_data_plane_is_not_the_operators_to_apply_has_its_condit
         }] }))
         .unwrap(),
     );
-    // Its name now another's.
-    let mut theirs = data_plane();
-    theirs.metadata.name = Some("web-edge".to_owned());
-    let (fake, api) = cluster(|_, _| None).await;
-    let seen = gateway_first_seen(vec![held.clone()], vec![theirs]);
-    assert!(!operator.step(&api, &seen, &time(1), &said.say()).await);
-    assert!(conditions_written(&fake.seen(), GATEWAY).is_empty());
     // Its own being deleted.
-    let mut going = generated_for(&held);
-    going.metadata.deletion_timestamp = Some(time(1));
-    let (fake, api) = cluster(|_, _| None).await;
-    let seen = gateway_first_seen(vec![held], vec![going]);
-    assert!(!operator.step(&api, &seen, &time(2), &said.say()).await);
-    assert!(conditions_written(&fake.seen(), GATEWAY).is_empty());
+    let mut own_going = generated_for(&held);
+    own_going.metadata.deletion_timestamp = Some(time(1));
+    // Another's being deleted.
+    let mut theirs_going = data_plane();
+    theirs_going.metadata.name = Some("web-edge".to_owned());
+    theirs_going.metadata.deletion_timestamp = Some(time(1));
+    // Generated for an earlier Gateway of its name, deleted: the garbage collector's.
+    let mut earlier = generated_for(&held);
+    earlier.metadata.owner_references.as_mut().unwrap()[0].uid = "earlier-uid".to_owned();
+    for going in [own_going, theirs_going, earlier] {
+        let (fake, api) = cluster(|_, _| None).await;
+        let seen = gateway_first_seen(vec![held.clone()], vec![going]);
+        assert!(!operator.step(&api, &seen, &time(2), &said.say()).await);
+        let asked = fake.seen();
+        assert!(
+            !asked
+                .iter()
+                .any(|asked| asked.method == "PATCH"
+                    && asked.path.starts_with(&format!("{GENERATED}?"))),
+            "applied before it is gone: {:?}",
+            writes(&asked)
+        );
+        assert!(conditions_written(&asked, GATEWAY).is_empty());
+    }
 }
 
 /// [`control_plane`] watching its own namespace, declaring a rate-limiting service of
