@@ -683,3 +683,102 @@ fn a_message_is_cut_to_what_a_condition_holds() {
         conditions_after(&web, &Applied::NotCreated("€".repeat(20_000)), &time(1)).unwrap();
     assert!(not_created[0].message.starts_with(NOT_CREATED));
 }
+
+#[test]
+fn a_gateway_whose_data_planes_name_another_holds_is_not_programmed_for_want_of_resources() {
+    let web = gateway("web", "edge");
+    let by_hand = conditions_after(&web, &Applied::Taken(None), &time(1)).unwrap();
+    // As one that cannot be created: its Accepted left as it is.
+    assert_eq!(
+        said(&by_hand),
+        [("Programmed", "False", NO_RESOURCES, Some(3))]
+    );
+    let message = &by_hand[0].message;
+    assert!(message.starts_with(NOT_CREATED), "{message}");
+    assert!(message.contains("DataPlane shop/web-edge"), "{message}");
+    assert!(message.contains("written by hand"), "{message}");
+    assert!(message.contains("another name"), "{message}");
+    let generated =
+        conditions_after(&web, &Applied::Taken(Some("a-b".to_owned())), &time(1)).unwrap();
+    let message = &generated[0].message;
+    assert!(
+        message.contains("generated for Gateway shop/a-b"),
+        "{message}"
+    );
+    // Its status saying so, nothing is written again; its own made at last, taken back.
+    let held = told(gateway("web", "edge"), &by_hand);
+    assert_eq!(
+        conditions_after(&held, &Applied::Taken(None), &time(2)),
+        None
+    );
+    assert_eq!(
+        conditions_after(&held, &Applied::Done, &time(2)),
+        Some(Vec::new())
+    );
+    // Held by another Gateway's now: written again, false since it first was.
+    let again = conditions_after(&held, &Applied::Taken(Some("a-b".to_owned())), &time(2)).unwrap();
+    assert!(again[0].message.contains("Gateway shop/a-b"));
+    assert_eq!(again[0].last_transition_time, time(1));
+    // Told it could not be updated, then its name another's: the one wanted alone.
+    let not_updated =
+        conditions_after(&web, &Applied::NotUpdated("denied".to_owned()), &time(1)).unwrap();
+    let held = told(gateway("web", "edge"), &not_updated);
+    let now = conditions_after(&held, &Applied::Taken(None), &time(2)).unwrap();
+    assert_eq!(said(&now), [("Programmed", "False", NO_RESOURCES, Some(3))]);
+}
+
+#[test]
+fn the_data_plane_of_a_gateways_name_is_its_own_another_s_or_on_its_way_out() {
+    let gateways = [gateway("web", "edge"), gateway("a-b", "edge")];
+    let made = generation_of(&gateways, &[], "All", true, &["edge"]);
+    let own = stored(&made.data_planes[0].1);
+    let web = &gateways[0];
+    assert_eq!(holder(&own, web, &gateways), Holder::Own);
+
+    let mut own_going = own.clone();
+    own_going.metadata.deletion_timestamp = Some(time(1));
+    assert_eq!(holder(&own_going, web, &gateways), Holder::Leaving);
+
+    // Written by hand: no owner, naming no Gateway.
+    let mut by_hand = own.clone();
+    by_hand.metadata.owner_references = None;
+    by_hand.metadata.labels = None;
+    by_hand.spec.gateway_ref = None;
+    assert_eq!(holder(&by_hand, web, &gateways), Holder::Other(None));
+    let mut by_hand_going = by_hand.clone();
+    by_hand_going.metadata.deletion_timestamp = Some(time(1));
+    assert_eq!(holder(&by_hand_going, web, &gateways), Holder::Leaving);
+
+    // Generated for another Gateway there, whose name and class make the same.
+    let mut another_s = stored(&made.data_planes[1].1);
+    another_s.metadata.name = own.metadata.name.clone();
+    assert_eq!(
+        holder(&another_s, web, &gateways),
+        Holder::Other(Some("a-b".to_owned()))
+    );
+
+    // Generated for an earlier Gateway of this name, deleted: the garbage collector's.
+    let mut earlier = own.clone();
+    earlier.metadata.owner_references.as_mut().unwrap()[0].uid = "earlier".to_owned();
+    assert_eq!(holder(&earlier, web, &gateways), Holder::Leaving);
+    // So is one of another Gateway gone, of whatever name.
+    assert_eq!(holder(&another_s, web, &gateways[..1]), Holder::Leaving);
+
+    // Owned by something besides, which the garbage collector does not take it for.
+    let mut held_besides = earlier;
+    held_besides
+        .metadata
+        .owner_references
+        .as_mut()
+        .unwrap()
+        .push(
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "v1", "kind": "ConfigMap", "name": "keep", "uid": "cm-uid",
+            }))
+            .unwrap(),
+        );
+    assert_eq!(
+        holder(&held_besides, web, &gateways),
+        Holder::Other(Some("web".to_owned()))
+    );
+}

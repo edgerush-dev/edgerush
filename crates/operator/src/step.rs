@@ -28,12 +28,13 @@
 //! its refusal written, where its status does not say it yet ([`classes`](crate::classes)).
 //! Last, Gateway-first ([`gateway_first`](crate::gateway_first)): each DataPlane generated
 //! for a Gateway written alone applied, where it, its Gateway or its entry has changed since
-//! it was last applied, one of its name that the Gateway does not own left alone; each
-//! Gateway refused, for its parameters, beyond its ControlPlane's scope or of a class with
-//! no entry, told so in its status, and so is one whose generated DataPlane the API server
-//! refuses, whether it has one or not; one no longer refused, or whose DataPlane is
-//! applied, given its status back; and each generated DataPlane whose Gateway has moved to
-//! another class deleted.
+//! it was last applied, one of its name that the Gateway does not own left alone, and one
+//! on its way out waited for; each Gateway refused, for its parameters, beyond its
+//! ControlPlane's scope or of a class with no entry, told so in its status, and so is one
+//! whose generated DataPlane the API server refuses, whether it has one or not, or whose
+//! DataPlane's name another holds; one no longer refused, or whose DataPlane is applied,
+//! given its status back; and each generated DataPlane whose Gateway has moved to another
+//! class deleted.
 //!
 //! Nothing is kept from step to step but what saves a write: a new leader applies
 //! everything once, and converges from what the cluster holds.
@@ -587,28 +588,25 @@ impl Operator {
                 there.metadata.namespace.as_deref() == Some(namespace)
                     && there.metadata.name.as_deref() == Some(name)
             });
-            // How its apply went, for its Gateway's status: only the API server's refusal
-            // says anything, and a DataPlane not the operator's to apply says nothing.
+            // How its apply went, for its Gateway's status: the API server's refusal, or one
+            // of its name another's, says so, and one on its way out says nothing.
             let outcome = 'outcome: {
                 if let Some(there) = there {
-                    let owned = there
-                        .metadata
-                        .owner_references
-                        .iter()
-                        .flatten()
-                        .any(|owner| owner.uid == uid);
-                    if !owned {
-                        say(&format!(
-                            "{what}: not generated for Gateway {namespace}/{}, so left alone",
-                            gateway.metadata.name.as_deref().unwrap_or_default()
-                        ));
-                        done = false;
-                        break 'outcome gateway_first::Applied::Done;
-                    }
-                    // Made again once it is gone.
-                    if there.metadata.deletion_timestamp.is_some() {
-                        done = false;
-                        break 'outcome gateway_first::Applied::Done;
+                    match gateway_first::holder(there, gateway, &seen.gateways) {
+                        gateway_first::Holder::Own => {}
+                        // Made once it is gone.
+                        gateway_first::Holder::Leaving => {
+                            done = false;
+                            break 'outcome gateway_first::Applied::Done;
+                        }
+                        gateway_first::Holder::Other(generated_for) => {
+                            say(&format!(
+                                "{what}: not generated for Gateway {namespace}/{}, so left alone",
+                                gateway.metadata.name.as_deref().unwrap_or_default()
+                            ));
+                            done = false;
+                            break 'outcome gateway_first::Applied::Taken(generated_for);
+                        }
                     }
                 }
                 let applied = edgerush_planes::gateway_first::applied(data_plane);
