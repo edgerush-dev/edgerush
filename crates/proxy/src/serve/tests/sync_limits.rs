@@ -120,6 +120,7 @@ impl Store {
                             listener,
                             tls,
                             secure::Handshakes::new(),
+                            secure::Stalls::new(Duration::from_secs(10), |_| {}),
                             service,
                             |_| {},
                             std::future::pending(),

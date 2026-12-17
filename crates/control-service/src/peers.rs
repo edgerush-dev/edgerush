@@ -14,6 +14,7 @@
 use crate::client::{DIAL, Dialler, error_chain};
 use crate::handshakes::{Handshakes, Refused, Told};
 use crate::server::{Peer, WAITING, accept};
+use crate::stalls::Stalls;
 use crate::stopping::{self, Left, Open};
 use crate::{Prost, Received, ServeError};
 use boring::ssl::{SslAcceptor, SslConnector};
@@ -96,17 +97,24 @@ type Write<S> = dyn Fn(&S, ConfigVersion) -> Result<Vec<u8>, String> + Send + Sy
 /// `write` writes it for the follower's version, and what is heard of each goes to `heard`,
 /// with its address. Each connection takes the latest of `tls`, which is to take the
 /// control plane's own identity alone, so that certificates replaced serve the next, and
-/// its handshake as the stream's does, counted in `handshakes`. Streams end as it stops,
-/// and its connections are given a follower's own time to dial, 5 s, to end after
-/// them ([`stopping`]): those it did not wait for, if a caller held any open.
+/// its handshake as the stream's does, counted in `handshakes`; one whose socket takes
+/// nothing written to it for as long as `stalls` gives it is let go of, counted and told
+/// there ([`crate::stalls`]). Streams end as it stops, and its connections are given a
+/// follower's own time to dial, 5 s, to end after them ([`stopping`]): those it did not
+/// wait for, if a caller held any open.
 ///
 /// # Errors
 ///
 /// A [`ServeError`] if gRPC's server fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each a part of serving the replicas, as its caller holds them"
+)]
 pub async fn serve_peers<S: Send + Sync + 'static>(
     listener: TcpListener,
     tls: watch::Receiver<Arc<SslAcceptor>>,
     handshakes: Arc<Handshakes>,
+    stalls: Arc<Stalls>,
     snapshots: watch::Receiver<Option<Arc<S>>>,
     write: impl Fn(&S, ConfigVersion) -> Result<Vec<u8>, String> + Send + Sync + 'static,
     heard: impl Fn(SocketAddr, Followed) + Send + Sync + 'static,
@@ -125,6 +133,7 @@ pub async fn serve_peers<S: Send + Sync + 'static>(
         listener,
         tls,
         handshakes,
+        stalls,
         secured,
         refused,
         open.clone(),

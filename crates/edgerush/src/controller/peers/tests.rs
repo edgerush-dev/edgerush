@@ -130,6 +130,7 @@ async fn a_follower_takes_each_snapshot_of_the_leader_the_lease_names() {
             let serving = tokio::task::spawn_local(serve_snapshot(
                 listener,
                 Handshakes::new(),
+                Stalls::new(edgerush_control_service::stalls::WITHIN, |_| {}),
                 signed.clone(),
                 OWN.to_owned(),
                 leaders_held,
@@ -286,6 +287,7 @@ fn serving(
         serve_snapshot(
             listener,
             Handshakes::new(),
+            Stalls::new(edgerush_control_service::stalls::WITHIN, |_| {}),
             signed,
             OWN.to_owned(),
             held,
@@ -422,6 +424,7 @@ async fn a_replica_that_gives_nothing_holds_up_the_lease_taker_for_its_wait_alon
             tokio::task::spawn_local(serve_snapshot(
                 listener,
                 Handshakes::new(),
+                Stalls::new(edgerush_control_service::stalls::WITHIN, |_| {}),
                 signed.clone(),
                 OWN.to_owned(),
                 nothing,

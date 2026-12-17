@@ -30,6 +30,11 @@
 //! or the network cut, is not held for the pod's life (#831). The callers ping the pod every
 //! second, to notice it gone; their pings do not hold off the pod's, as hyper's server
 //! counts only what it reads of requests.
+//!
+//! Served either way, a connection whose socket has taken nothing written to it for 10 s is
+//! let go of too, counted and said (`edgerush_control_service::stalls`): hyper lets go of
+//! one whose ping went unanswered by writing a GOAWAY, which a caller that reads nothing
+//! never lets be written, so that it was held for as long as its caller kept it (#868).
 
 use crate::grpc::CALL_TIMEOUT;
 use boring::ssl::{SslAcceptor, SslConnector, SslRef};
@@ -39,6 +44,10 @@ use edgerush_control_service::handshakes::{self, Acceptor, Refusal, Why};
 /// What a pod's listener's handshakes come to, as [`serve`] counts them.
 pub use edgerush_control_service::handshakes::{Handshakes, Refused};
 use edgerush_control_service::preface::{self, Prefaced};
+use edgerush_control_service::stalls::Watched;
+/// What a pod's listener's connections let go of for their writes come to, as [`serve`] and
+/// [`serve_plain`] count them.
+pub use edgerush_control_service::stalls::{Stalled, Stalls};
 use edgerush_control_service::stopping::{self, Counted, Left, Open};
 use edgerush_control_service::{
     Credentials, FilesError, Reread, TlsError, accept, acceptor, connector_to,
@@ -74,6 +83,17 @@ pub enum Caller {
     /// The pod's ControlPlane's controller, which forms the store: its certificate carries
     /// the controller's ID of the pod's trust domain.
     Controller,
+}
+
+impl Caller {
+    /// What it is called where a connection of its is said.
+    const fn named(self) -> &'static str {
+        match self {
+            Self::DataPlane => "a data plane",
+            Self::Pod => "a pod",
+            Self::Controller => "the controller",
+        }
+    }
 }
 
 /// What a data plane's ServiceAccount, and so its SPIFFE ID's last part, starts with: the
@@ -362,9 +382,10 @@ impl Pings {
 /// included, taken as [`handshakes`] has it, counted in `handshakes`, and each of its
 /// requests told who called. Connections refused, in their handshake or for an ID it does
 /// not serve, are told to `refused` as [`handshakes::accept`] tells them. Each is pinged once 30 s have passed with no request
-/// read from it, and let go of if not answered within 10 s. Told to stop, it gives its
-/// connections a caller's own time to call to end ([`stopping`]): those it did not wait
-/// for, if a caller held any open.
+/// read from it, and let go of if not answered within 10 s; and let go of if its socket
+/// takes nothing written to it for as long as `stalls` gives it, counted and told there.
+/// Told to stop, it gives its connections a caller's own time to call to end
+/// ([`stopping`]): those it did not wait for, if a caller held any open.
 ///
 /// # Errors
 ///
@@ -373,6 +394,7 @@ pub async fn serve<S>(
     listener: TcpListener,
     tls: watch::Receiver<Arc<PodTls>>,
     handshakes: Arc<Handshakes>,
+    stalls: Arc<Stalls>,
     service: S,
     refused: impl Fn(Refused) + Send + Sync + 'static,
     stop: impl Future<Output = ()>,
@@ -389,14 +411,22 @@ where
         + 'static,
     S::Future: Send + 'static,
 {
-    serve_pinged(listener, tls, handshakes, service, refused, stop, PINGS).await
+    serve_pinged(
+        listener, tls, handshakes, stalls, service, refused, stop, PINGS,
+    )
+    .await
 }
 
 /// [`serve`], its connections pinged as `pings` has it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "serve's, and the pings a test sets apart"
+)]
 async fn serve_pinged<S>(
     listener: TcpListener,
     tls: watch::Receiver<Arc<PodTls>>,
     handshakes: Arc<Handshakes>,
+    stalls: Arc<Stalls>,
     service: S,
     refused: impl Fn(Refused) + Send + Sync + 'static,
     stop: impl Future<Output = ()>,
@@ -420,10 +450,15 @@ where
         |tls: &PodTls, ssl: &SslRef| tls.caller(ssl).map_err(|why| Refusal::new(Why::Id, why));
     let open = Open::new();
     let counting = open.clone();
-    let hand = move |stream, caller, _peer| {
+    let hand = move |stream, caller: Caller, peer| {
         let secured = secured.clone();
         let one = Secured {
-            stream,
+            stream: Watched::new(
+                stream,
+                Arc::clone(&stalls),
+                peer,
+                Some(Arc::from(caller.named())),
+            ),
             caller,
             _counted: counting.one(),
         };
@@ -471,13 +506,15 @@ impl Acceptor for PodTls {
 /// Serves `service` on `listener` plain until `stop`: any call from anyone, its requests
 /// told no caller. A connection whose HTTP/2 preface has not come within a caller's own
 /// time to call of its accept is let go of, uncounted; each is pinged as [`serve`] pings
-/// its own, and at a stop waited for as [`serve`] waits for its own.
+/// its own, let go of as its own are when its socket takes nothing, counted and told in
+/// `stalls`, and at a stop waited for as [`serve`] waits for its own.
 ///
 /// # Errors
 ///
 /// When gRPC's server fails.
 pub async fn serve_plain<S>(
     listener: TcpListener,
+    stalls: Arc<Stalls>,
     service: S,
     stop: impl Future<Output = ()>,
 ) -> Result<Option<Left>, tonic::transport::Error>
@@ -493,12 +530,13 @@ where
         + 'static,
     S::Future: Send + 'static,
 {
-    serve_plain_pinged(listener, service, stop, PINGS).await
+    serve_plain_pinged(listener, stalls, service, stop, PINGS).await
 }
 
 /// [`serve_plain`], its connections pinged as `pings` has it.
 async fn serve_plain_pinged<S>(
     listener: TcpListener,
+    stalls: Arc<Stalls>,
     service: S,
     stop: impl Future<Output = ()>,
     pings: Pings,
@@ -520,16 +558,17 @@ where
     let counting = open.clone();
     let accepting = tokio::spawn(async move {
         loop {
-            let (socket, _peer) = accept::next(|| listener.accept()).await;
+            let (socket, peer) = accept::next(|| listener.accept()).await;
             let due = Instant::now() + CALL_TIMEOUT;
             let _nodelay = socket.set_nodelay(true);
             let taken = taken.clone();
             let counting = counting.clone();
+            let stalls = Arc::clone(&stalls);
             // Each waits apart, so that one silent caller holds up no other.
             tokio::spawn(async move {
                 if let Ok(Ok(stream)) = tokio::time::timeout_at(due, preface::read(socket)).await {
                     let one = Plain {
-                        stream,
+                        stream: Watched::new(stream, stalls, peer, None),
                         _counted: counting.one(),
                     };
                     let _stopped = taken.send(Ok(one)).await;
@@ -557,18 +596,18 @@ impl<T> futures_core::Stream for Incoming<T> {
     }
 }
 
-/// A caller's connection, its handshake done and its preface come.
+/// A caller's connection, its handshake done and its preface come, its writes watched.
 struct Secured {
-    stream: Prefaced<SslStream<TcpStream>>,
+    stream: Watched<Prefaced<SslStream<TcpStream>>>,
     caller: Caller,
     /// Its place among the server's open connections, given up as the server drops it.
     _counted: Counted,
 }
 
-/// A connection served plain, its preface come: told, as the socket would have told it,
-/// where it came from, and no caller.
+/// A connection served plain, its preface come, its writes watched: told, as the socket
+/// would have told it, where it came from, and no caller.
 struct Plain {
-    stream: Prefaced<TcpStream>,
+    stream: Watched<Prefaced<TcpStream>>,
     /// Its place among the server's open connections, given up as the server drops it.
     _counted: Counted,
 }
@@ -577,7 +616,7 @@ impl Connected for Plain {
     type ConnectInfo = TcpConnectInfo;
 
     fn connect_info(&self) -> TcpConnectInfo {
-        self.stream.get_ref().connect_info()
+        self.stream.get_ref().get_ref().connect_info()
     }
 }
 
@@ -627,7 +666,7 @@ impl Connected for Secured {
     fn connect_info(&self) -> Called {
         Called {
             caller: self.caller,
-            peer: self.stream.get_ref().get_ref().peer_addr().ok(),
+            peer: self.stream.get_ref().get_ref().get_ref().peer_addr().ok(),
         }
     }
 }

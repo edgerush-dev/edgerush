@@ -29,6 +29,7 @@ use edgerush_cluster_synchronous::{
     Answer, Basis as SyncBasis, Message as ModeMessage, Rule, Value as SyncValue,
 };
 use edgerush_control_service::health;
+use edgerush_control_service::stalls::{self, Stalls};
 use edgerush_ratelimit_service::cluster::forming::{self, Forming};
 use edgerush_ratelimit_service::cluster::link::Dial;
 use edgerush_ratelimit_service::cluster::plane::{Plane, Told};
@@ -1837,6 +1838,7 @@ async fn a_pods_readiness_and_scrape_are_served_as_its_store_has_them() {
         listener,
         cluster.pod(1).clone(),
         None,
+        Stalls::new(stalls::WITHIN, |_| {}),
         Some(Arc::clone(&probes)),
     ));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -1854,6 +1856,11 @@ async fn a_pods_readiness_and_scrape_are_served_as_its_store_has_them() {
     // Its readiness probe's connections beside its store's own (#844).
     assert!(
         scraped.contains("\nedgerush_rate_limit_pod_readiness_connections_given_up_total 0\n"),
+        "{scraped}"
+    );
+    // The connections it let go of for their writes, served plain as with TLS (#868).
+    assert!(
+        scraped.contains("\nedgerush_rate_limit_pod_connections_stalled_total 0\n"),
         "{scraped}"
     );
     assert!(
