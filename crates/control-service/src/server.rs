@@ -2,8 +2,9 @@
 
 use crate::client::DIAL;
 use crate::handshakes::{self, Handshakes, Refused, Told};
+use crate::preface::Prefaced;
 use crate::{Prost, Received, SERVICE, SUBSCRIBE};
-use boring::ssl::SslAcceptor;
+use boring::ssl::{SslAcceptor, SslRef};
 use edgerush_certificates::spiffe_id;
 use edgerush_control_stream::{Held, MAX_MESSAGE, Offer, OpenError, Report, Session, wire};
 use std::collections::BTreeMap;
@@ -36,8 +37,8 @@ pub(crate) const WAITING: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Heard {
     /// Connections refused in the handshake: no certificate the authorities vouch for, or
-    /// not TLS 1.3, or not in time; told as [`handshakes::accept`] tells them, the address
-    /// given with it the last's.
+    /// not TLS 1.3, or not in time, HTTP/2's preface included; told as
+    /// [`handshakes::accept`] tells them, the address given with it the last's.
     Refused(Refused),
     /// A stream opened.
     Opened {
@@ -236,10 +237,10 @@ pub async fn serve(
     Ok(served?)
 }
 
-/// Takes each connection through its handshake as [`handshakes::accept`] does, given its
-/// callers' own time to dial, [`DIAL`], each secured sent to `secured` with where it came
-/// from and the ID its certificate carries; a handshake that fails is told to `refused`, as
-/// [`handshakes::accept`] tells it.
+/// Takes each connection through its handshake as [`handshakes::accept`] does, its HTTP/2
+/// preface included, given its callers' own time to dial, [`DIAL`], each secured sent to
+/// `secured` with where it came from and the ID its certificate carries; a handshake that
+/// fails is told to `refused`, as [`handshakes::accept`] tells it.
 pub(crate) async fn accept(
     listener: TcpListener,
     tls: watch::Receiver<Arc<SslAcceptor>>,
@@ -247,26 +248,23 @@ pub(crate) async fn accept(
     secured: mpsc::Sender<Result<Secured, io::Error>>,
     refused: Arc<Told>,
 ) {
-    let handed = move |_: &SslAcceptor, stream: SslStream<TcpStream>, address| {
-        // Read once: its certificate is the handshake's, for the connection's life.
-        let id = stream
-            .ssl()
-            .peer_certificate()
-            .as_deref()
-            .and_then(spiffe_id);
+    // Any caller is taken: what each may ask is said by the ID, read once, as its
+    // certificate is the handshake's for the connection's life.
+    let check =
+        |_: &SslAcceptor, ssl: &SslRef| Ok(ssl.peer_certificate().as_deref().and_then(spiffe_id));
+    let hand = move |stream, id, address| {
         let secured = secured.clone();
         async move {
             let peer = Peer { address, id };
             let _stopped = secured.send(Ok(Secured { stream, peer })).await;
-            Ok(())
         }
     };
-    handshakes::accept(listener, tls, DIAL, handshakes, refused, handed).await;
+    handshakes::accept(listener, tls, DIAL, handshakes, refused, check, hand).await;
 }
 
-/// A peer's connection, its handshake done.
+/// A peer's connection, its handshake done and its preface come.
 pub(crate) struct Secured {
-    stream: SslStream<TcpStream>,
+    stream: Prefaced<SslStream<TcpStream>>,
     peer: Peer,
 }
 

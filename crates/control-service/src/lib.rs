@@ -15,7 +15,8 @@
 //! processes does to keep serving with its files short: raise their limit as it starts,
 //! [`open_files`], and pause after a connection it could not take, [`accept`]; how the
 //! listeners whose callers show a certificate take their handshakes, [`handshakes`], with
-//! a backlog from the CPU time the process is granted, [`cpus`]; and the memory limit the
+//! a backlog from the CPU time the process is granted, [`cpus`], each connection's HTTP/2
+//! preface waited for within it, [`preface`]; and the memory limit the
 //! data plane and the rate-limiting service size their keys by, [`memory_limit`].
 
 use bytes::Buf;
@@ -37,6 +38,7 @@ pub mod memory_limit;
 pub mod metrics;
 pub mod open_files;
 mod peers;
+pub mod preface;
 mod server;
 mod subscribe;
 mod tls;

@@ -1,8 +1,9 @@
 use super::*;
+use crate::preface::PREFACE;
 use crate::{Credentials, SslConnector, acceptor, acceptor_of, connector};
 use boring::ssl::{SslMethod, SslVerifyMode, SslVersion};
 use edgerush_certificates::testing::Authority;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -30,15 +31,16 @@ struct Listening {
     handshakes: Arc<Handshakes>,
     /// The refusals told.
     refused: mpsc::UnboundedReceiver<Refused>,
-    /// Each connection secured, held so that it stays open.
-    secured: mpsc::UnboundedReceiver<SslStream<TcpStream>>,
+    /// Each connection secured, its preface come, held so that it stays open.
+    secured: mpsc::UnboundedReceiver<Prefaced<SslStream<TcpStream>>>,
     _tls: watch::Sender<Arc<SslAcceptor>>,
     accepting: JoinHandle<()>,
 }
 
 impl Listening {
-    /// `most` at once, each given `within`, each secured connection handed on, or refused
-    /// with why where `refuse` gives one.
+    /// `most` at once, each given `within`, each secured connection handed on once its
+    /// preface has come, or refused, as soon as it is secured, with why where `refuse` gives
+    /// one.
     async fn start(
         authority: &Authority,
         most: usize,
@@ -69,17 +71,13 @@ impl Listening {
             Arc::new(move |refused| {
                 let _ = refusing.send(refused);
             }),
-            move |_: &SslAcceptor, stream, _peer| {
-                let securing = securing.clone();
-                async move {
-                    match refuse {
-                        Some(why) => Err(Refusal::new(Why::Id, why)),
-                        None => {
-                            let _ = securing.send(stream);
-                            Ok(())
-                        }
-                    }
-                }
+            move |_: &SslAcceptor, _: &SslRef| match refuse {
+                Some(why) => Err(Refusal::new(Why::Id, why)),
+                None => Ok(()),
+            },
+            move |stream, (), _peer| {
+                let _ = securing.send(stream);
+                async {}
             },
         ));
         Self {
@@ -141,8 +139,17 @@ fn caller(authority: &Authority) -> SslConnector {
     connector(&credentials(authority, &["data-plane"])).unwrap()
 }
 
-/// A caller dialling `address` with `tls` and finishing its handshake.
+/// A caller dialling `address` with `tls`, finishing its handshake and sending HTTP/2's
+/// preface, as every caller does.
 async fn dial(address: SocketAddr, tls: SslConnector) -> SslStream<TcpStream> {
+    let mut secured = secure(address, tls).await;
+    secured.write_all(PREFACE).await.unwrap();
+    secured.flush().await.unwrap();
+    secured
+}
+
+/// A caller dialling `address` with `tls` and finishing its handshake, nothing more.
+async fn secure(address: SocketAddr, tls: SslConnector) -> SslStream<TcpStream> {
     let socket = TcpStream::connect(address).await.unwrap();
     let configured = tls.configure().unwrap();
     tokio_boring::connect(configured, NAME, socket)
@@ -294,6 +301,140 @@ async fn a_connection_refused_once_secured_is_said_and_frees_its_place() {
     listening.under_way(0).await;
 }
 
+/// A caller secured that sends no HTTP/2 preface, or only part of it, keeps its place until
+/// its time from accept is up, and is then refused for its preface and let go of (#852).
+#[tokio::test]
+async fn a_caller_secured_but_short_of_its_preface_is_refused_once_its_time_is_up() {
+    let authority = Authority::new("stream");
+    let within = Duration::from_millis(500);
+    let mut listening = Listening::start(&authority, MOST, within, None).await;
+    for sent in [0, 10] {
+        let started = std::time::Instant::now();
+        let mut secured = secure(listening.address, caller(&authority)).await;
+        secured.write_all(&PREFACE[..sent]).await.unwrap();
+        secured.flush().await.unwrap();
+        // Secured, and still in its place.
+        listening.under_way(1).await;
+        listening
+            .counted(Why::Preface, if sent == 0 { 1 } else { 2 })
+            .await;
+        assert!(
+            started.elapsed() >= within,
+            "{sent}: {:?}",
+            started.elapsed()
+        );
+        listening.under_way(0).await;
+        // Let go of: what it reads ends.
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(WAIT, secured.read_to_end(&mut rest)).await;
+        assert!(ended.is_ok(), "{sent}: not let go of");
+        assert!(listening.secured.try_recv().is_err(), "{sent}: handed on");
+    }
+    // The first told at once, the second held with its minute.
+    assert_eq!(
+        listening.refusal().await.refusal,
+        Refusal::new(Why::Preface, "its HTTP/2 preface did not come in time")
+    );
+    assert_eq!(listening.handshakes.refused(Why::TimedOut), 0);
+}
+
+/// A handshake's time runs from accept: a caller slow to its TLS has only what is left of
+/// it for its preface.
+#[tokio::test]
+async fn the_preface_has_only_what_is_left_of_its_time_from_accept() {
+    let authority = Authority::new("stream");
+    let within = Duration::from_millis(1_000);
+    let mut listening = Listening::start(&authority, MOST, within, None).await;
+    let socket = TcpStream::connect(listening.address).await.unwrap();
+    tokio::time::sleep(within * 6 / 10).await;
+    let configured = caller(&authority).configure().unwrap();
+    let mut secured = tokio_boring::connect(configured, NAME, socket)
+        .await
+        .unwrap();
+    // Within its time from its TLS's end, past it from its accept.
+    tokio::time::sleep(within * 6 / 10).await;
+    let _late = secured.write_all(PREFACE).await;
+    assert_eq!(listening.refusal().await.refusal.why, Why::Preface);
+    assert!(listening.secured.try_recv().is_err(), "handed on");
+}
+
+/// A connection handed on gives the preface first, then what its caller sent after it.
+#[tokio::test]
+async fn a_connection_handed_on_gives_its_preface_then_what_followed() {
+    let authority = Authority::new("stream");
+    let mut listening = Listening::start(&authority, MOST, WAIT, None).await;
+    let mut secured = secure(listening.address, caller(&authority)).await;
+    secured
+        .write_all(&[&PREFACE[..], b"after"].concat())
+        .await
+        .unwrap();
+    secured.flush().await.unwrap();
+    let mut handed = tokio::time::timeout(WAIT, listening.secured.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut read = [0; PREFACE.len() + 5];
+    tokio::time::timeout(WAIT, handed.read_exact(&mut read))
+        .await
+        .expect("not given all that was sent")
+        .unwrap();
+    assert_eq!(read[..], [&PREFACE[..], b"after"].concat());
+}
+
+/// What is not the preface is handed on as soon as it shows it, for the server to refuse as
+/// it would have: no wait, and no refusal counted.
+#[tokio::test]
+async fn what_is_not_the_preface_is_handed_on_at_once() {
+    let authority = Authority::new("stream");
+    let mut listening = Listening::start(&authority, MOST, WAIT * 6, None).await;
+    let mut secured = secure(listening.address, caller(&authority)).await;
+    secured.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    secured.flush().await.unwrap();
+    let mut handed = tokio::time::timeout(WAIT, listening.secured.recv())
+        .await
+        .expect("waited on what was not the preface")
+        .unwrap();
+    let mut read = [0; 16];
+    tokio::time::timeout(WAIT, handed.read_exact(&mut read))
+        .await
+        .expect("not given all that was sent")
+        .unwrap();
+    assert_eq!(&read, b"GET / HTTP/1.1\r\n");
+    for why in Why::ALL {
+        assert_eq!(listening.handshakes.refused(why), 0, "{why:?}");
+    }
+}
+
+/// A caller that closes once secured, before its preface, is refused as closed.
+#[tokio::test]
+async fn a_caller_that_closes_before_its_preface_is_refused_as_closed() {
+    let authority = Authority::new("stream");
+    let mut listening = Listening::start(&authority, MOST, WAIT * 6, None).await;
+    let secured = secure(listening.address, caller(&authority)).await;
+    listening.under_way(1).await;
+    drop(secured);
+    assert_eq!(
+        listening.refusal().await.refusal,
+        Refusal::new(Why::Closed, "closed before its HTTP/2 preface")
+    );
+    listening.under_way(0).await;
+}
+
+/// A caller the listener does not take is refused as soon as it is secured, not once its
+/// time for a preface it may never send is up.
+#[tokio::test]
+async fn a_caller_not_taken_is_refused_with_no_wait_for_its_preface() {
+    let authority = Authority::new("stream");
+    let within = WAIT * 6;
+    let mut listening = Listening::start(&authority, MOST, within, Some("not served")).await;
+    let _silent = secure(listening.address, caller(&authority)).await;
+    let told = tokio::time::timeout(WAIT, listening.refusal())
+        .await
+        .expect("refused only once its time was up");
+    assert_eq!(told.refusal, Refusal::new(Why::Id, "not served"));
+    listening.under_way(0).await;
+}
+
 /// The metrics say each listener's handshakes under way and its pauses, labelled as given.
 #[test]
 fn each_listeners_handshakes_are_shown() {
@@ -303,6 +444,7 @@ fn each_listeners_handshakes_are_shown() {
     peers.under_way.store(2, Ordering::Relaxed);
     stream.refused[Why::TimedOut.index()].store(4, Ordering::Relaxed);
     peers.refused[Why::Id.index()].store(5, Ordering::Relaxed);
+    peers.refused[Why::Preface.index()].store(6, Ordering::Relaxed);
     let of_stream: &[(&str, &str)] = &[("listener", "stream")];
     let of_peers: &[(&str, &str)] = &[("listener", "peers")];
     let shown = exposition(
@@ -342,6 +484,8 @@ fn each_listeners_handshakes_are_shown() {
         ("stream", "id", 0),
         ("peers", "id", 5),
         ("peers", "closed", 0),
+        ("peers", "preface", 6),
+        ("stream", "preface", 0),
     ] {
         let sample = format!(
             "edgerush_test_handshakes_refused_total{{listener=\"{listener}\",why=\"{why}\"}} \

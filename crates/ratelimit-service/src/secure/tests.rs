@@ -1,10 +1,15 @@
 //! A pod's connections pinged, served with TLS and plain, on real sockets: a caller that
-//! answers is kept, and one that stops answering without closing is let go of (#831).
+//! answers is kept, and one that stops answering without closing is let go of (#831). And
+//! one that never sends HTTP/2's preface, which hyper's server would wait for with no
+//! deadline and would never ping, is let go of within a caller's own time, and keeps no stop
+//! waiting (#852).
 
 use super::*;
 use edgerush_certificates::testing::Authority;
+use edgerush_control_service::preface::PREFACE;
 use std::convert::Infallible;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
 
 /// The pods' trust domain, their ID, and a data plane's.
 const TRUST: &str = "edge.cluster.test";
@@ -177,4 +182,146 @@ async fn served_plain_a_caller_that_stops_answering_is_let_go_of() {
         SOON,
     ));
     one_let_go_of_one_kept(|| async { TcpStream::connect(address).await.unwrap() }).await;
+}
+
+/// A pod's TLS, a data plane's connector to it, and a listener for it.
+async fn secured_pod() -> (PodTls, SslConnector, TcpListener) {
+    let authority = Authority::new("workloads");
+    let tls = PodTls::new(&PodCredentials {
+        certificate: authority.issue(&["127.0.0.1", PODS]),
+        authorities: authority.pem(),
+        trust_domain: TRUST.to_owned(),
+    })
+    .unwrap();
+    let plane = data_plane(
+        &authority.issue(&["data-plane", PLANE]),
+        &[authority.pem()],
+        PODS,
+    )
+    .unwrap();
+    (tls, plane, TcpListener::bind("127.0.0.1:0").await.unwrap())
+}
+
+/// A data plane's connection to the pod at `address`, its handshake done, nothing sent.
+async fn secure(address: SocketAddr, plane: &SslConnector) -> SslStream<TcpStream> {
+    let mut configured = plane.configure().unwrap();
+    configured.set_verify_hostname(false);
+    let socket = TcpStream::connect(address).await.unwrap();
+    tokio_boring::connect(configured, "127.0.0.1", socket)
+        .await
+        .unwrap()
+}
+
+/// How long `stream` stayed open, from `started`, sending nothing more, until the pod let it
+/// go; at most [`WATCHED`].
+async fn held(mut stream: impl AsyncRead + Unpin, started: std::time::Instant) -> Duration {
+    let mut rest = Vec::new();
+    let ended = tokio::time::timeout(WATCHED, stream.read_to_end(&mut rest)).await;
+    assert!(ended.is_ok(), "not let go of");
+    started.elapsed()
+}
+
+/// Served with TLS, a caller that sends no preface, or only part of it, is let go of once a
+/// caller's own time has passed from its accept, and refused for its preface.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn served_with_tls_a_caller_short_of_its_preface_is_let_go_of_within_a_second() {
+    let (tls, plane, listener) = secured_pod().await;
+    let address = listener.local_addr().unwrap();
+    let handshakes = Handshakes::new();
+    let (telling, mut told) = mpsc::unbounded_channel();
+    tokio::spawn(serve_pinged(
+        listener,
+        watch::channel(Arc::new(tls)).1,
+        Arc::clone(&handshakes),
+        Uncalled,
+        move |refused: Refused| {
+            let _ = telling.send(refused.refusal.why);
+        },
+        std::future::pending(),
+        SOON,
+    ));
+    for sent in [0, 10] {
+        let started = std::time::Instant::now();
+        let mut stream = secure(address, &plane).await;
+        stream.write_all(&PREFACE[..sent]).await.unwrap();
+        stream.flush().await.unwrap();
+        let held = held(stream, started).await;
+        assert!(held >= CALL_TIMEOUT, "{sent}: let go of after {held:?}");
+    }
+    // The first told at once; the second held with its minute, counted.
+    let first = tokio::time::timeout(WATCHED, told.recv()).await;
+    assert_eq!(first, Ok(Some(Why::Preface)));
+    let counted = tokio::time::timeout(WATCHED, async {
+        while handshakes.refused(Why::Preface) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(
+        counted.await.is_ok(),
+        "{}",
+        handshakes.refused(Why::Preface)
+    );
+}
+
+/// Served plain, a caller that sends no preface, or only part of it, is let go of once a
+/// caller's own time has passed from its accept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn served_plain_a_caller_short_of_its_preface_is_let_go_of_within_a_second() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(serve_plain_pinged(
+        listener,
+        Uncalled,
+        std::future::pending(),
+        SOON,
+    ));
+    for sent in [0, 10] {
+        let started = std::time::Instant::now();
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(&PREFACE[..sent]).await.unwrap();
+        let held = held(stream, started).await;
+        assert!(held >= CALL_TIMEOUT, "{sent}: let go of after {held:?}");
+    }
+}
+
+/// Told to stop, a pod's server ends with no wait on a caller that has sent no preface,
+/// which hyper's would have waited on for good; served with TLS and plain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_waits_on_no_caller_short_of_its_preface() {
+    let (tls, plane, listener) = secured_pod().await;
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = tokio::spawn(serve_pinged(
+        listener,
+        watch::channel(Arc::new(tls)).1,
+        Handshakes::new(),
+        Uncalled,
+        |_refused| {},
+        async {
+            let _ = stopped.await;
+        },
+        SOON,
+    ));
+    let _silent = secure(address, &plane).await;
+    let _ = stop.send(());
+    let ended = tokio::time::timeout(WATCHED, serving).await;
+    assert!(ended.is_ok(), "served on with TLS");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = tokio::spawn(serve_plain_pinged(
+        listener,
+        Uncalled,
+        async {
+            let _ = stopped.await;
+        },
+        SOON,
+    ));
+    let _silent = TcpStream::connect(address).await.unwrap();
+    // Taken before the stop.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = stop.send(());
+    let ended = tokio::time::timeout(WATCHED, serving).await;
+    assert!(ended.is_ok(), "served on plain");
 }

@@ -18,10 +18,14 @@
 //! with TLS, each connection is taken through its handshake as the control plane's stream
 //! takes its own (`edgerush_control_service::handshakes`): at most 64 at once, one new a
 //! turn, each given a caller's own time to call (`grpc`'s `CALL_TIMEOUT`, 1 s), as none
-//! waits on it past that (#832).
+//! waits on it past that (#832). Its handshake runs until HTTP/2's preface has come, its ID
+//! checked first; one whose preface has not come by then is refused for it (#852). Served
+//! plain, a connection whose preface has not come within that second of its accept is let
+//! go of, and neither counted nor said. Each caller sends it as soon as it has connected;
+//! waited for by hyper's server, it would have no deadline.
 //!
-//! Served either way, a connection is pinged once 30 s have passed with no request, nor any
-//! of one's body, read from it, and let go of if its caller has not answered within 10 s, as
+//! Served either way, a connection is pinged, once its preface has come, when 30 s have
+//! passed with no request, nor any of one's body, read from it, and let go of if its caller has not answered within 10 s, as
 //! the control plane's stream has it: a caller that vanished without closing, its node lost
 //! or the network cut, is not held for the pod's life (#831). The callers ping the pod every
 //! second, to notice it gone; their pings do not hold off the pod's, as hyper's server
@@ -34,6 +38,7 @@ use edgerush_config::Certificate;
 use edgerush_control_service::handshakes::{self, Acceptor, Refusal, Why};
 /// What a pod's listener's handshakes come to, as [`serve`] counts them.
 pub use edgerush_control_service::handshakes::{Handshakes, Refused};
+use edgerush_control_service::preface::{self, Prefaced};
 use edgerush_control_service::{
     Credentials, FilesError, Reread, TlsError, accept, acceptor, connector_to,
 };
@@ -50,10 +55,11 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tokio_boring::SslStream;
 use tonic::Status;
 use tonic::server::NamedService;
-use tonic::transport::server::Connected;
+use tonic::transport::server::{Connected, TcpConnectInfo};
 
 /// Who called, as a connection served with TLS tells each of its requests. A connection
 /// served plain tells none.
@@ -329,10 +335,10 @@ impl Pings {
 }
 
 /// Serves `service` on `listener` with TLS until `stop`, each connection with the latest of
-/// `tls`, so that certificates replaced serve the next, its handshake taken as [`handshakes`]
-/// has it, counted in `handshakes`, and each of its requests told who called. Connections
-/// refused, in their handshake or for an ID it does not serve, are told to `refused` as
-/// [`handshakes::accept`] tells them. Each is pinged once 30 s have passed with no request
+/// `tls`, so that certificates replaced serve the next, its handshake, HTTP/2's preface
+/// included, taken as [`handshakes`] has it, counted in `handshakes`, and each of its
+/// requests told who called. Connections refused, in their handshake or for an ID it does
+/// not serve, are told to `refused` as [`handshakes::accept`] tells them. Each is pinged once 30 s have passed with no request
 /// read from it, and let go of if not answered within 10 s.
 ///
 /// # Errors
@@ -384,15 +390,13 @@ where
     S::Future: Send + 'static,
 {
     let (secured, incoming) = mpsc::channel(WAITING);
-    let handed = move |tls: &PodTls, stream: SslStream<TcpStream>, _peer| {
-        let caller = tls
-            .caller(stream.ssl())
-            .map_err(|why| Refusal::new(Why::Id, why));
+    // A caller it does not serve is refused at once, with no wait for its preface.
+    let check =
+        |tls: &PodTls, ssl: &SslRef| tls.caller(ssl).map_err(|why| Refusal::new(Why::Id, why));
+    let hand = move |stream, caller, _peer| {
         let secured = secured.clone();
         async move {
-            let caller = caller?;
             let _stopped = secured.send(Ok(Secured { stream, caller })).await;
-            Ok(())
         }
     };
     let accepting = tokio::spawn(handshakes::accept(
@@ -401,7 +405,8 @@ where
         CALL_TIMEOUT,
         handshakes,
         Arc::new(refused),
-        handed,
+        check,
+        hand,
     ));
     let served = pings
         .server()
@@ -418,7 +423,9 @@ impl Acceptor for PodTls {
 }
 
 /// Serves `service` on `listener` plain until `stop`: any call from anyone, its requests
-/// told no caller. Each connection is pinged as [`serve`] pings its own.
+/// told no caller. A connection whose HTTP/2 preface has not come within a caller's own
+/// time to call of its accept is let go of, uncounted; each is pinged as [`serve`] pings
+/// its own.
 ///
 /// # Errors
 ///
@@ -466,10 +473,16 @@ where
     let accepting = tokio::spawn(async move {
         loop {
             let (socket, _peer) = accept::next(|| listener.accept()).await;
+            let due = Instant::now() + CALL_TIMEOUT;
             let _nodelay = socket.set_nodelay(true);
-            if taken.send(Ok(socket)).await.is_err() {
-                return;
-            }
+            let taken = taken.clone();
+            // Each waits apart, so that one silent caller holds up no other.
+            tokio::spawn(async move {
+                if let Ok(Ok(prefaced)) = tokio::time::timeout_at(due, preface::read(socket)).await
+                {
+                    let _stopped = taken.send(Ok(Plain(prefaced))).await;
+                }
+            });
         }
     });
     let served = pings
@@ -491,10 +504,62 @@ impl<T> futures_core::Stream for Incoming<T> {
     }
 }
 
-/// A caller's connection, its handshake done.
+/// A caller's connection, its handshake done and its preface come.
 struct Secured {
-    stream: SslStream<TcpStream>,
+    stream: Prefaced<SslStream<TcpStream>>,
     caller: Caller,
+}
+
+/// A connection served plain, its preface come: told, as the socket would have told it,
+/// where it came from, and no caller.
+struct Plain(Prefaced<TcpStream>);
+
+impl Connected for Plain {
+    type ConnectInfo = TcpConnectInfo;
+
+    fn connect_info(&self) -> TcpConnectInfo {
+        self.0.get_ref().connect_info()
+    }
+}
+
+impl AsyncRead for Plain {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Plain {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
 }
 
 impl Connected for Secured {

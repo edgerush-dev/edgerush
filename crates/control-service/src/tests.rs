@@ -1556,3 +1556,21 @@ async fn a_caller_silent_in_its_handshake_is_refused_once_a_data_planes_dial_giv
         "refused after {waited:?}"
     );
 }
+
+/// A data plane secured but sending no HTTP/2 preface keeps the stream's stop waiting on it
+/// not at all: until its preface comes it is in its handshake, not the server's, which
+/// would have waited on it for good (#852).
+#[tokio::test]
+async fn a_stop_waits_on_no_caller_secured_but_short_of_its_preface() {
+    let authority = Authority::new("stream");
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), None).await;
+    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
+    let socket = tokio::net::TcpStream::connect(&plane.address)
+        .await
+        .unwrap();
+    let _silent = tokio_boring::connect(tls.configure().unwrap(), "control.test", socket)
+        .await
+        .unwrap();
+    plane.signal();
+    plane.join().await;
+}
