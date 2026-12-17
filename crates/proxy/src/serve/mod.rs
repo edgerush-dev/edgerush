@@ -52,8 +52,10 @@ use crate::received::Received;
 use crate::request_body::{RequestBody, RequestBodyError};
 use crate::routed::Routed;
 use crate::slots::{Slots, WorkerSlots};
+use crate::storage::Exhausted;
 use crate::timers::{Alarm, Timers};
 use crate::tls::{self, Tls, TlsError};
+use crate::unread::HeldBack;
 use crate::upstream::balancing::{self, Balancing, InFlight, Picked, Unpicked};
 use crate::upstream::destination::{Destinations, Keys, ReuseIdentity};
 use crate::upstream::dial::Unconnected;
@@ -292,6 +294,16 @@ impl BodyError {
         !matches!(self, Self::Ours(ExchangeError::Exhausted(_)) | Self::Shed)
     }
 
+    /// What a server answers in place of the answer it failed before any of the head went:
+    /// 503 where the worker's own storage ran out (14 §8), 502 otherwise.
+    fn replacement(&self) -> StatusCode {
+        if self.answer() == Answer::Exhausted {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::BAD_GATEWAY
+        }
+    }
+
     /// Why the answer it cut is counted and logged as cut: its deadline, the upstream, or
     /// the worker's own storage.
     fn answer(&self) -> Answer {
@@ -300,6 +312,27 @@ impl BodyError {
             error if error.is_the_upstreams() => Answer::UpstreamFailed,
             Self::Ours(_) | Self::H2(_) | Self::Shed => Answer::Exhausted,
         }
+    }
+}
+
+/// Held back as the answer within it is: an HTTP/1 upstream's, whose socket is read only
+/// as the client takes the answer (03 §9). An HTTP/2 upstream's connection is read as its
+/// streams' windows allow, h2 holding what it reads in buffers storage counts; the data
+/// plane's own answers are in memory.
+impl HeldBack for Body {
+    fn held_back(self: Pin<&mut Self>) -> Result<(), Exhausted> {
+        match self.get_mut() {
+            Self::Ours(ours, ..) => Pin::new(&mut **ours).held_back(),
+            Self::Timed(timed) => Pin::new(&mut timed.body).held_back(),
+            Self::Logged(logged) => Pin::new(&mut logged.body).held_back(),
+            // A gRPC call's answer is wrapped only where it is a map: an HTTP/2 upstream's,
+            // or the gateway's own.
+            Self::H2(..) | Self::Grpc(_) | Self::Empty | Self::Given(_) => Ok(()),
+        }
+    }
+
+    fn replacement(error: &BodyError) -> StatusCode {
+        error.replacement()
     }
 }
 
@@ -585,6 +618,9 @@ pub struct Worker {
     files: Rc<crate::descriptors::Descriptors>,
     /// What its sockets hold unacknowledged, charged to its storage (03 §9).
     unacked: Rc<crate::unacked::Unacked>,
+    /// What the kernel holds unread for its sockets while it does not read them, charged to
+    /// its storage (03 §9).
+    unread: Rc<crate::unread::Unread>,
     /// What its `udp` listeners read datagrams into, made by the first it serves (24 §4).
     udp_buffer: std::cell::OnceCell<Rc<RefCell<Box<[u8]>>>>,
 }
@@ -616,7 +652,7 @@ impl Validation {
 /// `asking` is set when the first request is handed over.
 async fn serve_h1<S>(ours: Rc<Connection>, client: Rc<Client>, asking: Rc<Cell<bool>>, socket: S)
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + crate::unread::Receives,
 {
     let connection = Rc::clone(&ours);
     let worker = &connection.worker;
@@ -1420,8 +1456,9 @@ impl Connection {
             .set(record.map_or_else(Weak::new, Rc::downgrade));
     }
 
-    /// Counts the answer the server says went: the core's, or the server's 502 in its place
-    /// for the body's `error`, the gateway's own answer, timed to now, when its head goes.
+    /// Counts the answer the server says went: the core's, or the server's 502 or 503 in its
+    /// place for the body's `error`, the gateway's own answer, timed to now, when its head
+    /// goes.
     fn went(&self, went: h1::Went<'_, BodyError>) {
         let Some(owed) = self.owed.answer.take() else {
             return;
@@ -1434,14 +1471,14 @@ impl Connection {
                     counters.responded(owed.status, owed.took);
                 }
             }
-            h1::Went::Replaced(error) => {
+            h1::Went::Replaced(error, status) => {
                 if let Some(counters) = counters {
                     let took = u64::try_from(owed.came_in.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    counters.responded(StatusCode::BAD_GATEWAY, took);
+                    counters.responded(status, took);
                     counters.answered(error.answer());
                 }
                 if let Some(record) = record.upgrade() {
-                    record.replaced(StatusCode::BAD_GATEWAY);
+                    record.replaced(status);
                 }
             }
         }

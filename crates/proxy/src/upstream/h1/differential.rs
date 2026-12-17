@@ -215,6 +215,8 @@ impl Upload {
     }
 }
 
+impl crate::unread::HeldBack for Upload {}
+
 impl HttpBody for Upload {
     type Data = Bytes;
     type Error = Infallible;

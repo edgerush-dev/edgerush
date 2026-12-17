@@ -396,7 +396,7 @@ async fn a_socket_written_through_its_charge_is_charged() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (storage, unacked) = account(LIMIT);
     let (sending, _told) = socket(&unacked);
-    let mut charged = Charged::new(Vec::new(), sending);
+    let mut charged = Charged::new(Vec::new(), sending, Receiving::off());
     charged.write_all(b"out").await.unwrap();
     let slices = [io::IoSlice::new(b" in"), io::IoSlice::new(b" slices")];
     assert_eq!(charged.write_vectored(&slices).await.unwrap(), 10);
@@ -404,7 +404,7 @@ async fn a_socket_written_through_its_charge_is_charged() {
     assert_eq!(charged.stream, b"out in slices");
     let (mut near, far) = tokio::io::duplex(64);
     let (sending, _told) = socket(&unacked);
-    let mut reading = Charged::new(far, sending);
+    let mut reading = Charged::new(far, sending, Receiving::off());
     near.write_all(b"back").await.unwrap();
     let mut four = [0; 4];
     reading.read_exact(&mut four).await.unwrap();
@@ -529,4 +529,35 @@ proptest! {
             prop_assert!(storage.used() <= limit);
         }
     }
+}
+
+/// What the kernel holds unread for a passed-through client's socket is charged while it is
+/// held back: its first size until more than that has been read, then its buffer read back;
+/// given back once a read finds it empty.
+#[tokio::test]
+async fn a_passed_through_client_held_back_is_charged_what_the_kernel_holds_unread() {
+    use crate::unread::{Receives, Unread, Within};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut server, _) = listener.accept().await.unwrap();
+    let storage = Storage::new(LIMIT);
+    let unread = Unread::with(Rc::clone(&storage), 16, 4096, true);
+    let buffer = server.receive_buffer().unwrap();
+    let mut charged = Charged::new(&mut server, Sending::off(), unread.client());
+    client.write_all(&[1; 100]).await.unwrap();
+    let mut hundred = [0; 100];
+    charged.read_exact(&mut hundred).await.unwrap();
+    charged.held_back(Within::SevenEighths).unwrap();
+    assert_eq!(
+        unread.charged(),
+        buffer,
+        "its buffer, read past its first size"
+    );
+    let mut one = [0; 1];
+    let waited = tokio::time::timeout(Duration::from_millis(50), charged.read(&mut one)).await;
+    assert!(waited.is_err(), "read with nothing sent");
+    assert_eq!(unread.charged(), 0, "kept once read empty");
 }

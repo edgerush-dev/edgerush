@@ -29,6 +29,7 @@
 
 use crate::sockets::{self, Acknowledged, Raw};
 use crate::storage::{Charge, Exhausted, Storage};
+use crate::unread::{Receives, Receiving};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -539,18 +540,25 @@ fn written_of(written: &Poll<io::Result<usize>>) -> usize {
     }
 }
 
-/// A socket written through its charge and read straight: a passed-through client's, which
-/// nothing else of the worker's wraps.
+/// A socket written through its charge and read straight, what the kernel holds unread for
+/// it charged while it is not read: a passed-through client's, which nothing else of the
+/// worker's wraps.
 #[derive(Debug)]
 pub(crate) struct Charged<S> {
     stream: S,
     sending: Sending,
+    receiving: Receiving,
 }
 
 impl<S> Charged<S> {
-    /// `stream`, what it is handed charged as `sending` says.
-    pub(crate) fn new(stream: S, sending: Sending) -> Self {
-        Self { stream, sending }
+    /// `stream`, what it is handed charged as `sending` says, and what the kernel holds
+    /// unread for it as `receiving` does.
+    pub(crate) fn new(stream: S, sending: Sending, receiving: Receiving) -> Self {
+        Self {
+            stream,
+            sending,
+            receiving,
+        }
     }
 }
 
@@ -560,7 +568,26 @@ impl<S: AsyncRead + Unpin> AsyncRead for Charged<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+        let this = self.get_mut();
+        let (before, room) = (buf.filled().len(), buf.remaining());
+        let polled = Pin::new(&mut this.stream).poll_read(cx, buf);
+        // What the kernel holds unread for it: nothing once a read finds nothing waiting.
+        match polled {
+            Poll::Ready(Ok(())) if room > 0 => this.receiving.read(buf.filled().len() - before),
+            Poll::Pending => this.receiving.read_empty(),
+            Poll::Ready(_) => {}
+        }
+        polled
+    }
+}
+
+impl<S: Receives> Receives for Charged<S> {
+    fn receiving(&self) -> Option<&Receiving> {
+        Some(&self.receiving)
+    }
+
+    fn receive_buffer(&self) -> Option<usize> {
+        self.stream.receive_buffer()
     }
 }
 

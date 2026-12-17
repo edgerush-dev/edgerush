@@ -27,6 +27,10 @@ pub(crate) struct H3Stream {
     finished: bool,
 }
 
+/// A stream's peer is quiche's to read, throughout, holding what it reads to the stream's
+/// window, counted: nothing of the kernel's is left unread for it.
+impl crate::unread::Receives for H3Stream {}
+
 impl H3Stream {
     /// The stream `incoming` reads and `responder` writes, its final head already sent.
     pub(crate) fn new(mut incoming: IncomingH3, responder: Responder) -> Self {

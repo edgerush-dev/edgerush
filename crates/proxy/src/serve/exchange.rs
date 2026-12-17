@@ -73,7 +73,7 @@ impl Worker {
     ) -> Result<(RawAnswer, Box<H1Body<UpstreamSocket, B>>), ExchangeError>
     where
         F: OutgoingFields + ?Sized,
-        B: HttpBody<Data = Bytes> + Unpin,
+        B: HttpBody<Data = Bytes> + Unpin + crate::unread::HeldBack,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         // Measured before a connection is taken for it: a head the gateway's own fields
@@ -139,6 +139,7 @@ impl Worker {
                         &self.watcher,
                         &self.files,
                         &self.unacked,
+                        &self.unread,
                     )
                     .await?;
                     connected.set(true);
@@ -194,7 +195,7 @@ impl Worker {
         let head = answer.head;
         let persistent =
             answer.delivery.persistent && !crate::upstream::auth::challenges(head.status, &head);
-        let body = Box::new(
+        let mut body = Box::new(
             H1Body::new(
                 rest,
                 answer.delivery.framing,
@@ -204,6 +205,9 @@ impl Worker {
             )
             .returning_to(lease),
         );
+        // A counted answer reserves what its socket may be sent of it before its head goes
+        // on: with no room, it is answered 503 and its connection reset (03 §9).
+        body.reserve_counted()?;
         Ok((head.into_answer(), body))
     }
 

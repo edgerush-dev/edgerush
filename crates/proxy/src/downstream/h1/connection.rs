@@ -36,9 +36,10 @@ use crate::interim::Interim;
 use crate::raw::{RawAnswer, RawHead};
 use crate::request_body::{RequestBody, RequestBodyError};
 use crate::slots::Slots;
-use crate::storage::{Charge, Storage};
+use crate::storage::{Charge, Exhausted, Storage};
 use crate::timers::{Alarm, Timers};
 use crate::tunnel::{Carried, Switched};
+use crate::unread::{HeldBack, Receives, Receiving, Within};
 use crate::upstream::h1::H1Limits;
 use crate::upstream::h1::blocks::{Block, Blocks};
 use bytes::{Buf, Bytes};
@@ -262,6 +263,12 @@ struct Inbound {
     /// tells when it is asked for and when the client sends it unasked (14 §5).
     interim: Option<Interim>,
     limits: Rc<H1Limits>,
+    /// What the kernel holds unread for the socket, charged while the connection does not
+    /// read it (03 §9).
+    receiving: Receiving,
+    /// What its buffer grew to could not be paid for when it was read back at a stop of its
+    /// upload: the body tells whoever holds it back next, and its exchange ends.
+    short: Option<Exhausted>,
 }
 
 impl Inbound {
@@ -440,6 +447,31 @@ impl Body for IncomingBody {
     }
 }
 
+/// An upload whose upstream takes no more for now: the client's socket, not read until it
+/// does, is charged what the kernel goes on taking into it, as far as seven eighths of
+/// storage (03 §9). What its buffer has grown to since it was last read back is the
+/// connection's own task's to learn, which holds the socket; it is woken to.
+impl HeldBack for IncomingBody {
+    fn held_back(self: Pin<&mut Self>) -> Result<(), Exhausted> {
+        let this = self.get_mut();
+        let inbound = this.inbound.borrow();
+        // Nothing more of this request is to come.
+        if this.done || inbound.reader.is_none() || inbound.ended || inbound.failed {
+            return Ok(());
+        }
+        if let Some(short) = inbound.short {
+            return Err(short);
+        }
+        inbound.receiving.held_back_as_known(Within::SevenEighths)?;
+        if inbound.receiving.owes()
+            && let Some(driver) = &inbound.driver
+        {
+            driver.wake_by_ref();
+        }
+        Ok(())
+    }
+}
+
 /// Why a round of pumping stopped the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
@@ -507,7 +539,7 @@ struct Connection<S> {
     streaming: bool,
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin + Receives> Connection<S> {
     /// A connection accepted now, reading into blocks lent from `blocks`.
     fn new(
         socket: S,
@@ -516,6 +548,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         timers: &Rc<Timers>,
     ) -> Self {
         let storage = Rc::clone(blocks.borrow().storage());
+        let receiving = socket.receiving().cloned().unwrap_or_default();
         Self {
             socket,
             inbound: Rc::new(RefCell::new(Inbound {
@@ -529,6 +562,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 interim: None,
                 driver: None,
                 limits: Rc::clone(&settings.limits),
+                receiving,
+                short: None,
             })),
             queued: VecDeque::new(),
             queued_bytes: 0,
@@ -848,6 +883,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         Ok(true)
     }
 
+    /// Whether what follows a request is read ahead while its answer is written, as while
+    /// the answer is worked out: where what the kernel holds unread is charged (03 §9), so
+    /// that only a client that sends past the read-ahead bound holds its socket's buffer.
+    /// Elsewhere nothing is read then, as nothing need be charged.
+    fn reads_ahead(&self) -> bool {
+        self.inbound.borrow().receiving.is_on()
+    }
+
+    /// Charges the socket's buffer once what follows the request served is read ahead to
+    /// its bound, which the connection reads no further until the next head is read: a
+    /// pipelining client's, which, as a request's own, may use all of storage (03 §9).
+    ///
+    /// # Errors
+    ///
+    /// [`Stop::Exhausted`] if storage has no room for it: the connection goes, and the
+    /// answer under way with it.
+    fn hold_ahead(&self) -> Result<(), Stop> {
+        let inbound = self.inbound.borrow();
+        let held = inbound.input.as_ref().map_or(0, Block::len);
+        if inbound.reader.is_some() || inbound.ended || inbound.failed || held < READ_AHEAD {
+            return Ok(());
+        }
+        let socket = &self.socket;
+        inbound
+            .receiving
+            .held_back(Within::All, || socket.receive_buffer())
+            .map_err(|_| Stop::Exhausted)
+    }
+
+    /// Reads the socket's buffer back where an upload held back has read past it since it was
+    /// last read back, and charges what it grew to. Says whether that could not be paid for:
+    /// the body then tells the exchange, which is to be polled again to hear it.
+    fn read_back(&self) -> bool {
+        let mut inbound = self.inbound.borrow_mut();
+        if !inbound.receiving.owes() || inbound.short.is_some() {
+            return false;
+        }
+        let socket = &self.socket;
+        match inbound
+            .receiving
+            .held_back(Within::SevenEighths, || socket.receive_buffer())
+        {
+            Ok(()) => false,
+            Err(short) => {
+                inbound.short = Some(short);
+                true
+            }
+        }
+    }
+
     /// Reads a request's head, from what is already here and then from the socket. Says
     /// how the connection ended instead, if it did, or the error a head is refused for.
     async fn read_head(
@@ -965,6 +1050,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         let interim = Interim::listened(expects_continue(&head), version, reader.is_none());
         {
             let mut inbound = self.inbound.borrow_mut();
+            // A body not all here yet is read only once it is asked for: until then the
+            // kernel takes it into the socket's buffer, which is reserved with the head, from
+            // all of storage, as a request's own (03 §9). With no room the request is refused
+            // before anything is asked of an upstream.
+            let held = u64::try_from(inbound.input.as_ref().map_or(0, Block::len)).unwrap_or(0);
+            if reader.is_some() && left.is_none_or(|left| left > held) {
+                let socket = &self.socket;
+                inbound
+                    .receiving
+                    .held_back(Within::All, || socket.receive_buffer())
+                    .map_err(|_| RequestError::Exhausted)?;
+            }
             inbound.interim = Some(interim.clone());
             inbound.reader = reader;
         }
@@ -1232,10 +1329,10 @@ pub(crate) async fn serve<S, R, F, B>(
     slots: &Slots<F>,
 ) -> Ended
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Receives,
     R: FnMut(RawHead, RequestBody, Interim) -> F,
     F: Future<Output = Answered<B>>,
-    B: Body<Data = Bytes> + Unpin,
+    B: Body<Data = Bytes> + Unpin + HeldBack,
 {
     let limits: &H1Limits = &settings.limits;
     let mut connection = Connection::new(socket, settings, blocks, &timers);
@@ -1292,6 +1389,11 @@ where
                         if let Poll::Ready(response) = Pin::new(&mut responding).poll(context) {
                             return Poll::Ready(Ok(response));
                         }
+                        // What an upload's buffer grew to, read back at a stop its upstream
+                        // made; with no room for it, its exchange is polled again to hear so.
+                        if connection.read_back() {
+                            continue;
+                        }
                         // What the upstream said in the meantime that the client is to hear, and
                         // a `100` of the coordinator's own, in the order they came.
                         let mut moved = connection.queue_interim(&interim, asked)?;
@@ -1319,6 +1421,7 @@ where
                                 return Poll::Ready(Err(Stop::Gone));
                             }
                         }
+                        connection.hold_ahead()?;
                         if !moved {
                             connection
                                 .poll_deadline(context)
@@ -1416,6 +1519,24 @@ where
                         Some(Err(error)) => return Poll::Ready(Ok(Some(error))),
                     }
                 }
+                // What an upload's buffer grew to, read back at a stop its upstream made;
+                // with no room for it, the answer, which carries the upload, is polled again
+                // to hear so.
+                if connection.read_back() {
+                    continue;
+                }
+                // An answer whose client takes no more for now: its source is held back, its
+                // socket charged what the kernel goes on taking into it (03 §9). With no
+                // room, the answer's body fails, and says why.
+                if body_left
+                    && connection.queued_bytes >= STAGING
+                    && Pin::new(&mut body).held_back().is_err()
+                {
+                    return Poll::Ready(match Pin::new(&mut body).poll_frame(context) {
+                        Poll::Ready(Some(Err(error))) => Ok(Some(error)),
+                        _ => Err(Stop::Exhausted),
+                    });
+                }
                 connection.streaming = body_left;
                 moved |= connection.poll_write_queued(context)?;
                 // Once a byte of the head has gone, nothing can take its place.
@@ -1434,9 +1555,16 @@ where
                 connection
                     .deadlines
                     .body_waited_on(now(), wanted && !body_done);
-                if wanted && connection.poll_read(context, limits.head, true)? {
+                // What follows a request is read ahead, to its bound, where what the kernel
+                // holds unread is charged: past the bound, its socket's buffer is.
+                let ahead = body_done && connection.reads_ahead();
+                let room = if body_done { READ_AHEAD } else { limits.head };
+                if (wanted || ahead) && connection.poll_read(context, room, !body_done)? {
                     moved = true;
                     connection.deadlines.body_moved(now());
+                }
+                if ahead {
+                    connection.hold_ahead()?;
                 }
                 if !body_left && connection.queued.is_empty() {
                     return Poll::Ready(Ok(None));
@@ -1455,24 +1583,25 @@ where
         connection.streaming = false;
         // Whose head the client gets is known now, and said before the body is let go of:
         // whatever ends with it, a record, is to say the same. The error goes here, and is
-        // not kept across what is waited on next.
+        // not kept across what is waited on next: only the status that would replace it.
         let failed = match sent {
             Ok(None) => {
                 if !told {
                     went(Went::Core);
                 }
-                false
+                None
             }
             Ok(Some(error)) => {
+                let status = B::replacement(&error);
                 if !told {
                     let replacing = !matches!(connection.outbound.on_failure(), OnFailure::Close);
                     went(if replacing {
-                        Went::Replaced(&error)
+                        Went::Replaced(&error, status)
                     } else {
                         Went::Core
                     });
                 }
-                true
+                Some(status)
             }
             Err(stop) => {
                 if !told {
@@ -1483,8 +1612,8 @@ where
             }
         };
         drop(body);
-        if failed {
-            break 'serving replace_or_cut(&mut connection, asked, &date).await;
+        if let Some(status) = failed {
+            break 'serving replace_or_cut(&mut connection, asked, status, &date).await;
         }
         // A kept connection's request had ended when its answer began (`persistent`), and
         // nothing is read while the answer is written unless that request's body asks.
@@ -1501,17 +1630,18 @@ where
 }
 
 /// Whose head an answer's client got, as [`serve`] says once it knows (14 §4): the core's,
-/// or the 502 the server answers in its place, the answer's body having failed with this
-/// before any byte of its head went.
+/// or the status the server answers in its place — 502, or 503 where the worker ran short
+/// of storage — the answer's body having failed with this before any byte of its head
+/// went.
 pub(crate) enum Went<'a, E> {
     Core,
-    Replaced(&'a E),
+    Replaced(&'a E, StatusCode),
 }
 
 /// Writes out a 101, then carries the connection to the backend the request core switched,
 /// which it left with the request's interim channel, draining it with the connection's
 /// `drain`.
-async fn switch<S: AsyncRead + AsyncWrite + Unpin>(
+async fn switch<S: AsyncRead + AsyncWrite + Unpin + Receives>(
     mut connection: Connection<S>,
     switched: Option<Switched>,
     drain: &Drain,
@@ -1530,12 +1660,14 @@ async fn switch<S: AsyncRead + AsyncWrite + Unpin>(
 /// Ends a connection whose answer's body failed. Before any byte of the final head has
 /// gone the answer can still be put right: what is queued is dropped — all but the rest of
 /// an informational head part-written, which must be finished first — and the client is
-/// answered 502 in its place, the connection closing after it, with the request's ID the
-/// head it replaces carried (08 §3). After, the answer is the upstream's, and the client is
-/// left with a message it can tell is unfinished (14 §4).
-async fn replace_or_cut<S: AsyncRead + AsyncWrite + Unpin>(
+/// answered `status` in its place — 502, or 503 where the worker ran short of storage — the
+/// connection closing after it, with the request's ID the head it replaces carried (08 §3).
+/// After, the answer is the upstream's, and the client is left with a message it can tell
+/// is unfinished (14 §4).
+async fn replace_or_cut<S: AsyncRead + AsyncWrite + Unpin + Receives>(
     connection: &mut Connection<S>,
     asked: Asked,
+    status: StatusCode,
     date: &impl Fn() -> HttpDate,
 ) -> Ended {
     let keep = match connection.outbound.on_failure() {
@@ -1557,7 +1689,7 @@ async fn replace_or_cut<S: AsyncRead + AsyncWrite + Unpin>(
     let mut head = Vec::with_capacity(128);
     if write_head(
         &mut head,
-        StatusCode::BAD_GATEWAY,
+        status,
         &fields,
         Content::Empty,
         asked,
@@ -1594,7 +1726,7 @@ fn field_in<'a>(head: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
 }
 
 /// Answers a request refused before it reached the core, and ends the connection.
-async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(
+async fn refuse<S: AsyncRead + AsyncWrite + Unpin + Receives>(
     connection: &mut Connection<S>,
     error: RequestError,
     date: &impl Fn() -> HttpDate,
@@ -1649,10 +1781,10 @@ mod tests {
         respond: R,
     ) -> Ended
     where
-        S: AsyncRead + AsyncWrite + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin + Receives,
         R: FnMut(Request<RequestBody>, Interim) -> F,
         F: Future<Output = Response<B>>,
-        B: Body<Data = Bytes> + Unpin,
+        B: Body<Data = Bytes> + Unpin + HeldBack,
     {
         serve_telling(socket, settings, blocks, date, respond, |_| {}).await
     }
@@ -1667,10 +1799,10 @@ mod tests {
         went: impl Fn(Went<'_, B::Error>),
     ) -> Ended
     where
-        S: AsyncRead + AsyncWrite + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin + Receives,
         R: FnMut(Request<RequestBody>, Interim) -> F,
         F: Future<Output = Response<B>>,
-        B: Body<Data = Bytes> + Unpin,
+        B: Body<Data = Bytes> + Unpin + HeldBack,
     {
         let never = Drain::default();
         let timers = Timers::new();
@@ -1714,6 +1846,8 @@ mod tests {
         }
     }
 
+    impl HeldBack for Unknown {}
+
     /// The answers a test's core can give.
     enum Answer {
         Full(Full<Bytes>),
@@ -1749,6 +1883,8 @@ mod tests {
         }
     }
 
+    impl HeldBack for Answer {}
+
     /// An answer's body that sends a frame each second, `left` more times.
     struct Slow {
         left: usize,
@@ -1763,6 +1899,8 @@ mod tests {
             }
         }
     }
+
+    impl HeldBack for Slow {}
 
     impl Body for Slow {
         type Data = Bytes;
@@ -1848,7 +1986,7 @@ mod tests {
     where
         R: FnMut(Request<RequestBody>, Interim) -> F,
         F: Future<Output = Response<B>>,
-        B: Body<Data = Bytes> + Unpin,
+        B: Body<Data = Bytes> + HeldBack + Unpin,
     {
         let (mut client, server) = tokio::io::duplex(1 << 20);
         let sending = sent.to_vec();
@@ -1882,6 +2020,8 @@ mod tests {
         writes: Rc<Cell<usize>>,
         reads: Rc<Cell<usize>>,
     }
+
+    impl Receives for Counted {}
 
     impl AsyncRead for Counted {
         fn poll_read(
@@ -1941,7 +2081,7 @@ mod tests {
     where
         R: FnMut(Request<RequestBody>, Interim) -> F,
         F: Future<Output = Response<B>>,
-        B: Body<Data = Bytes> + Unpin,
+        B: Body<Data = Bytes> + HeldBack + Unpin,
     {
         let (received, writes, _) = counted(sent.to_vec(), respond).await;
         (received, writes)
@@ -1952,7 +2092,7 @@ mod tests {
     where
         R: FnMut(Request<RequestBody>, Interim) -> F,
         F: Future<Output = Response<B>>,
-        B: Body<Data = Bytes> + Unpin,
+        B: Body<Data = Bytes> + HeldBack + Unpin,
     {
         let (mut client, server) = tokio::io::duplex(1 << 22);
         let writes = Rc::new(Cell::new(0));
@@ -2422,6 +2562,8 @@ mod tests {
         pending: usize,
     }
 
+    impl HeldBack for Failing {}
+
     impl Body for Failing {
         type Data = Bytes;
         type Error = &'static str;
@@ -2453,7 +2595,7 @@ mod tests {
                 0,
                 "HTTP/1.1 502 Bad Gateway\r\n",
                 Ended::Answered,
-                "replaced: the upstream's body could not be read",
+                "replaced by 502 Bad Gateway: the upstream's body could not be read",
             ),
             (1, "HTTP/1.1 200 OK\r\n", Ended::Cut, "core"),
         ] {
@@ -2466,7 +2608,7 @@ mod tests {
             let went = |went: Went<'_, &'static str>| {
                 said.borrow_mut().push(match went {
                     Went::Core => "core".to_owned(),
-                    Went::Replaced(error) => format!("replaced: {error}"),
+                    Went::Replaced(error, status) => format!("replaced by {status}: {error}"),
                 });
             };
             let serving = serve_telling(server, settings(), blocks(), date, failing, went);
@@ -2495,6 +2637,8 @@ mod tests {
     struct Streaming {
         sent: bool,
     }
+
+    impl HeldBack for Streaming {}
 
     impl Body for Streaming {
         type Data = Bytes;
@@ -2527,7 +2671,7 @@ mod tests {
         let went = |went: Went<'_, &'static str>| {
             said.borrow_mut().push(match went {
                 Went::Core => "core",
-                Went::Replaced(_) => "replaced",
+                Went::Replaced(..) => "replaced",
             });
         };
         let serving = serve_telling(server, settings(), blocks(), date, streaming, went);
@@ -2644,6 +2788,8 @@ mod tests {
         sealed: Vec<u8>,
         sent: usize,
     }
+
+    impl Receives for Sealing {}
 
     impl AsyncRead for Sealing {
         fn poll_read(
@@ -2818,6 +2964,8 @@ mod tests {
         tick: Pin<Box<Sleep>>,
     }
 
+    impl HeldBack for AfterUpload {}
+
     impl Body for AfterUpload {
         type Data = Bytes;
         type Error = std::convert::Infallible;
@@ -2958,6 +3106,8 @@ mod tests {
         /// takes without bound takes all of it and fails the assertion, rather than never
         /// yielding to the timeout and taking memory until the process dies.
         struct Plenty(Rc<Cell<usize>>);
+        impl HeldBack for Plenty {}
+
         impl Body for Plenty {
             type Data = Bytes;
             type Error = std::convert::Infallible;
@@ -3000,6 +3150,8 @@ mod tests {
     async fn a_stream_nobody_reads_is_cut_only_once_its_staging_is_full() {
         /// 1 KiB a second, for as long as it is asked.
         struct Trickle(Pin<Box<Sleep>>);
+        impl HeldBack for Trickle {}
+
         impl Body for Trickle {
             type Data = Bytes;
             type Error = std::convert::Infallible;
@@ -3229,6 +3381,8 @@ mod tests {
             size: usize,
             frames: usize,
         }
+        impl HeldBack for Frames {}
+
         impl Body for Frames {
             type Data = Bytes;
             type Error = std::convert::Infallible;
@@ -3983,5 +4137,694 @@ mod tests {
             driver <= connection + 768,
             "{driver} bytes, its connection {connection}"
         );
+    }
+
+    /// What the kernel holds unread for a client's socket, charged while the driver does not
+    /// read it (03 §9).
+    mod unread {
+        use super::*;
+        use crate::storage::Storage;
+        use crate::unread::Unread;
+        use crate::upstream::h1::blocks::Sizes;
+
+        const FIRST: usize = 32 * 1024;
+
+        /// The server's end of a pipe, read as a client's socket is and charged as one: its
+        /// buffer starts at [`FIRST`], and reads back as `grown` says.
+        #[derive(Debug)]
+        struct Charging {
+            inner: tokio::io::DuplexStream,
+            receiving: Receiving,
+            grown: Rc<Cell<usize>>,
+        }
+
+        impl Receives for Charging {
+            fn receiving(&self) -> Option<&Receiving> {
+                Some(&self.receiving)
+            }
+
+            fn receive_buffer(&self) -> Option<usize> {
+                Some(self.grown.get())
+            }
+        }
+
+        impl AsyncRead for Charging {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let this = self.get_mut();
+                let before = buf.filled().len();
+                let polled = Pin::new(&mut this.inner).poll_read(context, buf);
+                match polled {
+                    Poll::Ready(Ok(())) => this.receiving.read(buf.filled().len() - before),
+                    Poll::Pending => this.receiving.read_empty(),
+                    Poll::Ready(Err(_)) => {}
+                }
+                polled
+            }
+        }
+
+        impl AsyncWrite for Charging {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.get_mut().inner).poll_write(context, buf)
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().inner).poll_flush(context)
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
+            }
+        }
+
+        /// What [`charged`] makes.
+        type Charged = (Rc<RefCell<Blocks>>, Rc<Unread>, Charging, Rc<Cell<usize>>);
+
+        /// A driver's blocks, on storage of `limit`, and the account charging what its socket
+        /// holds unread against the same storage; the socket, its buffer read back as the
+        /// cell says.
+        fn charged(limit: usize, server: tokio::io::DuplexStream) -> Charged {
+            let blocks = Rc::new(RefCell::new(Blocks::new(
+                Sizes::default(),
+                Storage::new(limit),
+            )));
+            let storage = Rc::clone(blocks.borrow().storage());
+            let unread = Unread::with(storage, FIRST, 2 << 20, true);
+            let grown = Rc::new(Cell::new(FIRST));
+            let socket = Charging {
+                inner: server,
+                receiving: unread.client(),
+                grown: Rc::clone(&grown),
+            };
+            (blocks, unread, socket, grown)
+        }
+
+        /// Reads from `client` until what it has read holds `wanted`.
+        async fn read_until(client: &mut tokio::io::DuplexStream, wanted: &str) -> String {
+            let mut received = Vec::new();
+            let mut piece = [0; 4096];
+            while !String::from_utf8_lossy(&received).contains(wanted) {
+                let read = client.read(&mut piece).await.unwrap();
+                assert!(read > 0, "closed before {wanted:?}: {received:?}");
+                received.extend_from_slice(&piece[..read]);
+            }
+            String::from_utf8_lossy(&received).into_owned()
+        }
+
+        /// A request whose body is not all here with its head has its socket's buffer
+        /// reserved with the head, before the core hears of it, and kept until a read finds
+        /// the socket empty once the body is read; one whose body came whole with its head
+        /// reserves nothing.
+        #[tokio::test]
+        async fn a_body_not_here_with_its_head_reserves_its_socket_buffer() {
+            const HEAD: &[u8] = b"POST /a HTTP/1.1\r\nhost: a\r\ncontent-length: 5\r\n\r\n";
+            for (whole, reserved) in [(false, FIRST), (true, 0)] {
+                let (mut client, server) = tokio::io::duplex(1 << 16);
+                let (blocks, unread, socket, _grown) = charged(crate::storage::LIMIT, server);
+                client.write_all(HEAD).await.unwrap();
+                if whole {
+                    client.write_all(b"hello").await.unwrap();
+                }
+                let seen = Rc::new(Cell::new(usize::MAX));
+                let (at_core, watching) = (Rc::clone(&seen), Rc::clone(&unread));
+                let respond = move |request: Request<RequestBody>, _: Interim| {
+                    at_core.set(watching.charged());
+                    async move {
+                        let body = request.into_body().collect().await.unwrap().to_bytes();
+                        Response::new(Full::new(body))
+                    }
+                };
+                let serving = serve(socket, settings(), blocks, date, respond);
+                let talking = async {
+                    tokio::task::yield_now().await;
+                    if !whole {
+                        client.write_all(b"hello").await.unwrap();
+                    }
+                    read_until(&mut client, "hello").await;
+                    let after = unread.charged();
+                    client.shutdown().await.unwrap();
+                    after
+                };
+                let (ended, after) = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::join!(serving, talking)
+                })
+                .await
+                .unwrap();
+                assert_eq!(seen.get(), reserved, "whole {whole}");
+                assert_eq!(after, 0, "kept once read, whole {whole}");
+                assert_eq!(ended, Ended::Closed);
+            }
+        }
+
+        /// A body read to its end holds nothing back: nothing more of it is to come.
+        #[tokio::test]
+        async fn a_body_read_to_its_end_holds_nothing_back() {
+            let (mut client, server) = tokio::io::duplex(1 << 16);
+            let (blocks, unread, socket, _grown) = charged(crate::storage::LIMIT, server);
+            client
+                .write_all(b"POST /a HTTP/1.1\r\nhost: a\r\ncontent-length: 5\r\n\r\nhello")
+                .await
+                .unwrap();
+            let seen = Rc::new(Cell::new(usize::MAX));
+            let (at_core, watching) = (Rc::clone(&seen), Rc::clone(&unread));
+            let respond = move |request: Request<RequestBody>, _: Interim| {
+                let (seen, unread) = (Rc::clone(&at_core), Rc::clone(&watching));
+                async move {
+                    let mut body = request.into_body();
+                    while body.frame().await.is_some() {}
+                    Pin::new(&mut body).held_back().unwrap();
+                    seen.set(unread.charged());
+                    Response::new(Full::new(Bytes::from_static(b"ok")))
+                }
+            };
+            let serving = serve(socket, settings(), blocks, date, respond);
+            let talking = async {
+                read_until(&mut client, "ok").await;
+                client.shutdown().await.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(serving, talking)
+            })
+            .await
+            .unwrap();
+            assert_eq!(seen.get(), 0);
+        }
+
+        /// With no room for its socket's buffer, such a request is refused 503 before the
+        /// core hears of it, from the provision, and the connection closes.
+        #[tokio::test]
+        async fn a_body_with_no_room_for_its_socket_buffer_is_refused_503() {
+            let (mut client, server) = tokio::io::duplex(1 << 16);
+            let (blocks, _unread, socket, _grown) = charged(1 << 20, server);
+            let storage = Rc::clone(blocks.borrow().storage());
+            // Room for the block the head is read into, and less than the buffer besides.
+            let _held = storage.reserve((1 << 20) - 40 * 1024).unwrap();
+            client
+                .write_all(b"POST /a HTTP/1.1\r\nhost: a\r\ncontent-length: 5\r\n\r\n")
+                .await
+                .unwrap();
+            let asked = Rc::new(Cell::new(false));
+            let told = Rc::clone(&asked);
+            let respond = move |_: Request<RequestBody>, _: Interim| {
+                told.set(true);
+                async { Response::new(Full::new(Bytes::new())) }
+            };
+            let serving = serve(socket, settings(), blocks, date, respond);
+            let (ended, received) = tokio::time::timeout(Duration::from_secs(10), async {
+                let ended = serving.await;
+                let mut received = Vec::new();
+                client.read_to_end(&mut received).await.unwrap();
+                (ended, String::from_utf8(received).unwrap())
+            })
+            .await
+            .unwrap();
+            assert!(
+                received.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                "{received:?}"
+            );
+            assert_eq!(ended, Ended::Refused(RequestError::Exhausted));
+            assert!(
+                !asked.get(),
+                "the core heard of a request refused before it"
+            );
+        }
+
+        /// Over TLS too: what the kernel holds unread is the socket's beneath the TLS and the
+        /// gathered writes, and a body with no room for its socket's buffer is refused 503.
+        #[tokio::test]
+        async fn over_tls_a_body_with_no_room_for_its_socket_buffer_is_refused_503() {
+            use boring::pkey::PKey;
+            use boring::ssl::{SslAcceptor, SslConnector, SslMethod, SslVerifyMode};
+            use boring::x509::X509;
+            let certificate = crate::tls::testing::certificate(&["example.test"]);
+            let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+            acceptor
+                .set_certificate(&X509::from_pem(certificate.chain.as_bytes()).unwrap())
+                .unwrap();
+            acceptor
+                .set_private_key(&PKey::private_key_from_pem(certificate.key.as_bytes()).unwrap())
+                .unwrap();
+            let acceptor = acceptor.build();
+            let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+            connector.set_verify(SslVerifyMode::NONE);
+            let config = connector
+                .build()
+                .configure()
+                .unwrap()
+                .verify_hostname(false);
+            let (client_end, server_end) = tokio::io::duplex(1 << 16);
+            let (blocks, _unread, socket, _grown) = charged(1 << 20, server_end);
+            let storage = Rc::clone(blocks.borrow().storage());
+            let _held = storage.reserve((1 << 20) - 40 * 1024).unwrap();
+            let (client, server) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(
+                    tokio_boring::connect(config, "example.test", client_end),
+                    tokio_boring::accept(&acceptor, socket),
+                )
+            })
+            .await
+            .expect("no handshake");
+            let mut client = client.unwrap();
+            let server = crate::gathered::Gathered::new(server.unwrap());
+            client
+                .write_all(b"POST /a HTTP/1.1\r\nhost: a\r\ncontent-length: 5\r\n\r\n")
+                .await
+                .unwrap();
+            let respond = |_: Request<RequestBody>, _: Interim| async {
+                Response::new(Full::new(Bytes::new()))
+            };
+            let serving = serve(server, settings(), blocks, date, respond);
+            let (ended, received) = tokio::time::timeout(Duration::from_secs(10), async {
+                let reading = async {
+                    let mut received = Vec::new();
+                    let mut piece = [0; 1024];
+                    while !String::from_utf8_lossy(&received).contains("\r\n\r\n") {
+                        let read = client.read(&mut piece).await.unwrap();
+                        assert!(read > 0, "{received:?}");
+                        received.extend_from_slice(&piece[..read]);
+                    }
+                    String::from_utf8(received).unwrap()
+                };
+                tokio::join!(serving, reading)
+            })
+            .await
+            .unwrap();
+            assert!(
+                received.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                "{received:?}"
+            );
+            assert_eq!(ended, Ended::Refused(RequestError::Exhausted));
+        }
+
+        /// An upload its upstream takes no more of for now, the body held back, has its
+        /// socket charged its buffer: what it started at, and once more than that has been
+        /// read from it, what it has grown to, which the driver reads back — woken to, the
+        /// body held back from a task of its own, as an engine client's connection task
+        /// holds one. Growth with no room ends the exchange, which hears so the next time
+        /// it holds the body back, room come back since or not.
+        #[tokio::test]
+        async fn an_upload_held_back_has_its_socket_charged() {
+            let local = tokio::task::LocalSet::new();
+            local.run_until(upload_held_back()).await;
+        }
+
+        async fn upload_held_back() {
+            // Growth past what storage has room for while the test holds this much of it,
+            // and within it once the test lets go.
+            const GROWN: usize = 512 * 1024;
+            const HELD: usize = 512 * 1024;
+            let (mut client, server) = tokio::io::duplex(1 << 20);
+            let (blocks, unread, socket, grown) = charged(1 << 20, server);
+            let storage = Rc::clone(blocks.borrow().storage());
+            client
+                .write_all(b"POST /a HTTP/1.1\r\nhost: a\r\ncontent-length: 200000\r\n\r\n")
+                .await
+                .unwrap();
+            client.write_all(&[7; 2 * FIRST]).await.unwrap();
+            let said = Rc::new(RefCell::new(Vec::new()));
+            let (saying, watching, growing) = (Rc::clone(&said), Rc::clone(&unread), grown);
+            let more = Rc::new(tokio::sync::Notify::new());
+            let asking = Rc::clone(&more);
+            let respond = move |request: Request<RequestBody>, _: Interim| {
+                let (said, unread, grown, storage) = (
+                    Rc::clone(&saying),
+                    Rc::clone(&watching),
+                    Rc::clone(&growing),
+                    Rc::clone(&storage),
+                );
+                let more = Rc::clone(&asking);
+                let mut body = request.into_body();
+                let taking = tokio::task::spawn_local(async move {
+                    let mut read = 0;
+                    while read < 2 * FIRST {
+                        let frame = body.frame().await.unwrap().unwrap();
+                        read += frame.into_data().unwrap().len();
+                    }
+                    // The driver settles, waiting on nothing that comes.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    // As the upstream exchange does, once its upstream takes no more.
+                    grown.set(3 * FIRST);
+                    Pin::new(&mut body).held_back().unwrap();
+                    said.borrow_mut().push(unread.charged());
+                    // Nothing wakes the driver, a task of its own, but the hold-back.
+                    for _ in 0..200 {
+                        if unread.charged() == 3 * FIRST {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    said.borrow_mut().push(unread.charged());
+                    let held = storage.reserve(HELD).unwrap();
+                    grown.set(GROWN);
+                    more.notify_one();
+                    let frame = body.frame().await.unwrap().unwrap();
+                    assert!(!frame.into_data().unwrap().is_empty());
+                    Pin::new(&mut body).held_back().unwrap();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    drop(held);
+                    let refused = Pin::new(&mut body).held_back().is_err();
+                    said.borrow_mut().push(usize::from(refused));
+                });
+                async move {
+                    taking.await.unwrap();
+                    Response::new(Full::new(Bytes::from_static(b"done")))
+                }
+            };
+            let mut serving =
+                tokio::task::spawn_local(serve(socket, settings(), blocks, date, respond));
+            let talking = async {
+                more.notified().await;
+                client.write_all(&[8; 1000]).await.unwrap();
+                read_until(&mut client, "done").await
+            };
+            let finished = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    ended = &mut serving => format!("ended {ended:?}"),
+                    answered = talking => answered,
+                }
+            })
+            .await;
+            serving.abort();
+            assert!(finished.is_ok(), "never answered: {:?}", said.borrow());
+            // As known when held back, then read back; and refused once grown past the room.
+            assert_eq!(*said.borrow(), [FIRST, 3 * FIRST, 1], "{finished:?}");
+        }
+
+        /// An answer's body that carries its request's upload, as an HTTP/1 upstream's does
+        /// while the upstream still reads it: it takes `2 * FIRST` of it, then holds it back
+        /// with its client's buffer grown past what storage has room for, and fails if the
+        /// upload, held back again, says so.
+        struct Carrying {
+            upload: RequestBody,
+            read: usize,
+            grown: Rc<Cell<usize>>,
+            refused: Rc<Cell<bool>>,
+        }
+
+        impl HeldBack for Carrying {}
+
+        impl Body for Carrying {
+            type Data = Bytes;
+            type Error = &'static str;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+                let this = self.get_mut();
+                if this.read < 2 * FIRST {
+                    return match Pin::new(&mut this.upload).poll_frame(context) {
+                        Poll::Ready(Some(Ok(frame))) => {
+                            this.read += frame.data_ref().map_or(0, Bytes::len);
+                            context.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                        Poll::Ready(_) => Poll::Ready(Some(Err("the upload ended"))),
+                        Poll::Pending => Poll::Pending,
+                    };
+                }
+                this.grown.set(1 << 20);
+                if Pin::new(&mut this.upload).held_back().is_err() {
+                    this.refused.set(true);
+                    return Poll::Ready(Some(Err("its upload had no room")));
+                }
+                Poll::Pending
+            }
+        }
+
+        /// An upload an answer carries while it is written, held back with its buffer grown
+        /// past what storage has room for, ends the answer: the driver reads the buffer back
+        /// while it writes the answer too, and the answer hears so the next time it holds the
+        /// upload back.
+        #[tokio::test]
+        async fn an_upload_held_back_while_its_answer_is_written_is_read_back() {
+            let (mut client, server) = tokio::io::duplex(1 << 20);
+            let (blocks, _unread, socket, grown) = charged(1 << 20, server);
+            client
+                .write_all(b"POST /a HTTP/1.1\r\nhost: a\r\ncontent-length: 200000\r\n\r\n")
+                .await
+                .unwrap();
+            client.write_all(&[7; 2 * FIRST + 1000]).await.unwrap();
+            let refused = Rc::new(Cell::new(false));
+            let (growing, refusing) = (grown, Rc::clone(&refused));
+            let respond = move |request: Request<RequestBody>, _: Interim| {
+                let (grown, refused) = (Rc::clone(&growing), Rc::clone(&refusing));
+                async move {
+                    Response::new(Carrying {
+                        upload: request.into_body(),
+                        read: 0,
+                        grown,
+                        refused,
+                    })
+                }
+            };
+            let ended = tokio::time::timeout(
+                Duration::from_secs(10),
+                serve(socket, settings(), blocks, date, respond),
+            )
+            .await
+            .expect("the answer was never ended");
+            assert!(refused.get(), "{ended:?}");
+        }
+
+        /// A client that sends past what follows its request's read-ahead has its socket
+        /// charged its buffer, whether the answer is still worked out or being written; and
+        /// none where nothing follows.
+        #[tokio::test]
+        async fn past_its_read_ahead_a_client_has_its_socket_charged() {
+            for (ahead, while_written) in [(true, false), (true, true), (false, false)] {
+                let (mut client, server) = tokio::io::duplex(1 << 20);
+                let (blocks, unread, socket, _grown) = charged(crate::storage::LIMIT, server);
+                client.write_all(GET).await.unwrap();
+                if ahead && !while_written {
+                    client.write_all(&[b'x'; 20 * 1024]).await.unwrap();
+                }
+                let (at_core, written) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+                let (seeing, writing, watching) =
+                    (Rc::clone(&at_core), Rc::clone(&written), Rc::clone(&unread));
+                let respond = move |_: Request<RequestBody>, _: Interim| {
+                    let (seeing, writing, watching) = (
+                        Rc::clone(&seeing),
+                        Rc::clone(&writing),
+                        Rc::clone(&watching),
+                    );
+                    async move {
+                        for _ in 0..8 {
+                            tokio::task::yield_now().await;
+                        }
+                        seeing.set(watching.charged());
+                        Response::new(Watching {
+                            frames: 8,
+                            tick: Box::pin(tokio::time::sleep(Duration::from_millis(5))),
+                            unread: watching,
+                            seen: writing,
+                        })
+                    }
+                };
+                let serving = serve(socket, settings(), blocks, date, respond);
+                let talking = async {
+                    read_until(&mut client, "HTTP/1.1 200").await;
+                    if ahead && while_written {
+                        client.write_all(&[b'x'; 20 * 1024]).await.unwrap();
+                    }
+                    read_until(&mut client, "0\r\n\r\n").await
+                };
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::select! {
+                        _ended = serving => {}
+                        _answered = talking => {}
+                    }
+                })
+                .await
+                .unwrap();
+                let charged = |now: bool| if ahead && now { FIRST } else { 0 };
+                assert_eq!(
+                    (at_core.get(), written.get()),
+                    (charged(!while_written), charged(true)),
+                    "ahead {ahead}, while written {while_written}"
+                );
+            }
+        }
+
+        /// An answer's body of a few frames, one every few milliseconds, that notes the most
+        /// the account charges as it is polled.
+        struct Watching {
+            frames: usize,
+            tick: Pin<Box<Sleep>>,
+            unread: Rc<Unread>,
+            seen: Rc<Cell<usize>>,
+        }
+
+        impl HeldBack for Watching {}
+
+        impl Body for Watching {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+                let this = self.get_mut();
+                this.seen.set(this.seen.get().max(this.unread.charged()));
+                if this.frames == 0 {
+                    return Poll::Ready(None);
+                }
+                std::task::ready!(this.tick.as_mut().poll(context));
+                this.frames -= 1;
+                this.tick
+                    .as_mut()
+                    .reset(Instant::now() + Duration::from_millis(5));
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"tick")))))
+            }
+        }
+
+        /// With no room for a pipelining client's socket's buffer, the connection is reset.
+        #[tokio::test]
+        async fn past_its_read_ahead_with_no_room_the_connection_is_reset() {
+            let (mut client, server) = tokio::io::duplex(1 << 20);
+            let (blocks, _unread, socket, _grown) = charged(1 << 20, server);
+            let storage = Rc::clone(blocks.borrow().storage());
+            // Room for the blocks the head and what follows are read into, and not for the
+            // buffer besides.
+            let _held = storage.reserve((1 << 20) - 36 * 1024).unwrap();
+            client.write_all(GET).await.unwrap();
+            client.write_all(&[b'x'; 20 * 1024]).await.unwrap();
+            let respond = move |_: Request<RequestBody>, _: Interim| async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                Response::new(Full::new(Bytes::from_static(b"never")))
+            };
+            let ended = tokio::time::timeout(
+                Duration::from_secs(10),
+                serve(socket, settings(), blocks, date, respond),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ended, Ended::Exhausted);
+            assert!(ended.resets());
+        }
+
+        /// An answer's body that hands over 16 KiB frames for ever, and counts how many
+        /// times it was held back; `short`, it fails then, as a body whose socket storage had
+        /// no room for does, its next poll saying so.
+        struct Endless {
+            held: Rc<Cell<usize>>,
+            short: bool,
+            failed: bool,
+            /// Has nothing at first, so that its head goes alone.
+            waits: bool,
+        }
+
+        impl HeldBack for Endless {
+            fn held_back(self: Pin<&mut Self>) -> Result<(), crate::storage::Exhausted> {
+                let this = self.get_mut();
+                this.held.set(this.held.get() + 1);
+                if this.short {
+                    this.failed = true;
+                    return Err(crate::storage::Exhausted {
+                        wanted: 1,
+                        used: 0,
+                        limit: 0,
+                    });
+                }
+                Ok(())
+            }
+
+            fn replacement(_error: &&'static str) -> StatusCode {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        }
+
+        impl Body for Endless {
+            type Data = Bytes;
+            type Error = &'static str;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+                let this = self.get_mut();
+                if this.failed {
+                    return Poll::Ready(Some(Err("no room for its socket's buffer")));
+                }
+                if std::mem::take(&mut this.waits) {
+                    context.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from(vec![1; 16 * 1024])))))
+            }
+        }
+
+        /// An answer whose client takes no more for now is held back once its queue is full;
+        /// with no room for what its source holds, its body fails: before any of its head has
+        /// gone the client is answered as the body says, 503, in its place, and after, the
+        /// answer is cut.
+        #[tokio::test]
+        async fn an_answer_whose_client_takes_no_more_is_held_back() {
+            for (short, waits) in [(false, false), (true, false), (true, true)] {
+                let (mut client, server) = tokio::io::duplex(1 << 16);
+                client.write_all(GET).await.unwrap();
+                let held = Rc::new(Cell::new(0));
+                let holding = Rc::clone(&held);
+                let respond = move |_: Request<RequestBody>, _: Interim| {
+                    let held = Rc::clone(&holding);
+                    async move {
+                        Response::new(Endless {
+                            held,
+                            short,
+                            failed: false,
+                            waits,
+                        })
+                    }
+                };
+                let said = RefCell::new(Vec::new());
+                let went = |went: Went<'_, &'static str>| {
+                    said.borrow_mut().push(match went {
+                        Went::Core => "core".to_owned(),
+                        Went::Replaced(error, status) => format!("{status}: {error}"),
+                    });
+                };
+                let serving = serve_telling(server, settings(), blocks(), date, respond, went);
+                let received = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::select! {
+                        _ended = serving => {
+                            let mut received = Vec::new();
+                            client.read_to_end(&mut received).await.unwrap();
+                            String::from_utf8_lossy(&received).into_owned()
+                        }
+                        // Not read: the answer never ends.
+                        () = tokio::time::sleep(Duration::from_millis(200)) => String::new(),
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(held.get() > 0, "never held back, short {short}");
+                if short && waits {
+                    assert!(received.starts_with("HTTP/1.1 200 OK\r\n"), "{received:?}");
+                    assert_eq!(*said.borrow(), ["core"]);
+                } else if short {
+                    assert!(
+                        received.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                        "{received:?}"
+                    );
+                    assert_eq!(
+                        *said.borrow(),
+                        ["503 Service Unavailable: no room for its socket's buffer"]
+                    );
+                }
+            }
+        }
     }
 }

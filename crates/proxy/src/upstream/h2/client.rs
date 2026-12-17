@@ -13,6 +13,7 @@ use crate::descriptors::Descriptors;
 use crate::downstream::h2::writer::Outgoing;
 use crate::received::Received;
 use crate::unacked::Unacked;
+use crate::unread::Receiving;
 use crate::upstream::destination::{Aside, ReuseIdentity};
 use crate::upstream::dial::{self, Counted, InOrder, Receive};
 use ::h2::client::{Connection, SendRequest};
@@ -482,8 +483,15 @@ impl Client {
             // Autotuned: h2 holds each stream to its window in buffers of its own, and a
             // fixed buffer would hold all of a worker's streams here to it a round trip
             // together (03 §9).
-            let connect =
-                dial::connect_counted(address, Receive::Autotuned, &self.files, &self.unacked);
+            let connect = dial::connect_counted(
+                address,
+                Receive::Autotuned,
+                &self.files,
+                &self.unacked,
+                // h2 reads its connection throughout, holding what it reads to each
+                // stream's window in buffers it counts (15 §3).
+                Receiving::off(),
+            );
             let socket = match connect.await {
                 Ok(socket) => socket,
                 Err(unconnected) => {

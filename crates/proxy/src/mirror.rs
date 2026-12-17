@@ -183,6 +183,12 @@ impl Kept {
 }
 
 impl Tee {
+    /// What takes its frames takes no more for now: its body is held back, as
+    /// [`HeldBack`](crate::unread::HeldBack) says. The mirrors' copies wait with it.
+    pub(crate) fn held_back(&mut self) -> Result<(), Exhausted> {
+        crate::unread::HeldBack::held_back(Pin::new(&mut self.inner))
+    }
+
     /// `inner`, copied to `mirrors` of them as it goes.
     pub(crate) fn new(
         inner: RequestBody,

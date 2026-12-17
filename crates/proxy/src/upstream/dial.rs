@@ -10,6 +10,7 @@
 
 use crate::descriptors::{Descriptor, Descriptors};
 use crate::unacked::{Sending, Unacked};
+use crate::unread::{Receives, Receiving};
 use crate::upstream::destination::Aside;
 use std::io;
 use std::net::SocketAddr;
@@ -126,7 +127,8 @@ async fn connect_receiving(
 
 /// The same, for a worker, counted against its share of the open files (03 §9): a socket
 /// past the share, with no idle one to close for it, is not made, the worker's own
-/// shortage. What it is handed is charged in `unacked` until acknowledged.
+/// shortage. What it is handed is charged in `unacked` until acknowledged, and what the
+/// kernel holds unread for it as `receiving` says.
 ///
 /// # Errors
 ///
@@ -136,6 +138,7 @@ pub(crate) async fn connect_counted(
     receive: Receive,
     files: &Rc<Descriptors>,
     unacked: &Rc<Unacked>,
+    receiving: Receiving,
 ) -> Result<Counted, Unconnected> {
     let Some(file) = files.take() else {
         return Err(Unconnected::Short(io::Error::other(
@@ -146,6 +149,7 @@ pub(crate) async fn connect_counted(
     let sending = unacked.sending(&stream);
     Ok(Counted {
         sending,
+        receiving,
         stream,
         _file: file,
         in_order: InOrder::default(),
@@ -153,8 +157,9 @@ pub(crate) async fn connect_counted(
 }
 
 /// A connection to an upstream, its file counted against its worker's share until it is
-/// dropped, and what it is handed charged to the worker's storage until the upstream has
-/// acknowledged it. Dropped, it is reset, unless whoever let go of it said it was closed in
+/// dropped, what it is handed charged to the worker's storage until the upstream has
+/// acknowledged it, and what the kernel holds unread for it while it is not read. Dropped,
+/// it is reset, unless whoever let go of it said it was closed in
 /// order (03 §9): a connection dropped part way through an exchange — given up on, shed, its
 /// client gone — would otherwise keep what the kernel holds for it behind a FIN, an orphan
 /// nothing counts, for as long as the upstream takes to read it or to be found gone.
@@ -162,6 +167,7 @@ pub(crate) async fn connect_counted(
 pub(crate) struct Counted {
     /// First, to go before the socket it asks of is closed.
     sending: Sending,
+    receiving: Receiving,
     stream: TcpStream,
     _file: Descriptor,
     in_order: InOrder,
@@ -185,6 +191,7 @@ impl Counted {
     pub(crate) fn uncounted(stream: TcpStream) -> Self {
         Self {
             sending: Sending::off(),
+            receiving: Receiving::off(),
             stream,
             _file: Descriptor::uncounted(),
             in_order: InOrder::default(),
@@ -232,7 +239,22 @@ impl AsyncRead for Counted {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+        let this = self.get_mut();
+        let (before, room) = (buf.filled().len(), buf.remaining());
+        let polled = Pin::new(&mut this.stream).poll_read(cx, buf);
+        // What the kernel holds unread for it: nothing once a read finds nothing waiting.
+        match polled {
+            Poll::Ready(Ok(())) if room > 0 => this.receiving.read(buf.filled().len() - before),
+            Poll::Pending => this.receiving.read_empty(),
+            Poll::Ready(_) => {}
+        }
+        polled
+    }
+}
+
+impl Receives for Counted {
+    fn receiving(&self) -> Option<&Receiving> {
+        Some(&self.receiving)
     }
 }
 
@@ -397,6 +419,36 @@ pub(crate) fn unreachable(address: SocketAddr, unreachable: bool) {
 mod tests {
     use super::*;
 
+    /// What the kernel holds unread for a connection to an upstream is charged its held
+    /// buffer while it is held back, and given back once a read finds it empty.
+    #[tokio::test]
+    async fn a_connection_to_an_upstream_held_back_is_charged_its_buffer() {
+        use crate::unread::{Receives, Unread, Within};
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let storage = crate::storage::Storage::new(crate::storage::LIMIT);
+        let unread = Unread::with(Rc::clone(&storage), 16, 4096, true);
+        let unacked = Unacked::new(Rc::clone(&storage), false);
+        let mut counted = connect_counted(
+            listener.local_addr().unwrap(),
+            Receive::Held,
+            &Descriptors::new(None),
+            &unacked,
+            unread.upstream(),
+        )
+        .await
+        .unwrap();
+        let (_upstream, _) = listener.accept().await.unwrap();
+        counted.held_back(Within::SevenEighths).unwrap();
+        assert_eq!((unread.charged(), storage.used()), (4096, 4096));
+        let mut one = [0; 1];
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_millis(50), counted.read(&mut one))
+                .await;
+        assert!(waited.is_err(), "read with nothing sent");
+        assert_eq!((unread.charged(), storage.used()), (0, 0));
+    }
+
     /// What a worker's connection to an upstream is handed, plainly or in slices, is charged
     /// to its storage, and given back as the connection is dropped.
     #[tokio::test]
@@ -411,6 +463,7 @@ mod tests {
             Receive::Held,
             &files,
             &unacked,
+            Receiving::off(),
         )
         .await
         .unwrap();

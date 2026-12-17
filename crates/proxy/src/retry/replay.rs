@@ -203,6 +203,12 @@ impl Tee {
 }
 
 impl Tee {
+    /// What takes its frames takes no more for now: its body is held back, as
+    /// [`HeldBack`](crate::unread::HeldBack) says.
+    pub(crate) fn held_back(&mut self) -> Result<(), Exhausted> {
+        crate::unread::HeldBack::held_back(Pin::new(&mut self.inner))
+    }
+
     /// What keeping `data`, a frame it handed on, holds that nothing pays for: what its
     /// body says ([`RequestBody::unpaid`]).
     pub(crate) fn unpaid(&self, data: &Bytes) -> usize {

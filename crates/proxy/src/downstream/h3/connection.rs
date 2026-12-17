@@ -36,6 +36,7 @@ use crate::request_body::RequestBody;
 use crate::storage::{Charge, Storage};
 use crate::timers::Alarm;
 use crate::tunnel::Carried;
+use crate::unread::HeldBack;
 use crate::way_back::call_answer;
 use bytes::Bytes;
 use http::header::{DATE, HeaderValue};
@@ -133,7 +134,7 @@ pub(crate) async fn drive<R, F, B, D, G>(
 ) where
     R: Fn(Request<RequestBody>, Interim, Rc<Client>) -> F + 'static,
     F: Future<Output = Answered<B>> + 'static,
-    B: Body<Data = Bytes> + 'static,
+    B: Body<Data = Bytes> + HeldBack + 'static,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
     D: Fn() -> HttpDate + 'static,
 {
@@ -930,7 +931,7 @@ async fn answer<R, F, B, D>(
 ) where
     R: Fn(Request<RequestBody>, Interim, Rc<Client>) -> F,
     F: Future<Output = Answered<B>>,
-    B: Body<Data = Bytes>,
+    B: Body<Data = Bytes> + HeldBack,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
     D: Fn() -> HttpDate,
 {

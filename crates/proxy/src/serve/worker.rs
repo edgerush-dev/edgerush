@@ -17,6 +17,7 @@ use crate::storage::Storage;
 use crate::timers::Timers;
 use crate::tls::Tls;
 use crate::unacked::Unacked;
+use crate::unread::Unread;
 use crate::upstream::balancing;
 use crate::upstream::h1::H1Limits;
 use crate::upstream::h1::blocks::{Blocks, SMALL, Sizes};
@@ -108,13 +109,12 @@ impl Worker {
         let received = Received::new(Rc::clone(blocks.borrow().storage()));
         // Charged only under a memory limit read from the pod's cgroup, which only Linux
         // has (03 §9).
-        let unacked = Unacked::new(
-            Rc::clone(blocks.borrow().storage()),
-            cfg!(target_os = "linux")
-                && connections
-                    .as_ref()
-                    .is_some_and(|loads| loads.has_memory_limit()),
-        );
+        let charged = cfg!(target_os = "linux")
+            && connections
+                .as_ref()
+                .is_some_and(|loads| loads.has_memory_limit());
+        let unacked = Unacked::new(Rc::clone(blocks.borrow().storage()), charged);
+        let unread = Unread::new(Rc::clone(blocks.borrow().storage()), charged);
         let (validations, validated) = {
             let snapshot = proxy.current.load();
             let validations: Vec<Validation> = (0..snapshot.slots.names.len())
@@ -183,6 +183,7 @@ impl Worker {
             watcher: Rc::default(),
             files,
             unacked,
+            unread,
             udp_buffer: std::cell::OnceCell::new(),
         })
     }
@@ -471,6 +472,7 @@ impl Worker {
         // never show (14 §3).
         let storage = self.blocks.borrow().storage().used();
         let unacked = self.unacked.charged();
+        let unread = self.unread.charged();
         // Borrowed for the sweep and let go of before anything is waited on again.
         let swept = self.pool.borrow_mut().sweep(&self.limits);
         // And what a burst left parked of the blocks, down to what a quiet worker keeps.
@@ -490,6 +492,7 @@ impl Worker {
             self.idle_connections(),
             storage,
             unacked,
+            unread,
             self.unacked.waits(),
         );
         self.let_go_of_old_limits();

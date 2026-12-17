@@ -377,6 +377,8 @@ impl Recorded {
     }
 }
 
+impl crate::unread::Receives for Recorded {}
+
 impl AsyncRead for Recorded {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -524,6 +526,8 @@ pub struct Scripted {
     /// Whether it has made its head wait once, so that the head can go before it fails.
     waited: bool,
 }
+
+impl crate::unread::HeldBack for Scripted {}
 
 impl Body for Scripted {
     type Data = Bytes;

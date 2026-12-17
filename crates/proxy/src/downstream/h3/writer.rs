@@ -16,11 +16,13 @@ use crate::downstream::h3::code;
 use crate::downstream::h3::conn::{Conn, State};
 use crate::downstream::h3::head;
 use crate::request_body::RequestBodyError;
+use crate::unread::HeldBack;
 use bytes::Bytes;
 use http::{HeaderMap, Response, StatusCode};
 use http_body::Body;
 use std::error::Error as StdError;
 use std::future::poll_fn;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -155,7 +157,7 @@ impl Responder {
     /// reset, unless the client stopped it first.
     pub(crate) async fn send_body<B>(&mut self, body: B) -> Result<(), SendError>
     where
-        B: Body<Data = Bytes>,
+        B: Body<Data = Bytes> + HeldBack,
         B::Error: Into<Box<dyn StdError + Send + Sync>>,
     {
         let sent = self.sending(body).await;
@@ -225,7 +227,7 @@ impl Responder {
 
     async fn sending<B>(&mut self, body: B) -> Result<(), SendError>
     where
-        B: Body<Data = Bytes>,
+        B: Body<Data = Bytes> + HeldBack,
         B::Error: Into<Box<dyn StdError + Send + Sync>>,
     {
         let mut body = std::pin::pin!(body);
@@ -238,14 +240,14 @@ impl Responder {
             })
             .await?;
             let frame = match frame {
-                None => return self.data(&[], true).await,
+                None => return self.data(&[], true, body.as_mut()).await,
                 Some(Err(error)) => return Err(SendError::Body(error.into())),
                 Some(Ok(frame)) => frame,
             };
             match frame.into_data() {
                 Ok(data) => {
                     let end = body.is_end_stream();
-                    self.data(&data, end).await?;
+                    self.data(&data, end, body.as_mut()).await?;
                     if end {
                         return Ok(());
                     }
@@ -259,9 +261,22 @@ impl Responder {
         }
     }
 
-    /// Sends `data`, the stream's last if `end`, as the stream takes it.
-    async fn data(&mut self, data: &[u8], end: bool) -> Result<(), SendError> {
+    /// Sends `data`, the stream's last if `end`, as the stream takes it. While the stream
+    /// has no room, `body`, which `data` came from, is held back: what its source's socket
+    /// goes on taking is charged (03 §9). Where storage has no room for that, the body fails,
+    /// and its failure is what this says.
+    async fn data<B>(
+        &mut self,
+        data: &[u8],
+        end: bool,
+        mut body: Pin<&mut B>,
+    ) -> Result<(), SendError>
+    where
+        B: Body<Data = Bytes> + HeldBack,
+        B::Error: Into<Box<dyn StdError + Send + Sync>>,
+    {
         let mut sent = 0;
+        let mut held = false;
         poll_fn(|cx| {
             loop {
                 let written = self.conn.with(|state| {
@@ -283,12 +298,22 @@ impl Responder {
                         if sent == data.len() {
                             return Poll::Ready(Ok(()));
                         }
-                        if written == 0 {
-                            return self.wait(cx);
+                        if written > 0 {
+                            continue;
                         }
                     }
-                    Ok(None) => return self.wait(cx),
+                    Ok(None) => {}
                 }
+                if !std::mem::replace(&mut held, true)
+                    && let Err(short) = body.as_mut().held_back()
+                {
+                    // An answer's body says so at its next poll.
+                    return Poll::Ready(Err(match body.as_mut().poll_frame(cx) {
+                        Poll::Ready(Some(Err(error))) => SendError::Body(error.into()),
+                        _ => SendError::Body(Box::new(short)),
+                    }));
+                }
+                return self.wait(cx);
             }
         })
         .await

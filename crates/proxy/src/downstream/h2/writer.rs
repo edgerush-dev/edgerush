@@ -20,11 +20,13 @@
 use crate::downstream::h2::idle::Idle;
 use crate::request_body::RequestBodyError;
 use crate::storage::{Charge, Exhausted, Storage};
+use crate::unread::HeldBack;
 use bytes::{Buf, Bytes};
 use http::Response;
 use http_body::Body;
 use std::error::Error as StdError;
 use std::future::poll_fn;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -151,7 +153,7 @@ pub(crate) async fn send_body<B>(
     idle: Duration,
 ) -> Result<(), SendError>
 where
-    B: Body<Data = Bytes>,
+    B: Body<Data = Bytes> + HeldBack,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
     let mut idle = Idle::new(idle);
@@ -215,7 +217,7 @@ async fn sending<B>(
     idle: &mut Idle,
 ) -> Result<(), SendError>
 where
-    B: Body<Data = Bytes>,
+    B: Body<Data = Bytes> + HeldBack,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
     let mut body = std::pin::pin!(body);
@@ -236,7 +238,7 @@ where
         match frame.into_data() {
             Ok(data) => {
                 let end = body.is_end_stream();
-                send_data(stream, data, end, storage, idle).await?;
+                send_data(stream, data, end, storage, idle, body.as_mut()).await?;
                 if end {
                     return Ok(());
                 }
@@ -252,13 +254,21 @@ where
 }
 
 /// Hands `data` to h2 a granted piece at a time, the last piece ending the stream if `end`.
-async fn send_data(
+/// While the stream has no room, `body`, which `data` came from, is held back: what its
+/// source's socket goes on taking is charged (03 §9). Where storage has no room for that,
+/// the body fails, and its failure is what this says.
+async fn send_data<B>(
     stream: &mut ::h2::SendStream<Outgoing>,
     mut data: Bytes,
     end: bool,
     storage: &Rc<Storage>,
     idle: &mut Idle,
-) -> Result<(), SendError> {
+    mut body: Pin<&mut B>,
+) -> Result<(), SendError>
+where
+    B: Body<Data = Bytes> + HeldBack,
+    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+{
     if data.is_empty() {
         if end {
             stream.send_data(Outgoing::empty(), true)?;
@@ -267,7 +277,15 @@ async fn send_data(
     }
     while !data.is_empty() {
         stream.reserve_capacity(data.len());
-        let granted = poll_fn(|cx| granted(stream, cx, idle)).await?;
+        let mut held = false;
+        let granted = poll_fn(|cx| {
+            let polled = granted(stream, cx, idle);
+            if polled.is_pending() && !std::mem::replace(&mut held, true) {
+                held_back(body.as_mut(), cx)?;
+            }
+            polled
+        })
+        .await?;
         // No larger than a frame: h2 keeps a piece until its last byte is written, while it
         // grants room again as each frame of it goes, so a larger piece would be paid for
         // beside the next.
@@ -276,6 +294,23 @@ async fn send_data(
         stream.send_data(Outgoing::charged(piece, charge), end && data.is_empty())?;
     }
     Ok(())
+}
+
+/// Holds `body` back, for a writer that has no room for what it took of it: its failure,
+/// where storage has no room for its source's buffer.
+pub(crate) fn held_back<B>(mut body: Pin<&mut B>, cx: &mut Context<'_>) -> Result<(), SendError>
+where
+    B: Body<Data = Bytes> + HeldBack,
+    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+{
+    let Err(short) = body.as_mut().held_back() else {
+        return Ok(());
+    };
+    // An answer's body says so at its next poll; a request's, nothing more.
+    Err(match body.poll_frame(cx) {
+        Poll::Ready(Some(Err(error))) => SendError::Body(error.into()),
+        _ => SendError::Exhausted(short),
+    })
 }
 
 /// Room h2 has granted, waiting for some if there is none — for its idle bound at the
@@ -364,6 +399,8 @@ mod tests {
             self.dropped.set(true);
         }
     }
+
+    impl crate::unread::HeldBack for Scripted {}
 
     impl Body for Scripted {
         type Data = Bytes;
@@ -712,5 +749,99 @@ mod tests {
             );
             drop(held_back);
         });
+    }
+
+    /// A body that hands over `frames` of 64 KiB, counting how many times it was held back;
+    /// `short`, holding it back fails, as for a source storage has no room for, and where
+    /// it is an `answer` its next poll says so, as an answer's body does.
+    struct Holding {
+        frames: usize,
+        held: Rc<Cell<usize>>,
+        short: bool,
+        answer: bool,
+    }
+
+    impl crate::unread::HeldBack for Holding {
+        fn held_back(self: Pin<&mut Self>) -> Result<(), Exhausted> {
+            self.held.set(self.held.get() + 1);
+            if self.short {
+                return Err(Exhausted {
+                    wanted: 1,
+                    used: 0,
+                    limit: 0,
+                });
+            }
+            Ok(())
+        }
+    }
+
+    impl Body for Holding {
+        type Data = Bytes;
+        type Error = &'static str;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, &'static str>>> {
+            let this = self.get_mut();
+            if this.short && this.answer && this.held.get() > 0 {
+                return Poll::Ready(Some(Err("no room for its socket's buffer")));
+            }
+            if this.frames == 0 {
+                return Poll::Ready(None);
+            }
+            this.frames -= 1;
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from(vec![7u8; 65_536])))))
+        }
+    }
+
+    /// A body whose stream has no room for what was taken of it is held back while it
+    /// waits: what its source's socket goes on taking is charged (03 §9). One whose source
+    /// storage has no room for ends the stream, reset: as the body says, for an answer's,
+    /// and for the worker's shortage otherwise.
+    #[test]
+    fn a_body_its_stream_has_no_room_for_is_held_back() {
+        for (short, answer) in [(false, false), (true, false), (true, true)] {
+            locally(async move {
+                let storage = Storage::new(1 << 20);
+                let (mut peer, mut accepted) =
+                    scripted_client(wire(), &[(setting::INITIAL_WINDOW_SIZE, 16_384)]).await;
+                let mut responder = stream_one(&mut peer, &mut accepted).await;
+                let mut stream = responder.final_head(Response::new(()), false).unwrap();
+                let held = Rc::new(Cell::new(0));
+                let body = Holding {
+                    frames: 4,
+                    held: Rc::clone(&held),
+                    short,
+                    answer,
+                };
+                let paid = Rc::clone(&storage);
+                let sending = tokio::task::spawn_local(async move {
+                    send_body(&mut stream, body, &paid, LONG).await
+                });
+                for _ in 0..1000 {
+                    if held.get() > 0 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(held.get() > 0, "never held back");
+                if short {
+                    let sent = within(sending).await.unwrap();
+                    if answer {
+                        assert!(matches!(sent, Err(SendError::Body(_))), "{sent:?}");
+                    } else {
+                        assert!(matches!(sent, Err(SendError::Exhausted(_))), "{sent:?}");
+                    }
+                    let seen = on_stream_one(&peer.settled().await);
+                    assert_eq!(
+                        seen.last(),
+                        Some(&(kind::RST_STREAM, false, Some(code::INTERNAL_ERROR)))
+                    );
+                } else {
+                    sending.abort();
+                }
+            });
+        }
     }
 }

@@ -21,6 +21,7 @@
 use crate::gathered::Gathered;
 use crate::metrics::Handshakes;
 use crate::tls::TlsError;
+use crate::unread::{Receives, Receiving};
 use crate::upstream::dial::Counted;
 use crate::upstream::h1::pool::Close;
 use crate::upstream::tickets::Tickets;
@@ -375,6 +376,13 @@ impl Socket {
             Self::Plain(socket) => socket,
             Self::Secured(socket) => socket.get_ref().get_ref(),
         }
+    }
+}
+
+/// What the kernel holds unread is the TCP connection's beneath.
+impl Receives for Socket {
+    fn receiving(&self) -> Option<&Receiving> {
+        self.counted().receiving()
     }
 }
 

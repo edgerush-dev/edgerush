@@ -1339,6 +1339,8 @@ pub(crate) struct WorkerGauges {
     storage: Gauge,
     /// Of them, what its sockets hold unacknowledged (03 §9).
     unacked: Gauge,
+    /// Of them, what is charged for what the kernel holds unread for its sockets (03 §9).
+    unread: Gauge,
     /// Times one of its sockets waited for storage to have room for what it hands the
     /// kernel.
     waited: Counter,
@@ -1346,10 +1348,15 @@ pub(crate) struct WorkerGauges {
 
 impl WorkerGauges {
     /// What this worker holds now, `said` being what it last said, `unacked` what its
-    /// sockets hold unacknowledged of `storage`, and `waits` how many times one has waited
-    /// for room, all told. A gauge is given the difference, never set: a thread that is not
-    /// a worker can take a shard's number before a worker does and leave two workers in one
-    /// shard (08 §1).
+    /// sockets hold unacknowledged of `storage`, `unread` what is charged of it for what the
+    /// kernel holds unread for them, and `waits` how many times one has waited for room, all
+    /// told. A gauge is given the difference, never set: a thread that is not a worker can
+    /// take a shard's number before a worker does and leave two workers in one shard
+    /// (08 §1).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one of the things a worker says it holds, which a struct to carry                   them would only name again"
+    )]
     pub(crate) fn holding(
         &self,
         said: &Said,
@@ -1357,12 +1364,14 @@ impl WorkerGauges {
         idle: usize,
         storage: usize,
         unacked: usize,
+        unread: usize,
         waits: u64,
     ) {
         said.exchanges.move_to(&self.exchanges, exchanges);
         said.idle.move_to(&self.idle, idle);
         said.storage.move_to(&self.storage, storage);
         said.unacked.move_to(&self.unacked, unacked);
+        said.unread.move_to(&self.unread, unread);
         add_since(&self.waited, &said.waits, waits);
     }
 }
@@ -1416,6 +1425,7 @@ pub(crate) struct Said {
     idle: SaidOne,
     storage: SaidOne,
     unacked: SaidOne,
+    unread: SaidOne,
     waits: Cell<u64>,
 }
 
@@ -2228,6 +2238,18 @@ impl Metrics {
             self.workers
                 .sum(|shard| shard.unacked.get().max(0).cast_unsigned()),
         );
+        let name = "edgerush_worker_unread_bytes";
+        let help = "Of the storage the workers held just before their last sweeps, the bytes \
+                    charged for what the kernel held unread for their sockets while they were \
+                    not read: a socket's receive buffer, from a stop until it is read empty, \
+                    or reserved; zero without a memory limit.";
+        scrape.family(name, Kind::Gauge, help);
+        scrape.sample(
+            name,
+            &[],
+            self.workers
+                .sum(|shard| shard.unread.get().max(0).cast_unsigned()),
+        );
         let name = "edgerush_worker_unacknowledged_waits_total";
         let help = "Times a worker's socket waited for storage to have room for what it hands \
                     the kernel: past its first 64 KiB unacknowledged once storage is seven \
@@ -2617,8 +2639,24 @@ mod tests {
                 let gauges = metrics.worker();
                 let said = Said::default();
                 let waits = exchanges as u64;
-                gauges.holding(&said, exchanges + 2, 0, storage * 2, storage, waits);
-                gauges.holding(&said, exchanges, 0, storage, storage / 4, waits * 3);
+                gauges.holding(
+                    &said,
+                    exchanges + 2,
+                    0,
+                    storage * 2,
+                    storage,
+                    storage,
+                    waits,
+                );
+                gauges.holding(
+                    &said,
+                    exchanges,
+                    0,
+                    storage,
+                    storage / 4,
+                    storage / 2,
+                    waits * 3,
+                );
                 std::ptr::from_ref(gauges) as usize
             })
             .join()
@@ -2626,12 +2664,13 @@ mod tests {
         };
         // Workers until two have counted in one shard, which two of any three do here.
         let (mut shards, mut exchanges, mut storage) = (Vec::new(), 0, 0);
-        let (mut unacked, mut waits) = (0, 0);
+        let (mut unacked, mut unread, mut waits) = (0, 0, 0);
         for (held, bytes) in [(3, 1_000), (5, 2_000), (7, 4_000)] {
             shards.push(sweeps(held, bytes));
             exchanges += held;
             storage += bytes;
             unacked += bytes / 4;
+            unread += bytes / 2;
             waits += held * 3;
             if shards.iter().collect::<HashSet<_>>().len() < shards.len() {
                 break;
@@ -2651,12 +2690,14 @@ mod tests {
                 sample("edgerush_upstream_exchanges_active"),
                 sample("edgerush_worker_storage_bytes"),
                 sample("edgerush_worker_unacknowledged_bytes"),
+                sample("edgerush_worker_unread_bytes"),
                 sample("edgerush_worker_unacknowledged_waits_total"),
             ),
             (
                 exchanges.to_string(),
                 storage.to_string(),
                 unacked.to_string(),
+                unread.to_string(),
                 waits.to_string()
             ),
             "{} workers, shards {shards:?}",

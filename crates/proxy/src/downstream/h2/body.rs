@@ -83,6 +83,10 @@ impl IncomingH2 {
     }
 }
 
+/// h2 reads its connection throughout, holding what it reads to the stream's window,
+/// counted: nothing of the kernel's is left unread for it (15 §3).
+impl crate::unread::HeldBack for IncomingH2 {}
+
 impl Body for IncomingH2 {
     type Data = Bytes;
     type Error = RequestBodyError;

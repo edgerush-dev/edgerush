@@ -466,6 +466,9 @@ fn reset() -> io::Error {
     )
 }
 
+/// A script plays a socket nothing of the kernel's is held for.
+impl crate::unread::Receives for Scripted {}
+
 impl AsyncRead for Scripted {
     fn poll_read(
         self: Pin<&mut Self>,

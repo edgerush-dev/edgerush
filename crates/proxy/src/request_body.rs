@@ -13,6 +13,8 @@ use crate::downstream::h2::body::IncomingH2;
 use crate::downstream::h3::body::IncomingH3;
 use crate::mirror;
 use crate::retry::replay::{Replayed, Tee};
+use crate::storage::Exhausted;
+use crate::unread::HeldBack;
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use std::error::Error as StdError;
@@ -163,6 +165,21 @@ fn trailers_if(
     match polled {
         Poll::Ready(Some(Ok(frame))) if !wanted && frame.is_trailers() => Poll::Ready(None),
         polled => polled,
+    }
+}
+
+/// Held back where it is read off a client's socket: HTTP/1's, which reads its socket only
+/// as its body is asked for. HTTP/2's and HTTP/3's connections read on whatever a stream
+/// takes, holding it to the stream's window, counted; what was kept is in memory already.
+impl HeldBack for RequestBody {
+    fn held_back(self: Pin<&mut Self>) -> Result<(), Exhausted> {
+        match self.get_mut() {
+            Self::Ours(body) => Pin::new(body).held_back(),
+            Self::Recorded(body) => body.held_back(),
+            Self::Mirrored(body) => body.held_back(),
+            Self::Counted(counted) => Pin::new(&mut counted.body).held_back(),
+            Self::H2(_) | Self::H3(_) | Self::Replayed(_) | Self::Copy(_) | Self::None => Ok(()),
+        }
     }
 }
 

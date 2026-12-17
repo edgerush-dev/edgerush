@@ -34,6 +34,7 @@ use crate::request_body::RequestBody;
 use crate::storage::Storage;
 use crate::timers::Timers;
 use crate::tls::Tls;
+use crate::unread::HeldBack;
 use bytes::Bytes;
 use http::Request;
 use http_body::Body;
@@ -418,7 +419,7 @@ pub(crate) async fn serve<T, R, F, B, D, O, G>(
     T: Fn() -> Option<InForce>,
     R: Fn(Request<RequestBody>, Interim, Rc<Client>) -> F + 'static,
     F: Future<Output = Answered<B>> + 'static,
-    B: Body<Data = Bytes> + 'static,
+    B: Body<Data = Bytes> + HeldBack + 'static,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
     D: Fn() -> HttpDate + 'static,
     O: Fn(&Rc<Drain>) -> G,
@@ -569,7 +570,7 @@ where
     T: Fn() -> Option<InForce>,
     R: Fn(Request<RequestBody>, Interim, Rc<Client>) -> F + 'static,
     F: Future<Output = Answered<B>> + 'static,
-    B: Body<Data = Bytes> + 'static,
+    B: Body<Data = Bytes> + HeldBack + 'static,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
     D: Fn() -> HttpDate + 'static,
     O: Fn(&Rc<Drain>) -> G,

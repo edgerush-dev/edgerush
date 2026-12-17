@@ -14,6 +14,7 @@
 //! connection, and nothing more on it is a request.
 
 use crate::unacked::Sending;
+use crate::unread::{Receives, Receiving};
 use bytes::{Buf, Bytes};
 use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
@@ -39,12 +40,14 @@ pub(crate) const MOST: Duration = Duration::from_secs(30);
 pub(crate) type Returned = Rc<Returning>;
 
 /// What a lent connection and its lender share: where it comes back to, and how what it is
-/// handed is charged while it is lent (03 §9). The charge is kept here rather than in the
-/// connection lent, which a connection's future holds more than one copy of, so that a word
-/// there would cost several in every connection's task (14 §3).
+/// handed, and what the kernel holds unread for it, are charged while it is lent (03 §9).
+/// The charges are kept here rather than in the connection lent, which a connection's
+/// future holds more than one copy of, so that a word there would cost several in every
+/// connection's task (14 §3).
 pub(crate) struct Returning {
     stream: Cell<Option<TcpStream>>,
     sending: RefCell<Sending>,
+    receiving: Receiving,
 }
 
 impl Returning {
@@ -57,15 +60,15 @@ impl Returning {
 /// A connection lent to the engine, which comes back when the engine drops it.
 ///
 /// The engine owns what it serves and has no way to hand it back, so this does it on the
-/// engine's behalf: reads go straight through, writes too once storage is charged what they
-/// hand the kernel (03 §9), and dropping it puts the connection where the lender can take
-/// it up again.
+/// engine's behalf: reads go straight through, noted for what the kernel holds unread,
+/// writes too once storage is charged what they hand the kernel (03 §9), and dropping it
+/// puts the connection where the lender can take it up again.
 pub(crate) struct Lent {
     /// Always there until the drop; an `Option` only so that the drop can move it out.
     stream: Option<TcpStream>,
     /// Where it comes back to, and how what it is handed is charged until the client
-    /// acknowledges it: given back as it is dropped, the connection being the lender's
-    /// again.
+    /// acknowledges it, and what the kernel holds unread while it is not read: given back as
+    /// it is dropped, the connection being the lender's again.
     back: Returned,
     /// Bytes the client sent that were read before the engine had the connection, to be
     /// read first: what came with a PROXY header (20 §3). Boxed, as only a listener that
@@ -82,12 +85,17 @@ impl std::fmt::Debug for Lent {
 }
 
 impl Lent {
-    /// Lends `stream`, what it is handed charged as `sending` says, and says where it will
-    /// come back to.
-    pub(crate) fn new(stream: TcpStream, sending: Sending) -> (Self, Returned) {
+    /// Lends `stream`, what it is handed charged as `sending` says and what the kernel holds
+    /// unread for it as `receiving` says, and says where it will come back to.
+    pub(crate) fn new(
+        stream: TcpStream,
+        sending: Sending,
+        receiving: Receiving,
+    ) -> (Self, Returned) {
         let back = Rc::new(Returning {
             stream: Cell::new(None),
             sending: RefCell::new(sending),
+            receiving,
         });
         let lent = Self {
             stream: Some(stream),
@@ -114,8 +122,10 @@ impl Lent {
 
 impl Drop for Lent {
     fn drop(&mut self) {
-        // Its charge first, while the socket it asks of is still open.
+        // Its charges first, while the socket it asks of is still open: let go of, what the
+        // kernel still holds for it is an orphan's.
         drop(self.back.sending.take());
+        self.back.receiving.release();
         if let Some(stream) = self.stream.take() {
             self.back.stream.set(Some(stream));
         }
@@ -138,10 +148,29 @@ impl AsyncRead for Lent {
             }
             return Poll::Ready(Ok(()));
         }
-        match this.stream() {
+        let (before, room) = (buf.filled().len(), buf.remaining());
+        let polled = match this.stream() {
             Ok(stream) => stream.poll_read(cx, buf),
-            Err(error) => Poll::Ready(Err(error)),
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        // What the kernel holds unread for it: nothing once a read finds nothing waiting.
+        let receiving = &this.back.receiving;
+        match polled {
+            Poll::Ready(Ok(())) if room > 0 => receiving.read(buf.filled().len() - before),
+            Poll::Pending => receiving.read_empty(),
+            Poll::Ready(_) => {}
         }
+        polled
+    }
+}
+
+impl Receives for Lent {
+    fn receiving(&self) -> Option<&Receiving> {
+        Some(&self.back.receiving)
+    }
+
+    fn receive_buffer(&self) -> Option<usize> {
+        self.stream.as_ref().and_then(Receives::receive_buffer)
     }
 }
 
@@ -369,7 +398,7 @@ mod tests {
         let unacked = crate::unacked::Unacked::new(std::rc::Rc::clone(&storage), true);
         let (mut client, server) = pair().await;
         let sending = unacked.sending(&server);
-        let (mut lent, _back) = Lent::new(server, sending);
+        let (mut lent, _back) = Lent::new(server, sending, Receiving::off());
         lent.write_all(b"out").await.unwrap();
         let slices = [io::IoSlice::new(b"in "), io::IoSlice::new(b"slices")];
         assert_eq!(lent.write_vectored(&slices).await.unwrap(), 9);
@@ -381,12 +410,45 @@ mod tests {
         assert_eq!((unacked.charged(), storage.used()), (0, 0));
     }
 
+    /// What the kernel holds unread for a lent connection is charged as its account says
+    /// while it is held back: its first size until more than that has been read from it,
+    /// then its buffer as the kernel has it, read back; given back once a read finds the
+    /// socket empty, and as it is let go of, whoever still holds where it comes back to.
+    #[tokio::test]
+    async fn a_lent_connection_held_back_is_charged_what_the_kernel_holds_unread() {
+        use crate::unread::{Receives, Within};
+        let storage = crate::storage::Storage::new(crate::storage::LIMIT);
+        let unread = crate::unread::Unread::with(Rc::clone(&storage), 16, 2 << 20, true);
+        let (mut client, server) = pair().await;
+        let (mut lent, _back) = Lent::new(server, Sending::off(), unread.client());
+        lent.held_back(Within::SevenEighths).unwrap();
+        assert_eq!(unread.charged(), 16, "its first size, with nothing read");
+        client.write_all(&[1; 100]).await.unwrap();
+        let mut hundred = [0; 100];
+        lent.read_exact(&mut hundred).await.unwrap();
+        let buffer = lent.receive_buffer().unwrap();
+        assert!(buffer > 16, "{buffer}");
+        lent.held_back(Within::SevenEighths).unwrap();
+        assert_eq!(
+            unread.charged(),
+            buffer,
+            "its buffer, read past its first size"
+        );
+        let mut one = [0; 1];
+        let waited = tokio::time::timeout(Duration::from_millis(50), lent.read(&mut one)).await;
+        assert!(waited.is_err(), "read with nothing sent");
+        assert_eq!(unread.charged(), 0, "kept once read empty");
+        lent.held_back(Within::SevenEighths).unwrap();
+        drop(lent);
+        assert_eq!(unread.charged(), 0, "kept once let go of");
+    }
+
     /// Lent to something that drops it, the connection comes back, and reads and writes
     /// went through to it while it was away.
     #[tokio::test]
     async fn a_lent_connection_comes_back_when_it_is_dropped() {
         let (mut client, server) = pair().await;
-        let (mut lent, back) = Lent::new(server, Sending::off());
+        let (mut lent, back) = Lent::new(server, Sending::off(), Receiving::off());
         lent.write_all(b"out").await.unwrap();
         client.write_all(b"in").await.unwrap();
         let mut two = [0; 2];

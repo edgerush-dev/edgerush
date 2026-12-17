@@ -502,6 +502,7 @@ fn what_became_of_a_connection_is_counted() {
             worker.idle_connections(),
             storage,
             worker.unacked.charged(),
+            worker.unread.charged(),
             worker.unacked.waits(),
         );
         let scrape = proxy.metrics.render(&[Some("web".to_owned())], &[], &[]);

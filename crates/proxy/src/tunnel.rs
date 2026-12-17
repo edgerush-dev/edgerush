@@ -24,6 +24,7 @@ use crate::drain::Drain;
 use crate::h2_stream::H2Stream;
 use crate::random::{random, unguessable};
 use crate::timers::{Alarm, Timers};
+use crate::unread::{Receives, Receiving, Within};
 use crate::upstream::balancing::InFlight;
 use crate::upstream::h1::blocks::{Block, Blocks};
 use crate::upstream::secure::Socket;
@@ -151,7 +152,7 @@ impl Switched {
         drain: &Drain,
     ) -> Tunneled
     where
-        C: AsyncRead + AsyncWrite + Unpin,
+        C: AsyncRead + AsyncWrite + Unpin + Receives,
     {
         let Self {
             mut backend,
@@ -195,6 +196,17 @@ impl Switched {
 pub(crate) enum Backend {
     Socket(Socket),
     H2(H2Stream),
+}
+
+/// What the kernel holds unread is a connection's; an HTTP/2 stream's is h2's, read
+/// throughout and counted.
+impl Receives for Backend {
+    fn receiving(&self) -> Option<&Receiving> {
+        match self {
+            Self::Socket(socket) => socket.receiving(),
+            Self::H2(_) => None,
+        }
+    }
 }
 
 impl AsyncRead for Backend {
@@ -354,8 +366,8 @@ pub(crate) async fn carry<C, B>(
     drains: [&Drain; 2],
 ) -> Tunneled
 where
-    C: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
+    C: AsyncRead + AsyncWrite + Unpin + Receives,
+    B: AsyncRead + AsyncWrite + Unpin + Receives,
 {
     let mut up = Way::new(up, bounds.websocket, true);
     let mut down = Way::new(down, bounds.websocket, false);
@@ -570,7 +582,7 @@ fn pump<F, T>(
     cx: &mut Context<'_>,
 ) -> Poll<Result<(), Stopped>>
 where
-    F: AsyncRead + Unpin,
+    F: AsyncRead + Unpin + Receives,
     T: AsyncWrite + Unpin,
 {
     // Whether this way carried anything in this turn, which makes it busy whatever the
@@ -591,7 +603,15 @@ where
                         *moved = true;
                         carried = true;
                     }
-                    Poll::Pending => return Poll::Pending,
+                    // `to` takes no more for now, and `from` is not read until it does: its
+                    // socket is charged what the kernel goes on taking into it, as far as
+                    // seven eighths of storage (03 §9). With no room, the tunnel ends.
+                    Poll::Pending => {
+                        if from.held_back(Within::SevenEighths).is_err() {
+                            return Poll::Ready(Err(Stopped::Exhausted));
+                        }
+                        return Poll::Pending;
+                    }
                 }
             }
         }
@@ -1108,6 +1128,7 @@ mod tests {
         /// A backend that reads as a socket does and refuses every write as `H2Stream`
         /// refuses one it cannot pay for.
         struct Unpaid(DuplexStream);
+        impl Receives for Unpaid {}
         impl AsyncRead for Unpaid {
             fn poll_read(
                 self: Pin<&mut Self>,
@@ -1505,5 +1526,126 @@ mod tests {
                 .any(|moment| *moment > Duration::from_secs(15))
         );
         assert_eq!(spread(Duration::from_secs(5)), Duration::ZERO);
+    }
+
+    /// What the kernel holds unread for a tunnel's side, charged while the other side takes
+    /// no more (03 §9).
+    mod unread {
+        use super::*;
+        use crate::unread::Unread;
+        use std::cell::Cell;
+
+        const FIRST: usize = 32 * 1024;
+
+        /// The tunnel's side of a client's connection over a pipe, read as a socket is and
+        /// charged as a client's is.
+        struct Charging {
+            inner: DuplexStream,
+            receiving: Receiving,
+        }
+
+        impl Receives for Charging {
+            fn receiving(&self) -> Option<&Receiving> {
+                Some(&self.receiving)
+            }
+        }
+
+        impl AsyncRead for Charging {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let this = self.get_mut();
+                let before = buf.filled().len();
+                let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+                match polled {
+                    Poll::Ready(Ok(())) => this.receiving.read(buf.filled().len() - before),
+                    Poll::Pending => this.receiving.read_empty(),
+                    Poll::Ready(Err(_)) => {}
+                }
+                polled
+            }
+        }
+
+        impl AsyncWrite for Charging {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+            }
+        }
+
+        /// A side whose other side takes no more for now has its socket charged its buffer,
+        /// as far as seven eighths of storage, until it is read empty again; with no room,
+        /// the tunnel ends for the worker's shortage.
+        #[tokio::test(start_paused = true)]
+        async fn a_side_the_other_takes_no_more_from_has_its_socket_charged() {
+            // With room, and then with room under seven eighths for the ways' blocks and not
+            // for the buffer besides.
+            for (held, ended) in [(0, Carried::Closed), (892_928, Carried::Exhausted)] {
+                let timers = Timers::new();
+                let drain = Drain::default();
+                let blocks = blocks_within(1 << 20);
+                let storage = Rc::clone(blocks.borrow().storage());
+                let _held = storage.reserve(held).unwrap();
+                let unread = Unread::with(storage, FIRST, 2 << 20, true);
+                let ((client, mut backend), (mut client_side, mut backend_side)) = ends();
+                let mut client = Charging {
+                    inner: client,
+                    receiving: unread.client(),
+                };
+                let seen = Cell::new(0);
+                let carried = within(timers.driving(async {
+                    let tunnel = carry(
+                        &mut client,
+                        &mut backend,
+                        None,
+                        None,
+                        &blocks,
+                        BOUNDS,
+                        &timers,
+                        [&drain, &drain],
+                    );
+                    let talking = async {
+                        // More than the backend's side of the pipe holds, which nobody reads.
+                        let _sent = client_side.write_all(&[1; 128 * 1024]).await;
+                        for _ in 0..8 {
+                            tokio::task::yield_now().await;
+                        }
+                        seen.set(unread.charged());
+                        // Read now, and both close.
+                        let mut taken = vec![0; 128 * 1024];
+                        let _read = backend_side.read_exact(&mut taken).await;
+                        let _closed = client_side.shutdown().await;
+                        let _closed = backend_side.shutdown().await;
+                        std::future::pending::<()>().await;
+                    };
+                    tokio::select! {
+                        carried = tunnel => carried,
+                        () = talking => unreachable!(),
+                    }
+                }))
+                .await;
+                assert_eq!(carried.how, ended, "held {held}");
+                if ended == Carried::Closed {
+                    assert_eq!(seen.get(), FIRST, "not charged while held back");
+                    assert_eq!(unread.charged(), 0, "kept past the tunnel's end");
+                }
+            }
+        }
     }
 }

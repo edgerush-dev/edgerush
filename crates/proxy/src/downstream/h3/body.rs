@@ -266,6 +266,10 @@ fn invalid(error: StreamError) -> RequestBodyError {
     RequestBodyError::Invalid(Box::new(error))
 }
 
+/// quiche reads its connection throughout, holding what it reads to the stream's window,
+/// counted: nothing of the kernel's is left unread for it (16 §6).
+impl crate::unread::HeldBack for IncomingH3 {}
+
 impl Body for IncomingH3 {
     type Data = Bytes;
     type Error = RequestBodyError;

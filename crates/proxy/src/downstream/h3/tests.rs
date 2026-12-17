@@ -155,7 +155,7 @@ async fn serving<F, B>(
 ) -> Server
 where
     F: Future<Output = Answered<B>> + 'static,
-    B: Body<Data = Bytes> + 'static,
+    B: Body<Data = Bytes> + crate::unread::HeldBack + 'static,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
     serving_as(
@@ -175,7 +175,7 @@ async fn serving_in<F, B>(
 ) -> Server
 where
     F: Future<Output = Answered<B>> + 'static,
-    B: Body<Data = Bytes> + 'static,
+    B: Body<Data = Bytes> + crate::unread::HeldBack + 'static,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
     serving_on(
@@ -198,7 +198,7 @@ async fn serving_as<F, B>(
 ) -> Server
 where
     F: Future<Output = Answered<B>> + 'static,
-    B: Body<Data = Bytes> + 'static,
+    B: Body<Data = Bytes> + crate::unread::HeldBack + 'static,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
     serving_on(
@@ -224,7 +224,7 @@ async fn serving_on<F, B>(
 ) -> Server
 where
     F: Future<Output = Answered<B>> + 'static,
-    B: Body<Data = Bytes> + 'static,
+    B: Body<Data = Bytes> + crate::unread::HeldBack + 'static,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
     let tls = Arc::new(
@@ -2237,7 +2237,7 @@ fn a_connection_drained_alone_goes_and_the_listener_takes_others() {
 /// nothing, so that the body's end goes alone.
 fn gated(
     pieces: Vec<(Rc<Notify>, Option<Bytes>)>,
-) -> impl Body<Data = Bytes, Error = Infallible> + 'static {
+) -> impl crate::unread::HeldBack<Data = Bytes, Error = Infallible> + 'static {
     StreamBody::new(
         tokio_stream::iter(pieces)
             .then(|(gate, piece)| async move {
@@ -3382,4 +3382,88 @@ fn a_worker_without_its_provision_rejects_the_request_it_cannot_pay_for() {
         assert_eq!(asked.get(), 1);
         assert!(server.refused.borrow().is_empty());
     });
+}
+
+/// An answer's body that hands over 16 KiB frames for ever, counting how many times it was
+/// held back; `failing`, holding it back fails, its next poll saying so, as an answer's
+/// whose socket storage had no room for.
+struct Holding {
+    held: Rc<Cell<usize>>,
+    failing: bool,
+    failed: bool,
+}
+
+impl crate::unread::HeldBack for Holding {
+    fn held_back(self: Pin<&mut Self>) -> Result<(), crate::storage::Exhausted> {
+        let this = self.get_mut();
+        this.held.set(this.held.get() + 1);
+        if this.failing {
+            this.failed = true;
+            return Err(crate::storage::Exhausted {
+                wanted: 1,
+                used: 0,
+                limit: 0,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Body for Holding {
+    type Data = Bytes;
+    type Error = &'static str;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, &'static str>>> {
+        if self.failed {
+            return std::task::Poll::Ready(Some(Err("no room for its socket's buffer")));
+        }
+        std::task::Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from(vec![
+            1;
+            16 * 1024
+        ])))))
+    }
+}
+
+/// An answer its stream has no room for is held back while it waits: what its source's
+/// socket goes on taking is charged (03 §9). One whose source storage has no room for fails,
+/// and its stream is reset.
+#[test]
+fn an_answer_its_stream_has_no_room_for_is_held_back() {
+    for failing in [false, true] {
+        locally(async move {
+            let held = Rc::new(Cell::new(0));
+            let holding = Rc::clone(&held);
+            let server = serving(short(), move |_request, _interim| {
+                let held = Rc::clone(&holding);
+                async move {
+                    Answered::Map(Response::new(Holding {
+                        held,
+                        failing,
+                        failed: false,
+                    }))
+                }
+            })
+            .await;
+            let mut client = Client::connect_with(server.address, "a.test", |config| {
+                // Room on the stream for little of the answer.
+                config.set_initial_max_stream_data_bidi_local(1000);
+            })
+            .await;
+            let id = client.request(&get("a.test", "/"), true);
+            client.until(|_| held.get() > 0).await;
+            if failing {
+                client
+                    .until(|client| {
+                        client
+                            .answers
+                            .get(&id)
+                            .is_some_and(|answer| answer.reset.is_some())
+                    })
+                    .await;
+            }
+        });
+    }
 }

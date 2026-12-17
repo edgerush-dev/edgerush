@@ -181,6 +181,10 @@ impl<S> Bounded<S> {
     }
 }
 
+/// A scrape's connection is no worker's: nothing of what the kernel holds for it is
+/// charged to a worker's storage (03 §9).
+impl<S> crate::unread::Receives for Bounded<S> {}
+
 impl<S: AsyncRead + Unpin> AsyncRead for Bounded<S> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -356,6 +360,9 @@ fn local(mut response: Response<Pieces>) -> Response<Pieces> {
 /// An answer's body, handed over [`PIECE`] at a time: each a slice of the one text, not a
 /// copy of it.
 struct Pieces(Bytes);
+
+/// In memory: nothing behind it is read.
+impl crate::unread::HeldBack for Pieces {}
 
 impl Body for Pieces {
     type Data = Bytes;

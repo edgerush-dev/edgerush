@@ -150,11 +150,12 @@ impl Worker {
             .await;
     }
 
-    /// Lends `stream` to the engine, what it is handed charged as every socket of the
-    /// worker's is (03 §9), and says where it comes back to.
+    /// Lends `stream` to the engine, what it is handed and what the kernel holds unread for
+    /// it charged as every socket of the worker's is (03 §9), and says where it comes back
+    /// to.
     fn lend(&self, stream: TcpStream) -> (Lent, linger::Returned) {
         let sending = self.unacked.sending(&stream);
-        Lent::new(stream, sending)
+        Lent::new(stream, sending, self.unread.client())
     }
 
     /// Serves a connection as HTTP, from accept to close, once it is known whose it is:

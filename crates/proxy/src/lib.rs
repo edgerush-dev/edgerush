@@ -150,6 +150,10 @@ pub mod udp;
 #[cfg(not(feature = "fuzzing"))]
 mod udp;
 mod unacked;
+#[cfg(feature = "fuzzing")]
+pub mod unread;
+#[cfg(not(feature = "fuzzing"))]
+mod unread;
 // Private, save when the fuzz targets are being built: they are a crate of their own and
 // cannot otherwise reach what they drive.
 #[cfg(feature = "fuzzing")]

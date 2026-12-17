@@ -42,6 +42,10 @@ pub(crate) struct H2Stream {
     _place: Option<Place>,
 }
 
+/// A stream's peer is h2's to read, throughout, holding what it reads to the stream's
+/// window, counted: nothing of the kernel's is left unread for it.
+impl crate::unread::Receives for H2Stream {}
+
 impl std::fmt::Debug for H2Stream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("H2Stream")

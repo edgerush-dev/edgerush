@@ -11,6 +11,7 @@
 //! No deadline is kept here. Detecting is part of the connection's first request, whose
 //! deadline runs from accept and is not restarted by this.
 
+use crate::unread::{Receives, Receiving};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -59,6 +60,17 @@ pub struct Replay<S> {
     start: usize,
     end: usize,
     inner: S,
+}
+
+/// What the kernel holds unread is the socket's beneath.
+impl<S: Receives> Receives for Replay<S> {
+    fn receiving(&self) -> Option<&Receiving> {
+        self.inner.receiving()
+    }
+
+    fn receive_buffer(&self) -> Option<usize> {
+        self.inner.receive_buffer()
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Replay<S> {
@@ -154,6 +166,31 @@ pub async fn detect<S: AsyncRead + Unpin>(
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    /// What the kernel holds unread for a connection replayed is the socket's beneath.
+    #[test]
+    fn what_is_charged_for_a_replayed_connection_is_its_sockets() {
+        struct Socket(Receiving);
+        impl Receives for Socket {
+            fn receiving(&self) -> Option<&Receiving> {
+                Some(&self.0)
+            }
+
+            fn receive_buffer(&self) -> Option<usize> {
+                Some(77)
+            }
+        }
+        let storage = crate::storage::Storage::new(1 << 20);
+        let unread = crate::unread::Unread::with(storage, 16, 4096, true);
+        let replay = Replay {
+            prefix: [0; PREFACE.len()],
+            start: 0,
+            end: 0,
+            inner: Socket(unread.client()),
+        };
+        assert!(replay.receiving().is_some_and(Receiving::is_on));
+        assert_eq!(replay.receive_buffer(), Some(77));
+    }
 
     #[test]
     fn every_start_of_the_preface_is_undecided_and_the_whole_of_it_is_http2() {

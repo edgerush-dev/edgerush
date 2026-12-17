@@ -21,6 +21,7 @@ use super::pool::{Close, Lease};
 use crate::interim::{Channel, Interim};
 use crate::storage::{Charge, Exhausted};
 use crate::timers::{Alarm, Timers};
+use crate::unread::{COUNTED, HeldBack, Receives, Reserved, Within};
 use bytes::Bytes;
 use edgerush_router::Fields;
 use http::{HeaderMap, HeaderName, Method, StatusCode, Uri};
@@ -501,7 +502,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Exchange<S> {
     ) -> Result<(Answer, Rest<S, B>), ExchangeError>
     where
         F: OutgoingFields + ?Sized,
-        B: Body<Data = Bytes> + Unpin,
+        B: Body<Data = Bytes> + HeldBack + Unpin,
         B::Error: Into<Box<dyn StdError + Send + Sync>>,
     {
         // Nothing may be waiting here before a byte of the request has gone. HTTP/1.1
@@ -553,7 +554,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Exchange<S> {
     ) -> Result<Answer, ExchangeError>
     where
         F: OutgoingFields + ?Sized,
-        B: Body<Data = Bytes> + Unpin,
+        B: Body<Data = Bytes> + HeldBack + Unpin,
         B::Error: Into<Box<dyn StdError + Send + Sync>>,
     {
         // Set no further ahead than the answer's clock and the final head's deadline, so
@@ -755,7 +756,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Exchange<S> {
         limits: &H1Limits,
     ) -> Result<Pushed, ExchangeError>
     where
-        B: Body<Data = Bytes> + Unpin,
+        B: Body<Data = Bytes> + Unpin + HeldBack,
         B::Error: Into<Box<dyn StdError + Send + Sync>>,
     {
         let mut pushed = Pushed::default();
@@ -918,6 +919,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Exchange<S> {
                 break;
             }
         }
+        // The upstream takes no more for now, and the request's body is not asked for more
+        // until it does: its client's socket is charged what the kernel goes on taking
+        // into it (03 §9).
+        if pushed.wants_upstream && may_send && !upload.finished() {
+            Pin::new(&mut upload.body).held_back()?;
+        }
         // What the staging buffer holds is what is paid for, to the byte.
         #[cfg(test)]
         assert!(
@@ -969,7 +976,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Exchange<S> {
         limits: &H1Limits,
     ) -> Poll<Result<Moved, ExchangeError>>
     where
-        B: Body<Data = Bytes> + Unpin,
+        B: Body<Data = Bytes> + HeldBack + Unpin,
         B::Error: Into<Box<dyn StdError + Send + Sync>>,
     {
         let idle = limits.idle;
@@ -1080,6 +1087,12 @@ pub struct H1Body<S, B> {
     /// Where this connection came from, and where it may go back to. Absent for a body on
     /// a connection that was never leased from anywhere.
     returner: Option<Lease<S>>,
+    /// For a counted answer, what its socket's buffer is reserved for what is left of it to
+    /// come (03 §9).
+    reserved: Option<Reserved>,
+    /// Storage had no room for its socket's buffer when it was held back: the answer fails
+    /// at its next poll, and says so.
+    short: Option<Exhausted>,
 }
 
 impl<S, B> H1Body<S, B> {
@@ -1110,6 +1123,8 @@ impl<S, B> H1Body<S, B> {
             clocks: Clocks::default(),
             persistent,
             returner: None,
+            reserved: None,
+            short: None,
         }
     }
 
@@ -1118,6 +1133,42 @@ impl<S, B> H1Body<S, B> {
     pub fn returning_to(mut self, lease: Lease<S>) -> Self {
         self.returner = Some(lease);
         self
+    }
+
+    /// Reserves, for an answer counted at over [`COUNTED`], what its socket's buffer may be
+    /// sent of what is left of it, before its head goes on: the kernel fills the buffer
+    /// within milliseconds once its client is slower than its upstream, which no stop could
+    /// charge before it did (03 §9). Nothing for a smaller answer, or one of unknown length.
+    ///
+    /// # Errors
+    ///
+    /// [`ExchangeError::Exhausted`] if storage has no room for it, as far as seven eighths:
+    /// the exchange is answered 503 rather than its head sent.
+    pub(crate) fn reserve_counted(&mut self) -> Result<(), ExchangeError>
+    where
+        S: Receives,
+    {
+        let (Some(rest), Some(length)) = (self.rest.as_ref(), self.reader.remaining()) else {
+            return Ok(());
+        };
+        if length <= COUNTED {
+            return Ok(());
+        }
+        let Some(receiving) = rest.exchange.socket.receiving() else {
+            return Ok(());
+        };
+        self.reserved = receiving.reserve_answer(self.to_come(length))?;
+        Ok(())
+    }
+
+    /// What of a counted body of `left` bytes still to hand on is still to be read from the
+    /// socket: what is in hand already is not the kernel's.
+    fn to_come(&self, left: u64) -> u64 {
+        let in_hand = self
+            .rest
+            .as_ref()
+            .map_or(0, |rest| rest.exchange.unread().len());
+        left.saturating_sub(u64::try_from(in_hand).unwrap_or(u64::MAX))
     }
 
     /// Whether the whole body arrived and every check on it passed.
@@ -1265,8 +1316,8 @@ impl<S, B> H1Body<S, B> {
 
 impl<S, B> Body for H1Body<S, B>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
-    B: Body<Data = Bytes> + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Receives,
+    B: Body<Data = Bytes> + Unpin + HeldBack,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
     type Data = Bytes;
@@ -1277,8 +1328,22 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, ExchangeError>>> {
         let this = self.get_mut();
+        // Held back with no room for its socket's buffer: the exchange ends, and the
+        // connection with it, reset.
+        if let Some(short) = this.short.take() {
+            this.rest = None;
+            return Poll::Ready(Some(Err(short.into())));
+        }
         loop {
             if this.complete {
+                // Read to its end: what was charged for its socket's buffer goes.
+                if let Some(receiving) = this
+                    .rest
+                    .as_ref()
+                    .and_then(|rest| rest.exchange.socket.receiving())
+                {
+                    receiving.release();
+                }
                 // The trailers are a frame of their own, never folded into the head.
                 return match this.trailers.take() {
                     Some(fields) => Poll::Ready(Some(Ok(Frame::trailers(fields)))),
@@ -1419,6 +1484,14 @@ where
                 Poll::Ready(Ok(())) => {
                     // The upstream said something, so its clock starts again from here.
                     this.clocks.answer_moved();
+                    // What the kernel may still be sent of a counted answer is less by what
+                    // was read.
+                    if let Some(left) = this.reader.remaining()
+                        && let Some(reserved) = this.reserved.as_mut()
+                    {
+                        let in_hand = rest.exchange.unread().len();
+                        reserved.left(left.saturating_sub(u64::try_from(in_hand).unwrap_or(0)));
+                    }
                     if filled == 0 {
                         // The reader is told; it alone knows whether a close ends this
                         // body or loses it.
@@ -1443,6 +1516,40 @@ where
             Some(left) if self.rest.is_some() => SizeHint::with_exact(left),
             _ => SizeHint::default(),
         }
+    }
+}
+
+/// An answer whose client takes no more for now: its upstream socket, not read until the
+/// client does, is charged its buffer, as far as seven eighths of storage — unless the
+/// answer reserved it already — and so is its request's client, whose upload is not pushed
+/// meanwhile either (03 §9).
+impl<S, B> HeldBack for H1Body<S, B>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Receives,
+    B: Body<Data = Bytes> + Unpin + HeldBack,
+    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+{
+    fn held_back(self: Pin<&mut Self>) -> Result<(), Exhausted> {
+        let this = self.get_mut();
+        if let Some(short) = this.short {
+            return Err(short);
+        }
+        let Some(rest) = this.rest.as_mut() else {
+            return Ok(());
+        };
+        let answer = if this.complete || this.reserved.is_some() {
+            Ok(())
+        } else {
+            rest.exchange.socket.held_back(Within::SevenEighths)
+        };
+        let upload = if rest.upload.stopped || rest.upload.finished() {
+            Ok(())
+        } else {
+            Pin::new(&mut rest.upload.body).held_back()
+        };
+        answer
+            .and(upload)
+            .inspect_err(|short| this.short = Some(*short))
     }
 }
 
@@ -1787,6 +1894,8 @@ mod tests {
     #[derive(Debug)]
     struct Silent;
 
+    impl crate::unread::HeldBack for Silent {}
+
     impl Body for Silent {
         type Data = Bytes;
         type Error = &'static str;
@@ -1803,6 +1912,8 @@ mod tests {
     /// part way through sending one.
     #[derive(Debug)]
     struct Failing(bool);
+
+    impl crate::unread::HeldBack for Failing {}
 
     impl Body for Failing {
         type Data = Bytes;
@@ -2680,7 +2791,7 @@ mod tests {
         body: &mut H1Body<DuplexStream, B>,
     ) -> Result<(Vec<u8>, Option<HeaderMap>), ExchangeError>
     where
-        B: Body<Data = Bytes> + Unpin,
+        B: Body<Data = Bytes> + HeldBack + Unpin,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let mut data = Vec::new();
@@ -3281,6 +3392,8 @@ mod tests {
     #[derive(Debug)]
     struct Stops(Option<Bytes>);
 
+    impl crate::unread::HeldBack for Stops {}
+
     impl Body for Stops {
         type Data = Bytes;
         type Error = Infallible;
@@ -3501,6 +3614,8 @@ mod tests {
         /// Sent after the last of them, where a body carries any.
         trailers: Option<HeaderMap>,
     }
+
+    impl crate::unread::HeldBack for Frames {}
 
     impl Body for Frames {
         type Data = Bytes;
@@ -3784,6 +3899,8 @@ mod tests {
             (body, asked)
         }
     }
+
+    impl crate::unread::HeldBack for Watched {}
 
     impl Body for Watched {
         type Data = Bytes;
@@ -4117,7 +4234,7 @@ mod tests {
     /// Reads an answer's body to its end, and says whether the connection was kept.
     async fn finished<B>(answer: Answer, rest: Rest<DuplexStream, B>) -> (Vec<u8>, bool)
     where
-        B: Body<Data = Bytes> + Unpin,
+        B: Body<Data = Bytes> + HeldBack + Unpin,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let mut body = H1Body::new(
@@ -4232,6 +4349,8 @@ mod tests {
             }
         }
     }
+
+    impl crate::unread::HeldBack for FailingLater {}
 
     impl Body for FailingLater {
         type Data = Bytes;
@@ -4386,6 +4505,289 @@ mod tests {
         assert_eq!(data, b"some");
         assert!(body.take_if_reusable().is_none());
     }
+
+    /// What the kernel holds unread for an upstream's socket: reserved for a counted answer,
+    /// charged where the answer is held back, and the answer's upload held back with it
+    /// (03 §9).
+    mod unread {
+        use super::*;
+        use crate::storage::Storage;
+        use crate::unread::{Receiving, Unread};
+        use std::cell::Cell;
+
+        /// What an upstream socket held to its buffer may hold.
+        const HELD: usize = 2 << 20;
+
+        /// An upstream's socket over a pipe, read as one is, and charged as one.
+        struct Charged {
+            inner: DuplexStream,
+            receiving: Receiving,
+        }
+
+        impl Receives for Charged {
+            fn receiving(&self) -> Option<&Receiving> {
+                Some(&self.receiving)
+            }
+        }
+
+        impl Close for Charged {
+            fn close(self) {}
+        }
+
+        impl AsyncRead for Charged {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let this = self.get_mut();
+                let before = buf.filled().len();
+                let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+                match polled {
+                    Poll::Ready(Ok(())) => this.receiving.read(buf.filled().len() - before),
+                    Poll::Pending => this.receiving.read_empty(),
+                    Poll::Ready(Err(_)) => {}
+                }
+                polled
+            }
+        }
+
+        impl AsyncWrite for Charged {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+            }
+        }
+
+        /// The account, on storage of `limit`.
+        fn account(limit: usize) -> (Rc<Storage>, Rc<Unread>) {
+            let storage = Storage::new(limit);
+            let unread = Unread::with(Rc::clone(&storage), 32 * 1024, HELD, true);
+            (storage, unread)
+        }
+
+        /// A body of `framing` on a socket charged in `unread`, `buffered` of it in hand, its
+        /// request `upload`, which `pipe` bytes of room between them hold up or not.
+        fn body_on<B>(
+            framing: Framing,
+            buffered: &[u8],
+            unread: &Rc<Unread>,
+            upload: Upload<B>,
+            pipe: usize,
+        ) -> (H1Body<Charged, B>, Peer) {
+            let (ours, theirs) = tokio::io::duplex(pipe);
+            let socket = Charged {
+                inner: ours,
+                receiving: unread.upstream(),
+            };
+            let mut exchange = Exchange::new(socket, test_blocks(), timers());
+            exchange.holding(buffered);
+            let rest = Rest { exchange, upload };
+            let body = H1Body::new(rest, framing, true, Vec::new(), H1Limits::default());
+            (body, Peer(theirs))
+        }
+
+        /// A request already sent whole.
+        fn sent() -> Upload<Empty<Bytes>> {
+            let mut upload = Upload::new(Empty::<Bytes>::new(), Sending::None, Vec::new());
+            let mut nothing = Vec::new();
+            upload
+                .writer
+                .finish(&mut nothing, None, &[], &H1Limits::default())
+                .unwrap();
+            upload
+        }
+
+        /// An answer counted at over 128 KiB reserves, before its head goes on, what is left
+        /// of it to come and no more than its socket's buffer, and gives back as it is read
+        /// what it reserves past what is left: nothing once it is all read. One counted at
+        /// 128 KiB or less, or of unknown length, reserves nothing.
+        #[tokio::test]
+        async fn a_counted_answer_over_128_kib_reserves_what_is_left_of_it() {
+            let (storage, unread) = account(64 << 20);
+            for (framing, reserved) in [
+                (Framing::Length(10 << 20), HELD),
+                (Framing::Length(300_000), 300_000 - 1000),
+                (Framing::Length(128 * 1024), 0),
+                (Framing::Chunked, 0),
+            ] {
+                let (mut body, _peer) = body_on(framing, &[1; 1000], &unread, sent(), 4096);
+                body.reserve_counted().unwrap();
+                assert_eq!(unread.charged(), reserved, "{framing:?}");
+                assert_eq!(storage.used(), reserved, "{framing:?}");
+            }
+            assert_eq!(unread.charged(), 0, "kept past the bodies");
+            let (mut body, mut peer) =
+                body_on(Framing::Length(300_000), &[], &unread, sent(), 64 * 1024);
+            body.reserve_counted().unwrap();
+            let sending = async move {
+                peer.0.write_all(&[2; 300_000]).await.unwrap();
+                peer
+            };
+            let mut frames = 0;
+            let reading = async {
+                let mut body = Pin::new(&mut body);
+                while let Some(frame) = poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+                    assert!(frame.is_ok());
+                    frames += 1;
+                    let left = body.size_hint().exact().unwrap();
+                    let reserved = u64::try_from(unread.charged()).unwrap();
+                    assert!(reserved <= left, "{reserved} reserved, {left} left");
+                }
+            };
+            let (_peer, ()) = tokio::join!(sending, reading);
+            assert!(frames > 1, "read in {frames} frame");
+            assert_eq!(unread.charged(), 0, "kept past its end");
+        }
+
+        /// With no room for it under seven eighths of storage, the answer is refused for the
+        /// worker's shortage.
+        #[tokio::test]
+        async fn a_counted_answer_with_no_room_is_refused() {
+            let (_storage, unread) = account(1 << 20);
+            let (mut body, _peer) = body_on(Framing::Length(10 << 20), &[], &unread, sent(), 4096);
+            let refused = body.reserve_counted();
+            assert!(
+                matches!(refused, Err(ExchangeError::Exhausted(_))),
+                "{refused:?}"
+            );
+            assert_eq!(unread.charged(), 0);
+        }
+
+        /// An answer held back has its socket charged its buffer, until a read finds the
+        /// socket empty; one that reserved it already is charged nothing more.
+        #[tokio::test]
+        async fn an_answer_held_back_has_its_socket_charged_unless_reserved() {
+            let (_storage, unread) = account(64 << 20);
+            let (mut body, _peer) =
+                body_on(Framing::Chunked, b"4\r\nabcd\r\n", &unread, sent(), 4096);
+            let frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+            assert!(matches!(frame, Some(Ok(_))), "{frame:?}");
+            Pin::new(&mut body).held_back().unwrap();
+            assert_eq!(unread.charged(), HELD);
+            // Asked again, with nothing on the socket: read empty.
+            let polled = poll_fn(|cx| Poll::Ready(Pin::new(&mut body).poll_frame(cx))).await;
+            assert!(polled.is_pending(), "{polled:?}");
+            assert_eq!(unread.charged(), 0, "kept once read empty");
+            let (mut counted, _peer) =
+                body_on(Framing::Length(300_000), &[], &unread, sent(), 4096);
+            counted.reserve_counted().unwrap();
+            Pin::new(&mut counted).held_back().unwrap();
+            assert_eq!(
+                unread.charged(),
+                300_000,
+                "charged besides what it reserved"
+            );
+            // Held back, then read to its end with no read finding the socket empty: let go
+            // of as it ends, before its connection could go back to a pool.
+            let (mut ending, mut peer) =
+                body_on(Framing::Chunked, b"4\r\nabcd\r\n", &unread, sent(), 4096);
+            let frame = poll_fn(|cx| Pin::new(&mut ending).poll_frame(cx)).await;
+            assert!(matches!(frame, Some(Ok(_))), "{frame:?}");
+            Pin::new(&mut ending).held_back().unwrap();
+            assert_eq!(unread.charged(), 300_000 + HELD);
+            peer.0.write_all(b"0\r\n\r\n").await.unwrap();
+            let end = poll_fn(|cx| Pin::new(&mut ending).poll_frame(cx)).await;
+            assert!(end.is_none(), "{end:?}");
+            assert_eq!(unread.charged(), 300_000, "kept past its end");
+        }
+
+        /// With no room for its socket's buffer, an answer held back fails, its next poll
+        /// saying it was the worker's shortage, and its connection goes.
+        #[tokio::test]
+        async fn an_answer_held_back_with_no_room_fails() {
+            let (_storage, unread) = account(1 << 20);
+            let (mut body, _peer) =
+                body_on(Framing::Chunked, b"4\r\nabcd\r\n", &unread, sent(), 4096);
+            assert!(Pin::new(&mut body).held_back().is_err());
+            let frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+            assert!(
+                matches!(frame, Some(Err(ExchangeError::Exhausted(_)))),
+                "{frame:?}"
+            );
+            assert!(body.take_if_reusable().is_none());
+        }
+
+        /// A request's body that counts how many times it was held back, and hands over
+        /// 16 KiB frames for ever; `short`, holding it back fails.
+        struct Counting {
+            held: Rc<Cell<usize>>,
+            short: bool,
+        }
+
+        impl HeldBack for Counting {
+            fn held_back(self: Pin<&mut Self>) -> Result<(), Exhausted> {
+                self.held.set(self.held.get() + 1);
+                if self.short {
+                    return Err(Exhausted {
+                        wanted: 1,
+                        used: 0,
+                        limit: 0,
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        impl Body for Counting {
+            type Data = Bytes;
+            type Error = Infallible;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from(vec![3; 16 * 1024])))))
+            }
+        }
+
+        /// An upload whose upstream takes no more for now has its body held back, and an
+        /// answer held back holds back its upload too, which is not pushed meanwhile: its
+        /// client's socket is charged. A body that cannot be ends the exchange for the
+        /// worker's shortage.
+        #[tokio::test]
+        async fn an_upload_its_upstream_takes_no_more_of_is_held_back() {
+            let (_storage, unread) = account(64 << 20);
+            for short in [false, true] {
+                let held = Rc::new(Cell::new(0));
+                let counting = Counting {
+                    held: Rc::clone(&held),
+                    short,
+                };
+                let upload = Upload::new(counting, Sending::Chunked, Vec::new());
+                // A pipe of 64 bytes, which the upstream does not read: the upload backs up.
+                let (mut body, _peer) = body_on(Framing::Chunked, &[], &unread, upload, 64);
+                let polled = poll_fn(|cx| Poll::Ready(Pin::new(&mut body).poll_frame(cx))).await;
+                if short {
+                    assert!(
+                        matches!(polled, Poll::Ready(Some(Err(ExchangeError::Exhausted(_))))),
+                        "{polled:?}"
+                    );
+                    continue;
+                }
+                assert!(polled.is_pending(), "{polled:?}");
+                let pushed = held.get();
+                assert!(pushed > 0, "the upload was never held back");
+                Pin::new(&mut body).held_back().unwrap();
+                assert_eq!(
+                    held.get(),
+                    pushed + 1,
+                    "the answer did not hold back its upload"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4397,6 +4799,8 @@ mod lifecycle {
     struct Several {
         left: usize,
     }
+
+    impl crate::unread::HeldBack for Several {}
 
     impl Body for Several {
         type Data = Bytes;
@@ -4597,6 +5001,8 @@ mod lifecycle {
 
     #[derive(Debug)]
     struct Frames;
+    impl crate::unread::HeldBack for Frames {}
+
     impl Body for Frames {
         type Data = Bytes;
         type Error = std::convert::Infallible;

@@ -18,6 +18,7 @@
 //! memory each time; a large answer pays one allocation a record, small beside its copy and
 //! its sealing.
 
+use crate::unread::{Receives, Receiving};
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -53,6 +54,17 @@ impl<S> Gathered<S> {
     /// The stream its writes go to.
     pub(crate) fn get_ref(&self) -> &S {
         &self.inner
+    }
+}
+
+/// What the kernel holds unread is the socket's beneath.
+impl<S: Receives> Receives for Gathered<S> {
+    fn receiving(&self) -> Option<&Receiving> {
+        self.inner.receiving()
+    }
+
+    fn receive_buffer(&self) -> Option<usize> {
+        self.inner.receive_buffer()
     }
 }
 

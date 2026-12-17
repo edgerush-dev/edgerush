@@ -215,6 +215,7 @@ impl Worker {
                 Receive::Held,
                 &self.files,
                 &self.unacked,
+                self.unread.upstream(),
             ),
         ));
         let mut backend = match connected.await {
@@ -286,11 +287,11 @@ impl Worker {
             drain_within: self.deadlines.drain,
             websocket: false,
         };
-        // What the client is handed is charged until it is acknowledged, as an HTTP
-        // client's is (03 §9).
+        // What the client is handed is charged until it is acknowledged, and what the kernel
+        // holds unread for it while it is not read, as an HTTP client's are (03 §9).
         let sending = self.unacked.sending(client);
         let carried = carry(
-            &mut Charged::new(&mut *client, sending),
+            &mut Charged::new(&mut *client, sending, self.unread.client()),
             &mut backend,
             hello,
             None,

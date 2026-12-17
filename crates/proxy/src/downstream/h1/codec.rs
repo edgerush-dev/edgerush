@@ -75,11 +75,15 @@ pub enum RequestError {
     /// A `Connection` holding something that is not a list of tokens.
     #[error("the request has a connection field that is not a list of tokens")]
     BadConnection,
+    /// A body not all here with its head, whose socket's buffer the worker had no room to
+    /// reserve for it (03 §9): refused before anything is asked of an upstream.
+    #[error("the worker has no room for the request's body")]
+    Exhausted,
 }
 
 impl RequestError {
     /// Every name [`name`](Self::name) gives: the reasons a refused head is counted by.
-    pub const NAMES: [&'static str; 13] = [
+    pub const NAMES: [&'static str; 14] = [
         "line_too_long",
         "head_too_long",
         "too_many_fields",
@@ -93,6 +97,7 @@ impl RequestError {
         "chunked_twice",
         "coding_not_understood",
         "bad_connection",
+        "exhausted",
     ];
 
     /// What it is called in an access-log record ([21 §3](../../../../docs/21-access-logs.md)):
@@ -112,6 +117,7 @@ impl RequestError {
             Self::ChunkedTwice => "chunked_twice",
             Self::CodingNotUnderstood => "coding_not_understood",
             Self::BadConnection => "bad_connection",
+            Self::Exhausted => "exhausted",
         }
     }
 
@@ -137,6 +143,8 @@ impl RequestError {
             | Self::NotChunkedLast
             | Self::ChunkedTwice
             | Self::BadConnection => StatusCode::BAD_REQUEST,
+            // The worker's own shortage, as 14 §8 answers one before dispatch.
+            Self::Exhausted => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
@@ -611,6 +619,7 @@ mod tests {
             RequestError::ChunkedTwice,
             RequestError::CodingNotUnderstood,
             RequestError::BadConnection,
+            RequestError::Exhausted,
         ];
         let names: Vec<&str> = every.iter().map(|error| error.name()).collect();
         assert_eq!(names, RequestError::NAMES);
