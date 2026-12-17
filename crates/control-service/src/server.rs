@@ -4,6 +4,7 @@ use crate::client::DIAL;
 use crate::handshakes::{self, Handshakes, Refused, Told};
 use crate::preface::Prefaced;
 use crate::reading;
+use crate::stalls::{Stalls, Watched};
 use crate::stopping::{self, Counted, Left, Open};
 use crate::{Prost, Received, SERVICE, SUBSCRIBE};
 use boring::ssl::{SslAcceptor, SslRef};
@@ -196,17 +197,24 @@ pub enum ServeError {
 /// however long that takes, so that one reconnecting keeps those it holds (03 §6). A data plane `served` does not serve is refused, with
 /// why, as it dials or once `served` no longer serves it. Each connection takes the latest
 /// of `tls`, so that certificates replaced serve the next, and its handshake as
-/// [`handshakes`] has it, counted in `handshakes`. Streams end as it stops, and its
-/// connections are given a data plane's own time to dial, 5 s, to end after them
-/// ([`stopping`]): those it did not wait for, if a caller held any open.
+/// [`handshakes`] has it, counted in `handshakes`; one whose socket takes nothing written
+/// to it for as long as `stalls` gives it is let go of, counted and told there
+/// ([`crate::stalls`]). Streams end as it stops, and its connections are given a data
+/// plane's own time to dial, 5 s, to end after them ([`stopping`]): those it did not wait
+/// for, if a caller held any open.
 ///
 /// # Errors
 ///
 /// A [`ServeError`] if gRPC's server fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each a part of serving the stream, as its caller holds them"
+)]
 pub async fn serve(
     listener: TcpListener,
     tls: watch::Receiver<Arc<SslAcceptor>>,
     handshakes: Arc<Handshakes>,
+    stalls: Arc<Stalls>,
     served: watch::Receiver<Served>,
     gateway: watch::Receiver<Option<Arc<[IpAddr]>>>,
     heard: impl Fn(SocketAddr, Heard) + Send + Sync + 'static,
@@ -225,6 +233,7 @@ pub async fn serve(
         listener,
         tls,
         handshakes,
+        stalls,
         secured,
         refused,
         open.clone(),
@@ -260,13 +269,14 @@ pub async fn serve(
 
 /// Takes each connection through its handshake as [`handshakes::accept`] does, its HTTP/2
 /// preface included, given its callers' own time to dial, [`DIAL`], each secured sent to
-/// `secured` with where it came from and the ID its certificate carries, and counted in
-/// `open` from then until the server drops it; a handshake that fails is told to `refused`,
-/// as [`handshakes::accept`] tells it.
+/// `secured` with where it came from and the ID its certificate carries, its writes
+/// watched as `stalls` has it, and counted in `open` from then until the server drops it; a
+/// handshake that fails is told to `refused`, as [`handshakes::accept`] tells it.
 pub(crate) async fn accept(
     listener: TcpListener,
     tls: watch::Receiver<Arc<SslAcceptor>>,
     handshakes: Arc<Handshakes>,
+    stalls: Arc<Stalls>,
     secured: mpsc::Sender<Result<Secured, io::Error>>,
     refused: Arc<Told>,
     open: Open,
@@ -275,10 +285,11 @@ pub(crate) async fn accept(
     // certificate is the handshake's for the connection's life.
     let check =
         |_: &SslAcceptor, ssl: &SslRef| Ok(ssl.peer_certificate().as_deref().and_then(spiffe_id));
-    let hand = move |stream, id, address| {
+    let hand = move |stream, id: Option<String>, address| {
         let secured = secured.clone();
+        let caller = id.as_deref().map(Arc::from);
         let one = Secured {
-            stream,
+            stream: Watched::new(stream, Arc::clone(&stalls), address, caller),
             peer: Peer { address, id },
             _counted: open.one(),
         };
@@ -289,9 +300,9 @@ pub(crate) async fn accept(
     handshakes::accept(listener, tls, DIAL, handshakes, refused, check, hand).await;
 }
 
-/// A peer's connection, its handshake done and its preface come.
+/// A peer's connection, its handshake done and its preface come, its writes watched.
 pub(crate) struct Secured {
-    stream: Prefaced<SslStream<TcpStream>>,
+    stream: Watched<Prefaced<SslStream<TcpStream>>>,
     peer: Peer,
     /// Its place among the server's open connections, given up as the server drops it.
     _counted: Counted,

@@ -99,6 +99,7 @@ async fn held_pods(
                     listener,
                     tls.clone(),
                     secure::Handshakes::new(),
+                    secure::Stalls::new(Duration::from_secs(10), |_| {}),
                     server,
                     |_| {},
                     std::future::pending(),

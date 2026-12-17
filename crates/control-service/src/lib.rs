@@ -16,9 +16,11 @@
 //! [`open_files`], and pause after a connection it could not take, [`accept`]; how the
 //! listeners whose callers show a certificate take their handshakes, [`handshakes`], with
 //! a backlog from the CPU time the process is granted, [`cpus`], each connection's HTTP/2
-//! preface waited for within it, [`preface`]; how long a gRPC server told to stop waits for
-//! its connections, [`stopping`]; what a stream ends with when its caller's next message
-//! cannot be read, [`reading`]; how each tells what repeats, [`telling`]; and the memory limit the
+//! preface waited for within it, [`preface`]; how a gRPC server lets go of a connection
+//! whose socket takes nothing written to it, [`stalls`]; how long a gRPC server told to
+//! stop waits for its connections, [`stopping`]; what a stream ends with when its caller's
+//! next message cannot be read, [`reading`]; how each tells what repeats, [`telling`]; and
+//! the memory limit the
 //! data plane and the rate-limiting service size their keys by, [`memory_limit`].
 
 use bytes::Buf;
@@ -43,6 +45,7 @@ mod peers;
 pub mod preface;
 pub mod reading;
 mod server;
+pub mod stalls;
 pub mod stopping;
 mod subscribe;
 mod taken;

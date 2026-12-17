@@ -5,7 +5,10 @@
 //! waiting (#852). And a stop gives every connection a caller's own time to end, then waits
 //! for none: not for a caller that answers nothing, nor for one that holds a stream open
 //! (#857). And each request is told where its caller's connection came from, served with
-//! TLS or plain, for what the pod says of a message it refuses (#867).
+//! TLS or plain, for what the pod says of a message it refuses (#867). And a caller that
+//! reads nothing, its socket full of what the pod wrote it, is let go of once a write has
+//! waited its time, counted and told, where the GOAWAY its ping's let-go writes would have
+//! waited for good; one that reads all it is sent is kept (#868).
 
 use super::*;
 use edgerush_certificates::testing::Authority;
@@ -30,6 +33,12 @@ const SOON: Pings = Pings {
 /// over, so that a caller kept for it has had its pings answered, and one that answers
 /// none has been let go of.
 const WATCHED: Duration = Duration::from_secs(3);
+
+/// A listener's stalls as a pod's are, its connections let go of after a write has waited
+/// 10 s, none told: none of the tests that take it waits as long.
+fn unwatched() -> Arc<Stalls> {
+    Stalls::new(edgerush_control_service::stalls::WITHIN, |_| {})
+}
 
 /// A service no caller here calls: each sends no request.
 #[derive(Clone)]
@@ -149,6 +158,7 @@ async fn served_with_tls_a_caller_that_stops_answering_is_let_go_of() {
         listener,
         watch::channel(Arc::new(tls)).1,
         Handshakes::new(),
+        unwatched(),
         Uncalled,
         |_refused| {},
         std::future::pending(),
@@ -180,6 +190,7 @@ async fn served_plain_a_caller_that_stops_answering_is_let_go_of() {
     let address = listener.local_addr().unwrap();
     tokio::spawn(serve_plain_pinged(
         listener,
+        unwatched(),
         Uncalled,
         std::future::pending(),
         SOON,
@@ -236,6 +247,7 @@ async fn served_with_tls_a_caller_short_of_its_preface_is_let_go_of_within_a_sec
         listener,
         watch::channel(Arc::new(tls)).1,
         Arc::clone(&handshakes),
+        unwatched(),
         Uncalled,
         move |refused: Refused| {
             let _ = telling.send(refused.refusal.why);
@@ -274,6 +286,7 @@ async fn served_plain_a_caller_short_of_its_preface_is_let_go_of_within_a_second
     let address = listener.local_addr().unwrap();
     tokio::spawn(serve_plain_pinged(
         listener,
+        unwatched(),
         Uncalled,
         std::future::pending(),
         SOON,
@@ -298,6 +311,7 @@ async fn a_stop_waits_on_no_caller_short_of_its_preface() {
         listener,
         watch::channel(Arc::new(tls)).1,
         Handshakes::new(),
+        unwatched(),
         Uncalled,
         |_refused| {},
         async {
@@ -315,6 +329,7 @@ async fn a_stop_waits_on_no_caller_short_of_its_preface() {
     let (stop, stopped) = oneshot::channel::<()>();
     let serving = tokio::spawn(serve_plain_pinged(
         listener,
+        unwatched(),
         Uncalled,
         async {
             let _ = stopped.await;
@@ -392,6 +407,7 @@ where
     let (stop, stopped) = oneshot::channel::<()>();
     let serving = tokio::spawn(serve_plain_pinged(
         listener,
+        unwatched(),
         service,
         async {
             let _ = stopped.await;
@@ -435,6 +451,7 @@ async fn a_stop_gives_up_on_a_caller_that_answers_nothing() {
         listener,
         watch::channel(Arc::new(tls)).1,
         Handshakes::new(),
+        unwatched(),
         Uncalled,
         |_refused| {},
         async {
@@ -573,6 +590,7 @@ async fn a_request_is_told_where_its_callers_connection_came_from() {
         listener,
         watch::channel(Arc::new(tls)).1,
         Handshakes::new(),
+        unwatched(),
         Seeing(seeing.clone()),
         |_: Refused| {},
         std::future::pending(),
@@ -590,4 +608,142 @@ async fn a_request_is_told_where_its_callers_connection_came_from() {
     ask(&mut plain).await;
     let told = tokio::time::timeout(WATCHED, seen.recv()).await;
     assert_eq!(told, Ok(Some(Some(from))), "served plain");
+}
+
+/// How long a write waits here before its connection is let go of: short, so that a test
+/// takes seconds.
+const STALLED: Duration = Duration::from_millis(500);
+
+/// How long a caller that reads is watched beside one that does not: several times
+/// [`STALLED`].
+const READING: Duration = Duration::from_secs(3);
+
+/// PINGs sent at a time, each answered with one of the pod's own.
+const PINGS_AT_ONCE: usize = 1_000;
+
+/// [`PINGS_AT_ONCE`] PING frames.
+fn pings() -> Vec<u8> {
+    let ping = [&header(8, PING, 0)[..], &[0; 8]].concat();
+    ping.repeat(PINGS_AT_ONCE)
+}
+
+/// A caller that opens HTTP/2 on `stream` and sends PINGs, reading none of their answers,
+/// until the pod reads no more of them: its socket full of answers, it stops reading too.
+/// The stream, left unread.
+async fn flooded<T: AsyncRead + AsyncWrite + Unpin>(mut stream: T) -> T {
+    open(&mut stream).await;
+    let pings = pings();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while tokio::time::timeout(Duration::from_secs(1), stream.write_all(&pings))
+            .await
+            .is_ok_and(|written| written.is_ok())
+        {}
+    })
+    .await
+    .expect("the pod read on");
+    stream
+}
+
+/// A caller that opens HTTP/2 on `stream` and sends PINGs for [`READING`], reading all their
+/// answers as they come: whether the pod kept it all the while.
+async fn flooding_and_reading<T>(stream: T) -> bool
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reading, mut writing) = tokio::io::split(stream);
+    open(&mut writing).await;
+    let read = tokio::spawn(async move {
+        let mut buf = vec![0; 64 * 1024];
+        while reading.read(&mut buf).await.is_ok_and(|read| read != 0) {}
+    });
+    let pings = pings();
+    let started = std::time::Instant::now();
+    while started.elapsed() < READING {
+        let written = tokio::time::timeout(Duration::from_secs(5), writing.write_all(&pings)).await;
+        if !written.is_ok_and(|written| written.is_ok()) {
+            return false;
+        }
+    }
+    !read.is_finished()
+}
+
+/// A listener's stalls with [`STALLED`] for a write, and what they tell.
+fn told_stalls() -> (Arc<Stalls>, mpsc::UnboundedReceiver<Stalled>) {
+    let (said, told) = mpsc::unbounded_channel();
+    let stalls = Stalls::new(STALLED, move |stalled| {
+        let _ = said.send(stalled);
+    });
+    (stalls, told)
+}
+
+/// The connection from `peer`, as `caller`, let go of once, as `stalls` count and tell.
+async fn let_go_of_once(
+    stalls: &Stalls,
+    told: &mut mpsc::UnboundedReceiver<Stalled>,
+    peer: SocketAddr,
+    caller: Option<&str>,
+) {
+    let stalled = tokio::time::timeout(Duration::from_secs(10), told.recv())
+        .await
+        .expect("not let go of")
+        .unwrap();
+    assert_eq!(
+        stalled,
+        Stalled {
+            peer,
+            caller: caller.map(Arc::from),
+            stalled: 1,
+            within: STALLED,
+        }
+    );
+    assert_eq!(stalls.stalled(), 1);
+    assert!(told.try_recv().is_err(), "told of more");
+}
+
+/// Served with TLS, a data plane that reads nothing, its socket full of the pod's answers, is
+/// let go of once a write has waited its time, counted and told as a data plane; one that
+/// reads all it is sent is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn served_with_tls_a_caller_that_reads_nothing_is_let_go_of() {
+    let (tls, plane, listener) = secured_pod().await;
+    let address = listener.local_addr().unwrap();
+    let (stalls, mut told) = told_stalls();
+    tokio::spawn(serve(
+        listener,
+        watch::channel(Arc::new(tls)).1,
+        Handshakes::new(),
+        Arc::clone(&stalls),
+        Uncalled,
+        |_refused| {},
+        std::future::pending(),
+    ));
+    let (unread, read) = (secure(address, &plane).await, secure(address, &plane).await);
+    let peer = unread.get_ref().local_addr().unwrap();
+    let (unread, kept) = tokio::join!(flooded(unread), flooding_and_reading(read));
+    assert!(kept, "the caller that reads was let go of");
+    let_go_of_once(&stalls, &mut told, peer, Some("a data plane")).await;
+    held(unread, std::time::Instant::now()).await;
+}
+
+/// Served plain, a caller that reads nothing, its socket full of the pod's answers, is let go
+/// of once a write has waited its time, counted and told with no caller; one that reads all
+/// it is sent is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn served_plain_a_caller_that_reads_nothing_is_let_go_of() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stalls, mut told) = told_stalls();
+    tokio::spawn(serve_plain(
+        listener,
+        Arc::clone(&stalls),
+        Uncalled,
+        std::future::pending(),
+    ));
+    let dial = || async { TcpStream::connect(address).await.unwrap() };
+    let (unread, read) = (dial().await, dial().await);
+    let peer = unread.local_addr().unwrap();
+    let (unread, kept) = tokio::join!(flooded(unread), flooding_and_reading(read));
+    assert!(kept, "the caller that reads was let go of");
+    let_go_of_once(&stalls, &mut told, peer, None).await;
+    held(unread, std::time::Instant::now()).await;
 }

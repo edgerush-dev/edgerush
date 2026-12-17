@@ -23,6 +23,7 @@ use edgerush_control_service::handshakes::{self, Handshakes};
 use edgerush_control_service::health;
 use edgerush_control_service::metrics;
 use edgerush_control_service::reading::Why;
+use edgerush_control_service::stalls::{self, Stalls};
 use edgerush_telemetry::{Exposition, Kind};
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
@@ -239,22 +240,25 @@ pub fn render_store(observed: Observed) -> String {
 
 /// Serves a store `pod`'s scrape on `listener` for as long as it runs, `GET /metrics`, each
 /// connection one scrape, at most ten at once, the next waiting for one to end, each given
-/// five seconds; with its listener's `handshakes`, where it takes them, and its readiness
-/// probe's connections (`probes`), where it answers one.
+/// five seconds; with its listener's `handshakes`, where it takes them, the connections it
+/// let go of for their writes (`stalls`), and its readiness probe's connections (`probes`),
+/// where it answers one.
 pub async fn serve_store(
     listener: TcpListener,
     pod: StorePod,
     handshakes: Option<Arc<Handshakes>>,
+    stalls: Arc<Stalls>,
     probes: Option<Arc<health::Connections>>,
 ) {
     serve_with(listener, move || {
         let pod = pod.clone();
-        let (handshakes, probes) = (handshakes.clone(), probes.clone());
+        let (handshakes, stalls, probes) = (handshakes.clone(), stalls.clone(), probes.clone());
         async move {
             let mut scrape = pod.observed().await.map(render_store)?;
             if let Some(handshakes) = handshakes {
                 scrape.push_str(&render_handshakes(&handshakes));
             }
+            scrape.push_str(&render_stalls(&stalls));
             if let Some(probes) = probes {
                 scrape.push_str(&render_probes(&probes));
             }
@@ -269,6 +273,13 @@ pub async fn serve_store(
 #[must_use]
 pub fn render_probes(probes: &health::Connections) -> String {
     health::exposition("edgerush_rate_limit_pod", probes)
+}
+
+/// The connections a pod's listener let go of because their socket took nothing written to
+/// it in time (#868), served with TLS or plain.
+#[must_use]
+pub fn render_stalls(stalls: &Stalls) -> String {
+    stalls::exposition("edgerush_rate_limit_pod", &[(&[], stalls)])
 }
 
 /// What a pod's listener's handshakes come to: those under way, the times it stopped
@@ -368,6 +379,20 @@ mod tests {
             shown.contains(
                 "\nedgerush_rate_limit_pod_handshakes_refused_total{why=\"timed_out\"} 0\n"
             ),
+            "{shown}"
+        );
+    }
+
+    /// The connections a pod let go of for their writes, under its own names (#868).
+    #[test]
+    fn a_pods_connections_let_go_of_for_their_writes_are_shown_under_its_own_names() {
+        let shown = render_stalls(&Stalls::new(stalls::WITHIN, |_| {}));
+        assert!(
+            shown.contains("# TYPE edgerush_rate_limit_pod_connections_stalled_total counter\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("\nedgerush_rate_limit_pod_connections_stalled_total 0\n"),
             "{shown}"
         );
     }

@@ -76,6 +76,7 @@ use edgerush_control_service::memory_limit::{self, Memory};
 use edgerush_control_service::metrics;
 use edgerush_control_service::open_files::{self, OpenFiles};
 use edgerush_control_service::reread;
+use edgerush_control_service::stalls::{self, Stalls};
 use edgerush_control_service::stopping::Left;
 use edgerush_ratelimit_service::cluster::link::Dial;
 use edgerush_ratelimit_service::cluster::pod::{StorePod, StoreServer};
@@ -324,6 +325,10 @@ async fn serve(
         listener,
         serving,
         handshakes: Handshakes::new(),
+        // Said as its refusals are, at most once a minute (#868).
+        stalls: Stalls::new(stalls::WITHIN, |stalled| {
+            eprintln!("edgerush-ratelimit-service: {stalled}");
+        }),
         metrics,
         health,
     };
@@ -375,6 +380,8 @@ struct Running {
     serving: Option<watch::Receiver<Arc<PodTls>>>,
     /// Its connections in their handshake, served with TLS.
     handshakes: Arc<Handshakes>,
+    /// Its connections let go of for their writes, served with TLS or plain.
+    stalls: Arc<Stalls>,
     /// Where its metrics are scraped, if anywhere.
     metrics: Option<TcpListener>,
     /// Where its readiness probe is answered, if anywhere: never where its metrics are,
@@ -397,6 +404,7 @@ impl Running {
                 listener,
                 pod.clone(),
                 handshakes,
+                Arc::clone(&self.stalls),
                 probes,
             ));
         }
@@ -416,7 +424,15 @@ impl Running {
             let _gone = said.send(until_ended(&ending, stopped()).await);
         };
         let service = StoreServer::new(pod);
-        let left = serve_on(self.listener, self.serving, self.handshakes, service, stop).await?;
+        let left = serve_on(
+            self.listener,
+            self.serving,
+            self.handshakes,
+            self.stalls,
+            service,
+            stop,
+        )
+        .await?;
         // A caller that had not ended its connection a call's time after being told to
         // (#857): vanished, or holding it open.
         if let Some(left) = left {
@@ -479,12 +495,14 @@ async fn secured(
 }
 
 /// Serves `service` on `listener` until `stop` resolves: with TLS if given, its handshakes
-/// counted in `handshakes`, else plain. The connections it did not wait for as it stopped,
-/// if any ([`secure::serve`]).
+/// counted in `handshakes`, else plain; either way its connections let go of for their
+/// writes counted in `stalls`. The connections it did not wait for as it stopped, if any
+/// ([`secure::serve`]).
 async fn serve_on<S>(
     listener: TcpListener,
     tls: Option<watch::Receiver<Arc<PodTls>>>,
     handshakes: Arc<Handshakes>,
+    stalls: Arc<Stalls>,
     service: S,
     stop: impl Future<Output = ()> + Send,
 ) -> Result<Option<Left>, tonic::transport::Error>
@@ -506,9 +524,9 @@ where
                 let peer = refused.peer;
                 eprintln!("edgerush-ratelimit-service: {peer} refused: {refused}");
             };
-            secure::serve(listener, tls, handshakes, service, refused, stop).await
+            secure::serve(listener, tls, handshakes, stalls, service, refused, stop).await
         }
-        None => secure::serve_plain(listener, service, stop).await,
+        None => secure::serve_plain(listener, stalls, service, stop).await,
     }
 }
 
@@ -755,6 +773,7 @@ mod tests {
             listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
             serving: None,
             handshakes: Handshakes::new(),
+            stalls: Stalls::new(stalls::WITHIN, |_| {}),
             metrics: None,
             health: None,
         };
@@ -804,6 +823,7 @@ mod tests {
         let running = Running {
             listener: listener().await,
             handshakes: Handshakes::new(),
+            stalls: Stalls::new(stalls::WITHIN, |_| {}),
             serving: None,
             metrics: Some(metrics),
             health: Some(health),

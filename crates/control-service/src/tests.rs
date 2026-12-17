@@ -1,5 +1,6 @@
 use super::*;
 use crate::handshakes::Why;
+use crate::stalls::{self, Stalls};
 use boring::ssl::{SslAcceptor, SslConnector, SslMethod, SslVerifyMode, SslVersion};
 use boring::x509::X509;
 use boring::x509::store::X509StoreBuilder;
@@ -104,6 +105,27 @@ impl Plane {
         credentials: &Credentials,
         served: Served,
     ) -> Self {
+        Self::watched_on(
+            listener,
+            credentials,
+            served,
+            Stalls::new(stalls::WITHIN, |_| {}),
+        )
+    }
+
+    /// One serving any data plane, offering nothing, its connections' writes watched as
+    /// `stalls` has it.
+    fn stalling(credentials: &Credentials, stalls: Arc<Stalls>) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::watched_on(listener, credentials, Served::Anyone(None), stalls)
+    }
+
+    fn watched_on(
+        listener: std::net::TcpListener,
+        credentials: &Credentials,
+        served: Served,
+        stalls: Arc<Stalls>,
+    ) -> Self {
         listener.set_nonblocking(true).unwrap();
         let listener = TcpListener::from_std(listener).unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -116,6 +138,7 @@ impl Plane {
             listener,
             accepting,
             handshakes::Handshakes::new(),
+            stalls,
             offered,
             addresses,
             move |_peer: SocketAddr, heard: Heard| {
@@ -1739,4 +1762,35 @@ async fn a_stop_gives_up_on_a_stream_held_open_and_silent() {
     );
     let waited = started.elapsed();
     assert!(waited >= client::DIAL, "given up after {waited:?}");
+}
+
+/// A data plane that reads nothing, its socket full of what the stream wrote it, is let go of
+/// once a write has waited its time, where the GOAWAY of its pings' let-go would have waited
+/// for good, counted and told with the ID its certificate carries; one that reads all it is
+/// sent is kept (#868).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_plane_that_reads_nothing_is_let_go_of() {
+    let authority = Authority::new("stream");
+    let (stalls, mut told) = stalls::tests::told();
+    let plane = Plane::stalling(
+        &credentials(&authority, &["control.test"]),
+        Arc::clone(&stalls),
+    );
+    let tls = connector(&credentials(&authority, &["data-plane", WEB])).unwrap();
+    let dial = || async {
+        let socket = tokio::net::TcpStream::connect(&plane.address)
+            .await
+            .unwrap();
+        tokio_boring::connect(tls.configure().unwrap(), "control.test", socket)
+            .await
+            .unwrap()
+    };
+    let (unread, read) = (dial().await, dial().await);
+    let peer = unread.get_ref().local_addr().unwrap();
+    let (unread, kept) = tokio::join!(
+        stalls::tests::flooded(unread),
+        stalls::tests::flooding_and_reading(read)
+    );
+    assert!(kept, "the data plane that reads was let go of");
+    stalls::tests::let_go_of_once(&stalls, &mut told, peer, Some(WEB), unread).await;
 }

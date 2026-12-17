@@ -22,8 +22,11 @@ use edgerush_control_service::handshakes::{Handshakes, Refusal, Refused, Why};
 use edgerush_ratelimit_service::cluster::link::Dial;
 use edgerush_ratelimit_service::cluster::pod::{StorePod, StoreServer, ask, decide_stream};
 use edgerush_ratelimit_service::grpc::{Client, Error};
-use edgerush_ratelimit_service::secure::{self, Called, Caller, PodCredentials, PodTls, role};
+use edgerush_ratelimit_service::secure::{
+    self, Called, Caller, PodCredentials, PodTls, Stalls, role,
+};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tonic::Code;
@@ -114,6 +117,7 @@ async fn serve_at(
         listener,
         tls,
         Arc::clone(&handshakes),
+        Stalls::new(Duration::from_secs(10), |_| {}),
         StoreServer::new(pod),
         move |refused| {
             let _gone = refusing.send(refused);
@@ -227,6 +231,7 @@ async fn a_pod_served_plain_takes_any_call() {
     .unwrap();
     tokio::spawn(secure::serve_plain(
         listener,
+        Stalls::new(Duration::from_secs(10), |_| {}),
         StoreServer::new(pod),
         std::future::pending(),
     ));

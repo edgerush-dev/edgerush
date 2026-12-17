@@ -6,6 +6,7 @@
 
 use edgerush_certificates::authority::Written;
 use edgerush_control_service::handshakes::Handshakes;
+use edgerush_control_service::stalls::Stalls;
 use edgerush_control_service::{
     Credentials, Followed, ServeError, SslConnector, Unfollowed, acceptor_of, connector_to,
     follow_peer, serve_peers,
@@ -62,11 +63,17 @@ pub(super) fn leader_at(
 /// Serves `snapshot` on `listener` until `stop`, with each certificate the issuer signs on
 /// `signed`, from the first: nothing is served until it signs one, and each after it takes
 /// the next connection. Only the control plane's own `id` is taken, its handshakes counted in
-/// `handshakes`. What is heard is said to `say`, and so are the connections it did not wait
-/// for as it stopped (`edgerush_control_service::stopping`).
+/// `handshakes`, its connections let go of for their writes in `stalls`. What is heard is
+/// said to `say`, and so are the connections it did not wait for as it stopped
+/// (`edgerush_control_service::stopping`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each a part of serving the replicas, as the controller holds them"
+)]
 pub(super) async fn serve_snapshot(
     listener: TcpListener,
     handshakes: Arc<Handshakes>,
+    stalls: Arc<Stalls>,
     mut signed: watch::Receiver<Option<Credentials>>,
     id: String,
     snapshot: watch::Receiver<Option<Arc<Snapshot>>>,
@@ -116,6 +123,7 @@ pub(super) async fn serve_snapshot(
         listener,
         accepting,
         handshakes,
+        stalls,
         snapshot,
         |snapshot: &Snapshot, version| snapshot.encode(version).map_err(|error| error.to_string()),
         move |peer, followed| {

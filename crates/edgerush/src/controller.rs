@@ -10,6 +10,7 @@ use edgerush_config::{Certificate, Config};
 use edgerush_control_service::cpus;
 use edgerush_control_service::handshakes::{self, Handshakes};
 use edgerush_control_service::open_files::{self, OpenFiles};
+use edgerush_control_service::stalls::{self, Stalls};
 use edgerush_control_service::webhook::{self, Bounds};
 use edgerush_control_service::{
     CertificateFiles, Credentials, Files, FilesError, Heard, Served, SslAcceptor, acceptor, reread,
@@ -1051,27 +1052,30 @@ struct OwnPods {
 }
 
 /// The metrics read as they are asked, of what changes too often to hand on each change:
-/// the handshakes of the `stream`'s listener and of the replicas' (`peers`), the readiness
-/// probe's connections (`probes`) and the webhook's (`hooks`), each where it is served.
+/// the handshakes of the `stream`'s listener and of the replicas' (`peers`), and the
+/// connections each let go of for their writes, the readiness probe's connections
+/// (`probes`) and the webhook's (`hooks`), each where it is served.
 fn read_as_asked(
-    stream: Option<&Handshakes>,
-    peers: Option<&Handshakes>,
+    stream: Option<(&Handshakes, &Stalls)>,
+    peers: Option<(&Handshakes, &Stalls)>,
     probes: Option<&health::Connections>,
     hooks: Option<&webhook::Connections>,
 ) -> String {
     let of_stream: &[(&str, &str)] = &[("listener", "stream")];
     let of_peers: &[(&str, &str)] = &[("listener", "peers")];
-    let mut shown = Vec::new();
-    if let Some(stream) = stream {
-        shown.push((of_stream, stream));
+    let (mut shaken, mut stalled) = (Vec::new(), Vec::new());
+    for (labels, listener) in [(of_stream, stream), (of_peers, peers)] {
+        if let Some((handshakes, stalls)) = listener {
+            shaken.push((labels, handshakes));
+            stalled.push((labels, stalls));
+        }
     }
-    if let Some(peers) = peers {
-        shown.push((of_peers, peers));
-    }
-    let mut read = if shown.is_empty() {
+    let mut read = if shaken.is_empty() {
         String::new()
     } else {
-        handshakes::exposition("edgerush_control_plane", &shown)
+        let mut read = handshakes::exposition("edgerush_control_plane", &shaken);
+        read.push_str(&stalls::exposition("edgerush_control_plane", &stalled));
+        read
     };
     if let Some(probes) = probes {
         read.push_str(&health::exposition("edgerush_control_plane", probes));
@@ -1192,14 +1196,32 @@ async fn control_until(
     // (#832).
     let stream_handshakes = Handshakes::new();
     let peers_handshakes = Handshakes::new();
+    // The connections each let go of for their writes, shown with them, and said as the
+    // process says its other events, on its own thread, where `say` lives (#868).
+    let (stalled, mut stalling) = mpsc::unbounded_channel::<String>();
+    let stalls_of = |listener: &'static str| {
+        let stalled = stalled.clone();
+        Stalls::new(stalls::WITHIN, move |told| {
+            let _gone = stalled.send(format!("{listener}: {told}"));
+        })
+    };
+    let stream_stalls = stalls_of("the stream's listener");
+    let peers_stalls = stalls_of("the replicas' listener");
+    drop(stalled);
+    let telling = Rc::clone(&say);
+    tasks.push(tokio::task::spawn_local(async move {
+        while let Some(line) = stalling.recv().await {
+            telling(&line);
+        }
+    }));
     // The readiness probe's connections, shown with them where it is answered (#844), and
     // the webhook's where it is served (#846).
     let probes = health::Connections::new();
     let hooks = webhook::Connections::new();
     let read_as_asked = {
         let (stream, peers, probes, hooks) = (
-            Arc::clone(&stream_handshakes),
-            Arc::clone(&peers_handshakes),
+            (Arc::clone(&stream_handshakes), Arc::clone(&stream_stalls)),
+            (Arc::clone(&peers_handshakes), Arc::clone(&peers_stalls)),
             Arc::clone(&probes),
             Arc::clone(&hooks),
         );
@@ -1211,8 +1233,8 @@ async fn control_until(
         );
         move || {
             read_as_asked(
-                streaming.then_some(&*stream),
-                sharing.then_some(&*peers),
+                streaming.then_some((&*stream.0, &*stream.1)),
+                sharing.then_some((&*peers.0, &*peers.1)),
                 probed.then_some(&*probes),
                 hooked.then_some(&*hooks),
             )
@@ -1451,6 +1473,7 @@ async fn control_until(
                             listener,
                             tls.subscribe(),
                             stream_handshakes,
+                            stream_stalls,
                             offered,
                             addresses,
                             hear,
@@ -1499,6 +1522,7 @@ async fn control_until(
                             tokio::task::spawn_local(peers::serve_snapshot(
                                 listener,
                                 Arc::clone(&peers_handshakes),
+                                Arc::clone(&peers_stalls),
                                 credentials.clone(),
                                 peers.id.clone(),
                                 snapshot.subscribe(),
@@ -1564,7 +1588,7 @@ async fn control_until(
                     served = Some((
                         stopping,
                         tokio::task::spawn_local(async move {
-                            let handshakes = stream_handshakes;
+                            let (handshakes, stalls) = (stream_handshakes, stream_stalls);
                             // The first it can serve with: one it cannot is said, and the
                             // next waited for.
                             let tls = loop {
@@ -1594,7 +1618,8 @@ async fn control_until(
                                 }
                             });
                             serve(
-                                listener, accepting, handshakes, offered, addresses, hear, until,
+                                listener, accepting, handshakes, stalls, offered, addresses, hear,
+                                until,
                             )
                             .await
                         }),

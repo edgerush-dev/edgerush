@@ -1,4 +1,5 @@
 use super::*;
+use crate::stalls::{self, Stalls};
 use crate::{Credentials, acceptor_of, connector_to};
 use edgerush_certificates::testing::Authority;
 use tokio::sync::oneshot;
@@ -33,6 +34,11 @@ impl Replica {
     /// One presenting `credentials`, taking the control plane's own identity alone, holding
     /// `snapshot`, if any.
     fn start(credentials: &Credentials, snapshot: Option<&[u8]>) -> Self {
+        Self::watched(credentials, snapshot, Stalls::new(stalls::WITHIN, |_| {}))
+    }
+
+    /// One as [`Self::start`] makes, its connections' writes watched as `stalls` has it.
+    fn watched(credentials: &Credentials, snapshot: Option<&[u8]>, stalls: Arc<Stalls>) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let listener = TcpListener::from_std(listener).unwrap();
@@ -46,6 +52,7 @@ impl Replica {
             listener,
             accepting,
             Handshakes::new(),
+            stalls,
             taken,
             move |snapshot: &Vec<u8>, version: ConfigVersion| {
                 let _ = wrote.send(version.get());
@@ -384,4 +391,33 @@ async fn a_stop_gives_up_on_a_follower_that_answers_nothing() {
     );
     let waited = started.elapsed();
     assert!(waited >= DIAL, "given up after {waited:?}");
+}
+
+/// A replica that reads nothing, its socket full of what the listener wrote it, is let go of
+/// once a write has waited its time, where the GOAWAY of its pings' let-go would have waited
+/// for good, counted and told with the control plane's own ID; one that reads all it is sent
+/// is kept (#868).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_that_reads_nothing_is_let_go_of() {
+    let authority = Authority::new("replicas");
+    let own = credentials(&authority, OWN);
+    let (stalls, mut told) = stalls::tests::told();
+    let replica = Replica::watched(&own, Some(b"held"), Arc::clone(&stalls));
+    let tls = connector_to(&own, OWN).unwrap();
+    let dial = || async {
+        let socket = tokio::net::TcpStream::connect(&replica.address)
+            .await
+            .unwrap();
+        tokio_boring::connect(tls.configure().unwrap(), NAME, socket)
+            .await
+            .unwrap()
+    };
+    let (unread, read) = (dial().await, dial().await);
+    let peer = unread.get_ref().local_addr().unwrap();
+    let (unread, kept) = tokio::join!(
+        stalls::tests::flooded(unread),
+        stalls::tests::flooding_and_reading(read)
+    );
+    assert!(kept, "the replica that reads was let go of");
+    stalls::tests::let_go_of_once(&stalls, &mut told, peer, Some(OWN), unread).await;
 }
