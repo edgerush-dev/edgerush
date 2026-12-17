@@ -156,16 +156,34 @@ pub fn exposition(prefix: &str, listeners: &[(&[(&str, &str)], &Refused)]) -> St
     scrape.finish()
 }
 
-/// The streams the server on `stream` says a connection may have open at once, HTTP/2's
-/// `SETTINGS_MAX_CONCURRENT_STREAMS` (RFC 9113 §6.5.2), read from its first settings as a
-/// caller that has just sent its preface and its own: none if it states none.
+/// What the server on a connection says of it as it opens.
 #[cfg(test)]
-pub(crate) async fn told<T>(mut stream: T) -> Option<u32>
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Told {
+    /// The streams it may have open at once, HTTP/2's `SETTINGS_MAX_CONCURRENT_STREAMS`
+    /// (RFC 9113 §6.5.2): none if the server states none.
+    pub(crate) streams: Option<u32>,
+    /// The window each of its streams is granted, `SETTINGS_INITIAL_WINDOW_SIZE`: none if
+    /// the server states none.
+    pub(crate) window: Option<u32>,
+    /// The window the connection is granted: HTTP/2's first size (§6.9.2), and what the
+    /// server added to it.
+    pub(crate) connection: u32,
+}
+
+/// What the server on `stream` says of the connection, heard as a caller that has just sent
+/// its preface and its own settings: its first settings, and what it adds to the
+/// connection's window before it answers a ping sent once it has answered those settings,
+/// which is after all it had to say unasked.
+#[cfg(test)]
+pub(crate) async fn told<T>(mut stream: T) -> Told
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const SETTINGS: u8 = 0x4;
+    const PING: u8 = 0x6;
+    const WINDOW_UPDATE: u8 = 0x8;
     const ACK: u8 = 0x1;
     stream.write_all(crate::preface::PREFACE).await.unwrap();
     stream
@@ -173,26 +191,53 @@ where
         .await
         .unwrap();
     stream.flush().await.unwrap();
-    let settings = async {
+    let mut told = Told {
+        streams: None,
+        window: None,
+        connection: 65_535,
+    };
+    let heard = async {
         loop {
             let mut head = [0_u8; 9];
             stream.read_exact(&mut head).await.unwrap();
             let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
             let mut payload = vec![0_u8; usize::try_from(length).unwrap()];
             stream.read_exact(&mut payload).await.unwrap();
-            if (head[3], head[4] & ACK) == (SETTINGS, 0) {
-                break payload;
+            let of_the_connection = head[5..] == [0; 4];
+            match (head[3], head[4] & ACK) {
+                // Each setting is its number, then its value: 3 is the streams open at
+                // once, 4 a stream's window.
+                (SETTINGS, 0) => {
+                    let (settings, _) = payload.as_chunks::<6>();
+                    for &[high, low, a, b, c, d] in settings {
+                        let value = Some(u32::from_be_bytes([a, b, c, d]));
+                        match [high, low] {
+                            [0, 3] => told.streams = value,
+                            [0, 4] => told.window = value,
+                            _ => {}
+                        }
+                    }
+                }
+                (SETTINGS, _) => {
+                    stream
+                        .write_all(&[0, 0, 8, PING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                    stream.flush().await.unwrap();
+                }
+                (WINDOW_UPDATE, _) if of_the_connection => {
+                    let added = <[u8; 4]>::try_from(payload.as_slice()).unwrap();
+                    told.connection += u32::from_be_bytes(added) & 0x7fff_ffff;
+                }
+                (PING, ACK) => break,
+                _ => {}
             }
         }
     };
-    let settings = tokio::time::timeout(std::time::Duration::from_secs(5), settings)
+    tokio::time::timeout(std::time::Duration::from_secs(5), heard)
         .await
-        .expect("no settings");
-    // Each setting is its number, then its value: 3 is the streams open at once.
-    let (settings, _) = settings.as_chunks::<6>();
-    settings.iter().find_map(|&[high, low, a, b, c, d]| {
-        ([high, low] == [0, 3]).then(|| u32::from_be_bytes([a, b, c, d]))
-    })
+        .expect("no answer to a ping");
+    told
 }
 
 #[cfg(test)]

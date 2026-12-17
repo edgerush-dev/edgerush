@@ -50,6 +50,7 @@ use edgerush_control_service::stalls::Watched;
 pub use edgerush_control_service::stalls::{Stalled, Stalls};
 use edgerush_control_service::stopping::{self, Counted, Left, Open};
 use edgerush_control_service::streams::{self, One};
+use edgerush_control_service::unread;
 use edgerush_control_service::{
     Credentials, FilesError, Reread, TlsError, accept, acceptor, connector_to,
 };
@@ -387,9 +388,9 @@ struct Pings {
 
 impl Pings {
     /// gRPC's server, pinging its connections so, each held to the streams a connection may
-    /// open ([`streams`]).
+    /// open ([`streams`]) and granted the windows a caller may fill ([`unread`]).
     fn server(self) -> tonic::transport::Server {
-        streams::bounded(tonic::transport::Server::builder())
+        unread::windowed(streams::bounded(tonic::transport::Server::builder()))
             .http2_keepalive_interval(Some(self.quiet))
             .http2_keepalive_timeout(Some(self.answer))
     }

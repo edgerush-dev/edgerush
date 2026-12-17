@@ -1,5 +1,6 @@
 //! Opening the sockets this crate's listeners take their connections from, with a backlog
-//! of their own and, where their callers send little, a receive buffer of their own too.
+//! of their own and, where what a caller may leave unread is to be bounded, buffers of
+//! their own too.
 
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
@@ -15,6 +16,11 @@ use std::net::SocketAddr;
 /// it holds its own first size otherwise, 128 KiB on most nodes, and never sizes it by
 /// itself.
 ///
+/// With `send`, that many are asked for as its send buffer, the connections' too: the
+/// kernel then holds no more than about twice that of what is written to one of them and
+/// its caller does not read, where it grows the buffer by itself otherwise, to 4 MiB on
+/// most nodes.
+///
 /// # Errors
 ///
 /// When the socket cannot be made, bound or listened on.
@@ -22,6 +28,7 @@ pub fn listen(
     address: SocketAddr,
     backlog: i32,
     receive: Option<usize>,
+    send: Option<usize>,
 ) -> io::Result<std::net::TcpListener> {
     let socket = Socket::new(
         Domain::for_address(address),
@@ -35,6 +42,9 @@ pub fn listen(
     // Before it listens: a connection has what its listener had as it came.
     if let Some(receive) = receive {
         socket.set_recv_buffer_size(receive)?;
+    }
+    if let Some(send) = send {
+        socket.set_send_buffer_size(send)?;
     }
     socket.bind(&address.into())?;
     socket.listen(backlog)?;

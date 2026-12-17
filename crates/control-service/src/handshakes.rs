@@ -42,6 +42,7 @@ use crate::accept;
 use crate::cpus::Quota;
 use crate::preface::{self, Prefaced};
 use crate::telling::{self, Tellings};
+use crate::unread::BUFFER;
 use boring::ssl::{ErrorCode, SslAcceptor, SslRef};
 use boring::x509::X509VerifyError;
 use edgerush_telemetry::{Exposition, Kind};
@@ -256,13 +257,15 @@ pub fn backlog(quota: Option<Quota>) -> i32 {
 
 /// Listens on `address` with a backlog of `backlog`, as std binds otherwise (the address
 /// reused on Unix, so that a restart need not wait for the last process's connections to
-/// leave TIME_WAIT), ready to be handed to the runtime.
+/// leave TIME_WAIT), ready to be handed to the runtime. Its sockets' buffers, send and
+/// receive, are a gRPC listener's ([`BUFFER`]), which bounds what a caller that stops
+/// reading, or is not read, leaves in the kernel.
 ///
 /// # Errors
 ///
 /// When the socket cannot be made, bound or listened on.
 pub fn listen(address: SocketAddr, backlog: i32) -> io::Result<std::net::TcpListener> {
-    crate::listening::listen(address, backlog, None)
+    crate::listening::listen(address, backlog, Some(BUFFER), Some(BUFFER))
 }
 
 /// What a listener's handshakes come to, for its metrics: how many are under way, how often

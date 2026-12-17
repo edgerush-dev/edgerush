@@ -820,7 +820,28 @@ async fn a_connection_is_told_the_streams_it_may_have_open() {
     let secured = tokio_boring::connect(tls.configure().unwrap(), "control.test", socket)
         .await
         .unwrap();
-    assert_eq!(streams::told(secured).await, Some(streams::MOST));
+    assert_eq!(streams::told(secured).await.streams, Some(streams::MOST));
+    plane.signal();
+    plane.join().await;
+}
+
+/// The stream grants each connection, and each of its streams, the window stated (#858):
+/// hyper's server left to itself grants 1 MiB of each, which a data plane that reports and
+/// is not read may fill.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_is_granted_the_windows_stated() {
+    let authority = Authority::new("stream");
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), None).await;
+    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
+    let socket = tokio::net::TcpStream::connect(&plane.address)
+        .await
+        .unwrap();
+    let secured = tokio_boring::connect(tls.configure().unwrap(), "control.test", socket)
+        .await
+        .unwrap();
+    let told = streams::told(secured).await;
+    assert_eq!(told.window, Some(unread::WINDOW));
+    assert_eq!(told.connection, unread::WINDOW);
     plane.signal();
     plane.join().await;
 }

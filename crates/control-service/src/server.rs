@@ -7,6 +7,7 @@ use crate::reading;
 use crate::stalls::{Stalls, Watched};
 use crate::stopping::{self, Counted, Left, Open};
 use crate::streams::{self, One, Second};
+use crate::unread;
 use crate::{Prost, Received, SERVICE, SUBSCRIBE};
 use boring::ssl::{SslAcceptor, SslRef};
 use edgerush_certificates::spiffe_id;
@@ -280,7 +281,7 @@ pub async fn serve(
         // the server's own shutdown, which waits for them, can end.
         drop(ending);
     });
-    let served = streams::bounded(tonic::transport::Server::builder())
+    let served = unread::windowed(streams::bounded(tonic::transport::Server::builder()))
         .http2_keepalive_interval(Some(KEEPALIVE))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
         .serve_with_incoming_shutdown(service, Received(incoming), stop);

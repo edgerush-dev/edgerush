@@ -426,7 +426,26 @@ async fn a_connection_is_told_the_streams_it_may_have_open() {
     let secured = tokio_boring::connect(tls.configure().unwrap(), NAME, socket)
         .await
         .unwrap();
-    assert_eq!(streams::told(secured).await, Some(streams::MOST));
+    assert_eq!(streams::told(secured).await.streams, Some(streams::MOST));
+}
+
+/// A replica grants each connection, and each of its streams, the window stated (#858):
+/// hyper's server left to itself grants 1 MiB of each.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_is_granted_the_windows_stated() {
+    let authority = Authority::new("replicas");
+    let own = credentials(&authority, OWN);
+    let replica = Replica::start(&own, None);
+    let tls = connector_to(&own, OWN).unwrap();
+    let socket = tokio::net::TcpStream::connect(&replica.address)
+        .await
+        .unwrap();
+    let secured = tokio_boring::connect(tls.configure().unwrap(), NAME, socket)
+        .await
+        .unwrap();
+    let told = streams::told(secured).await;
+    assert_eq!(told.window, Some(unread::WINDOW));
+    assert_eq!(told.connection, unread::WINDOW);
 }
 
 /// A follower that opens HTTP/2 and then answers nothing, as one whose node is lost, would

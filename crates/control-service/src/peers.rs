@@ -17,6 +17,7 @@ use crate::server::{Peer, WAITING, accept};
 use crate::stalls::Stalls;
 use crate::stopping::{self, Left, Open};
 use crate::streams::{self, Second};
+use crate::unread;
 use crate::{ListenerCounts, Prost, Received, ServeError};
 use boring::ssl::{SslAcceptor, SslConnector};
 use edgerush_control_stream::{CONFIG_VERSION, ConfigVersion, OLDEST_CONFIG_VERSION};
@@ -160,7 +161,7 @@ pub async fn serve_peers<S: Send + Sync + 'static>(
         // server's own shutdown, which waits for them, can end.
         drop(ending);
     });
-    let served = streams::bounded(tonic::transport::Server::builder())
+    let served = unread::windowed(streams::bounded(tonic::transport::Server::builder()))
         .http2_keepalive_interval(Some(KEEPALIVE))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
         .serve_with_incoming_shutdown(service, Received(incoming), stop);

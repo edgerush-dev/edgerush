@@ -120,10 +120,24 @@ async fn caller(mut stream: impl AsyncRead + AsyncWrite + Unpin, answers: bool) 
     Seen { pings, ended }
 }
 
-/// A pod tells each connection, in its settings, the streams it may have open at once
-/// (#858): tonic's server left to itself states none, and takes any number.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_connection_is_told_the_streams_it_may_have_open() {
+/// What a pod says of a connection as it opens.
+#[derive(Debug)]
+struct Told {
+    /// The streams it may have open at once: none if the pod states none.
+    streams: Option<u32>,
+    /// The window each of its streams is granted: none if the pod states none.
+    window: Option<u32>,
+    /// The window the connection is granted: HTTP/2's first size (RFC 9113 §6.9.2), and
+    /// what the pod added to it.
+    connection: u32,
+}
+
+/// What a plain pod says of a connection, heard as a caller that has just sent its preface
+/// and its own settings: its first settings, and what it adds to the connection's window
+/// before it answers a ping sent once it has answered those settings, which is after all it
+/// had to say unasked.
+async fn told() -> Told {
+    const WINDOW_UPDATE: u8 = 0x8;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(serve_plain(
@@ -136,28 +150,68 @@ async fn a_connection_is_told_the_streams_it_may_have_open() {
     stream.write_all(PREFACE).await.unwrap();
     stream.write_all(&header(0, SETTINGS, 0)).await.unwrap();
     stream.flush().await.unwrap();
-    let settings = async {
+    let mut told = Told {
+        streams: None,
+        window: None,
+        connection: 65_535,
+    };
+    let heard = async {
         loop {
             let mut head = [0_u8; 9];
             stream.read_exact(&mut head).await.unwrap();
             let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
             let mut payload = vec![0_u8; usize::try_from(length).unwrap()];
             stream.read_exact(&mut payload).await.unwrap();
-            if (head[3], head[4] & ACK) == (SETTINGS, 0) {
-                break payload;
+            let of_the_connection = head[5..] == [0; 4];
+            match (head[3], head[4] & ACK) {
+                // Each setting is its number, then its value: 3 is the streams open at
+                // once, 4 a stream's window (RFC 9113 §6.5.2).
+                (SETTINGS, 0) => {
+                    let (settings, _) = payload.as_chunks::<6>();
+                    for &[high, low, a, b, c, d] in settings {
+                        let value = Some(u32::from_be_bytes([a, b, c, d]));
+                        match [high, low] {
+                            [0, 3] => told.streams = value,
+                            [0, 4] => told.window = value,
+                            _ => {}
+                        }
+                    }
+                }
+                (SETTINGS, _) => {
+                    stream.write_all(&header(8, PING, 0)).await.unwrap();
+                    stream.write_all(&[0; 8]).await.unwrap();
+                    stream.flush().await.unwrap();
+                }
+                (WINDOW_UPDATE, _) if of_the_connection => {
+                    let added = <[u8; 4]>::try_from(payload.as_slice()).unwrap();
+                    told.connection += u32::from_be_bytes(added) & 0x7fff_ffff;
+                }
+                (PING, ACK) => break,
+                _ => {}
             }
         }
     };
-    let settings = tokio::time::timeout(Duration::from_secs(5), settings)
+    tokio::time::timeout(Duration::from_secs(5), heard)
         .await
-        .expect("no settings");
-    // Each setting is its number, then its value: 3 is the streams open at once (RFC 9113
-    // §6.5.2).
-    let (settings, _) = settings.as_chunks::<6>();
-    let most = settings.iter().find_map(|&[high, low, a, b, c, d]| {
-        ([high, low] == [0, 3]).then(|| u32::from_be_bytes([a, b, c, d]))
-    });
-    assert_eq!(most, Some(streams::MOST));
+        .expect("no answer to a ping");
+    told
+}
+
+/// A pod tells each connection, in its settings, the streams it may have open at once
+/// (#858): tonic's server left to itself states none, and takes any number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_is_told_the_streams_it_may_have_open() {
+    assert_eq!(told().await.streams, Some(streams::MOST));
+}
+
+/// A pod grants each connection, and each of its streams, the window stated (#858):
+/// hyper's server left to itself grants 1 MiB of each, which a caller that is not read may
+/// fill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_is_granted_the_windows_stated() {
+    let told = told().await;
+    assert_eq!(told.window, Some(unread::WINDOW), "{told:?}");
+    assert_eq!(told.connection, unread::WINDOW, "{told:?}");
 }
 
 /// A frame's header on stream 0, of a payload `length` long.

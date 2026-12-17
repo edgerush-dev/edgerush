@@ -209,6 +209,23 @@ async fn a_listener_is_bound_as_asked_and_takes_connections() {
     assert!(listening.secured.recv().await.is_some());
 }
 
+/// A gRPC listener's connections have the buffers it states, send and receive (#858): the
+/// kernel keeps twice what is asked for on Linux, and what is asked for elsewhere. Left
+/// unstated the send buffer is the kernel's to grow, and starts at another size.
+#[test]
+fn a_listeners_connections_have_the_buffers_it_states() {
+    let listener = listen("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+    listener.set_nonblocking(false).unwrap();
+    let _caller = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (taken, _) = listener.accept().unwrap();
+    let taken = socket2::SockRef::from(&taken);
+    let stated = BUFFER..=2 * BUFFER;
+    let send = taken.send_buffer_size().unwrap();
+    assert!(stated.contains(&send), "{send}");
+    let receive = taken.recv_buffer_size().unwrap();
+    assert!(stated.contains(&receive), "{receive}");
+}
+
 /// A caller that never finishes its handshake is refused once its time is up, and its place
 /// freed.
 #[tokio::test]

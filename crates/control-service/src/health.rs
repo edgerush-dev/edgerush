@@ -92,7 +92,7 @@ pub const BACKLOG: i32 = 128;
 ///
 /// When the socket cannot be made, bound or listened on.
 pub fn listen(address: SocketAddr) -> io::Result<std::net::TcpListener> {
-    crate::listening::listen(address, BACKLOG, Some(RECEIVE_BUFFER))
+    crate::listening::listen(address, BACKLOG, Some(RECEIVE_BUFFER), None)
 }
 
 /// What a readiness listener's connections come to, for its metrics: how many are open, and
