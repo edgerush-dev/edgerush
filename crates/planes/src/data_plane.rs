@@ -88,10 +88,11 @@ pub struct DataPlaneSpec {
     /// HorizontalPodAutoscaler runs the fleet between the two.
     #[serde(default = "default_data_plane_spec_replicas")]
     pub replicas: DataPlaneReplicas,
-    /// Resources is each proxy's compute resources. The proxy runs a request
-    /// worker for each CPU requested, rounded up; with a CPU limit, no more than the
-    /// limit rounded down, and at least one. A CPU limit is not recommended:
-    /// throttling hurts tail latency.
+    /// Resources is each proxy's compute resources, of cpu, memory and
+    /// ephemeral-storage alone, none negative: a proxy uses no other. The proxy
+    /// runs a request worker for each CPU requested, rounded up; with a CPU limit,
+    /// no more than the limit rounded down, and at least one. A CPU limit is not
+    /// recommended: throttling hurts tail latency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<DataPlaneResources>,
     /// Service is the data plane's Service, its address, which its control plane
@@ -1570,10 +1571,11 @@ pub struct DataPlaneReplicas {
     pub min: i32,
 }
 
-/// Resources is each proxy's compute resources. The proxy runs a request
-/// worker for each CPU requested, rounded up; with a CPU limit, no more than the
-/// limit rounded down, and at least one. A CPU limit is not recommended:
-/// throttling hurts tail latency.
+/// Resources is each proxy's compute resources, of cpu, memory and
+/// ephemeral-storage alone, none negative: a proxy uses no other. The proxy
+/// runs a request worker for each CPU requested, rounded up; with a CPU limit,
+/// no more than the limit rounded down, and at least one. A CPU limit is not
+/// recommended: throttling hurts tail latency.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct DataPlaneResources {
     /// Limits is the most of each resource a proxy may use.

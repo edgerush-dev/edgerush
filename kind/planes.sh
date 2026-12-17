@@ -28,19 +28,23 @@
 #     class changed; a rate-limiting service of no pods, of no shards or more than a pod
 #     takes, of fewer than no copies, whose keys may take nothing, or whose key cap is more
 #     than half its memory limit, in any of the ways a limit is written, or asking for more
-#     of a resource than its limit of it (by an admission policy), and, on an update,
+#     of a resource than its limit of it (by an admission policy), or for a resource but
+#     cpu, memory and ephemeral-storage, or less than none of one, and, on an update,
 #     its shards changed or left to their default; a PlatformDefaults not named default,
 #     an allowance of a selector of no requirement, for ControlPlanes or for what they
 #     watch, with a selector where it takes none or none where it takes one, of a scope it
 #     cannot allow, or of an operator Kubernetes does not have; a Gateway-first entry
-#     requesting more of a resource than its limit of it (by an admission policy); a DataPlane naming a
+#     requesting more of a resource than its limit of it (by an admission policy), or a
+#     resource but cpu, memory and ephemeral-storage, or less than none of one; a DataPlane naming a
 #     Gateway beside a gateway or ingress of its own; a Gateway-first entry holding
 #     ingress, or two entries of one class; a key fetch's host in upper case, of a port,
 #     its wildcard not leftmost or alone, a host twice or more than 64, or plain http of a
 #     value other than Allow; rate limiting of a mode the DataPlane does not
 #     take or of none, a bound on keys with it disabled or that, with half as much again,
 #     its memory limit cannot hold (by an admission policy), a request of a resource above
-#     its limit of it, however each is written (by another), the synchronous mode without how
+#     its limit of it, however each is written (by another), a resource but cpu, memory
+#     and ephemeral-storage, a name misspelt, huge pages or a device, or less than none of
+#     one, however written, the synchronous mode without how
 #     a request waits or that given in another mode, a wait without what decides an owner
 #     unheard, that in lower case, or of no time, a reconnect after no timeout, a wait
 #     without how pods are checked, checks of no interval, of no time, marking a pod down
@@ -261,6 +265,12 @@ admitted "a service's requests at their limits" "$(service_sized '{ requests: { 
 admitted "a service's request of one resource and limit of another" "$(service_sized '{ requests: { cpu: "64" }, limits: { memory: 1Gi } }')"
 refused "a service's memory request above its limit" "above it: memory" "$(service_sized '{ requests: { cpu: "2", memory: 2Gi }, limits: { memory: 1Gi } }')"
 refused "a service's CPU request above its limit, in bare integers" "above it: cpu" "$(service_sized '{ requests: { cpu: 3 }, limits: { cpu: 2 } }')"
+# A service pod's resources are cpu, memory and ephemeral-storage alone, none negative, as
+# a proxy's are (#860): by the CRD's own rules.
+admitted "a service's resources of each it uses" "$(service_sized '{ requests: { cpu: "2", memory: 1Gi, ephemeral-storage: 1Gi }, limits: { memory: 1Gi } }')"
+refused "a service's resource of another name" "must be cpu, memory or ephemeral-storage" "$(service_sized '{ requests: { example.com/gpu: 1 }, limits: { example.com/gpu: 1 } }')"
+refused "a service's negative limit" "must not be negative" "$(service_sized '{ limits: { memory: -1Gi } }')"
+refused "a service's negative request, in a bare integer" "must not be negative" "$(service_sized '{ requests: { cpu: -2 } }')"
 
 # What the PlatformDefaults' rules admit and refuse.
 platform_defaults() {
@@ -319,6 +329,12 @@ admitted "Gateway-first entries' requests at or below their limits" "$(entries_s
 admitted "a Gateway-first entry's request of one resource and limit of another" "$(entries_sized '{ requests: { cpu: "64" }, limits: { memory: 1Gi } }')"
 refused "a Gateway-first entry's CPU request above its limit" "not so of: payments" "$(entries_sized '{ requests: { cpu: 3200m }, limits: { cpu: "3" } }')"
 refused "a Gateway-first entry's memory request above its limit, in bytes" "not so of: payments" "$(entries_sized '{ requests: { memory: 1073741825 }, limits: { memory: 1Gi } }')"
+# An entry's resources are cpu, memory and ephemeral-storage alone, none negative, as a
+# DataPlane's are (#860): by the CRD's own rules.
+admitted "a Gateway-first entry's resources of each a proxy uses" "$(entries_sized '{ requests: { cpu: "1", memory: 1Gi, ephemeral-storage: 1Gi } }')"
+refused "a Gateway-first entry's huge pages" "must be cpu, memory or ephemeral-storage" "$(entries_sized '{ requests: { memory: 1Gi, hugepages-2Mi: 4Mi }, limits: { hugepages-2Mi: 4Mi } }')"
+refused "a Gateway-first entry's negative request" "must not be negative" "$(entries_sized '{ requests: { cpu: "-1" } }')"
+refused "a Gateway-first entry's negative limit, in a bare integer" "must not be negative" "$(entries_sized '{ limits: { memory: -1 } }')"
 # `key_fetch <keyFetch>`: PlatformDefaults of that key fetch.
 key_fetch() { platform_defaults default "spec: { keyFetch: $1 }"; }
 admitted "PlatformDefaults of a key fetch's list and plain http" "$(key_fetch "{ hosts: [keycloak.auth.svc, '*.okta.com'], plainHttp: Allow }")"
@@ -446,6 +462,17 @@ refused "a memory request above its limit" "above it: memory" "$(sized '{ reques
 refused "a request above its limit, in bare integers" "above it: memory" "$(sized '{ requests: { memory: 1073741825 }, limits: { memory: 1073741824 } }')"
 refused "a request in bytes above its limit as a quantity" "above it: memory" "$(sized '{ requests: { memory: 1073741825 }, limits: { memory: 1Gi } }')"
 refused "a request of another resource above its limit" "above it: ephemeral-storage" "$(sized '{ requests: { ephemeral-storage: 2Gi }, limits: { ephemeral-storage: 1Gi } }')"
+# A proxy's resources are cpu, memory and ephemeral-storage alone, none negative (05 §1,
+# #860): it uses no other, and for those the API server refuses nothing else of a pod but
+# a request above its limit, judged above. By the CRD's own rules, each map's.
+admitted "quantities of none, however each is written" "$(sized '{ requests: { cpu: 0, memory: "0" }, limits: { ephemeral-storage: 0Gi } }')"
+refused "a resource's name misspelt" "must be cpu, memory or ephemeral-storage" "$(sized '{ requests: { cpus: "1" } }')"
+refused "huge pages" "must be cpu, memory or ephemeral-storage" "$(sized '{ requests: { memory: 1Gi, hugepages-2Mi: 4Mi }, limits: { memory: 1Gi, hugepages-2Mi: 4Mi } }')"
+refused "a device" "must be cpu, memory or ephemeral-storage" "$(sized '{ requests: { example.com/gpu: 1 }, limits: { example.com/gpu: 1 } }')"
+refused "a device in limits alone" "must be cpu, memory or ephemeral-storage" "$(sized '{ limits: { cpu: "2", example.com/gpu: 1 } }')"
+refused "a negative request" "must not be negative" "$(sized '{ requests: { memory: -1Gi } }')"
+refused "a negative request, in a bare integer" "must not be negative" "$(sized '{ requests: { cpu: -1 } }')"
+refused "a negative limit" "must not be negative" "$(sized '{ limits: { cpu: "-500m" } }')"
 refused "the synchronous mode without how a request waits" "synchronous must be given" "$(limiting '{ mode: Synchronous }')"
 refused "how a request waits for its owner, in another mode" "synchronous must be given" "$(limiting "{ mode: Asynchronous, synchronous: $waits }")"
 refused "a synchronous wait without what decides an owner unheard" "spec.rateLimiting.synchronous.whenUnreachable" "$(limiting '{ mode: Synchronous, synchronous: { timeoutMs: 20, healthCheck: { intervalMs: 100, timeoutMs: 1000, misses: 3 } } }')"

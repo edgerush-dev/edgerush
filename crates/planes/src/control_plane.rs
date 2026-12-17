@@ -120,7 +120,8 @@ pub struct ControlPlaneRateLimitingService {
     /// with one of them lost.
     #[serde(default = "default_control_plane_rate_limiting_service_replicas")]
     pub replicas: i32,
-    /// Resources is each pod's compute resources.
+    /// Resources is each pod's compute resources, of cpu, memory and
+    /// ephemeral-storage alone, none negative: a pod uses no other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<ControlPlaneRateLimitingServiceResources>,
     /// Shards is how many shards the keys are split into, fixed while the
@@ -129,7 +130,8 @@ pub struct ControlPlaneRateLimitingService {
     pub shards: i32,
 }
 
-/// Resources is each pod's compute resources.
+/// Resources is each pod's compute resources, of cpu, memory and
+/// ephemeral-storage alone, none negative: a pod uses no other.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct ControlPlaneRateLimitingServiceResources {
     /// Limits is the most of each resource a pod may use.
