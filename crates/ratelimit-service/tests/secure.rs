@@ -112,11 +112,12 @@ async fn serve_at(
     )
     .unwrap();
     let (refusing, told) = mpsc::unbounded_channel();
-    let handshakes = Handshakes::new();
+    let counts = secure::Listening::secured(None, || 0);
+    let handshakes = Arc::clone(&counts.handshakes);
     tokio::spawn(secure::serve(
         listener,
         tls,
-        Arc::clone(&handshakes),
+        counts,
         Stalls::new(Duration::from_secs(10), |_| {}),
         StoreServer::new(pod),
         move |refused| {
@@ -231,8 +232,10 @@ async fn a_pod_served_plain_takes_any_call() {
     .unwrap();
     tokio::spawn(secure::serve_plain(
         listener,
+        secure::Listening::plain(None, || 0),
         Stalls::new(Duration::from_secs(10), |_| {}),
         StoreServer::new(pod),
+        |_| {},
         std::future::pending(),
     ));
     decide(&address, &Dial::Plain).await.unwrap();

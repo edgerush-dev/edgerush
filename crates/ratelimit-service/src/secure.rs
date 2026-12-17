@@ -35,7 +35,15 @@
 //! let go of too, counted and said (`edgerush_control_service::stalls`): hyper lets go of
 //! one whose ping went unanswered by writing a GOAWAY, which a caller that reads nothing
 //! never lets be written, so that it was held for as long as its caller kept it (#868).
+//!
+//! Served either way, the connections held are counted and held to a most
+//! ([`connections`], #858). With TLS a caller is counted once its
+//! handshake has said what it is, the data planes' apart from the store's own, and one past
+//! its kind's most is refused there, `full`, with no wait for its preface. Plain, where
+//! nothing tells a caller's kind, each is counted as it is accepted, one most for all, and
+//! one past it closed at once. None held is ended for one refused.
 
+use crate::connections::{self, Connections, Kind};
 use crate::grpc::CALL_TIMEOUT;
 use boring::ssl::{SslAcceptor, SslConnector, SslRef};
 use edgerush_certificates::{Identity, spiffe_id};
@@ -365,6 +373,39 @@ async fn read(path: &Path) -> Result<String, FilesError> {
         })
 }
 
+/// What a pod's listener counts: its handshakes and those it refused, and the connections it
+/// holds, each kind against its most.
+#[derive(Debug, Clone)]
+pub struct Listening {
+    /// Its handshakes, served with TLS, and the connections it refused, by why.
+    pub handshakes: Arc<Handshakes>,
+    /// The connections it holds, by kind.
+    pub connections: Arc<Connections>,
+}
+
+impl Listening {
+    /// A listener's served with TLS ([`serve`]): none counted yet, its connections' mosts
+    /// from the pod's memory limit `memory`, in bytes, and from how many pods `pods` says
+    /// the table it has committed names ([`Connections::secured`]).
+    #[must_use]
+    pub fn secured(memory: Option<u64>, pods: impl Fn() -> usize + Send + Sync + 'static) -> Self {
+        Self {
+            handshakes: Handshakes::new(),
+            connections: Connections::secured(memory, pods),
+        }
+    }
+
+    /// A listener's served plain ([`serve_plain`]): as [`Self::secured`], one most for
+    /// every caller ([`Connections::plain`]).
+    #[must_use]
+    pub fn plain(memory: Option<u64>, pods: impl Fn() -> usize + Send + Sync + 'static) -> Self {
+        Self {
+            handshakes: Handshakes::new(),
+            connections: Connections::plain(memory, pods),
+        }
+    }
+}
+
 /// How many connections taken, with TLS their handshakes done, wait for the server to take
 /// them.
 const WAITING: usize = 16;
@@ -398,9 +439,11 @@ impl Pings {
 
 /// Serves `service` on `listener` with TLS until `stop`, each connection with the latest of
 /// `tls`, so that certificates replaced serve the next, its handshake, HTTP/2's preface
-/// included, taken as [`handshakes`] has it, counted in `handshakes`, and each of its
-/// requests told who called. Connections refused, in their handshake or for an ID it does
-/// not serve, are told to `refused` as [`handshakes::accept`] tells them. Each is pinged once 30 s have passed with no request
+/// included, taken as [`handshakes`] has it, counted in `counts`, and each of its
+/// requests told who called. Each is counted among those held, by its caller's kind, from
+/// when its handshake says who called until the server drops it. Connections refused, in
+/// their handshake, for an ID it does not serve or as the most of their kind are held, are
+/// told to `refused` as [`handshakes::accept`] tells them. Each is pinged once 30 s have passed with no request
 /// read from it, and let go of if not answered within 10 s; and let go of if its socket
 /// takes nothing written to it for as long as `stalls` gives it, counted and told there.
 /// Told to stop, it gives its connections a caller's own time to call to end
@@ -412,7 +455,7 @@ impl Pings {
 pub async fn serve<S>(
     listener: TcpListener,
     tls: watch::Receiver<Arc<PodTls>>,
-    handshakes: Arc<Handshakes>,
+    counts: Listening,
     stalls: Arc<Stalls>,
     service: S,
     refused: impl Fn(Refused) + Send + Sync + 'static,
@@ -430,10 +473,7 @@ where
         + 'static,
     S::Future: Send + 'static,
 {
-    serve_pinged(
-        listener, tls, handshakes, stalls, service, refused, stop, PINGS,
-    )
-    .await
+    serve_pinged(listener, tls, counts, stalls, service, refused, stop, PINGS).await
 }
 
 /// [`serve`], its connections pinged as `pings` has it.
@@ -444,7 +484,7 @@ where
 async fn serve_pinged<S>(
     listener: TcpListener,
     tls: watch::Receiver<Arc<PodTls>>,
-    handshakes: Arc<Handshakes>,
+    counts: Listening,
     stalls: Arc<Stalls>,
     service: S,
     refused: impl Fn(Refused) + Send + Sync + 'static,
@@ -464,12 +504,22 @@ where
     S::Future: Send + 'static,
 {
     let (secured, incoming) = mpsc::channel(WAITING);
-    // A caller it does not serve is refused at once, with no wait for its preface.
-    let check =
-        |tls: &PodTls, ssl: &SslRef| tls.caller(ssl).map_err(|why| Refusal::new(Why::Id, why));
+    let Listening {
+        handshakes,
+        connections,
+    } = counts;
+    // A caller it does not serve, or one past the most of its kind, is refused at once, with
+    // no wait for its preface.
+    let check = move |tls: &PodTls, ssl: &SslRef| {
+        let caller = tls.caller(ssl).map_err(|why| Refusal::new(Why::Id, why))?;
+        let held = connections
+            .take(Kind::from(caller))
+            .map_err(|full| Refusal::new(Why::Full, full.to_string()))?;
+        Ok((caller, held))
+    };
     let open = Open::new();
     let counting = open.clone();
-    let hand = move |stream, caller: Caller, peer| {
+    let hand = move |stream, (caller, held): (Caller, connections::Held), peer| {
         let secured = secured.clone();
         let one = Secured {
             stream: Watched::new(
@@ -484,6 +534,7 @@ where
                 stream: One::default(),
             },
             _counted: counting.one(),
+            _held: held,
         };
         async move {
             let _stopped = secured.send(Ok(one)).await;
@@ -527,8 +578,10 @@ impl Acceptor for PodTls {
 }
 
 /// Serves `service` on `listener` plain until `stop`: any call from anyone, its requests
-/// told no caller. A connection whose HTTP/2 preface has not come within a caller's own
-/// time to call of its accept is let go of, uncounted; each is pinged as [`serve`] pings
+/// told no caller. Each connection is counted among those held from its accept, one most
+/// for all in `counts`; one past it is closed at once, counted there as refused `full` and
+/// told to `refused`. A connection whose HTTP/2 preface has not come within a caller's own
+/// time to call of its accept is let go of, and not said; each is pinged as [`serve`] pings
 /// its own, let go of as its own are when its socket takes nothing, counted and told in
 /// `stalls`, and at a stop waited for as [`serve`] waits for its own.
 ///
@@ -537,8 +590,10 @@ impl Acceptor for PodTls {
 /// When gRPC's server fails.
 pub async fn serve_plain<S>(
     listener: TcpListener,
+    counts: Listening,
     stalls: Arc<Stalls>,
     service: S,
+    refused: impl Fn(Refused) + Send + Sync + 'static,
     stop: impl Future<Output = ()>,
 ) -> Result<Option<Left>, tonic::transport::Error>
 where
@@ -553,14 +608,16 @@ where
         + 'static,
     S::Future: Send + 'static,
 {
-    serve_plain_pinged(listener, stalls, service, stop, PINGS).await
+    serve_plain_pinged(listener, counts, stalls, service, refused, stop, PINGS).await
 }
 
 /// [`serve_plain`], its connections pinged as `pings` has it.
 async fn serve_plain_pinged<S>(
     listener: TcpListener,
+    counts: Listening,
     stalls: Arc<Stalls>,
     service: S,
+    refused: impl Fn(Refused) + Send + Sync + 'static,
     stop: impl Future<Output = ()>,
     pings: Pings,
 ) -> Result<Option<Left>, tonic::transport::Error>
@@ -579,9 +636,19 @@ where
     let (taken, incoming) = mpsc::channel(WAITING);
     let open = Open::new();
     let counting = open.clone();
+    let refused: Arc<handshakes::Told> = Arc::new(refused);
     let accepting = tokio::spawn(async move {
         loop {
             let (socket, peer) = accept::next(|| listener.accept()).await;
+            // Nothing tells its kind: held or refused as it comes, and closed if refused.
+            let held = match counts.connections.take(Kind::Any) {
+                Ok(held) => held,
+                Err(full) => {
+                    let refusal = Refusal::new(Why::Full, full.to_string());
+                    counts.handshakes.refuse(refusal, peer, &refused);
+                    continue;
+                }
+            };
             let due = Instant::now() + CALL_TIMEOUT;
             let _nodelay = socket.set_nodelay(true);
             let taken = taken.clone();
@@ -598,6 +665,7 @@ where
                             stream: One::default(),
                         },
                         _counted: counting.one(),
+                        _held: held,
                     };
                     let _stopped = taken.send(Ok(one)).await;
                 }
@@ -631,6 +699,8 @@ struct Secured {
     called: Called,
     /// Its place among the server's open connections, given up as the server drops it.
     _counted: Counted,
+    /// Its place among the connections of its kind the listener holds.
+    _held: connections::Held,
 }
 
 /// A connection served plain, its preface come, its writes watched: told no caller, where
@@ -640,6 +710,8 @@ struct Plain {
     called: Called,
     /// Its place among the server's open connections, given up as the server drops it.
     _counted: Counted,
+    /// Its place among the connections the listener holds.
+    _held: connections::Held,
 }
 
 impl Connected for Plain {

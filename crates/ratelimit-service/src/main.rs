@@ -70,7 +70,7 @@
 use boring::ssl::SslConnector;
 use edgerush_cluster_modes::Pod;
 use edgerush_control_service::cpus::Quota;
-use edgerush_control_service::handshakes::{self, Handshakes};
+use edgerush_control_service::handshakes;
 use edgerush_control_service::health;
 use edgerush_control_service::memory_limit::{self, Memory};
 use edgerush_control_service::metrics;
@@ -291,7 +291,7 @@ fn run(args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(serve(args, layout, cpus)) {
+    match runtime.block_on(serve(args, layout, cpus, memory)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("edgerush-ratelimit-service: {error}");
@@ -304,6 +304,7 @@ async fn serve(
     args: PodSettings,
     layout: Layout,
     cpus: Cpus,
+    memory: Memory,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let tls = match &args.tls {
         Some(files) => Some(secured(files.clone()).await?),
@@ -324,7 +325,7 @@ async fn serve(
     let stop = Running {
         listener,
         serving,
-        handshakes: Handshakes::new(),
+        memory,
         // Said as its refusals are, at most once a minute (#868).
         stalls: Stalls::new(stalls::WITHIN, |stalled| {
             eprintln!("edgerush-ratelimit-service: {stalled}");
@@ -378,8 +379,9 @@ fn bound(
 struct Running {
     listener: TcpListener,
     serving: Option<watch::Receiver<Arc<PodTls>>>,
-    /// Its connections in their handshake, served with TLS.
-    handshakes: Arc<Handshakes>,
+    /// The memory limit its cgroup sets it, which the most data planes' connections it holds
+    /// follows (#858).
+    memory: Memory,
     /// Its connections let go of for their writes, served with TLS or plain.
     stalls: Arc<Stalls>,
     /// Where its metrics are scraped, if anywhere.
@@ -397,14 +399,22 @@ impl Running {
     async fn run(self, pod: StorePod) -> Result<(), Box<dyn std::error::Error>> {
         // Its readiness probe's connections, shown with its metrics where it answers one.
         let probes = self.health.as_ref().map(|_| health::Connections::new());
+        // The connections its listener holds, the store's own sized by the table the pod
+        // has committed (#858).
+        let pods = {
+            let pod = pod.clone();
+            move || pod.pods()
+        };
+        let counts = match self.serving {
+            Some(_) => secure::Listening::secured(self.memory.bytes(), pods),
+            None => secure::Listening::plain(self.memory.bytes(), pods),
+        };
         if let Some(listener) = self.metrics {
-            // Its handshakes shown where it takes them, served with TLS.
-            let handshakes = self.serving.as_ref().map(|_| Arc::clone(&self.handshakes));
             let probes = probes.clone();
             tokio::spawn(scrape::serve_store(
                 listener,
                 pod.clone(),
-                handshakes,
+                counts.clone(),
                 Arc::clone(&self.stalls),
                 probes,
             ));
@@ -428,7 +438,7 @@ impl Running {
         let left = serve_on(
             self.listener,
             self.serving,
-            self.handshakes,
+            counts,
             self.stalls,
             service,
             stop,
@@ -499,14 +509,14 @@ async fn secured(
     Ok((serving, dialling))
 }
 
-/// Serves `service` on `listener` until `stop` resolves: with TLS if given, its handshakes
-/// counted in `handshakes`, else plain; either way its connections let go of for their
-/// writes counted in `stalls`. The connections it did not wait for as it stopped, if any
-/// ([`secure::serve`]).
+/// Serves `service` on `listener` until `stop` resolves: with TLS if given, else plain, its
+/// handshakes and the connections it holds counted in `counts`, each it refuses said, and
+/// its connections let go of for their writes counted in `stalls`. The connections it did
+/// not wait for as it stopped, if any ([`secure::serve`]).
 async fn serve_on<S>(
     listener: TcpListener,
     tls: Option<watch::Receiver<Arc<PodTls>>>,
-    handshakes: Arc<Handshakes>,
+    counts: secure::Listening,
     stalls: Arc<Stalls>,
     service: S,
     stop: impl Future<Output = ()> + Send,
@@ -523,15 +533,13 @@ where
         + 'static,
     S::Future: Send + 'static,
 {
+    let refused = |refused: secure::Refused| {
+        let peer = refused.peer;
+        eprintln!("edgerush-ratelimit-service: {peer} refused: {refused}");
+    };
     match tls {
-        Some(tls) => {
-            let refused = |refused: secure::Refused| {
-                let peer = refused.peer;
-                eprintln!("edgerush-ratelimit-service: {peer} refused: {refused}");
-            };
-            secure::serve(listener, tls, handshakes, stalls, service, refused, stop).await
-        }
-        None => secure::serve_plain(listener, stalls, service, stop).await,
+        Some(tls) => secure::serve(listener, tls, counts, stalls, service, refused, stop).await,
+        None => secure::serve_plain(listener, counts, stalls, service, refused, stop).await,
     }
 }
 
@@ -798,7 +806,7 @@ mod tests {
         let running = Running {
             listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
             serving: None,
-            handshakes: Handshakes::new(),
+            memory: Memory::NoLimit,
             stalls: Stalls::new(stalls::WITHIN, |_| {}),
             metrics: None,
             health: None,
@@ -848,7 +856,7 @@ mod tests {
         let probed_at = health.local_addr().unwrap();
         let running = Running {
             listener: listener().await,
-            handshakes: Handshakes::new(),
+            memory: Memory::NoLimit,
             stalls: Stalls::new(stalls::WITHIN, |_| {}),
             serving: None,
             metrics: Some(metrics),

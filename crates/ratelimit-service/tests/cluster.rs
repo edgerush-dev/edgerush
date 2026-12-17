@@ -1857,7 +1857,7 @@ async fn a_pods_readiness_and_scrape_are_served_as_its_store_has_them() {
     tokio::spawn(scrape::serve_store(
         listener,
         cluster.pod(1).clone(),
-        None,
+        edgerush_ratelimit_service::secure::Listening::plain(None, || 0),
         Stalls::new(stalls::WITHIN, |_| {}),
         Some(Arc::clone(&probes)),
     ));

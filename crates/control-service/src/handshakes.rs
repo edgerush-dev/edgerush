@@ -98,17 +98,21 @@ pub enum Why {
     /// Its TLS was done, and taken, but HTTP/2's preface had not come within its callers'
     /// own time (#852): a caller the authorities vouch for, sending nothing.
     Preface,
+    /// Its listener held the most connections of its kind already (#858): refused once its
+    /// handshake had said what it is, none held ended for it.
+    Full,
 }
 
 impl Why {
     /// Every why, in the order the metrics show them.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::TimedOut,
         Self::Closed,
         Self::Certificate,
         Self::Id,
         Self::Tls,
         Self::Preface,
+        Self::Full,
     ];
 
     /// Its name in the metrics' `why` label.
@@ -121,6 +125,7 @@ impl Why {
             Self::Id => "id",
             Self::Tls => "tls",
             Self::Preface => "preface",
+            Self::Full => "full",
         }
     }
 
@@ -309,9 +314,11 @@ impl Handshakes {
         self.refused[why.index()].load(Ordering::Relaxed)
     }
 
-    /// Counts `refusal`, from `peer`, and tells it to `told` as [`Tellings`] has it: now, or
-    /// with the others of its why once they are due.
-    fn refuse(&self, refusal: Refusal, peer: SocketAddr, told: &Arc<Told>) {
+    /// Counts `refusal`, from `peer`, and tells it to `told`: now, or with the others of its
+    /// why once they are due ([`TOLD_AGAIN`]). [`accept()`] refuses its own so; a
+    /// listener that takes its connections without it, a pod's served plain, refuses through
+    /// this the ones past the most it holds.
+    pub fn refuse(&self, refusal: Refusal, peer: SocketAddr, told: &Arc<Told>) {
         let why = refusal.why;
         self.refused[why.index()].fetch_add(1, Ordering::Relaxed);
         let told = Arc::clone(told);
@@ -382,20 +389,45 @@ pub fn exposition(prefix: &str, listeners: &[(&[(&str, &str)], &Handshakes)]) ->
     for (labels, handshakes) in listeners {
         scrape.sample(&name, labels, handshakes.paused());
     }
+    refused_family(&mut scrape, prefix, listeners, &Why::ALL);
+    scrape.finish()
+}
+
+/// Of [`exposition`]'s metrics, `<prefix>_handshakes_refused_total` alone, and of it the
+/// `whys` given: what a listener that takes its connections with no handshake shows, a pod's
+/// served plain, which refuses only those past the most it holds ([`Why::Full`]).
+#[must_use]
+pub fn refusals(
+    prefix: &str,
+    listeners: &[(&[(&str, &str)], &Handshakes)],
+    whys: &[Why],
+) -> String {
+    let mut scrape = Exposition::new();
+    refused_family(&mut scrape, prefix, listeners, whys);
+    scrape.finish()
+}
+
+/// `<prefix>_handshakes_refused_total` for `listeners`, a sample for each of `whys`.
+fn refused_family(
+    scrape: &mut Exposition,
+    prefix: &str,
+    listeners: &[(&[(&str, &str)], &Handshakes)],
+    whys: &[Why],
+) {
     let name = format!("{prefix}_handshakes_refused_total");
     let help = "Connections refused in their handshake, or once secured, by why: timed_out, TLS \
                 not done within their callers' own time; closed, by their caller; certificate, \
                 none or one not vouched for; id, one carrying an ID not taken; tls, any other \
-                failure of TLS; preface, TLS done but no HTTP/2 preface within that time.";
+                failure of TLS; preface, TLS done but no HTTP/2 preface within that time; full, \
+                the most connections of its kind held already.";
     scrape.family(&name, Kind::Counter, help);
     for (labels, handshakes) in listeners {
-        for why in Why::ALL {
+        for &why in whys {
             let mut labelled = labels.to_vec();
             labelled.push(("why", why.label()));
             scrape.sample(&name, &labelled, handshakes.refused(why));
         }
     }
-    scrape.finish()
 }
 
 /// A connection's place, counted under way until it is dropped with the connection's

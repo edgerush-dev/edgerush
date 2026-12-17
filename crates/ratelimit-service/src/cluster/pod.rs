@@ -340,6 +340,8 @@ pub struct StorePod {
     counts: Arc<Counts>,
     refusals: Arc<Refusals>,
     skewed: Arc<AtomicUsize>,
+    /// The pods in the table it has committed, none before one, as its task last said.
+    pods: Arc<AtomicUsize>,
     load: Arc<Load>,
     ready: watch::Receiver<bool>,
     /// The data planes' streams refused as their connection held its one already (#858).
@@ -355,6 +357,7 @@ impl Clone for StorePod {
             counts: Arc::clone(&self.counts),
             refusals: Arc::clone(&self.refusals),
             skewed: Arc::clone(&self.skewed),
+            pods: Arc::clone(&self.pods),
             load: Arc::clone(&self.load),
             ready: self.ready.clone(),
             streams: Arc::clone(&self.streams),
@@ -484,6 +487,7 @@ impl StorePod {
         let (commands, received) = mpsc::channel(RECEIVED_WAITING);
         let counts = Arc::new(Counts::default());
         let skewed = Arc::new(AtomicUsize::new(0));
+        let pods = Arc::new(AtomicUsize::new(0));
         let load = Arc::new(Load::default());
         let (readiness, ready) = watch::channel(false);
         let pod = Self {
@@ -493,6 +497,7 @@ impl StorePod {
             counts: Arc::clone(&counts),
             refusals: Arc::default(),
             skewed: Arc::clone(&skewed),
+            pods: Arc::clone(&pods),
             load: Arc::clone(&load),
             ready,
             streams: streams::Refused::new(),
@@ -513,6 +518,7 @@ impl StorePod {
             skews: SkewWarnings::default(),
             lapses: LapseWarnings::default(),
             skewed,
+            pods,
             readiness: Readiness(readiness),
             clients: BTreeMap::new(),
             next_client: CLIENTS,
@@ -559,6 +565,14 @@ impl StorePod {
     #[must_use]
     pub fn skewed(&self) -> usize {
         self.skewed.load(Ordering::Relaxed)
+    }
+
+    /// The pods in the table it has committed, as its task said at its last tick: none
+    /// before it has one, while its store is being formed. What its listener sizes the
+    /// store's own connections by, which no file of the pod's says (#858).
+    #[must_use]
+    pub fn pods(&self) -> usize {
+        self.pods.load(Ordering::Relaxed)
     }
 
     /// What its scrape shows of it, read at once between messages: `None` once it has stopped.
@@ -789,6 +803,9 @@ struct Running {
     lapses: LapseWarnings,
     /// The peers skewed now, as [`StorePod::skewed`] says.
     skewed: Arc<AtomicUsize>,
+    /// The pods in the table it has committed, said at each tick, as [`StorePod::pods`]
+    /// says.
+    pods: Arc<AtomicUsize>,
     /// Whether it is ready, said at each tick, as [`StorePod::readiness`] follows.
     readiness: Readiness,
     /// The clients asking it, each with where what it tells them goes.
@@ -916,6 +933,7 @@ impl Running {
                 self.ask_seeds();
                 self.warn_skews();
                 self.warn_lapses();
+                self.count_pods();
                 self.readiness.say(self.node.store().ready(now));
             }
             Taken::Command(command) => {
@@ -1238,6 +1256,16 @@ impl Running {
         let peers = self.node.store().peers();
         self.links.retain(|peer, _| peers.contains(peer));
         self.addresses.retain(|peer, _| peers.contains(peer));
+    }
+
+    /// Says how many pods the table it has committed names, none before one.
+    fn count_pods(&self) {
+        let pods = self
+            .node
+            .store()
+            .committed()
+            .map_or(0, |table| table.members.len());
+        self.pods.store(pods, Ordering::Relaxed);
     }
 
     /// Tells of the peers whose wall clocks its store finds off past `skew_warning`: in the
@@ -1841,8 +1869,10 @@ mod tests {
         .unwrap();
         tokio::spawn(crate::secure::serve_plain(
             listener,
+            crate::secure::Listening::plain(None, || 0),
             crate::secure::Stalls::new(edgerush_control_service::stalls::WITHIN, |_| {}),
             StoreServer::new(pod.clone()),
+            |_| {},
             std::future::pending(),
         ));
         let channel = link::channel(&address, &Dial::Plain, None).unwrap();
@@ -1928,6 +1958,7 @@ mod tests {
             skews: SkewWarnings::default(),
             lapses: LapseWarnings::default(),
             skewed: Arc::default(),
+            pods: Arc::default(),
             readiness: Readiness(watch::channel(false).0),
             clients: BTreeMap::new(),
             next_client: CLIENTS,
@@ -2799,6 +2830,22 @@ mod tests {
         let drain = Taken::Command(Command::Drain(stopped));
         assert_eq!(running.turn(drain, 0), Turned::Drained);
         assert!(!*followed.borrow());
+    }
+
+    /// The pods its committed table names are said at each tick, none before a table: what
+    /// its listener sizes the store's own connections by (#858).
+    #[tokio::test]
+    async fn the_pods_in_its_committed_table_are_said_at_each_tick() {
+        let mut running = running();
+        running.turn(Taken::Tick, 0);
+        assert_eq!(running.pods.load(Ordering::Relaxed), 0);
+        let shards = running.node.store().config().shards;
+        let members = (1..=3).map(|id| (id, format!("pod-{id}:7000"))).collect();
+        let table = edgerush_cluster::table::first(&members, shards, 2, 1);
+        let told = PodMessage::Store(Message::TableReply { table });
+        running.turn(Taken::Command(Command::Receive(2, told)), 0);
+        running.turn(Taken::Tick, 0);
+        assert_eq!(running.pods.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]

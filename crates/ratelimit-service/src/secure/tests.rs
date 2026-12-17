@@ -142,8 +142,10 @@ async fn told() -> Told {
     let address = listener.local_addr().unwrap();
     tokio::spawn(serve_plain(
         listener,
+        Listening::plain(None, || 0),
         unwatched(),
         Uncalled,
+        |_refused| {},
         std::future::pending(),
     ));
     let mut stream = TcpStream::connect(address).await.unwrap();
@@ -251,7 +253,7 @@ async fn served_with_tls_a_caller_that_stops_answering_is_let_go_of() {
     tokio::spawn(serve_pinged(
         listener,
         watch::channel(Arc::new(tls)).1,
-        Handshakes::new(),
+        Listening::secured(None, || 0),
         unwatched(),
         Uncalled,
         |_refused| {},
@@ -284,8 +286,10 @@ async fn served_plain_a_caller_that_stops_answering_is_let_go_of() {
     let address = listener.local_addr().unwrap();
     tokio::spawn(serve_plain_pinged(
         listener,
+        Listening::plain(None, || 0),
         unwatched(),
         Uncalled,
+        |_refused| {},
         std::future::pending(),
         SOON,
     ));
@@ -340,7 +344,10 @@ async fn served_with_tls_a_caller_short_of_its_preface_is_let_go_of_within_a_sec
     tokio::spawn(serve_pinged(
         listener,
         watch::channel(Arc::new(tls)).1,
-        Arc::clone(&handshakes),
+        Listening {
+            handshakes: Arc::clone(&handshakes),
+            connections: Connections::secured(None, || 0),
+        },
         unwatched(),
         Uncalled,
         move |refused: Refused| {
@@ -372,6 +379,128 @@ async fn served_with_tls_a_caller_short_of_its_preface_is_let_go_of_within_a_sec
     );
 }
 
+/// `stream`, HTTP/2 opened on it as a caller opens it: its preface and its settings sent.
+async fn opened<T: AsyncWrite + Unpin>(mut stream: T) -> T {
+    stream.write_all(PREFACE).await.unwrap();
+    stream.write_all(&header(0, SETTINGS, 0)).await.unwrap();
+    stream.flush().await.unwrap();
+    stream
+}
+
+/// Waits until `met`, at most [`WATCHED`]: `what` it waited for, if it never was.
+async fn until(what: &str, met: impl Fn() -> bool) {
+    let waited = tokio::time::timeout(WATCHED, async {
+        while !met() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(waited.await.is_ok(), "never: {what}");
+}
+
+/// Served with TLS, a pod holds the most data planes' connections and refuses the next
+/// once its handshake has said what it is, `full`, with no wait for its preface, counted
+/// and told; the one held is not ended for it, a pod's own connection is taken all the
+/// same, and the place of one that ends is the next data plane's (#858).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn served_with_tls_one_past_its_kinds_most_is_refused_and_the_stores_own_taken() {
+    let (tls, plane, listener) = secured_pod().await;
+    let pod = tls.connector().clone();
+    let address = listener.local_addr().unwrap();
+    let counts = Listening {
+        handshakes: Handshakes::new(),
+        connections: Connections::with(true, 1, || 1),
+    };
+    let (handshakes, connections) = (
+        Arc::clone(&counts.handshakes),
+        Arc::clone(&counts.connections),
+    );
+    let (telling, mut told) = mpsc::unbounded_channel();
+    tokio::spawn(serve(
+        listener,
+        watch::channel(Arc::new(tls)).1,
+        counts,
+        unwatched(),
+        Uncalled,
+        move |refused: Refused| {
+            let _ = telling.send((refused.refusal.why, refused.to_string()));
+        },
+        std::future::pending(),
+    ));
+    let first = opened(secure(address, &plane).await).await;
+    until("the first held", || connections.held(Kind::DataPlane) == 1).await;
+    // One past the most: closed at once, having sent no preface.
+    let started = std::time::Instant::now();
+    let refused = held(secure(address, &plane).await, started).await;
+    assert!(
+        refused < CALL_TIMEOUT,
+        "waited for its preface: {refused:?}"
+    );
+    let said = tokio::time::timeout(WATCHED, told.recv()).await;
+    let full = "the most data planes' connections are held, 1".to_owned();
+    assert_eq!(said, Ok(Some((Why::Full, full))));
+    assert_eq!(handshakes.refused(Why::Full), 1);
+    assert_eq!(connections.held(Kind::DataPlane), 1, "one held was ended");
+    // Data planes at their most keep none of the store's own out.
+    let _own = opened(secure(address, &pod).await).await;
+    until("a pod's held", || connections.held(Kind::Store) == 1).await;
+    drop(first);
+    until("the first's place back", || {
+        connections.held(Kind::DataPlane) == 0
+    })
+    .await;
+    let _next = opened(secure(address, &plane).await).await;
+    until("the next held", || connections.held(Kind::DataPlane) == 1).await;
+    assert_eq!(handshakes.refused(Why::Full), 1);
+}
+
+/// Served plain, a pod holds its most connections, whoever they are from, and closes the
+/// next at once, counted and told; none held is ended for it, and the place of one that
+/// ends is the next caller's (#858).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn served_plain_one_past_its_most_is_closed_at_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let counts = Listening {
+        handshakes: Handshakes::new(),
+        connections: Connections::with(false, 1, || 1),
+    };
+    let (handshakes, connections) = (
+        Arc::clone(&counts.handshakes),
+        Arc::clone(&counts.connections),
+    );
+    let (telling, mut told) = mpsc::unbounded_channel();
+    tokio::spawn(serve_plain(
+        listener,
+        counts,
+        unwatched(),
+        Uncalled,
+        move |refused: Refused| {
+            let _ = telling.send((refused.refusal.why, refused.to_string()));
+        },
+        std::future::pending(),
+    ));
+    let dial = || async { TcpStream::connect(address).await.unwrap() };
+    let first = opened(dial().await).await;
+    let _second = opened(dial().await).await;
+    until("two held", || connections.held(Kind::Any) == 2).await;
+    let started = std::time::Instant::now();
+    let refused = held(dial().await, started).await;
+    assert!(refused < CALL_TIMEOUT, "not closed at once: {refused:?}");
+    let said = tokio::time::timeout(WATCHED, told.recv()).await;
+    let full = "the most connections are held, 2".to_owned();
+    assert_eq!(said, Ok(Some((Why::Full, full))));
+    assert_eq!(handshakes.refused(Why::Full), 1);
+    assert_eq!(connections.held(Kind::Any), 2, "one held was ended");
+    drop(first);
+    until("the first's place back", || {
+        connections.held(Kind::Any) == 1
+    })
+    .await;
+    let _next = opened(dial().await).await;
+    until("the next held", || connections.held(Kind::Any) == 2).await;
+    assert_eq!(handshakes.refused(Why::Full), 1);
+}
+
 /// Served plain, a caller that sends no preface, or only part of it, is let go of once a
 /// caller's own time has passed from its accept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -380,8 +509,10 @@ async fn served_plain_a_caller_short_of_its_preface_is_let_go_of_within_a_second
     let address = listener.local_addr().unwrap();
     tokio::spawn(serve_plain_pinged(
         listener,
+        Listening::plain(None, || 0),
         unwatched(),
         Uncalled,
+        |_refused| {},
         std::future::pending(),
         SOON,
     ));
@@ -404,7 +535,7 @@ async fn a_stop_waits_on_no_caller_short_of_its_preface() {
     let serving = tokio::spawn(serve_pinged(
         listener,
         watch::channel(Arc::new(tls)).1,
-        Handshakes::new(),
+        Listening::secured(None, || 0),
         unwatched(),
         Uncalled,
         |_refused| {},
@@ -423,8 +554,10 @@ async fn a_stop_waits_on_no_caller_short_of_its_preface() {
     let (stop, stopped) = oneshot::channel::<()>();
     let serving = tokio::spawn(serve_plain_pinged(
         listener,
+        Listening::plain(None, || 0),
         unwatched(),
         Uncalled,
+        |_refused| {},
         async {
             let _ = stopped.await;
         },
@@ -501,8 +634,10 @@ where
     let (stop, stopped) = oneshot::channel::<()>();
     let serving = tokio::spawn(serve_plain_pinged(
         listener,
+        Listening::plain(None, || 0),
         unwatched(),
         service,
+        |_refused| {},
         async {
             let _ = stopped.await;
         },
@@ -544,7 +679,7 @@ async fn a_stop_gives_up_on_a_caller_that_answers_nothing() {
     let serving = tokio::spawn(serve_pinged(
         listener,
         watch::channel(Arc::new(tls)).1,
-        Handshakes::new(),
+        Listening::secured(None, || 0),
         unwatched(),
         Uncalled,
         |_refused| {},
@@ -683,7 +818,7 @@ async fn a_request_is_told_where_its_callers_connection_came_from() {
     tokio::spawn(serve_pinged(
         listener,
         watch::channel(Arc::new(tls)).1,
-        Handshakes::new(),
+        Listening::secured(None, || 0),
         unwatched(),
         Seeing(seeing.clone()),
         |_: Refused| {},
@@ -805,7 +940,7 @@ async fn served_with_tls_a_caller_that_reads_nothing_is_let_go_of() {
     tokio::spawn(serve(
         listener,
         watch::channel(Arc::new(tls)).1,
-        Handshakes::new(),
+        Listening::secured(None, || 0),
         Arc::clone(&stalls),
         Uncalled,
         |_refused| {},
@@ -829,8 +964,10 @@ async fn served_plain_a_caller_that_reads_nothing_is_let_go_of() {
     let (stalls, mut told) = told_stalls();
     tokio::spawn(serve_plain(
         listener,
+        Listening::plain(None, || 0),
         Arc::clone(&stalls),
         Uncalled,
+        |_refused| {},
         std::future::pending(),
     ));
     let dial = || async { TcpStream::connect(address).await.unwrap() };

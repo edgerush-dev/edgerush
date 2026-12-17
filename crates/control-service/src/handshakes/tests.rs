@@ -453,6 +453,33 @@ async fn a_caller_not_taken_is_refused_with_no_wait_for_its_preface() {
     listening.under_way(0).await;
 }
 
+/// A listener that takes its connections with no handshake refuses one past the most it
+/// holds through the same counts: counted by its why, told, and shown alone of the whys
+/// (#858).
+#[tokio::test]
+async fn a_refusal_made_outside_a_handshake_is_counted_told_and_shown_alone() {
+    let handshakes = Handshakes::of(MOST);
+    let (telling, mut told) = mpsc::unbounded_channel();
+    let tell: Arc<Told> = Arc::new(move |refused| {
+        let _ = telling.send(refused);
+    });
+    let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    handshakes.refuse(Refusal::new(Why::Full, "the most are held"), peer, &tell);
+    assert_eq!(handshakes.refused(Why::Full), 1);
+    let said = tokio::time::timeout(WAIT, told.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(said.refusal, Refusal::new(Why::Full, "the most are held"));
+    assert_eq!((said.peer, said.refused), (peer, 1));
+    let shown = refusals("edgerush_test", &[(&[], &*handshakes)], &[Why::Full]);
+    assert!(
+        shown.contains("\nedgerush_test_handshakes_refused_total{why=\"full\"} 1\n"),
+        "{shown}"
+    );
+    assert_eq!(shown.matches("why=").count(), 1, "{shown}");
+}
+
 /// The metrics say each listener's handshakes under way and its pauses, labelled as given.
 #[test]
 fn each_listeners_handshakes_are_shown() {

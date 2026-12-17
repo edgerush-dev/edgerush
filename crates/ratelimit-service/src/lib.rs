@@ -9,6 +9,7 @@
 //! - [`secure`]: mutual TLS, and who may call what.
 
 pub mod cluster;
+pub mod connections;
 pub mod grpc;
 pub mod scrape;
 pub mod secure;

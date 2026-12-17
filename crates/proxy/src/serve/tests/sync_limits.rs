@@ -119,7 +119,7 @@ impl Store {
                         let _ended = secure::serve(
                             listener,
                             tls,
-                            secure::Handshakes::new(),
+                            secure::Listening::secured(None, || 0),
                             secure::Stalls::new(Duration::from_secs(10), |_| {}),
                             service,
                             |_| {},

@@ -16,6 +16,8 @@
 
 use crate::cluster::mode::{BothCounted, KindCounted};
 use crate::cluster::pod::{Observed, StorePod};
+use crate::connections::Connections;
+use crate::secure::Listening;
 use bytes::Bytes;
 use edgerush_cluster_asynchronous::TurnedAway;
 use edgerush_control_service::accept;
@@ -241,24 +243,29 @@ pub fn render_store(observed: Observed) -> String {
 
 /// Serves a store `pod`'s scrape on `listener` for as long as it runs, `GET /metrics`, each
 /// connection one scrape, at most ten at once, the next waiting for one to end, each given
-/// five seconds; with its listener's `handshakes`, where it takes them, the connections it
-/// let go of for their writes (`stalls`), and its readiness probe's connections (`probes`),
+/// five seconds; with what its service's listener counts (`listening`): the connections it
+/// holds and their mosts, and its handshakes where it takes them, with TLS, or served plain
+/// the connections it refused alone; the connections it let go of for their writes
+/// (`stalls`); and its readiness probe's connections (`probes`),
 /// where it answers one.
 pub async fn serve_store(
     listener: TcpListener,
     pod: StorePod,
-    handshakes: Option<Arc<Handshakes>>,
+    listening: Listening,
     stalls: Arc<Stalls>,
     probes: Option<Arc<health::Connections>>,
 ) {
     serve_with(listener, move || {
         let pod = pod.clone();
-        let (handshakes, stalls, probes) = (handshakes.clone(), stalls.clone(), probes.clone());
+        let (listening, stalls, probes) = (listening.clone(), stalls.clone(), probes.clone());
         async move {
             let mut scrape = pod.observed().await.map(render_store)?;
             scrape.push_str(&render_streams(pod.streams()));
-            if let Some(handshakes) = handshakes {
-                scrape.push_str(&render_handshakes(&handshakes));
+            scrape.push_str(&render_connections(&listening.connections));
+            if listening.connections.is_secured() {
+                scrape.push_str(&render_handshakes(&listening.handshakes));
+            } else {
+                scrape.push_str(&render_refused_full(&listening.handshakes));
             }
             scrape.push_str(&render_stalls(&stalls));
             if let Some(probes) = probes {
@@ -288,6 +295,43 @@ pub fn render_stalls(stalls: &Stalls) -> String {
 #[must_use]
 pub fn render_streams(refused: &streams::Refused) -> String {
     streams::exposition("edgerush_rate_limit_pod", &[(&[], refused)])
+}
+
+/// The connections a pod's listener holds, by kind, and the most of each it holds (#858):
+/// shown as each most follows the pod's memory limit or its table, and is in no file of its
+/// own.
+#[must_use]
+pub fn render_connections(connections: &Connections) -> String {
+    let mut scrape = Exposition::new();
+    let name = "edgerush_rate_limit_pod_connections";
+    let help = "Connections its service's listener holds, by kind: data_plane, a data \
+                plane's; store, another pod's or the controller's; any, served plain, where \
+                nothing tells a caller's kind.";
+    scrape.family(name, Kind::Gauge, help);
+    for kind in connections.kinds() {
+        scrape.sample(name, &[("kind", kind.label())], connections.held(*kind));
+    }
+    let name = "edgerush_rate_limit_pod_connections_most";
+    let help = "The most connections of each kind its listener holds, one past it refused \
+                (edgerush_rate_limit_pod_handshakes_refused_total, why full): the data planes' \
+                an eighth of the pod's memory limit at 512 KiB each, the store's own six a pod \
+                in its table and sixteen over, at least 32; served plain, the two added.";
+    scrape.family(name, Kind::Gauge, help);
+    for kind in connections.kinds() {
+        scrape.sample(name, &[("kind", kind.label())], connections.most(*kind));
+    }
+    scrape.finish()
+}
+
+/// The connections a pod served plain refused as it held the most (#858): of a listener's
+/// refusals, the one why it has, as it takes no handshake.
+#[must_use]
+pub fn render_refused_full(handshakes: &Handshakes) -> String {
+    handshakes::refusals(
+        "edgerush_rate_limit_pod",
+        &[(&[], handshakes)],
+        &[handshakes::Why::Full],
+    )
 }
 
 /// What a pod's listener's handshakes come to: those under way, the times it stopped
@@ -403,6 +447,49 @@ mod tests {
             shown.contains("\nedgerush_rate_limit_pod_connections_stalled_total 0\n"),
             "{shown}"
         );
+    }
+
+    /// The connections a pod's listener holds and the most of each, by kind (#858): with
+    /// TLS the data planes' and the store's own, which follows its table.
+    #[test]
+    fn a_pods_connections_and_their_mosts_are_shown_by_kind() {
+        let connections = Connections::secured(Some(256 << 20), || 3);
+        let _held = connections
+            .take(crate::connections::Kind::DataPlane)
+            .unwrap();
+        let shown = render_connections(&connections);
+        for line in [
+            "# TYPE edgerush_rate_limit_pod_connections gauge\n",
+            "\nedgerush_rate_limit_pod_connections{kind=\"data_plane\"} 1\n",
+            "\nedgerush_rate_limit_pod_connections{kind=\"store\"} 0\n",
+            "# TYPE edgerush_rate_limit_pod_connections_most gauge\n",
+            "\nedgerush_rate_limit_pod_connections_most{kind=\"data_plane\"} 64\n",
+            "\nedgerush_rate_limit_pod_connections_most{kind=\"store\"} 34\n",
+        ] {
+            assert!(shown.contains(line), "{line}: {shown}");
+        }
+        assert!(!shown.contains("kind=\"any\""), "{shown}");
+    }
+
+    /// Served plain a pod shows one kind, and of its refusals those past its most alone: it
+    /// takes no handshake to count (#858).
+    #[test]
+    fn a_plain_pods_connections_are_one_kind_and_its_refusals_those_past_its_most() {
+        let connections = Connections::plain(Some(256 << 20), || 3);
+        let shown = render_connections(&connections);
+        for line in [
+            "\nedgerush_rate_limit_pod_connections{kind=\"any\"} 0\n",
+            "\nedgerush_rate_limit_pod_connections_most{kind=\"any\"} 98\n",
+        ] {
+            assert!(shown.contains(line), "{line}: {shown}");
+        }
+        assert!(!shown.contains("kind=\"store\""), "{shown}");
+        let shown = render_refused_full(&Handshakes::new());
+        assert!(
+            shown.contains("\nedgerush_rate_limit_pod_handshakes_refused_total{why=\"full\"} 0\n"),
+            "{shown}"
+        );
+        assert_eq!(shown.matches("why=").count(), 1, "{shown}");
     }
 
     /// The data planes' streams a pod refused, under its own name (#858).

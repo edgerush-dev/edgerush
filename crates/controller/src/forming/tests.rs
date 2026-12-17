@@ -293,8 +293,15 @@ impl Pods {
             let service = StoreServer::new(pod.clone());
             tokio::spawn(async move {
                 let stalls = secure::Stalls::new(Duration::from_secs(10), |_| {});
-                let _ended =
-                    secure::serve_plain(listener, stalls, service, std::future::pending()).await;
+                let _ended = secure::serve_plain(
+                    listener,
+                    secure::Listening::plain(None, || 0),
+                    stalls,
+                    service,
+                    |_| {},
+                    std::future::pending(),
+                )
+                .await;
             });
             pods.push(pod);
         }
