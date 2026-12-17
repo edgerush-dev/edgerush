@@ -45,7 +45,7 @@
 //! each mode counts at `pod.metrics`, says at `/ready` whether it is ready at `pod.health`, a
 //! listener of its own (`edgerush_control_service::health`) so that the metrics' few
 //! connections at once, held open by whoever reaches them, cannot keep its readiness probe
-//! out (#830), and, told to stop, hands its shards on before it does. Should its store's task end untold, which only a panic does, the pod ends
+//! out (#830), and, told to stop, hands its shards on before it does. Should its store's task end untold, or before it has drained, which only a panic does, the pod ends
 //! too, failed, for Kubernetes to restart it. `keys.max_bytes` is what its keys of both modes may hold, past which those
 //! that may be forgotten soonest are evicted, whatever their mode: never more than half the
 //! memory limit its cgroup sets it, which it reads as it starts and says with the cap it runs
@@ -392,7 +392,8 @@ struct Running {
 impl Running {
     /// Serves `pod`, its metrics and its readiness too where either is said, until told to
     /// stop: it then hands its shards on while it still serves, and stops once drained. A
-    /// store's task that ends untold ends it too, failed ([`until_ended`]).
+    /// store's task that ends untold, or before it has drained, ends it too, failed
+    /// ([`until_ended`]).
     async fn run(self, pod: StorePod) -> Result<(), Box<dyn std::error::Error>> {
         // Its readiness probe's connections, shown with its metrics where it answers one.
         let probes = self.health.as_ref().map(|_| health::Connections::new());
@@ -439,7 +440,7 @@ impl Running {
             eprintln!("edgerush-ratelimit-service: {left}");
         }
         if ended.await == Ok(Ended::StoreGone) {
-            return Err("its store's task ended without being told to stop".into());
+            return Err("its store's task ended without draining".into());
         }
         Ok(())
     }
@@ -450,19 +451,23 @@ impl Running {
 enum Ended {
     /// Told to stop, and drained.
     Drained,
-    /// Its store's task ended untold.
+    /// Its store's task ended untold, or before it had drained.
     StoreGone,
 }
 
 /// Waits until `pod` is to stop serving: told to stop, by `told`, and then drained; or its
-/// store's task ended untold, which only a panic does, so that the process ends failed, for
-/// Kubernetes to restart it, rather than serve with no store, never ready again (#616).
+/// store's task ended untold, or before it had drained, which only a panic does, so that the
+/// process ends failed: for Kubernetes to restart it, rather than serve with no store, never
+/// ready again (#616), and, told to stop, rather than say it drained (#878).
 async fn until_ended(pod: &StorePod, told: impl Future<Output = ()>) -> Ended {
     tokio::select! {
         () = told => {
             eprintln!("edgerush-ratelimit-service: draining");
-            pod.drain().await;
-            Ended::Drained
+            if pod.drain().await {
+                Ended::Drained
+            } else {
+                Ended::StoreGone
+            }
         }
         () = pod.ended() => Ended::StoreGone,
     }
@@ -761,6 +766,27 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(5), until_ended(&pod, async {})).await;
             assert_eq!(ended, Ok(Ended::Drained), "apart: {apart}");
             assert!(!pod.ready().await, "apart: {apart}: still serving");
+        }
+    }
+
+    /// Told to stop as its store's task panics, a pod ends failed, as it does serving: not
+    /// as drained, which it is not (#878).
+    #[tokio::test]
+    async fn a_pod_whose_store_panics_as_it_is_told_to_stop_ends_failed() {
+        for apart in [false, true] {
+            let pod = lone(apart);
+            // Told once the panic is on its way to the store's task, which takes it before
+            // the drain.
+            let told = async {
+                let mut panicking = std::pin::pin!(pod.with::<()>(|_, _| panic!("a store gone")));
+                std::future::poll_fn(|cx| {
+                    let _sent = panicking.as_mut().poll(cx);
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            };
+            let ended = tokio::time::timeout(Duration::from_secs(5), until_ended(&pod, told)).await;
+            assert_eq!(ended, Ok(Ended::StoreGone), "apart: {apart}");
         }
     }
 

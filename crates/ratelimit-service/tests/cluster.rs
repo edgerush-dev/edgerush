@@ -604,7 +604,7 @@ async fn rollout(pods: NodeId, step: usize) {
                 "pod {id} ready holding {held} of {share} shards"
             );
         }
-        let drains: Vec<(NodeId, JoinHandle<()>)> = going
+        let drains: Vec<(NodeId, JoinHandle<bool>)> = going
             .iter()
             .map(|id| {
                 let pod = cluster.pod(*id).clone();
@@ -613,7 +613,10 @@ async fn rollout(pods: NodeId, step: usize) {
             .collect();
         for (id, drain) in drains {
             let stopped = tokio::time::timeout(DRAINED, drain).await;
-            assert!(stopped.is_ok(), "pod {id} not stopped within {DRAINED:?}");
+            assert!(
+                matches!(stopped, Ok(Ok(true))),
+                "pod {id} not drained within {DRAINED:?}: {stopped:?}"
+            );
             cluster.gone(id);
             live.lock().unwrap().remove(&id);
         }
@@ -1020,7 +1023,7 @@ async fn pods_none_is_left_to_take_from_stop_when_told() {
     let _shared = ALONE.read().await;
     for count in [1, 3] {
         let cluster = ready(count).await;
-        let drains: Vec<(NodeId, JoinHandle<()>)> = (1..=count)
+        let drains: Vec<(NodeId, JoinHandle<bool>)> = (1..=count)
             .map(|id| {
                 let pod = cluster.pod(id).clone();
                 (id, tokio::spawn(async move { pod.drain().await }))
@@ -1029,11 +1032,28 @@ async fn pods_none_is_left_to_take_from_stop_when_told() {
         for (id, drain) in drains {
             let stopped = tokio::time::timeout(DRAINED, drain).await;
             assert!(
-                stopped.is_ok(),
-                "pod {id} of {count} not stopped within {DRAINED:?}"
+                matches!(stopped, Ok(Ok(true))),
+                "pod {id} of {count} not drained within {DRAINED:?}: {stopped:?}"
             );
         }
     }
+}
+
+/// A pod whose store's task panics while it drains says it did not drain, so that its
+/// process ends failed rather than as drained (#878).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_whose_store_panics_while_it_drains_has_not_drained() {
+    let _shared = ALONE.read().await;
+    let cluster = ready(3).await;
+    let pod = cluster.pod(1);
+    let (drained, gone) = tokio::join!(tokio::time::timeout(DRAINED, pod.drain()), async {
+        // Sent behind the drain, and so taken in the turn after it: long before its
+        // shards are handed on, which takes the table's commits.
+        tokio::task::yield_now().await;
+        pod.with::<()>(|_, _| panic!("a store gone")).await
+    });
+    assert_eq!(gone, None);
+    assert_eq!(drained.ok(), Some(false));
 }
 
 /// A request reaching a pod not its key's owner, forwarding on, is forwarded to the owner and
@@ -1923,7 +1943,7 @@ async fn a_pod_drained_or_stopped_is_not_ready() {
         );
         let gone = tokio::time::timeout(DRAINED, async {
             if drained {
-                pod.drain().await;
+                assert!(pod.drain().await, "pod {id} did not drain");
             } else {
                 pod.stop().await;
             }
