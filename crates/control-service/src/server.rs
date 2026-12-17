@@ -3,6 +3,7 @@
 use crate::client::DIAL;
 use crate::handshakes::{self, Handshakes, Refused, Told};
 use crate::preface::Prefaced;
+use crate::stopping::{self, Counted, Left, Open};
 use crate::{Prost, Received, SERVICE, SUBSCRIBE};
 use boring::ssl::{SslAcceptor, SslRef};
 use edgerush_certificates::spiffe_id;
@@ -194,7 +195,9 @@ pub enum ServeError {
 /// however long that takes, so that one reconnecting keeps those it holds (03 §6). A data plane `served` does not serve is refused, with
 /// why, as it dials or once `served` no longer serves it. Each connection takes the latest
 /// of `tls`, so that certificates replaced serve the next, and its handshake as
-/// [`handshakes`] has it, counted in `handshakes`. Streams end as it stops.
+/// [`handshakes`] has it, counted in `handshakes`. Streams end as it stops, and its
+/// connections are given a data plane's own time to dial, 5 s, to end after them
+/// ([`stopping`]): those it did not wait for, if a caller held any open.
 ///
 /// # Errors
 ///
@@ -207,46 +210,65 @@ pub async fn serve(
     gateway: watch::Receiver<Option<Arc<[IpAddr]>>>,
     heard: impl Fn(SocketAddr, Heard) + Send + Sync + 'static,
     stop: impl Future<Output = ()> + Send,
-) -> Result<(), ServeError> {
+) -> Result<Option<Left>, ServeError> {
     let heard: Arc<dyn Fn(SocketAddr, Heard) + Send + Sync> = Arc::new(heard);
     // Nothing is sent on it: each stream ends once it is dropped.
-    let (stopping, stopped) = watch::channel(());
+    let (ending, stopped) = watch::channel(());
     let (secured, incoming) = mpsc::channel(WAITING);
     let refused: Arc<Told> = {
         let heard = heard.clone();
         Arc::new(move |refused: Refused| heard(refused.peer, Heard::Refused(refused)))
     };
-    let accepting = tokio::spawn(accept(listener, tls, handshakes, secured, refused));
+    let open = Open::new();
+    let accepting = tokio::spawn(accept(
+        listener,
+        tls,
+        handshakes,
+        secured,
+        refused,
+        open.clone(),
+    ));
     let service = Control {
         served,
         gateway,
         stopped,
         heard,
     };
+    let (stop, told) = stopping::telling(async move {
+        stop.await;
+        // A stream lasts as long as its data plane keeps it: each is ended, so that
+        // the server's own shutdown, which waits for them, can end.
+        drop(ending);
+    });
     let served = tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
-        .serve_with_incoming_shutdown(service, Received(incoming), async move {
-            stop.await;
-            // A stream lasts as long as its data plane keeps it: each is ended, so that
-            // the server's own shutdown, which waits for them, can end.
-            drop(stopping);
-        })
-        .await;
+        .serve_with_incoming_shutdown(service, Received(incoming), stop);
+    let served = stopping::within(served, told, DIAL).await;
     accepting.abort();
-    Ok(served?)
+    match served {
+        Some(served) => {
+            served?;
+            Ok(None)
+        }
+        // A caller that answers nothing, or holds a stream it says nothing on, is not
+        // waited for: its connection ends with the process.
+        None => Ok(open.left(DIAL)),
+    }
 }
 
 /// Takes each connection through its handshake as [`handshakes::accept`] does, its HTTP/2
 /// preface included, given its callers' own time to dial, [`DIAL`], each secured sent to
-/// `secured` with where it came from and the ID its certificate carries; a handshake that
-/// fails is told to `refused`, as [`handshakes::accept`] tells it.
+/// `secured` with where it came from and the ID its certificate carries, and counted in
+/// `open` from then until the server drops it; a handshake that fails is told to `refused`,
+/// as [`handshakes::accept`] tells it.
 pub(crate) async fn accept(
     listener: TcpListener,
     tls: watch::Receiver<Arc<SslAcceptor>>,
     handshakes: Arc<Handshakes>,
     secured: mpsc::Sender<Result<Secured, io::Error>>,
     refused: Arc<Told>,
+    open: Open,
 ) {
     // Any caller is taken: what each may ask is said by the ID, read once, as its
     // certificate is the handshake's for the connection's life.
@@ -254,9 +276,13 @@ pub(crate) async fn accept(
         |_: &SslAcceptor, ssl: &SslRef| Ok(ssl.peer_certificate().as_deref().and_then(spiffe_id));
     let hand = move |stream, id, address| {
         let secured = secured.clone();
+        let one = Secured {
+            stream,
+            peer: Peer { address, id },
+            _counted: open.one(),
+        };
         async move {
-            let peer = Peer { address, id };
-            let _stopped = secured.send(Ok(Secured { stream, peer })).await;
+            let _stopped = secured.send(Ok(one)).await;
         }
     };
     handshakes::accept(listener, tls, DIAL, handshakes, refused, check, hand).await;
@@ -266,6 +292,8 @@ pub(crate) async fn accept(
 pub(crate) struct Secured {
     stream: Prefaced<SslStream<TcpStream>>,
     peer: Peer,
+    /// Its place among the server's open connections, given up as the server drops it.
+    _counted: Counted,
 }
 
 /// Where a peer dialled from, and the ID its certificate carries, if one, as each of its

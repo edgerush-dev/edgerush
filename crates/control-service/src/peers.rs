@@ -11,9 +11,10 @@
 //! snapshot. What a snapshot holds is not known here: the caller's own function writes it,
 //! and the follower is handed its bytes.
 
-use crate::client::{Dialler, error_chain};
+use crate::client::{DIAL, Dialler, error_chain};
 use crate::handshakes::{Handshakes, Refused, Told};
 use crate::server::{Peer, WAITING, accept};
+use crate::stopping::{self, Left, Open};
 use crate::{Prost, Received, ServeError};
 use boring::ssl::{SslAcceptor, SslConnector};
 use edgerush_control_stream::{CONFIG_VERSION, ConfigVersion, OLDEST_CONFIG_VERSION};
@@ -95,7 +96,9 @@ type Write<S> = dyn Fn(&S, ConfigVersion) -> Result<Vec<u8>, String> + Send + Sy
 /// `write` writes it for the follower's version, and what is heard of each goes to `heard`,
 /// with its address. Each connection takes the latest of `tls`, which is to take the
 /// control plane's own identity alone, so that certificates replaced serve the next, and
-/// its handshake as the stream's does, counted in `handshakes`. Streams end as it stops.
+/// its handshake as the stream's does, counted in `handshakes`. Streams end as it stops,
+/// and its connections are given a follower's own time to dial, 5 s, to end after
+/// them ([`stopping`]): those it did not wait for, if a caller held any open.
 ///
 /// # Errors
 ///
@@ -108,34 +111,51 @@ pub async fn serve_peers<S: Send + Sync + 'static>(
     write: impl Fn(&S, ConfigVersion) -> Result<Vec<u8>, String> + Send + Sync + 'static,
     heard: impl Fn(SocketAddr, Followed) + Send + Sync + 'static,
     stop: impl Future<Output = ()> + Send,
-) -> Result<(), ServeError> {
+) -> Result<Option<Left>, ServeError> {
     let heard: Arc<dyn Fn(SocketAddr, Followed) + Send + Sync> = Arc::new(heard);
     // Nothing is sent on it: each stream ends once it is dropped.
-    let (stopping, stopped) = watch::channel(());
+    let (ending, stopped) = watch::channel(());
     let (secured, incoming) = mpsc::channel(WAITING);
     let refused: Arc<Told> = {
         let heard = heard.clone();
         Arc::new(move |refused: Refused| heard(refused.peer, Followed::Refused(refused)))
     };
-    let accepting = tokio::spawn(accept(listener, tls, handshakes, secured, refused));
+    let open = Open::new();
+    let accepting = tokio::spawn(accept(
+        listener,
+        tls,
+        handshakes,
+        secured,
+        refused,
+        open.clone(),
+    ));
     let service = Peers {
         snapshots,
         write: Arc::new(write),
         stopped,
         heard,
     };
+    let (stop, told) = stopping::telling(async move {
+        stop.await;
+        // A follower's stream lasts as long as it keeps it: each is ended, so that the
+        // server's own shutdown, which waits for them, can end.
+        drop(ending);
+    });
     let served = tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
-        .serve_with_incoming_shutdown(service, Received(incoming), async move {
-            stop.await;
-            // A follower's stream lasts as long as it keeps it: each is ended, so that the
-            // server's own shutdown, which waits for them, can end.
-            drop(stopping);
-        })
-        .await;
+        .serve_with_incoming_shutdown(service, Received(incoming), stop);
+    let served = stopping::within(served, told, DIAL).await;
     accepting.abort();
-    Ok(served?)
+    match served {
+        Some(served) => {
+            served?;
+            Ok(None)
+        }
+        // A caller that answers nothing, or holds a stream it says nothing on, is not
+        // waited for: its connection ends with the process.
+        None => Ok(open.left(DIAL)),
+    }
 }
 
 /// The service, as gRPC serves it.

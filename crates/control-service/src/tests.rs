@@ -73,7 +73,7 @@ struct Plane {
     gateway: watch::Sender<Option<Arc<[IpAddr]>>>,
     tls: watch::Sender<Arc<SslAcceptor>>,
     stop: Option<oneshot::Sender<()>>,
-    served: JoinHandle<Result<(), ServeError>>,
+    served: JoinHandle<Result<Option<stopping::Left>, ServeError>>,
 }
 
 impl Plane {
@@ -153,13 +153,19 @@ impl Plane {
         let _ = self.stop.take().unwrap().send(());
     }
 
-    /// Waits for it to have stopped.
+    /// Waits for it to have stopped, every connection ended, none given up on.
     async fn join(self) {
-        tokio::time::timeout(Duration::from_secs(5), self.served)
+        assert_eq!(self.left(Duration::from_secs(5)).await, None);
+    }
+
+    /// Waits for it to have stopped, `within` at most: the connections it did not wait
+    /// for, if any.
+    async fn left(self, within: Duration) -> Option<stopping::Left> {
+        tokio::time::timeout(within, self.served)
             .await
             .expect("the server did not stop")
             .unwrap()
-            .unwrap();
+            .unwrap()
     }
 }
 
@@ -1573,4 +1579,44 @@ async fn a_stop_waits_on_no_caller_secured_but_short_of_its_preface() {
         .unwrap();
     plane.signal();
     plane.join().await;
+}
+
+/// A data plane that opens its stream and says nothing on it, answering its pings all the
+/// while, would keep the stream's stop waiting for good: it is given a data plane's time to
+/// dial from the stop, and then not waited for (#857).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_gives_up_on_a_stream_held_open_and_silent() {
+    let authority = Authority::new("stream");
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), None).await;
+    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{}", plane.address))
+        .unwrap()
+        .connect_with_connector(client::Dialler::new(&plane.address, "control.test", &tls))
+        .await
+        .unwrap();
+    let mut grpc = tonic::client::Grpc::new(channel);
+    grpc.ready().await.unwrap();
+    // Kept open, and nothing ever sent on it: not even what the data plane holds.
+    let (_up, sending) = mpsc::channel::<wire::FromDataPlane>(1);
+    let opened = grpc.streaming(
+        tonic::Request::new(Received(sending)),
+        http::uri::PathAndQuery::from_static(SUBSCRIBE),
+        Prost::<wire::FromDataPlane, wire::ToDataPlane>::default(),
+    );
+    let _held = tokio::time::timeout(Duration::from_secs(5), opened)
+        .await
+        .expect("the stream did not open")
+        .unwrap();
+    let started = std::time::Instant::now();
+    plane.signal();
+    let left = plane.left(client::DIAL + Duration::from_secs(3)).await;
+    assert_eq!(
+        left,
+        Some(stopping::Left {
+            connections: 1,
+            after: client::DIAL
+        })
+    );
+    let waited = started.elapsed();
+    assert!(waited >= client::DIAL, "given up after {waited:?}");
 }

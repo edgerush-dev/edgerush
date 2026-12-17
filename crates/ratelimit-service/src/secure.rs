@@ -39,6 +39,7 @@ use edgerush_control_service::handshakes::{self, Acceptor, Refusal, Why};
 /// What a pod's listener's handshakes come to, as [`serve`] counts them.
 pub use edgerush_control_service::handshakes::{Handshakes, Refused};
 use edgerush_control_service::preface::{self, Prefaced};
+use edgerush_control_service::stopping::{self, Counted, Left, Open};
 use edgerush_control_service::{
     Credentials, FilesError, Reread, TlsError, accept, acceptor, connector_to,
 };
@@ -339,7 +340,9 @@ impl Pings {
 /// included, taken as [`handshakes`] has it, counted in `handshakes`, and each of its
 /// requests told who called. Connections refused, in their handshake or for an ID it does
 /// not serve, are told to `refused` as [`handshakes::accept`] tells them. Each is pinged once 30 s have passed with no request
-/// read from it, and let go of if not answered within 10 s.
+/// read from it, and let go of if not answered within 10 s. Told to stop, it gives its
+/// connections a caller's own time to call to end ([`stopping`]): those it did not wait
+/// for, if a caller held any open.
 ///
 /// # Errors
 ///
@@ -351,7 +354,7 @@ pub async fn serve<S>(
     service: S,
     refused: impl Fn(Refused) + Send + Sync + 'static,
     stop: impl Future<Output = ()>,
-) -> Result<(), tonic::transport::Error>
+) -> Result<Option<Left>, tonic::transport::Error>
 where
     S: tower_service::Service<
             http::Request<tonic::body::Body>,
@@ -376,7 +379,7 @@ async fn serve_pinged<S>(
     refused: impl Fn(Refused) + Send + Sync + 'static,
     stop: impl Future<Output = ()>,
     pings: Pings,
-) -> Result<(), tonic::transport::Error>
+) -> Result<Option<Left>, tonic::transport::Error>
 where
     S: tower_service::Service<
             http::Request<tonic::body::Body>,
@@ -393,10 +396,17 @@ where
     // A caller it does not serve is refused at once, with no wait for its preface.
     let check =
         |tls: &PodTls, ssl: &SslRef| tls.caller(ssl).map_err(|why| Refusal::new(Why::Id, why));
+    let open = Open::new();
+    let counting = open.clone();
     let hand = move |stream, caller, _peer| {
         let secured = secured.clone();
+        let one = Secured {
+            stream,
+            caller,
+            _counted: counting.one(),
+        };
         async move {
-            let _stopped = secured.send(Ok(Secured { stream, caller })).await;
+            let _stopped = secured.send(Ok(one)).await;
         }
     };
     let accepting = tokio::spawn(handshakes::accept(
@@ -408,12 +418,26 @@ where
         check,
         hand,
     ));
+    let (stop, told) = stopping::telling(stop);
     let served = pings
         .server()
-        .serve_with_incoming_shutdown(service, Incoming(incoming), stop)
-        .await;
+        .serve_with_incoming_shutdown(service, Incoming(incoming), stop);
+    let served = stopping::within(served, told, CALL_TIMEOUT).await;
     accepting.abort();
-    served
+    not_waited_for(served, &open)
+}
+
+/// What a server's serving came to: as it `served`, or, given up waiting for its
+/// connections to end, those of `open` it did not wait for. A caller that answers
+/// nothing, or holds a stream it says nothing on, is so left to end with the process.
+fn not_waited_for(
+    served: Option<Result<(), tonic::transport::Error>>,
+    open: &Open,
+) -> Result<Option<Left>, tonic::transport::Error> {
+    match served {
+        Some(served) => served.map(|()| None),
+        None => Ok(open.left(CALL_TIMEOUT)),
+    }
 }
 
 impl Acceptor for PodTls {
@@ -425,7 +449,7 @@ impl Acceptor for PodTls {
 /// Serves `service` on `listener` plain until `stop`: any call from anyone, its requests
 /// told no caller. A connection whose HTTP/2 preface has not come within a caller's own
 /// time to call of its accept is let go of, uncounted; each is pinged as [`serve`] pings
-/// its own.
+/// its own, and at a stop waited for as [`serve`] waits for its own.
 ///
 /// # Errors
 ///
@@ -434,7 +458,7 @@ pub async fn serve_plain<S>(
     listener: TcpListener,
     service: S,
     stop: impl Future<Output = ()>,
-) -> Result<(), tonic::transport::Error>
+) -> Result<Option<Left>, tonic::transport::Error>
 where
     S: tower_service::Service<
             http::Request<tonic::body::Body>,
@@ -456,7 +480,7 @@ async fn serve_plain_pinged<S>(
     service: S,
     stop: impl Future<Output = ()>,
     pings: Pings,
-) -> Result<(), tonic::transport::Error>
+) -> Result<Option<Left>, tonic::transport::Error>
 where
     S: tower_service::Service<
             http::Request<tonic::body::Body>,
@@ -470,27 +494,34 @@ where
     S::Future: Send + 'static,
 {
     let (taken, incoming) = mpsc::channel(WAITING);
+    let open = Open::new();
+    let counting = open.clone();
     let accepting = tokio::spawn(async move {
         loop {
             let (socket, _peer) = accept::next(|| listener.accept()).await;
             let due = Instant::now() + CALL_TIMEOUT;
             let _nodelay = socket.set_nodelay(true);
             let taken = taken.clone();
+            let counting = counting.clone();
             // Each waits apart, so that one silent caller holds up no other.
             tokio::spawn(async move {
-                if let Ok(Ok(prefaced)) = tokio::time::timeout_at(due, preface::read(socket)).await
-                {
-                    let _stopped = taken.send(Ok(Plain(prefaced))).await;
+                if let Ok(Ok(stream)) = tokio::time::timeout_at(due, preface::read(socket)).await {
+                    let one = Plain {
+                        stream,
+                        _counted: counting.one(),
+                    };
+                    let _stopped = taken.send(Ok(one)).await;
                 }
             });
         }
     });
+    let (stop, told) = stopping::telling(stop);
     let served = pings
         .server()
-        .serve_with_incoming_shutdown(service, Incoming(incoming), stop)
-        .await;
+        .serve_with_incoming_shutdown(service, Incoming(incoming), stop);
+    let served = stopping::within(served, told, CALL_TIMEOUT).await;
     accepting.abort();
-    served
+    not_waited_for(served, &open)
 }
 
 /// The connections taken, as the stream tonic serves from.
@@ -508,17 +539,23 @@ impl<T> futures_core::Stream for Incoming<T> {
 struct Secured {
     stream: Prefaced<SslStream<TcpStream>>,
     caller: Caller,
+    /// Its place among the server's open connections, given up as the server drops it.
+    _counted: Counted,
 }
 
 /// A connection served plain, its preface come: told, as the socket would have told it,
 /// where it came from, and no caller.
-struct Plain(Prefaced<TcpStream>);
+struct Plain {
+    stream: Prefaced<TcpStream>,
+    /// Its place among the server's open connections, given up as the server drops it.
+    _counted: Counted,
+}
 
 impl Connected for Plain {
     type ConnectInfo = TcpConnectInfo;
 
     fn connect_info(&self) -> TcpConnectInfo {
-        self.0.get_ref().connect_info()
+        self.stream.get_ref().connect_info()
     }
 }
 
@@ -528,7 +565,7 @@ impl AsyncRead for Plain {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
 
@@ -538,7 +575,7 @@ impl AsyncWrite for Plain {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -546,19 +583,19 @@ impl AsyncWrite for Plain {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.0.is_write_vectored()
+        self.stream.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        Pin::new(&mut self.stream).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 

@@ -2,7 +2,9 @@
 //! answers is kept, and one that stops answering without closing is let go of (#831). And
 //! one that never sends HTTP/2's preface, which hyper's server would wait for with no
 //! deadline and would never ping, is let go of within a caller's own time, and keeps no stop
-//! waiting (#852).
+//! waiting (#852). And a stop gives every connection a caller's own time to end, then waits
+//! for none: not for a caller that answers nothing, nor for one that holds a stream open
+//! (#857).
 
 use super::*;
 use edgerush_certificates::testing::Authority;
@@ -324,4 +326,196 @@ async fn a_stop_waits_on_no_caller_short_of_its_preface() {
     let _ = stop.send(());
     let ended = tokio::time::timeout(WATCHED, serving).await;
     assert!(ended.is_ok(), "served on plain");
+}
+
+/// HTTP/2's HEADERS frame type and its flag for a header block that ends with it.
+const HEADERS: u8 = 0x1;
+const END_HEADERS: u8 = 0x4;
+
+/// A service that answers nothing: each request is held for good, as a pod holds a peer's
+/// stream that it reads until its next message.
+#[derive(Clone)]
+struct Unanswering;
+
+impl NamedService for Unanswering {
+    const NAME: &'static str = "edgerush.test.v1.Unanswering";
+}
+
+impl tower_service::Service<http::Request<tonic::body::Body>> for Unanswering {
+    type Response = http::Response<tonic::body::Body>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Infallible>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+        Box::pin(async move {
+            let _held = request;
+            std::future::pending().await
+        })
+    }
+}
+
+/// Opens HTTP/2 on `stream`: its preface and an empty SETTINGS frame.
+async fn open(stream: &mut (impl AsyncWrite + Unpin)) {
+    stream.write_all(PREFACE).await.unwrap();
+    stream.write_all(&header(0, SETTINGS, 0)).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+/// A pod's server told to stop by what is returned with it.
+type Serving = (
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<Option<Left>, tonic::transport::Error>>,
+);
+
+/// A pod serving `service` plain at the address given with it, pinging as a pod does: too
+/// late for a ping unanswered to be what ends a connection here.
+async fn plain_pod<S>(service: S) -> (SocketAddr, Serving)
+where
+    S: tower_service::Service<
+            http::Request<tonic::body::Body>,
+            Response = http::Response<tonic::body::Body>,
+            Error = Infallible,
+        > + NamedService
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Future: Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = tokio::spawn(serve_plain_pinged(
+        listener,
+        service,
+        async {
+            let _ = stopped.await;
+        },
+        PINGS,
+    ));
+    (address, (stop, serving))
+}
+
+/// Tells `serving` to stop: the connections it did not wait for, and how long its stop
+/// took, [`WATCHED`] at most.
+async fn stopped((stop, serving): Serving) -> (Option<Left>, Duration) {
+    let started = std::time::Instant::now();
+    let _ = stop.send(());
+    let left = tokio::time::timeout(WATCHED, serving)
+        .await
+        .expect("served on")
+        .unwrap()
+        .unwrap();
+    (left, started.elapsed())
+}
+
+/// How long a connection taken has to reach the server before a stop.
+const TAKEN: Duration = Duration::from_millis(200);
+
+/// What a stop says it did not wait for with one connection held open.
+const ONE_LEFT: Option<Left> = Some(Left {
+    connections: 1,
+    after: CALL_TIMEOUT,
+});
+
+/// Told to stop, a pod gives a caller that has opened HTTP/2 and answers nothing, as one
+/// whose node is lost, a caller's own time to end its connection, and then waits for it no
+/// longer, where it waited until its ping went unanswered, 40 s; served with TLS and plain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_gives_up_on_a_caller_that_answers_nothing() {
+    let (tls, plane, listener) = secured_pod().await;
+    let address = listener.local_addr().unwrap();
+    let (stop, stopping) = oneshot::channel::<()>();
+    let serving = tokio::spawn(serve_pinged(
+        listener,
+        watch::channel(Arc::new(tls)).1,
+        Handshakes::new(),
+        Uncalled,
+        |_refused| {},
+        async {
+            let _ = stopping.await;
+        },
+        PINGS,
+    ));
+    let mut silent = secure(address, &plane).await;
+    open(&mut silent).await;
+    tokio::time::sleep(TAKEN).await;
+    let (left, took) = stopped((stop, serving)).await;
+    assert_eq!(left, ONE_LEFT, "with TLS");
+    assert!(took >= CALL_TIMEOUT, "with TLS, given up after {took:?}");
+
+    let (address, serving) = plain_pod(Uncalled).await;
+    let mut silent = TcpStream::connect(address).await.unwrap();
+    open(&mut silent).await;
+    tokio::time::sleep(TAKEN).await;
+    let (left, took) = stopped(serving).await;
+    assert_eq!(left, ONE_LEFT, "plain");
+    assert!(took >= CALL_TIMEOUT, "plain, given up after {took:?}");
+}
+
+/// Told to stop, a pod gives up alike on a caller that answers its settings and its pings
+/// while it holds a stream it says nothing on, which no ping would ever have let go of: the
+/// stop would have waited on it for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_gives_up_on_a_caller_that_holds_a_stream_open() {
+    let (address, serving) = plain_pod(Unanswering).await;
+    let mut holding = TcpStream::connect(address).await.unwrap();
+    open(&mut holding).await;
+    // A request on stream 1, its header block (RFC 7541) a POST over http to a path of
+    // the service's, and no end to its body.
+    let path = b"/edgerush.test.v1.Unanswering/Held";
+    let block = [
+        &[0x83, 0x86, 0x04, u8::try_from(path.len()).unwrap()][..],
+        path,
+    ]
+    .concat();
+    let mut head = header(u32::try_from(block.len()).unwrap(), HEADERS, END_HEADERS);
+    head[8] = 1;
+    holding.write_all(&head).await.unwrap();
+    holding.write_all(&block).await.unwrap();
+    holding.flush().await.unwrap();
+    // It answers the pod's settings and pings from here on, the stop's own among them.
+    let answering = tokio::spawn(async move {
+        loop {
+            let mut head = [0_u8; 9];
+            if holding.read_exact(&mut head).await.is_err() {
+                return;
+            }
+            let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+            let mut payload = vec![0_u8; usize::try_from(length).unwrap()];
+            if holding.read_exact(&mut payload).await.is_err() {
+                return;
+            }
+            let answer = match (head[3], head[4] & ACK) {
+                (SETTINGS, 0) => header(0, SETTINGS, ACK).to_vec(),
+                (PING, 0) => [&header(8, PING, ACK)[..], &payload].concat(),
+                _ => continue,
+            };
+            holding.write_all(&answer).await.unwrap();
+            holding.flush().await.unwrap();
+        }
+    });
+    tokio::time::sleep(TAKEN).await;
+    let (left, took) = stopped(serving).await;
+    assert_eq!(left, ONE_LEFT);
+    assert!(took >= CALL_TIMEOUT, "given up after {took:?}");
+    answering.abort();
+}
+
+/// Told to stop, a pod still waits for a caller that answers: its connection ends as the
+/// caller answers the stop's ping, and the pod has given up on none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_waits_for_a_caller_that_answers() {
+    let (address, serving) = plain_pod(Uncalled).await;
+    let stream = TcpStream::connect(address).await.unwrap();
+    let live = tokio::spawn(caller(stream, true));
+    tokio::time::sleep(TAKEN).await;
+    let (left, took) = stopped(serving).await;
+    assert_eq!(left, None, "given up on after {took:?}");
+    let seen = live.await.unwrap();
+    assert!(seen.ended, "{seen:?}");
 }

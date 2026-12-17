@@ -1559,7 +1559,7 @@ async fn control_until(
                             // next waited for.
                             let tls = loop {
                                 let Some(first) = next_signed(&mut signed).await else {
-                                    return Ok(());
+                                    return Ok(None);
                                 };
                                 match acceptor(&first) {
                                     Ok(first) => break watch::Sender::new(Arc::new(first)),
@@ -1784,11 +1784,14 @@ async fn control_until(
         .await;
     }));
     let stopped = stop.await;
-    if let Some((stopping, server)) = served {
-        let _ = stopping.send(());
-        if let Ok(Err(error)) = server.await {
-            say(&format!("error: {error}"));
-        }
+    let (served, shared) = stop_both(served, shared).await;
+    match served {
+        Some(Ok(Some(left))) => say(&format!("the stream {left}")),
+        Some(Err(error)) => say(&format!("error: {error}")),
+        Some(Ok(None)) | None => {}
+    }
+    if let Some(Err(error)) = shared {
+        say(&format!("error: {error}"));
     }
     if let Some((stopping, server)) = measured {
         let _ = stopping.send(());
@@ -1798,12 +1801,6 @@ async fn control_until(
         let _ = stopping.send(());
         let _ended = server.await;
     }
-    if let Some((stopping, server)) = shared {
-        let _ = stopping.send(());
-        if let Ok(Err(error)) = server.await {
-            say(&format!("error: {error}"));
-        }
-    }
     if let Some((stopping, ended)) = hooked {
         let _ = stopping.send(());
         let _ended = ended.await;
@@ -1812,6 +1809,35 @@ async fn control_until(
         task.abort();
     }
     stopped
+}
+
+/// A server told to stop by what it is given, and what it ends with.
+type Stopped<T> = (oneshot::Sender<()>, tokio::task::JoinHandle<T>);
+
+/// Stops two servers together: both are told before either is waited for, so that two that
+/// each give their connections a time to end (`edgerush_control_service::stopping`) take
+/// that time once between them, not one after the other (#857). What each ended with, if it
+/// was served and its task ended as a task does.
+async fn stop_both<A, B>(
+    first: Option<Stopped<A>>,
+    second: Option<Stopped<B>>,
+) -> (Option<A>, Option<B>) {
+    fn told<T>(server: Option<Stopped<T>>) -> Option<tokio::task::JoinHandle<T>> {
+        server.map(|(stopping, server)| {
+            let _ended = stopping.send(());
+            server
+        })
+    }
+    let (first, second) = (told(first), told(second));
+    let first = match first {
+        Some(server) => server.await.ok(),
+        None => None,
+    };
+    let second = match second {
+        Some(server) => server.await.ok(),
+        None => None,
+    };
+    (first, second)
 }
 
 /// Publishes on `readies` whether this replica is ready, as each part changes: once the

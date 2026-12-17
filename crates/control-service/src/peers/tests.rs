@@ -26,7 +26,7 @@ struct Replica {
     written: mpsc::UnboundedReceiver<u32>,
     snapshots: watch::Sender<Option<Arc<Vec<u8>>>>,
     stop: Option<oneshot::Sender<()>>,
-    served: JoinHandle<Result<(), ServeError>>,
+    served: JoinHandle<Result<Option<Left>, ServeError>>,
 }
 
 impl Replica {
@@ -82,14 +82,21 @@ impl Replica {
             .send_replace(Some(Arc::new(snapshot.to_vec())));
     }
 
-    /// Tells it to stop, and waits for it to have.
-    async fn stop(mut self) {
+    /// Tells it to stop, and waits for it to have, every connection ended, none given up
+    /// on.
+    async fn stop(self) {
+        assert_eq!(self.stopped(Duration::from_secs(5)).await, None);
+    }
+
+    /// Tells it to stop, and waits for it to have, `within` at most: the connections it
+    /// did not wait for, if any.
+    async fn stopped(mut self, within: Duration) -> Option<Left> {
         let _ = self.stop.take().unwrap().send(());
-        tokio::time::timeout(Duration::from_secs(5), self.served)
+        tokio::time::timeout(within, self.served)
             .await
             .expect("the server did not stop")
             .unwrap()
-            .unwrap();
+            .unwrap()
     }
 }
 
@@ -339,4 +346,42 @@ async fn a_follower_gone_is_let_go() {
         Followed::Closed("the follower is gone".to_owned())
     );
     replica.stop().await;
+}
+
+/// A follower that opens HTTP/2 and then answers nothing, as one whose node is lost, would
+/// keep the listener's stop waiting until its ping went unanswered, 40 s: it is given a
+/// follower's time to dial from the stop, and then not waited for (#857).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_gives_up_on_a_follower_that_answers_nothing() {
+    use tokio::io::AsyncWriteExt;
+    let authority = Authority::new("replicas");
+    let own = credentials(&authority, OWN);
+    let replica = Replica::start(&own, Some(b"held"));
+    let tls = connector_to(&own, OWN).unwrap();
+    let socket = tokio::net::TcpStream::connect(&replica.address)
+        .await
+        .unwrap();
+    let mut silent = tokio_boring::connect(tls.configure().unwrap(), NAME, socket)
+        .await
+        .unwrap();
+    // HTTP/2's preface and an empty SETTINGS frame, and nothing after them, ever.
+    silent.write_all(crate::preface::PREFACE).await.unwrap();
+    silent
+        .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    silent.flush().await.unwrap();
+    // Handed to the server before the stop.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    let left = replica.stopped(DIAL + Duration::from_secs(3)).await;
+    assert_eq!(
+        left,
+        Some(Left {
+            connections: 1,
+            after: DIAL
+        })
+    );
+    let waited = started.elapsed();
+    assert!(waited >= DIAL, "given up after {waited:?}");
 }

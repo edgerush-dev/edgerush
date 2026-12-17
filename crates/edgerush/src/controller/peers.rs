@@ -62,7 +62,8 @@ pub(super) fn leader_at(
 /// Serves `snapshot` on `listener` until `stop`, with each certificate the issuer signs on
 /// `signed`, from the first: nothing is served until it signs one, and each after it takes
 /// the next connection. Only the control plane's own `id` is taken, its handshakes counted in
-/// `handshakes`. What is heard is said to `say`.
+/// `handshakes`. What is heard is said to `say`, and so are the connections it did not wait
+/// for as it stopped (`edgerush_control_service::stopping`).
 pub(super) async fn serve_snapshot(
     listener: TcpListener,
     handshakes: Arc<Handshakes>,
@@ -105,12 +106,13 @@ pub(super) async fn serve_snapshot(
     });
     // Heard on the server's own tasks, and said here, where `say` lives.
     let (heard, mut hearing) = mpsc::unbounded_channel::<String>();
+    let telling = Rc::clone(&say);
     tokio::task::spawn_local(async move {
         while let Some(line) = hearing.recv().await {
-            say(&line);
+            telling(&line);
         }
     });
-    serve_peers(
+    let left = serve_peers(
         listener,
         accepting,
         handshakes,
@@ -121,7 +123,11 @@ pub(super) async fn serve_snapshot(
         },
         stop,
     )
-    .await
+    .await?;
+    if let Some(left) = left {
+        say(&format!("the replicas' listener {left}"));
+    }
+    Ok(())
 }
 
 /// What is said of what the listener heard of a replica.
