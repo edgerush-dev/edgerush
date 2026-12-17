@@ -77,9 +77,11 @@ impl<E, D: prost::Message + Default> Decoder for Prost<E, D> {
 
     fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<D>, Status> {
         let length = src.remaining();
+        // `INTERNAL`, as gRPC says a message that does not parse
+        // (`edgerush_control_service::reading`).
         D::decode(src.copy_to_bytes(length))
             .map(Some)
-            .map_err(|error| Status::invalid_argument(error.to_string()))
+            .map_err(|error| Status::internal(error.to_string()))
     }
 }
 

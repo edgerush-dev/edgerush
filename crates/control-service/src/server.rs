@@ -3,6 +3,7 @@
 use crate::client::DIAL;
 use crate::handshakes::{self, Handshakes, Refused, Told};
 use crate::preface::Prefaced;
+use crate::reading;
 use crate::stopping::{self, Counted, Left, Open};
 use crate::{Prost, Received, SERVICE, SUBSCRIBE};
 use boring::ssl::{SslAcceptor, SslRef};
@@ -433,7 +434,7 @@ async fn subscribed(
     let first = match said.message().await {
         Ok(Some(first)) => first,
         Ok(None) => return None,
-        Err(status) => return Some(status.message().to_owned()),
+        Err(error) => return Some(refuse(&sent, reading::ended_with(error)).await),
     };
     let mut session = match Session::open(first) {
         Ok(session) => session,
@@ -510,7 +511,7 @@ async fn subscribed(
                     }
                 },
                 Ok(None) => return None,
-                Err(status) => return Some(status.message().to_owned()),
+                Err(error) => return Some(refuse(&sent, reading::ended_with(error)).await),
             },
         }
     }

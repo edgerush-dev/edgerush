@@ -6,7 +6,9 @@ use boring::x509::store::X509StoreBuilder;
 use edgerush_certificates::Identity;
 use edgerush_certificates::testing::Authority;
 use edgerush_config::{Certificate, Config};
-use edgerush_control_stream::{CONFIG_VERSION, Malformed, Offer, Report, Staging, Versions, wire};
+use edgerush_control_stream::{
+    CONFIG_VERSION, MAX_MESSAGE, Malformed, Offer, Report, Staging, Versions, wire,
+};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -637,9 +639,43 @@ async fn what_the_data_plane_serves_of_its_listeners_is_reported_as_it_changes()
     plane.join().await;
 }
 
+/// Sends bytes as they are, each a message, and reads what the control plane sends.
+struct Raw;
+
+impl Codec for Raw {
+    type Encode = Vec<u8>;
+    type Decode = wire::ToDataPlane;
+    type Encoder = Self;
+    type Decoder = Prost<(), wire::ToDataPlane>;
+
+    fn encoder(&mut self) -> Self {
+        Self
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        Prost::default()
+    }
+}
+
+impl Encoder for Raw {
+    type Item = Vec<u8>;
+    type Error = Status;
+
+    fn encode(&mut self, item: Vec<u8>, dst: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        bytes::BufMut::put_slice(dst, &item);
+        Ok(())
+    }
+}
+
 /// A stream to `plane` that opens with `first`, as no data plane of this build's would: how
 /// the control plane refuses it.
 async fn refused(plane: &Plane, tls: &SslConnector, first: wire::FromDataPlane) -> tonic::Status {
+    ended_on(plane, tls, vec![prost::Message::encode_to_vec(&first)]).await
+}
+
+/// A stream to `plane` on which `said` is sent, each a message's bytes as they are: the
+/// status the control plane ends it with.
+async fn ended_on(plane: &Plane, tls: &SslConnector, said: Vec<Vec<u8>>) -> tonic::Status {
     let channel = tonic::transport::Endpoint::from_shared(format!("http://{}", plane.address))
         .unwrap()
         .connect_with_connector(client::Dialler::new(&plane.address, "control.test", tls))
@@ -647,20 +683,31 @@ async fn refused(plane: &Plane, tls: &SslConnector, first: wire::FromDataPlane) 
         .unwrap();
     let mut grpc = tonic::client::Grpc::new(channel);
     grpc.ready().await.unwrap();
-    let (up, sending) = mpsc::channel(1);
-    up.send(first).await.unwrap();
+    let (up, sending) = mpsc::channel(said.len());
+    for message in said {
+        up.send(message).await.unwrap();
+    }
     let response = grpc
         .streaming(
             tonic::Request::new(Received(sending)),
             http::uri::PathAndQuery::from_static(SUBSCRIBE),
-            Prost::<wire::FromDataPlane, wire::ToDataPlane>::default(),
+            Raw,
         )
         .await;
-    // Refused as the stream opens, or with its first message down.
+    // Refused as the stream opens, or after what it was sent first.
     let refused = async {
         match response {
             Err(status) => status,
-            Ok(response) => response.into_inner().message().await.unwrap_err(),
+            Ok(response) => {
+                let mut down = response.into_inner();
+                loop {
+                    match down.message().await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => panic!("ended as if all were well"),
+                        Err(status) => break status,
+                    }
+                }
+            }
         }
     };
     tokio::time::timeout(Duration::from_secs(5), refused)
@@ -678,6 +725,79 @@ async fn a_stream_that_does_not_open_with_what_the_data_plane_holds_is_refused()
     let why = Malformed::NoHello.to_string();
     assert_eq!(status.message(), why);
     assert_eq!(plane.next().await, Heard::Closed(Some(why)));
+    plane.signal();
+    plane.join().await;
+}
+
+/// A stream's first message that is no hello, as bytes: a first field that does not decode
+/// as the message it is.
+const UNDECODABLE: [u8; 3] = [0x0a, 0x01, 0xff];
+
+/// A hello of this build's data plane, holding nothing, as bytes.
+fn hello() -> Vec<u8> {
+    prost::Message::encode_to_vec(&wire::FromDataPlane {
+        said: Some(wire::Said::Hello(wire::Hello {
+            held: None,
+            config_version: CONFIG_VERSION,
+            oldest_config_version: CONFIG_VERSION,
+        })),
+    })
+}
+
+/// A stream whose first message does not decode is ended with why, `INTERNAL` as gRPC says
+/// a request that does not parse, not as if all were well (#867).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_whose_first_message_does_not_decode_is_ended_with_why() {
+    let authority = Authority::new("stream");
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), None).await;
+    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
+    let status = ended_on(&plane, &tls, vec![UNDECODABLE.to_vec()]).await;
+    assert_eq!(status.code(), tonic::Code::Internal, "{status}");
+    assert_eq!(
+        plane.next().await,
+        Heard::Closed(Some(status.message().to_owned()))
+    );
+    plane.signal();
+    plane.join().await;
+}
+
+/// So is one whose later message does not decode (#867).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_whose_later_message_does_not_decode_is_ended_with_why() {
+    let authority = Authority::new("stream");
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), None).await;
+    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
+    let status = ended_on(&plane, &tls, vec![hello(), UNDECODABLE.to_vec()]).await;
+    assert_eq!(status.code(), tonic::Code::Internal, "{status}");
+    assert!(matches!(plane.next().await, Heard::Opened { .. }));
+    assert_eq!(
+        plane.next().await,
+        Heard::Closed(Some(status.message().to_owned()))
+    );
+    plane.signal();
+    plane.join().await;
+}
+
+/// A message longer than the stream takes ends it with `RESOURCE_EXHAUSTED`, as gRPC's
+/// implementations say it, first on its stream or later (#867).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_with_a_message_too_long_is_ended_with_why() {
+    let authority = Authority::new("stream");
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), None).await;
+    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
+    let too_long = || vec![0; MAX_MESSAGE + 1];
+    for (said, opened) in [(vec![too_long()], false), (vec![hello(), too_long()], true)] {
+        let status = ended_on(&plane, &tls, said).await;
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status}");
+        assert!(status.message().contains("too large"), "{status}");
+        if opened {
+            assert!(matches!(plane.next().await, Heard::Opened { .. }));
+        }
+        assert_eq!(
+            plane.next().await,
+            Heard::Closed(Some(status.message().to_owned()))
+        );
+    }
     plane.signal();
     plane.join().await;
 }

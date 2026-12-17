@@ -45,13 +45,14 @@ use super::link::{
     self, CONTROL, Counts, DECIDE, Dial, Dropped, GREET, HELLO, Link, Received, SERVICE, Tasks,
 };
 use super::mode::{BothCounted, EXCHANGE, Served, Stream, asks_as, counted, plane};
+use super::refusals::{Reader, Refusals, Refused};
 use super::wire::both::Both;
 use super::wire::{
     self, Asking, Empty, Hello, Invalid, Joining, Piece, Telling, ToCopy, ToPeer, Value,
     asynchronous, both,
 };
 use crate::grpc::{Boxed, Client, MAX_MESSAGE, Prost, limited};
-use crate::secure::{Caller, refused};
+use crate::secure::{self, Caller, refused};
 use edgerush_cluster::{
     Builder, Built, Config, DroppedShard, Message, Node, NodeId, Stamp, Table, Time, Work,
 };
@@ -319,6 +320,8 @@ pub struct Observed {
     pub skewed: usize,
     /// What its sending has dropped.
     pub dropped: Dropped,
+    /// The messages its streams refused.
+    pub refused: Refused,
     /// What its pod counts of itself, each mode's own.
     pub mode: BothCounted,
     /// The time its task has spent taking commands and ticks, since it started.
@@ -333,6 +336,7 @@ pub struct StorePod {
     id: NodeId,
     hello: Arc<Hello>,
     counts: Arc<Counts>,
+    refusals: Arc<Refusals>,
     skewed: Arc<AtomicUsize>,
     load: Arc<Load>,
     ready: watch::Receiver<bool>,
@@ -345,6 +349,7 @@ impl Clone for StorePod {
             id: self.id,
             hello: Arc::clone(&self.hello),
             counts: Arc::clone(&self.counts),
+            refusals: Arc::clone(&self.refusals),
             skewed: Arc::clone(&self.skewed),
             load: Arc::clone(&self.load),
             ready: self.ready.clone(),
@@ -481,6 +486,7 @@ impl StorePod {
             id,
             hello: Arc::clone(&hello),
             counts: Arc::clone(&counts),
+            refusals: Arc::default(),
             skewed: Arc::clone(&skewed),
             load: Arc::clone(&load),
             ready,
@@ -528,6 +534,13 @@ impl StorePod {
         self.counts.dropped()
     }
 
+    /// The messages its streams refused, by why: a data plane's or another pod's, longer than
+    /// a call takes or not decoding (#867).
+    #[must_use]
+    pub fn refused(&self) -> Refused {
+        self.refusals.refused()
+    }
+
     /// How many peers' wall clocks its store finds off from its own past `skew_warning` now:
     /// zero while all agree.
     #[must_use]
@@ -537,7 +550,7 @@ impl StorePod {
 
     /// What its scrape shows of it, read at once between messages: `None` once it has stopped.
     pub async fn observed(&self) -> Option<Observed> {
-        let (skewed, dropped) = (self.skewed(), self.dropped());
+        let (skewed, dropped, refused) = (self.skewed(), self.dropped(), self.refused());
         let (store_busy, streams_waiting) = (self.load.busy(), self.load.streams_waiting());
         self.with_pod(move |pod, now| {
             let node = pod.store();
@@ -556,6 +569,7 @@ impl StorePod {
                 paced_taken: node.paced_bytes_taken(),
                 skewed,
                 dropped,
+                refused,
                 mode: counted(pod),
                 store_busy,
                 streams_waiting,
@@ -1449,6 +1463,8 @@ enum Kind {
 struct StreamCall {
     pod: StorePod,
     kind: Kind,
+    /// Its method's path.
+    path: &'static str,
 }
 
 impl tonic::server::StreamingService<Piece> for StreamCall {
@@ -1459,6 +1475,9 @@ impl tonic::server::StreamingService<Piece> for StreamCall {
     fn call(&mut self, request: Request<Streaming<Piece>>) -> Self::Future {
         let pod = self.pod.clone();
         let kind = self.kind;
+        let reader = pod
+            .refusals
+            .reader(self.path, secure::peer(request.extensions()));
         Box::pin(async move {
             let hello = request
                 .metadata()
@@ -1468,7 +1487,8 @@ impl tonic::server::StreamingService<Piece> for StreamCall {
                 .ok_or_else(|| Status::invalid_argument("a stream with no hello"))?;
             pod.greet(&hello).await?;
             let (ended, ending) = mpsc::channel(1);
-            tokio::spawn(take_all(pod, kind, hello.from, request.into_inner(), ended));
+            let pieces = request.into_inner();
+            tokio::spawn(take_all(pod, kind, hello.from, pieces, reader, ended));
             Ok(Response::new(Received(ending)))
         })
     }
@@ -1476,16 +1496,26 @@ impl tonic::server::StreamingService<Piece> for StreamCall {
 
 /// Takes the messages on one stream from `from`, each put together from its pieces and handed
 /// to the pod, until the stream ends, or carries a message longer than a receiver takes or
-/// from another sender, which ends it.
+/// from another sender, or a piece that cannot be read, which ends it with why, counted and
+/// told as `reader` has it.
 async fn take_all(
     pod: StorePod,
     kind: Kind,
     from: NodeId,
     mut pieces: Streaming<Piece>,
+    reader: Reader,
     ended: mpsc::Sender<Result<Empty, Status>>,
 ) {
     let mut joining = Joining::new(MAX_MESSAGE);
-    while let Ok(Some(piece)) = pieces.message().await {
+    loop {
+        let piece = match pieces.message().await {
+            Ok(Some(piece)) => piece,
+            Ok(None) => return,
+            Err(error) => {
+                let _gone = ended.send(Err(reader.ended_with(error))).await;
+                return;
+            }
+        };
         let encoded = match joining.take(&piece) {
             Ok(Some(encoded)) => encoded,
             Ok(None) => continue,
@@ -1544,6 +1574,9 @@ impl<S: Stream> tonic::server::StreamingService<S::Asking> for PlaneCall<S> {
 
     fn call(&mut self, request: Request<Streaming<S::Asking>>) -> Self::Future {
         let pod = self.0.clone();
+        let reader = pod
+            .refusals
+            .reader(S::PATH, secure::peer(request.extensions()));
         Box::pin(async move {
             let client = pod
                 .client()
@@ -1552,31 +1585,39 @@ impl<S: Stream> tonic::server::StreamingService<S::Asking> for PlaneCall<S> {
             Ok(Response::new(data_plane_stream::<S, _>(
                 client,
                 request.into_inner(),
+                reader,
             )))
         })
     }
 }
 
-/// A data plane's stream `S` served as `client`, `asked` what it asks: what is to be written
-/// to it, at most [`TELLING_WAITING`] waiting.
-fn data_plane_stream<S, A>(client: StoreClient, asked: A) -> Received<Result<S::Telling, Status>>
+/// A data plane's stream `S` served as `client`, `asked` what it asks, read as `reader` has
+/// it: what is to be written to it, at most [`TELLING_WAITING`] waiting.
+fn data_plane_stream<S, A>(
+    client: StoreClient,
+    asked: A,
+    reader: Reader,
+) -> Received<Result<S::Telling, Status>>
 where
     S: Stream,
     A: futures_core::Stream<Item = Result<S::Asking, Status>> + Unpin + Send + 'static,
 {
     let (telling, told) = mpsc::channel(TELLING_WAITING);
-    tokio::spawn(serve_data_plane::<S, A>(client, asked, telling));
+    tokio::spawn(serve_data_plane::<S, A>(client, asked, reader, telling));
     Received(told)
 }
 
 /// Serves one data plane's stream `S` as `client`: what it asks handed to the pod, and what
-/// the pod tells the client sent down, until either side ends it. Its requests are read only
+/// the pod tells the client sent down, until either side ends it, the pod with why if what
+/// the data plane asks next cannot be read, counted and told as `reader` has it: a stream
+/// ended with nothing said reads as ended well (#867). Its requests are read only
 /// as the pod takes them, and its answers wait in the client's queue while the data plane
 /// reads slowly. A check waits for the pod's task to take it, its answer then sent down: the
 /// stream that checks is one of its own, with no answers to hold up meanwhile.
 async fn serve_data_plane<S, A>(
     mut client: StoreClient,
     mut asked: A,
+    reader: Reader,
     telling: mpsc::Sender<Result<S::Telling, Status>>,
 ) where
     S: Stream,
@@ -1585,8 +1626,13 @@ async fn serve_data_plane<S, A>(
     loop {
         tokio::select! {
             asking = std::future::poll_fn(|cx| std::pin::Pin::new(&mut asked).poll_next(cx)) => {
-                let Some(Ok(asking)) = asking else {
-                    return;
+                let asking = match asking {
+                    Some(Ok(asking)) => asking,
+                    Some(Err(error)) => {
+                        let _gone = telling.send(Err(reader.ended_with(error))).await;
+                        return;
+                    }
+                    None => return,
                 };
                 if let Some(id) = S::check(&asking) {
                     if !client.check().await {
@@ -1692,11 +1738,17 @@ impl tower_service::Service<http::Request<tonic::body::Body>> for StoreServer {
                 return Ok(serve(pod, request).await);
             }
             Ok(match request.uri().path() {
-                super::link::COORDINATE | super::link::PEER => {
+                path @ (super::link::COORDINATE | super::link::PEER) => {
+                    let path = if path == super::link::PEER {
+                        super::link::PEER
+                    } else {
+                        super::link::COORDINATE
+                    };
                     let mut grpc = limited(Prost::<Empty, Piece>::default());
                     let call = StreamCall {
                         pod,
                         kind: Kind::Peer,
+                        path,
                     };
                     grpc.streaming(call, request).await
                 }
@@ -1705,6 +1757,7 @@ impl tower_service::Service<http::Request<tonic::body::Body>> for StoreServer {
                     let call = StreamCall {
                         pod,
                         kind: Kind::Copy,
+                        path: super::link::COPY,
                     };
                     grpc.streaming(call, request).await
                 }
@@ -1895,7 +1948,7 @@ mod tests {
             asked: Some(wire::Asked::Check(wire::Check { id: 9 })),
         };
         let Received(mut written) =
-            data_plane_stream::<Decide, _>(client, Asks([request, check].into()));
+            data_plane_stream::<Decide, _>(client, Asks([request, check].into()), reader());
         let wait = Duration::from_secs(1);
         let first = tokio::time::timeout(wait, received.recv()).await.unwrap();
         assert!(matches!(first, Some(Command::Ask(asker, _)) if asker == id));
@@ -1960,7 +2013,7 @@ mod tests {
         for answer in 0..waiting {
             running.answer(id, reply(answer));
         }
-        let Received(written) = data_plane_stream::<Decide, _>(client, Quiet);
+        let Received(written) = data_plane_stream::<Decide, _>(client, Quiet, reader());
         let handed = tokio::time::timeout(Duration::from_secs(1), async {
             while written.len() < TELLING_WAITING {
                 tokio::task::yield_now().await;
@@ -1972,6 +2025,264 @@ mod tests {
             "{} of {TELLING_WAITING} answers handed to the writer",
             written.len()
         );
+    }
+
+    /// A stream's reading, its refusals counted with no pod's.
+    fn reader() -> Reader {
+        Arc::<Refusals>::default().reader(DECIDE, None)
+    }
+
+    /// A data plane whose next ask cannot be read, for the error held, then nothing more.
+    struct Unread(Option<Status>);
+
+    impl futures_core::Stream for Unread {
+        type Item = Result<Asking, Status>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            self.0
+                .take()
+                .map_or(Poll::Pending, |error| Poll::Ready(Some(Err(error))))
+        }
+    }
+
+    /// A data plane's stream whose next ask cannot be read is ended with why, where it ended
+    /// with nothing said, which its caller read as ended well (#867): one too long as gRPC's
+    /// implementations say it, any other error as it is, each counted by its why.
+    #[tokio::test]
+    async fn a_data_planes_stream_whose_ask_cannot_be_read_is_ended_with_why() {
+        let too_long = "Error, decoded message length too large";
+        let unread = [
+            (
+                Status::out_of_range(too_long),
+                tonic::Code::ResourceExhausted,
+            ),
+            (Status::internal("does not decode"), tonic::Code::Internal),
+        ];
+        let refusals = Arc::<Refusals>::default();
+        for (error, code) in unread {
+            let mut running = running();
+            let (id, told) = asking_client(&mut running).await;
+            let (commands, _commands) = mpsc::channel(1);
+            let client = StoreClient {
+                id,
+                commands,
+                told,
+                load: Arc::default(),
+            };
+            let said = error.message().to_owned();
+            let reader = refusals.reader(DECIDE, None);
+            let Received(mut written) =
+                data_plane_stream::<Decide, _>(client, Unread(Some(error)), reader);
+            let ended = tokio::time::timeout(Duration::from_secs(1), written.recv())
+                .await
+                .expect("nothing said")
+                .expect("ended with nothing said")
+                .expect_err("told an answer");
+            assert_eq!(ended.code(), code);
+            assert_eq!(ended.message(), said);
+            assert!(written.recv().await.is_none(), "not ended");
+        }
+        let counted = Refused {
+            too_long: 1,
+            undecodable: 1,
+        };
+        assert_eq!(refusals.refused(), counted);
+    }
+
+    /// Bytes in a message's first two fields. As what a data plane asks, whose first field is
+    /// a message, a first field of one byte that is no field's start does not decode; as a
+    /// piece, whose second field is no bytes, any second field does not.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Unfit {
+        #[prost(bytes = "vec", tag = "1")]
+        first: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        second: Vec<u8>,
+    }
+
+    /// A pod of one, serving plain on a socket: its address, and the pod.
+    async fn served() -> (String, StorePod) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let pod = StorePod::spawn(
+            1,
+            address.clone(),
+            Config::defaults(),
+            Dial::Plain,
+            Vec::new(),
+        )
+        .unwrap();
+        let server = StoreServer::new(pod.clone());
+        tokio::spawn(async move {
+            let incoming = tonic::transport::server::TcpIncoming::from(listener);
+            tonic::transport::Server::builder()
+                .serve_with_incoming(server, incoming)
+                .await
+                .unwrap();
+        });
+        (address, pod)
+    }
+
+    /// The status the pod at `address` ends a stream on `path` with, sent `message` as a
+    /// caller of another build might send it, with `hello` if a pod's.
+    async fn ended_with(
+        address: &str,
+        path: &'static str,
+        hello: Option<Hello>,
+        message: Unfit,
+    ) -> Status {
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut grpc = tonic::client::Grpc::new(channel);
+        grpc.ready().await.unwrap();
+        let (up, sending) = mpsc::channel(1);
+        up.send(message).await.unwrap();
+        let mut request = Request::new(Received(sending));
+        if let Some(hello) = hello {
+            let hello = tonic::metadata::MetadataValue::from_bytes(&hello.encode_to_vec());
+            request.metadata_mut().insert_bin(HELLO, hello);
+        }
+        let ended = async {
+            // Whatever the pod tells before it ends the stream is read past.
+            let codec = Prost::<Unfit, ()>::default();
+            let path = PathAndQuery::from_static(path);
+            let mut down = match grpc.streaming(request, path, codec).await {
+                Ok(response) => response.into_inner(),
+                Err(status) => return status,
+            };
+            loop {
+                match down.message().await {
+                    Ok(Some(())) => {}
+                    Ok(None) => panic!("ended as if all were well"),
+                    Err(status) => return status,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("not ended")
+    }
+
+    /// One byte that starts no field: a message it is read as does not decode.
+    const NO_FIELD: [u8; 1] = [0xff];
+
+    /// On real sockets, a data plane's stream sent a message that does not decode is ended
+    /// with `INTERNAL`, as gRPC says a request that does not parse, and one sent a message
+    /// longer than a call takes with `RESOURCE_EXHAUSTED`: each read `grpc-status: 0`, as if
+    /// all were well (#867). Either mode's stream, and each counted by its why, a stream
+    /// that only ended with its caller's connection not at all.
+    #[tokio::test]
+    async fn a_data_planes_stream_sent_what_the_pod_cannot_take_is_ended_with_why() {
+        let (address, pod) = served().await;
+        let mut counted = Refused::default();
+        for path in [DECIDE, EXCHANGE] {
+            let undecodable = Unfit {
+                first: NO_FIELD.to_vec(),
+                second: Vec::new(),
+            };
+            let ended = ended_with(&address, path, None, undecodable).await;
+            assert_eq!(ended.code(), tonic::Code::Internal, "{path}: {ended}");
+            counted.undecodable += 1;
+            assert_eq!(pod.refused(), counted, "{path}");
+            let too_long = Unfit {
+                first: vec![0; MAX_MESSAGE + 1],
+                second: Vec::new(),
+            };
+            let ended = ended_with(&address, path, None, too_long).await;
+            assert_eq!(
+                ended.code(),
+                tonic::Code::ResourceExhausted,
+                "{path}: {ended}"
+            );
+            assert!(ended.message().contains("too large"), "{path}: {ended}");
+            counted.too_long += 1;
+            assert_eq!(pod.refused(), counted, "{path}");
+        }
+    }
+
+    /// What the pod says of a message it refused names the address its caller's connection
+    /// came from, and the call (#867).
+    #[tokio::test]
+    async fn a_message_refused_is_told_with_its_callers_address_and_call() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let node = Pod::new(1, address.to_string(), Config::defaults(), []);
+        let (mut pod, running, received) = StorePod::new(
+            node,
+            address.to_string(),
+            Dial::Plain,
+            Vec::new(),
+            Handle::current(),
+        )
+        .unwrap();
+        let (telling, mut told) = mpsc::unbounded_channel();
+        pod.refusals = Arc::new(Refusals::told(move |line| {
+            let _gone = telling.send(line);
+        }));
+        tokio::spawn(running.run(received));
+        tokio::spawn(async move {
+            let incoming = tonic::transport::server::TcpIncoming::from(listener);
+            tonic::transport::Server::builder()
+                .serve_with_incoming(StoreServer::new(pod), incoming)
+                .await
+                .unwrap();
+        });
+        let undecodable = Unfit {
+            first: NO_FIELD.to_vec(),
+            second: Vec::new(),
+        };
+        let ended = ended_with(&address.to_string(), DECIDE, None, undecodable).await;
+        let line = tokio::time::timeout(Duration::from_secs(5), told.recv())
+            .await
+            .expect("nothing told")
+            .unwrap();
+        // From a port of the test's host, whichever its connection was given.
+        let from = line
+            .strip_prefix("a message from 127.0.0.1:")
+            .and_then(|rest| rest.split_once(' '));
+        let Some((port, rest)) = from else {
+            panic!("{line}");
+        };
+        assert!(port.parse::<u16>().is_ok(), "{line}");
+        assert_eq!(rest, format!("on Decide refused: {}", ended.message()));
+    }
+
+    /// So are a pod's streams to another, sent a piece that does not decode or one longer
+    /// than a call takes, and counted as they are (#867).
+    #[tokio::test]
+    async fn a_pods_stream_sent_a_piece_the_pod_cannot_take_is_ended_with_why() {
+        let (address, pod) = served().await;
+        let peer = || Some(hello(2, u32::from(Config::defaults().shards)));
+        let mut counted = Refused::default();
+        for path in [link::COORDINATE, link::PEER, link::COPY] {
+            let undecodable = Unfit {
+                first: Vec::new(),
+                second: NO_FIELD.to_vec(),
+            };
+            let ended = ended_with(&address, path, peer(), undecodable).await;
+            assert_eq!(ended.code(), tonic::Code::Internal, "{path}: {ended}");
+            counted.undecodable += 1;
+            assert_eq!(pod.refused(), counted, "{path}");
+            let too_long = Unfit {
+                first: vec![0; MAX_MESSAGE + 1],
+                second: Vec::new(),
+            };
+            let ended = ended_with(&address, path, peer(), too_long).await;
+            assert_eq!(
+                ended.code(),
+                tonic::Code::ResourceExhausted,
+                "{path}: {ended}"
+            );
+            assert!(ended.message().contains("too large"), "{path}: {ended}");
+            counted.too_long += 1;
+            assert_eq!(pod.refused(), counted, "{path}");
+        }
     }
 
     /// A client of `running`'s, and where it is told what it asked.

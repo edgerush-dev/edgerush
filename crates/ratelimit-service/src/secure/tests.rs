@@ -4,7 +4,8 @@
 //! deadline and would never ping, is let go of within a caller's own time, and keeps no stop
 //! waiting (#852). And a stop gives every connection a caller's own time to end, then waits
 //! for none: not for a caller that answers nothing, nor for one that holds a stream open
-//! (#857).
+//! (#857). And each request is told where its caller's connection came from, served with
+//! TLS or plain, for what the pod says of a message it refuses (#867).
 
 use super::*;
 use edgerush_certificates::testing::Authority;
@@ -518,4 +519,75 @@ async fn a_stop_waits_for_a_caller_that_answers() {
     assert_eq!(left, None, "given up on after {took:?}");
     let seen = live.await.unwrap();
     assert!(seen.ended, "{seen:?}");
+}
+
+/// A service that tells where each request's caller is, as its connection told it, and
+/// answers nothing.
+#[derive(Clone)]
+struct Seeing(mpsc::UnboundedSender<Option<SocketAddr>>);
+
+impl NamedService for Seeing {
+    const NAME: &'static str = "edgerush.test.v1.Seeing";
+}
+
+impl tower_service::Service<http::Request<tonic::body::Body>> for Seeing {
+    type Response = http::Response<tonic::body::Body>;
+    type Error = Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Infallible>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+        let _gone = self.0.send(peer(request.extensions()));
+        std::future::ready(Ok(http::Response::new(tonic::body::Body::empty())))
+    }
+}
+
+/// Opens HTTP/2 on `stream` and sends a request on its stream 1: a POST over http to a
+/// path of [`Seeing`]'s (RFC 7541), its body not ended.
+async fn ask(stream: &mut (impl AsyncWrite + Unpin)) {
+    open(stream).await;
+    let path = b"/edgerush.test.v1.Seeing/Seen";
+    let block = [
+        &[0x83, 0x86, 0x04, u8::try_from(path.len()).unwrap()][..],
+        path,
+    ]
+    .concat();
+    let mut head = header(u32::try_from(block.len()).unwrap(), HEADERS, END_HEADERS);
+    head[8] = 1;
+    stream.write_all(&head).await.unwrap();
+    stream.write_all(&block).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+/// Served with TLS or plain, a request is told the address its caller's connection came
+/// from: what the pod says of a message it refuses names it (#867).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_is_told_where_its_callers_connection_came_from() {
+    let (seeing, mut seen) = mpsc::unbounded_channel();
+    let (tls, plane, listener) = secured_pod().await;
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(serve_pinged(
+        listener,
+        watch::channel(Arc::new(tls)).1,
+        Handshakes::new(),
+        Seeing(seeing.clone()),
+        |_: Refused| {},
+        std::future::pending(),
+        PINGS,
+    ));
+    let mut secured = secure(address, &plane).await;
+    let from = secured.get_ref().local_addr().unwrap();
+    ask(&mut secured).await;
+    let told = tokio::time::timeout(WATCHED, seen.recv()).await;
+    assert_eq!(told, Ok(Some(Some(from))), "served with TLS");
+
+    let (address, _serving) = plain_pod(Seeing(seeing)).await;
+    let mut plain = TcpStream::connect(address).await.unwrap();
+    let from = plain.local_addr().unwrap();
+    ask(&mut plain).await;
+    let told = tokio::time::timeout(WATCHED, seen.recv()).await;
+    assert_eq!(told, Ok(Some(Some(from))), "served plain");
 }
