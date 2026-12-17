@@ -20,12 +20,12 @@
 //!   unchecked, rather than after its whole wait. Each given up is counted, and told as the
 //!   handshakes' refusals are: the first at once, then at most once a minute with how many
 //!   since ([`GivenUp`]).
-//! - **At most [`BODIES`] bodies read at once, the oldest's connection given up for the
-//!   next**: with that many being read, the next body to start closes the connection of the
-//!   one that started first, so that bodies hold that many times [`Bounds`]' most at the
-//!   most, however many connections send them. A review of a few KiB comes whole and is read
-//!   in the turn its head is, never counted while another task has its turn: those counted
-//!   are the large, read over several round trips. Each given up is counted and told as
+//! - **At most [`BODIES`] bytes of bodies read at once, the oldest's connection given up for
+//!   the next**: each body being read counts the length it declares, or [`Bounds`]' most if
+//!   it declares none; with the next not fitting beside them, the connection of the one that
+//!   started first is closed, and the next oldest's, until it fits. So bodies hold that much
+//!   at the most however many connections send them, and no review of any size an object
+//!   reaches is given up unless a flood fills it. Each given up is counted and told as
 //!   above.
 //! - **One new connection a turn**: having taken one, the loop lets every other task that is
 //!   ready have its turn first, so that a flood delays the reviews under way by one
@@ -47,7 +47,7 @@ use edgerush_telemetry::{Exposition, Kind};
 use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Body as _, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::collections::VecDeque;
@@ -87,13 +87,13 @@ pub const HEAD: usize = 8192;
 /// 1,024 as with 256.
 pub const MOST: usize = 256;
 
-/// The most bodies read at once (decided, #846): with that many being read, the next to
-/// start closes the connection of the one that started first. Each holds [`Bounds`]' most
-/// at the most, 4 MiB: 16 MiB, beside the connections' 17.5 MiB ([`MOST`]). A review of a
-/// few KiB comes whole and is read in the turn its head is, so it is never among them while
-/// another task has its turn; four large reviews at once is more than `kubectl apply` or a
-/// GitOps sync sends of objects that size.
-pub const BODIES: usize = 4;
+/// The most bytes the bodies being read may declare between them (decided, #846): with the
+/// next not fitting, the connection of the one that started first is closed, until it does.
+/// 16 MiB, beside the connections' 17.5 MiB ([`MOST`]): four bodies of 4 MiB, the most one
+/// holds, so a flood of them has four read at once; or 256 reviews of 64 KiB, as large as an
+/// Ingress's with thirty hosts, one on each connection open. Counting bodies rather than
+/// bytes gave up reviews past the ~8 KiB read at a time ([`HEAD`]) with no flood on.
+pub const BODIES: usize = 16 << 20;
 
 /// The receive buffer asked for on the listener, in bytes, and so each connection's
 /// (decided, #846): a review of a few KiB in one window, one of 3 MiB read in ~0.3 s at a
@@ -154,8 +154,8 @@ type Answers = Arc<dyn Fn(&[u8]) -> Answer + Send + Sync>;
 pub enum Why {
     /// The oldest open, for a newer one with [`MOST`] open.
     Connections,
-    /// The one whose body started first of those being read, for a newer body with
-    /// [`BODIES`] being read.
+    /// The one whose body started first of those being read, for a newer body that did not
+    /// fit beside them in [`BODIES`] bytes.
     Bodies,
 }
 
@@ -190,7 +190,7 @@ pub struct GivenUp {
     /// How many of its why were given up since the last told, it among them: one for the
     /// first, told at once.
     pub given_up: u64,
-    /// The most at once of its why: connections open, or bodies being read.
+    /// The most at once of its why: connections open, or bytes of bodies being read.
     pub most: usize,
 }
 
@@ -215,9 +215,26 @@ impl fmt::Display for GivenUp {
             Why::Bodies => write!(
                 f,
                 "the webhook gave up the connection of the oldest body it was reading for a \
-                 newer body from {newer}, with {most} being read: the review it carried is \
-                 admitted unchecked"
+                 newer body from {newer}, with {} of bodies being read: the review it carried \
+                 is admitted unchecked",
+                Size(*most)
             ),
+        }
+    }
+}
+
+/// A count of bytes, as a person reads it: in MiB or KiB where it is a whole number of them.
+struct Size(usize);
+
+impl fmt::Display for Size {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(bytes) = *self;
+        if bytes != 0 && bytes % (1 << 20) == 0 {
+            write!(f, "{} MiB", bytes >> 20)
+        } else if bytes != 0 && bytes % (1 << 10) == 0 {
+            write!(f, "{} KiB", bytes >> 10)
+        } else {
+            write!(f, "{bytes} bytes")
         }
     }
 }
@@ -232,7 +249,7 @@ pub struct Connections {
     /// The most open at once.
     most: usize,
     open: AtomicUsize,
-    /// The most bodies read at once.
+    /// The most bytes the bodies being read may declare between them.
     bodies: usize,
     /// The bodies being read, the first to start first.
     reading: Mutex<Reading>,
@@ -243,22 +260,24 @@ pub struct Connections {
     tellings: Arc<Mutex<Tellings<SocketAddr, 2>>>,
 }
 
-/// The bodies being read, the first to start first: each its number, and its connection's
-/// end.
+/// The bodies being read, the first to start first: each its number, the length it counts,
+/// and its connection's end; and those lengths together.
 #[derive(Debug, Default)]
 struct Reading {
     next: u64,
-    order: VecDeque<(u64, Arc<Notify>)>,
+    order: VecDeque<(u64, usize, Arc<Notify>)>,
+    held: usize,
 }
 
 impl Connections {
-    /// The webhook's, [`MOST`] at once, [`BODIES`] read at once.
+    /// The webhook's, [`MOST`] at once, [`BODIES`] bytes of bodies read at once.
     #[must_use]
     pub fn new() -> Arc<Self> {
         Self::of(MOST, BODIES)
     }
 
-    /// The webhook's, `most` at once, `bodies` read at once, never fewer than one of each.
+    /// The webhook's, `most` at once, `bodies` bytes of bodies read at once, never fewer than
+    /// one of each.
     fn of(most: usize, bodies: usize) -> Arc<Self> {
         Arc::new(Self {
             most: most.max(1),
@@ -306,21 +325,32 @@ impl Connections {
         );
     }
 
-    /// A body starts to be read, on the connection from `peer` that `end` ends: with the most
-    /// being read, the connection of the one that started first is ended for it, counted and
-    /// told to `told`. It is counted being read until what is returned is dropped.
-    fn start(self: &Arc<Self>, end: &Arc<Notify>, peer: SocketAddr, told: &Arc<Told>) -> Body {
+    /// A body that counts `length` starts to be read, on the connection from `peer` that
+    /// `end` ends: not fitting beside those being read, the connection of the one that started
+    /// first is ended for it, and the next oldest's, until it fits, each counted and told to
+    /// `told`. It is counted being read until what is returned is dropped.
+    fn start(
+        self: &Arc<Self>,
+        length: usize,
+        end: &Arc<Notify>,
+        peer: SocketAddr,
+        told: &Arc<Told>,
+    ) -> Body {
         let mut reading = self.reading();
         let mut given_up = 0;
-        while reading.order.len() >= self.bodies {
-            if let Some((_, oldest)) = reading.order.pop_front() {
-                oldest.notify_one();
-                given_up += 1;
-            }
+        // One that fills it alone is read alone.
+        while reading.held.saturating_add(length) > self.bodies {
+            let Some((_, oldest, its_end)) = reading.order.pop_front() else {
+                break;
+            };
+            reading.held -= oldest;
+            its_end.notify_one();
+            given_up += 1;
         }
         let number = reading.next;
         reading.next += 1;
-        reading.order.push_back((number, Arc::clone(end)));
+        reading.held += length;
+        reading.order.push_back((number, length, Arc::clone(end)));
         drop(reading);
         for _ in 0..given_up {
             self.give_up(Why::Bodies, peer, told);
@@ -350,9 +380,10 @@ impl Drop for Body {
         if let Some(at) = reading
             .order
             .iter()
-            .position(|(one, _)| *one == self.number)
+            .position(|(one, _, _)| *one == self.number)
+            && let Some((_, length, _)) = reading.order.remove(at)
         {
-            reading.order.remove(at);
+            reading.held -= length;
         }
     }
 }
@@ -373,11 +404,14 @@ pub fn exposition(prefix: &str, connections: &Connections) -> String {
     scrape.family(&name, Kind::Gauge, &help);
     scrape.sample(&name, &[], connections.open());
     let name = format!("{prefix}_webhook_connections_given_up_total");
-    let help = "Connections on the admission webhook's listener it closed to make room, by \
-                why: connections, the oldest, to take a newer one with the most open; bodies, \
-                the one whose body started first, to read a newer body with the most being \
-                read. A review under way on one is admitted unchecked.";
-    scrape.family(&name, Kind::Counter, help);
+    let help = format!(
+        "Connections on the admission webhook's listener it closed to make room, by why: \
+         connections, the oldest, to take a newer one with the most open; bodies, the one \
+         whose body started first, to read a newer body that did not fit beside those being \
+         read, {} as their lengths declare. A review under way on one is admitted unchecked.",
+        Size(connections.bodies)
+    );
+    scrape.family(&name, Kind::Counter, &help);
     for why in Why::ALL {
         scrape.sample(&name, &[("why", why.label())], connections.given_up(why));
     }
@@ -496,11 +530,18 @@ async fn respond(
     if request.method() != Method::POST {
         return Ok(plain(StatusCode::METHOD_NOT_ALLOWED, "a review is POSTed"));
     }
-    // Counted from its start until it is read, or given up: within this turn for one that
-    // came whole.
+    // Counted from its start until it is read, or given up: the length it declares, or the
+    // most it may hold if it declares none.
+    let length = request
+        .body()
+        .size_hint()
+        .exact()
+        .map_or(bounds.most, |declared| {
+            usize::try_from(declared).map_or(bounds.most, |declared| declared.min(bounds.most))
+        });
     let reading = counted
         .connections
-        .start(&counted.end, counted.peer, &counted.told);
+        .start(length, &counted.end, counted.peer, &counted.told);
     let body = Limited::new(request.into_body(), bounds.most).collect();
     let body = match tokio::time::timeout(bounds.deadline, body).await {
         Ok(Ok(collected)) => collected.to_bytes(),

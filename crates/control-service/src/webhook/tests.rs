@@ -99,6 +99,18 @@ impl Webhook {
         .unwrap_or_else(|_| panic!("{} open, not {open}", self.connections.open()));
     }
 
+    /// Waits until the bodies being read count `held` bytes.
+    async fn until_held(&self, held: usize) {
+        let now = || self.connections.reading().held;
+        tokio::time::timeout(WAIT, async {
+            while now() != held {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} bytes being read, not {held}", now()));
+    }
+
     /// Waits until `reading` bodies are being read.
     async fn until_reading(&self, reading: usize) {
         let now = || self.connections.reading().order.len();
@@ -623,7 +635,7 @@ async fn idle_connections_do_not_keep_a_review_out() {
 /// A request whose body has started and not all come: a review of 1 KiB, its first byte
 /// sent.
 fn started() -> String {
-    format!("POST {PATH} HTTP/1.1\r\nhost: webhook.test\r\ncontent-length: 1024\r\n\r\nx")
+    started_with("content-length: 1024")
 }
 
 /// The rest of [`started`]'s body.
@@ -648,18 +660,28 @@ async fn answered(stream: &mut tokio_boring::SslStream<TcpStream>) -> String {
     String::from_utf8_lossy(&said).into_owned()
 }
 
-/// With the most bodies being read, the next body to start closes the connection of the one
-/// that started first, and no other: counted and told, with where the newer body came from.
-/// The others' reviews are answered once their bodies come.
-#[tokio::test(flavor = "multi_thread")]
-async fn at_the_most_bodies_read_the_first_ones_connection_is_given_up_and_told() {
-    let authority = Authority::new("webhook");
-    // Bodies given far longer than the test waits, so that only a newer body ends one.
-    let bounds = Bounds {
+/// A request whose body has started and not all come, `head` saying how long it is: its
+/// first byte sent.
+fn started_with(head: &str) -> String {
+    format!("POST {PATH} HTTP/1.1\r\nhost: webhook.test\r\n{head}\r\n\r\nx")
+}
+
+/// Bodies given far longer than a test waits, so that only a newer body ends one.
+fn waiting_bounds() -> Bounds {
+    Bounds {
         deadline: WAIT * 6,
         ..Bounds::default()
-    };
-    let mut webhook = Webhook::start_with(&authority, bounds, Connections::of(MOST, 2)).await;
+    }
+}
+
+/// With its bytes of bodies being read, the next body that does not fit closes the
+/// connection of the one that started first, and no other: counted and told, with where the
+/// newer body came from. The others' reviews are answered once their bodies come.
+#[tokio::test(flavor = "multi_thread")]
+async fn past_its_bytes_of_bodies_the_first_ones_connection_is_given_up_and_told() {
+    let authority = Authority::new("webhook");
+    let mut webhook =
+        Webhook::start_with(&authority, waiting_bounds(), Connections::of(MOST, 2048)).await;
     let tls = client(&authority, HTTP1);
     let mut reading = Vec::new();
     for count in 1..=2 {
@@ -693,7 +715,7 @@ async fn at_the_most_bodies_read_the_first_ones_connection_is_given_up_and_told(
             why: Why::Bodies,
             newer: third.get_ref().local_addr().unwrap(),
             given_up: 1,
-            most: 2,
+            most: 2048,
         }
     );
     for stream in [&mut reading[1], &mut third] {
@@ -701,32 +723,75 @@ async fn at_the_most_bodies_read_the_first_ones_connection_is_given_up_and_told(
         assert!(said.starts_with("HTTP/1.1 200 OK\r\n"), "{said}");
     }
     webhook.until_reading(0).await;
+    assert_eq!(webhook.connections.reading().held, 0);
     assert_eq!(webhook.asked(), 2);
     webhook.stop().await;
 }
 
-/// A review of a few KiB comes whole and is read in the turn its head is: never among the
-/// bodies being read while another task has its turn, so none of a burst of them gives
-/// another up, one body read at a time though. On one thread, as the webhook is served.
-#[tokio::test(flavor = "current_thread")]
-async fn a_review_of_a_few_kib_is_never_counted_across_a_turn() {
+/// Each body counts the length it declares, past the most a body may hold that most, and
+/// declaring none that most too; one that does not fit gives up as many of the oldest as it
+/// needs to, and no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_counts_what_it_declares_and_gives_up_as_many_as_it_needs() {
     let authority = Authority::new("webhook");
-    let webhook =
-        Webhook::start_with(&authority, Bounds::default(), Connections::of(MOST, 1)).await;
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let watching = {
-        let (connections, done) = (Arc::clone(&webhook.connections), Arc::clone(&done));
-        tokio::spawn(async move {
-            let mut most = 0;
-            while !done.load(Ordering::SeqCst) {
-                most = most.max(connections.reading().order.len());
-                tokio::task::yield_now().await;
-            }
-            most
-        })
+    let bounds = Bounds {
+        most: 2048,
+        ..waiting_bounds()
     };
+    let webhook = Webhook::start_with(&authority, bounds, Connections::of(MOST, 4096)).await;
     let tls = client(&authority, HTTP1);
-    let review = post(PATH, &"x".repeat(4096));
+    let mut streams = Vec::new();
+    let chunked = format!(
+        "POST {PATH} HTTP/1.1\r\nhost: webhook.test\r\ntransfer-encoding: chunked\r\n\r\n\
+         10\r\nx"
+    );
+    for (request, held) in [
+        (started(), 1024),
+        (started(), 2048),
+        // Chunked, its length said by none: the most a body holds.
+        (chunked, 4096),
+    ] {
+        let mut stream = secured(&webhook.address, &tls, "webhook.test")
+            .await
+            .unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        webhook.until_held(held).await;
+        streams.push(stream);
+    }
+    assert_eq!(webhook.connections.given_up(Why::Bodies), 0);
+    // Declaring more than a body may hold, it counts that most: room for it is made by giving
+    // up the two oldest, and not the chunked one after them.
+    let mut last = secured(&webhook.address, &tls, "webhook.test")
+        .await
+        .unwrap();
+    last.write_all(started_with("content-length: 100000").as_bytes())
+        .await
+        .unwrap();
+    for given_up in &mut streams[..2] {
+        assert_eq!(
+            secured_closed_within(given_up, WAIT).await,
+            Some(Vec::new())
+        );
+    }
+    webhook.until_held(4096).await;
+    webhook.until_reading(2).await;
+    assert_eq!(webhook.connections.given_up(Why::Bodies), 2);
+    for open in [&mut streams[2], &mut last] {
+        assert_eq!(secured_closed_within(open, STILL).await, None);
+    }
+    webhook.stop().await;
+}
+
+/// Reviews as large as an Ingress's reach, sent at once with no flood on, are all answered
+/// and none given up, though each is read over several turns (`max_buf_size`, [`HEAD`], at
+/// a time). Counting four bodies at once, rather than their bytes, gave up 19 of these 32.
+/// On one thread, as the webhook is served.
+#[tokio::test(flavor = "current_thread")]
+async fn reviews_as_large_as_an_ingresss_are_none_given_up_with_no_flood() {
+    let authority = Authority::new("webhook");
+    let webhook = Webhook::start(&authority, Bounds::default()).await;
+    let tls = client(&authority, HTTP1);
+    let review = post(PATH, &"x".repeat(64 << 10));
     let mut reviews = JoinSet::new();
     for _ in 0..32 {
         let (address, tls, review) = (webhook.address.clone(), tls.clone(), review.clone());
@@ -734,10 +799,8 @@ async fn a_review_of_a_few_kib_is_never_counted_across_a_turn() {
     }
     while let Some(said) = reviews.join_next().await {
         let said = said.unwrap();
-        assert!(said.ends_with("{\"length\":4096}"), "{said}");
+        assert!(said.ends_with("{\"length\":65536}"), "{said}");
     }
-    done.store(true, Ordering::SeqCst);
-    assert_eq!(watching.await.unwrap(), 0, "counted across a turn");
     assert_eq!(webhook.connections.given_up(Why::Bodies), 0);
     assert_eq!(webhook.asked(), 32);
     webhook.stop().await;
@@ -835,8 +898,8 @@ async fn its_connections_are_shown() {
          # HELP edgerush_test_webhook_connections_given_up_total Connections on the admission \
          webhook's listener it closed to make room, by why: connections, the oldest, to take a \
          newer one with the most open; bodies, the one whose body started first, to read a \
-         newer body with the most being read. A review under way on one is admitted \
-         unchecked.\n\
+         newer body that did not fit beside those being read, 16 MiB as their lengths \
+         declare. A review under way on one is admitted unchecked.\n\
          # TYPE edgerush_test_webhook_connections_given_up_total counter\n\
          edgerush_test_webhook_connections_given_up_total{why=\"connections\"} 1\n\
          edgerush_test_webhook_connections_given_up_total{why=\"bodies\"} 0\n"
@@ -901,18 +964,30 @@ fn one_given_up_alone_is_said_as_it_was_and_those_held_with_how_many() {
         why: Why::Bodies,
         newer: SocketAddr::from(([10, 0, 0, 1], 4431)),
         given_up: 1,
-        most: 4,
+        most: 16 << 20,
     };
     assert_eq!(
         given_up.to_string(),
         "the webhook gave up the connection of the oldest body it was reading for a newer body \
-         from 10.0.0.1:4431, with 4 being read: the review it carried is admitted unchecked"
+         from 10.0.0.1:4431, with 16 MiB of bodies being read: the review it carried is admitted \
+         unchecked"
     );
     given_up.given_up = 56;
     assert_eq!(
         given_up.to_string(),
         "the last of 56 (bodies) in the last minute: the webhook gave up the connection of the \
-         oldest body it was reading for a newer body from 10.0.0.1:4431, with 4 being read: the \
-         review it carried is admitted unchecked"
+         oldest body it was reading for a newer body from 10.0.0.1:4431, with 16 MiB of bodies \
+         being read: the review it carried is admitted unchecked"
     );
+}
+
+/// A count of bytes is said in MiB or KiB where it is a whole number of them, else in bytes.
+#[test]
+fn sizes_are_said_in_whole_mib_or_kib_else_in_bytes() {
+    let said = |bytes| Size(bytes).to_string();
+    assert_eq!(said(16 << 20), "16 MiB");
+    assert_eq!(said(2048), "2 KiB");
+    assert_eq!(said(1536 << 10), "1536 KiB");
+    assert_eq!(said(1000), "1000 bytes");
+    assert_eq!(said(0), "0 bytes");
 }
