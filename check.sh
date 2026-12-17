@@ -72,6 +72,10 @@ say "tests"
 # a lock in that process (`ALONE`, crates/ratelimit-service/tests/cluster.rs): in a process
 # each, beside the rest of the workspace, the lock would hold nothing back. Named with
 # --workspace, as `-p` would build the crates again with other features.
+#
+# nextest ends a test that runs too long and fails it by name (.config/nextest.toml), so a
+# test that waits for good does not hold this run for good. What `cargo test` runs, here
+# and below, has no such bound.
 cargo nextest run --workspace -E 'not binary_id(edgerush-ratelimit-service::cluster)'
 cargo test --workspace --test cluster
 
