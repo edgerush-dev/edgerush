@@ -2427,6 +2427,173 @@ async fn a_generated_data_plane_whose_gateway_moved_class_is_deleted() {
     );
 }
 
+/// The DataPlane generated for `gateway`, as the API server holds it.
+fn generated_for(gateway: &Gateway) -> DataPlane {
+    let mut generated = edgerush_planes::gateway_first::data_plane(
+        gateway,
+        &serde_json::from_value(serde_json::json!({})).unwrap(),
+        &control_plane("Same"),
+    )
+    .unwrap();
+    generated.metadata.uid = Some("generated-uid".to_owned());
+    generated.metadata.resource_version = Some("7".to_owned());
+    generated
+}
+
+/// A fake API server refusing each apply of the generated DataPlane with `code`, saying
+/// `message`.
+async fn refusing_generated(code: u16, message: &'static str) -> (Fake, ApiServer) {
+    cluster(move |method, path| {
+        (method == "PATCH" && path.starts_with(&format!("{GENERATED}?"))).then(|| {
+            answer(
+                code,
+                &format!(r#"{{"kind":"Status","code":{code},"message":"{message}"}}"#),
+            )
+        })
+    })
+    .await
+}
+
+/// The conditions last written to `path`'s status, whole.
+fn conditions_written(asked: &[Asked], path: &str) -> Vec<serde_json::Value> {
+    let written = asked
+        .iter()
+        .rev()
+        .find(|asked| asked.method == "PATCH" && asked.path == format!("{path}/status{APPLY}"))
+        .unwrap_or_else(|| panic!("no status written to {path}"));
+    let body: serde_json::Value = serde_json::from_str(&written.body).unwrap();
+    body["status"]["conditions"].as_array().unwrap().clone()
+}
+
+/// What a quota on DataPlanes says of one more.
+const OVER_QUOTA: &str =
+    "exceeded quota: dataplanes, limited: count/dataplanes.gateway.edgerush.dev=1";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_generated_data_plane_refused_as_it_is_created_has_its_gateway_told_and_is_tried_again() {
+    let (fake, api) = refusing_generated(403, OVER_QUOTA).await;
+    let said = Said::default();
+    let mut operator = Operator::new(install());
+    let seen = gateway_first_seen(vec![gateway_alone(serde_json::json!({}))], Vec::new());
+    assert!(!operator.step(&api, &seen, &time(0), &said.say()).await);
+    let asked = fake.seen();
+    assert_eq!(
+        status_written(&asked, GATEWAY),
+        conditions_of(&[("Programmed", "False", "NoResources")])
+    );
+    let message = conditions_written(&asked, GATEWAY)[0]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(message.contains("DataPlane edge/web-edge"), "{message}");
+    assert!(message.contains(OVER_QUOTA), "{message}");
+    assert!(
+        said.any("DataPlane edge/web-edge: cannot be applied"),
+        "{:?}",
+        said.0
+    );
+    // Its status saying so: tried again, and nothing written of it.
+    let mut held = gateway_alone(serde_json::json!({}));
+    held.status = Some(
+        serde_json::from_value(
+            serde_json::json!({ "conditions": conditions_written(&asked, GATEWAY) }),
+        )
+        .unwrap(),
+    );
+    let seen = gateway_first_seen(vec![held.clone()], Vec::new());
+    let (fake, api) = refusing_generated(403, OVER_QUOTA).await;
+    assert!(!operator.step(&api, &seen, &time(1), &said.say()).await);
+    let asked = fake.seen();
+    assert!(
+        asked
+            .iter()
+            .any(|asked| asked.method == "PATCH" && asked.path.starts_with(GENERATED)),
+        "not tried again"
+    );
+    assert!(
+        !asked.iter().any(|asked| asked.path.starts_with(GATEWAY)),
+        "{:?}",
+        writes(&asked)
+    );
+    // Created at last: the operator's condition taken back.
+    let (fake, api) = cluster(|_, _| None).await;
+    let seen = gateway_first_seen(vec![held], Vec::new());
+    assert!(operator.step(&api, &seen, &time(2), &said.say()).await);
+    assert!(conditions_written(&fake.seen(), GATEWAY).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_generated_data_plane_refused_as_it_is_updated_has_its_gateway_told_beside_its_controllers()
+ {
+    let (fake, api) = refusing_generated(422, "denied by a policy").await;
+    let said = Said::default();
+    let mut operator = Operator::new(install());
+    let gateway = gateway_alone(serde_json::json!({}));
+    // A new leader applies it once, as its entry may have changed meanwhile.
+    let there = generated_for(&gateway);
+    let seen = gateway_first_seen(vec![gateway.clone()], vec![there.clone()]);
+    assert!(!operator.step(&api, &seen, &time(0), &said.say()).await);
+    let asked = fake.seen();
+    assert_eq!(
+        status_written(&asked, GATEWAY),
+        conditions_of(&[(
+            "gateway.edgerush.dev/DataPlaneNotApplied",
+            "True",
+            "ApplyRefused"
+        )])
+    );
+    let message = conditions_written(&asked, GATEWAY)[0]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(message.contains("denied by a policy"), "{message}");
+    assert!(message.contains("as last applied"), "{message}");
+    // Applied at last: taken back, which leaves its controller's.
+    let mut held = gateway;
+    held.status = Some(
+        serde_json::from_value(serde_json::json!({ "conditions": [
+            { "type": "Programmed", "status": "True", "reason": "Programmed", "message": "Served.",
+              "observedGeneration": 2, "lastTransitionTime": time(0) },
+            conditions_written(&asked, GATEWAY)[0],
+        ] }))
+        .unwrap(),
+    );
+    let (fake, api) = cluster(|_, _| None).await;
+    let seen = gateway_first_seen(vec![held], vec![there]);
+    assert!(operator.step(&api, &seen, &time(1), &said.say()).await);
+    assert!(conditions_written(&fake.seen(), GATEWAY).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_whose_data_plane_is_not_the_operators_to_apply_has_its_conditions_taken_back() {
+    let said = Said::default();
+    let mut operator = Operator::new(install());
+    // Told before that its DataPlane could not be applied.
+    let mut held = gateway_alone(serde_json::json!({}));
+    held.status = Some(
+        serde_json::from_value(serde_json::json!({ "conditions": [{
+            "type": "gateway.edgerush.dev/DataPlaneNotApplied", "status": "True",
+            "reason": "ApplyRefused", "message": "denied", "observedGeneration": 2,
+            "lastTransitionTime": time(0),
+        }] }))
+        .unwrap(),
+    );
+    // Its name now another's.
+    let mut theirs = data_plane();
+    theirs.metadata.name = Some("web-edge".to_owned());
+    let (fake, api) = cluster(|_, _| None).await;
+    let seen = gateway_first_seen(vec![held.clone()], vec![theirs]);
+    assert!(!operator.step(&api, &seen, &time(1), &said.say()).await);
+    assert!(conditions_written(&fake.seen(), GATEWAY).is_empty());
+    // Its own being deleted.
+    let mut going = generated_for(&held);
+    going.metadata.deletion_timestamp = Some(time(1));
+    let (fake, api) = cluster(|_, _| None).await;
+    let seen = gateway_first_seen(vec![held], vec![going]);
+    assert!(!operator.step(&api, &seen, &time(2), &said.say()).await);
+    assert!(conditions_written(&fake.seen(), GATEWAY).is_empty());
+}
+
 /// [`control_plane`] watching its own namespace, declaring a rate-limiting service of
 /// every default.
 fn declaring_service() -> ControlPlane {

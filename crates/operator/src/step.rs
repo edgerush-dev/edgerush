@@ -30,8 +30,10 @@
 //! for a Gateway written alone applied, where it, its Gateway or its entry has changed since
 //! it was last applied, one of its name that the Gateway does not own left alone; each
 //! Gateway refused, for its parameters, beyond its ControlPlane's scope or of a class with
-//! no entry, told so in its status, and one no longer refused given its status back; and
-//! each generated DataPlane whose Gateway has moved to another class deleted.
+//! no entry, told so in its status, and so is one whose generated DataPlane the API server
+//! refuses, whether it has one or not; one no longer refused, or whose DataPlane is
+//! applied, given its status back; and each generated DataPlane whose Gateway has moved to
+//! another class deleted.
 //!
 //! Nothing is kept from step to step but what saves a write: a new leader applies
 //! everything once, and converges from what the cluster holds.
@@ -570,6 +572,8 @@ impl Operator {
             .collect();
         self.generated
             .retain(|uid, _| present.contains(uid.as_str()));
+        // What each Gateway given a DataPlane is to be told, as its apply went.
+        let mut told = Vec::new();
         for (gateway, data_plane) in &generation.data_planes {
             let (Some(uid), Some(namespace), Some(name)) = (
                 gateway.metadata.uid.as_deref(),
@@ -583,58 +587,72 @@ impl Operator {
                 there.metadata.namespace.as_deref() == Some(namespace)
                     && there.metadata.name.as_deref() == Some(name)
             });
-            if let Some(there) = there {
-                let owned = there
-                    .metadata
-                    .owner_references
-                    .iter()
-                    .flatten()
-                    .any(|owner| owner.uid == uid);
-                if !owned {
-                    say(&format!(
-                        "{what}: not generated for Gateway {namespace}/{}, so left alone",
-                        gateway.metadata.name.as_deref().unwrap_or_default()
-                    ));
-                    done = false;
-                    continue;
-                }
-                // Made again once it is gone.
-                if there.metadata.deletion_timestamp.is_some() {
-                    done = false;
-                    continue;
-                }
-            }
-            let applied = edgerush_planes::gateway_first::applied(data_plane);
-            let version = there
-                .and_then(|there| there.metadata.resource_version.as_deref())
-                .unwrap_or_default();
-            let as_applied = serde_json::to_string(&applied).unwrap_or_default();
-            let fingerprint = format!("{version} {as_applied}");
-            if self.generated.get(uid) == Some(&fingerprint) {
-                continue;
-            }
-            match api
-                .apply::<DataPlane>(GENERATOR, namespace, name, &applied)
-                .await
-            {
-                Ok(_) => {
-                    if there.is_none() {
+            // How its apply went, for its Gateway's status: only the API server's refusal
+            // says anything, and a DataPlane not the operator's to apply says nothing.
+            let outcome = 'outcome: {
+                if let Some(there) = there {
+                    let owned = there
+                        .metadata
+                        .owner_references
+                        .iter()
+                        .flatten()
+                        .any(|owner| owner.uid == uid);
+                    if !owned {
                         say(&format!(
-                            "{what}: generated for Gateway {namespace}/{}",
+                            "{what}: not generated for Gateway {namespace}/{}, so left alone",
                             gateway.metadata.name.as_deref().unwrap_or_default()
                         ));
+                        done = false;
+                        break 'outcome gateway_first::Applied::Done;
                     }
-                    self.generated.insert(uid.to_owned(), fingerprint);
+                    // Made again once it is gone.
+                    if there.metadata.deletion_timestamp.is_some() {
+                        done = false;
+                        break 'outcome gateway_first::Applied::Done;
+                    }
                 }
-                Err(error) => {
-                    say(&format!("{what}: cannot be applied: {error}"));
-                    done = false;
+                let applied = edgerush_planes::gateway_first::applied(data_plane);
+                let version = there
+                    .and_then(|there| there.metadata.resource_version.as_deref())
+                    .unwrap_or_default();
+                let as_applied = serde_json::to_string(&applied).unwrap_or_default();
+                let fingerprint = format!("{version} {as_applied}");
+                if self.generated.get(uid) == Some(&fingerprint) {
+                    break 'outcome gateway_first::Applied::Done;
                 }
+                match api
+                    .apply::<DataPlane>(GENERATOR, namespace, name, &applied)
+                    .await
+                {
+                    Ok(_) => {
+                        if there.is_none() {
+                            say(&format!(
+                                "{what}: generated for Gateway {namespace}/{}",
+                                gateway.metadata.name.as_deref().unwrap_or_default()
+                            ));
+                        }
+                        self.generated.insert(uid.to_owned(), fingerprint);
+                        gateway_first::Applied::Done
+                    }
+                    Err(error) => {
+                        say(&format!("{what}: cannot be applied: {error}"));
+                        done = false;
+                        if there.is_some() {
+                            gateway_first::Applied::NotUpdated(error.to_string())
+                        } else {
+                            gateway_first::Applied::NotCreated(error.to_string())
+                        }
+                    }
+                }
+            };
+            if let Some(conditions) = gateway_first::conditions_after(gateway, &outcome, now) {
+                told.push((*gateway, conditions));
             }
         }
         let statuses = generation
             .refused
             .iter()
+            .chain(&told)
             .map(|(gateway, conditions)| (*gateway, conditions.as_slice()))
             .chain(
                 generation
@@ -655,8 +673,8 @@ impl Operator {
                 .await
             {
                 Ok(()) if conditions.is_empty() => say(&format!(
-                    "Gateway {namespace}/{name}: no longer refused, its status left to its \
-                     controller"
+                    "Gateway {namespace}/{name}: the operator's conditions taken back, its \
+                     status left to its controller"
                 )),
                 Ok(()) => say(&format!(
                     "Gateway {namespace}/{name}: {}",
