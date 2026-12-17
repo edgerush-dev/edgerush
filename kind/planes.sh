@@ -2,8 +2,8 @@
 # What the install ships, judged by a real API server in a kind cluster (docs/05 §1, §2;
 # docs/10): the ControlPlane, DataPlane, PlatformDefaults, RateLimitPolicy and AuthPolicy CRDs, the five
 # ClusterRoles and the admission policies, on a control plane's Services, on what it writes beyond its own
-# namespace, on generated DataPlanes, on a DataPlane's and a rate-limiting service's key cap and on
-# requests above their limits, applied as a user would; beside Gateway API's CRDs, which the golden cases' Gateways need.
+# namespace, on generated DataPlanes, on a DataPlane's, a Gateway-first entry's and a rate-limiting
+# service's key cap and on requests above their limits, applied as a user would; beside Gateway API's CRDs, which the golden cases' Gateways need.
 #
 #   kind/planes.sh 1.37          make the cluster, run every check, delete the cluster
 #   KEEP=1 kind/planes.sh 1.37   the same, the cluster left for a look
@@ -35,7 +35,9 @@
 #     watch, with a selector where it takes none or none where it takes one, of a scope it
 #     cannot allow, or of an operator Kubernetes does not have; a Gateway-first entry
 #     requesting more of a resource than its limit of it (by an admission policy), or a
-#     resource but cpu, memory and ephemeral-storage, or less than none of one; a DataPlane naming a
+#     resource but cpu, memory and ephemeral-storage, or less than none of one, or of a
+#     bound on keys that, with half as much again, its memory limit cannot hold, however
+#     the limit is written (by another); a DataPlane naming a
 #     Gateway beside a gateway or ingress of its own; a Gateway-first entry holding
 #     ingress, or two entries of one class; a key fetch's host in upper case, of a port,
 #     its wildcard not leftmost or alone, a host twice or more than 64, or plain http of a
@@ -335,6 +337,32 @@ admitted "a Gateway-first entry's resources of each a proxy uses" "$(entries_siz
 refused "a Gateway-first entry's huge pages" "must be cpu, memory or ephemeral-storage" "$(entries_sized '{ requests: { memory: 1Gi, hugepages-2Mi: 4Mi }, limits: { hugepages-2Mi: 4Mi } }')"
 refused "a Gateway-first entry's negative request" "must not be negative" "$(entries_sized '{ requests: { cpu: "-1" } }')"
 refused "a Gateway-first entry's negative limit, in a bare integer" "must not be negative" "$(entries_sized '{ limits: { memory: -1 } }')"
+# `entries_capped <memory> <maxKeyBytes>`: PlatformDefaults of two Gateway-first entries,
+# the second, of class payments, limiting locally within that cap, its pods' memory limit
+# that. An entry's key cap is held to its memory limit as a DataPlane's is (05 §1), by an
+# admission policy of its own, waited for as the others: 512 Mi holds 357,913,941 bytes
+# with half as much again, and no more.
+entries_capped() {
+    platform_defaults default "spec:
+  gatewayClasses:
+    - name: web
+      dataPlane: { resources: { limits: { memory: 1Gi } }, rateLimiting: { mode: Local, maxKeyBytes: 1048576 } }
+    - name: payments
+      dataPlane: { resources: { limits: { memory: $1 } }, rateLimiting: { mode: Local, maxKeyBytes: $2 } }"
+}
+for _ in $(seq 30); do
+    k apply --dry-run=server -f - <<<"$(entries_capped 512Mi 357913942)" >/dev/null 2>&1 || break
+    sleep 2
+done
+admitted "Gateway-first entries' bounds on keys their memory limits hold with half as much again" "$(entries_capped 512Mi 357913941)"
+admitted "a Gateway-first entry's bound on keys its memory limit, in bytes, holds with half as much again" "$(entries_capped 536870912 357913941)"
+admitted "a Gateway-first entry's bound on keys with no memory limit" "$(platform_defaults default 'spec:
+  gatewayClasses:
+    - name: payments
+      dataPlane: { rateLimiting: { mode: Local, maxKeyBytes: 1099511627776 } }')"
+refused "a Gateway-first entry's bound on keys its memory limit cannot hold with half as much again" "not so of: payments" "$(entries_capped 512Mi 357913942)"
+refused "a Gateway-first entry's bound on keys its memory limit, in bytes, cannot hold with half as much again" "not so of: payments" "$(entries_capped 536870912 357913942)"
+refused "a Gateway-first entry's bound on keys its memory limit, quoted bytes, cannot hold with half as much again" "not so of: payments" "$(entries_capped '"536870912"' 357913942)"
 # `key_fetch <keyFetch>`: PlatformDefaults of that key fetch.
 key_fetch() { platform_defaults default "spec: { keyFetch: $1 }"; }
 admitted "PlatformDefaults of a key fetch's list and plain http" "$(key_fetch "{ hosts: [keycloak.auth.svc, '*.okta.com'], plainHttp: Allow }")"

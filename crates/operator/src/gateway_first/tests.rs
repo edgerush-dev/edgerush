@@ -243,8 +243,13 @@ fn a_gateway_whose_parameters_are_taken_away_has_its_refusal_taken_back() {
         Some(serde_json::from_value(serde_json::json!({ "conditions": conditions })).unwrap());
     let fixed = [fixed];
     let made = generation_of(&fixed, &[], "All", true, &["edge"]);
-    assert_eq!(made.released.len(), 1);
     assert_eq!(names(&made), ["web-edge"]);
+    // Taken back once its DataPlane is applied, not before: its apply may be refused.
+    assert!(made.released.is_empty());
+    assert_eq!(
+        conditions_after(&fixed[0], &Applied::Done, &time(1)),
+        Some(Vec::new())
+    );
 }
 
 /// The type, status, reason and generation of each of `conditions`.
@@ -387,16 +392,24 @@ fn a_gateway_allowed_again_has_its_refusal_taken_back() {
         .clone();
     let allowed = [told(gateway("web", "edge"), &conditions)];
     let made = generation_of(&allowed, &[], "All", true, &["edge"]);
-    assert_eq!(made.released.len(), 1);
     assert_eq!(names(&made), ["web-edge"]);
+    assert!(made.released.is_empty(), "taken back once applied");
+    assert_eq!(
+        conditions_after(&allowed[0], &Applied::Done, &time(1)),
+        Some(Vec::new())
+    );
     // Beyond the scope, then within it.
     let conditions = generation_of(&no_entry, &[], "Same", true, &["edge"]).refused[0]
         .1
         .clone();
     let allowed = [told(gateway("web", "edge"), &conditions)];
     let made = generation_of(&allowed, &[], "All", true, &["edge"]);
-    assert_eq!(made.released.len(), 1);
     assert_eq!(names(&made), ["web-edge"]);
+    assert!(made.released.is_empty(), "taken back once applied");
+    assert_eq!(
+        conditions_after(&allowed[0], &Applied::Done, &time(1)),
+        Some(Vec::new())
+    );
     // Within it, its data plane kept and its entry gone: its controller's again.
     let generated = vec![stored(&made.data_planes[0].1)];
     let made = generation_of(&allowed, &generated, "All", true, &[]);
@@ -505,4 +518,168 @@ fn a_generated_data_plane_whose_gateway_moved_to_another_class_is_stale() {
             .stale
             .is_empty()
     );
+}
+
+/// What the API server says of a DataPlane refused, as the operator reads it.
+const QUOTA: &str = "the API server answered 403: dataplanes.gateway.edgerush.dev \"web-edge\" is \
+                     forbidden: exceeded quota: dataplanes, requested: count/dataplanes.gateway.\
+                     edgerush.dev=1, used: count/dataplanes.gateway.edgerush.dev=1, limited: \
+                     count/dataplanes.gateway.edgerush.dev=1";
+
+#[test]
+fn a_gateway_whose_data_plane_cannot_be_created_is_not_programmed_for_want_of_resources() {
+    let web = gateway("web", "edge");
+    let conditions =
+        conditions_after(&web, &Applied::NotCreated(QUOTA.to_owned()), &time(1)).unwrap();
+    // Its Accepted left as it is: no control plane has judged its listeners.
+    assert_eq!(
+        said(&conditions),
+        [("Programmed", "False", NO_RESOURCES, Some(3))]
+    );
+    let message = &conditions[0].message;
+    assert!(message.starts_with(NOT_CREATED), "{message}");
+    assert!(message.contains("DataPlane shop/web-edge"), "{message}");
+    assert!(message.contains(QUOTA), "{message}");
+    assert_eq!(conditions[0].last_transition_time, time(1));
+    // Its status saying so, nothing is written again.
+    let held = told(gateway("web", "edge"), &conditions);
+    assert_eq!(
+        conditions_after(&held, &Applied::NotCreated(QUOTA.to_owned()), &time(2)),
+        None
+    );
+    // Refused for another reason: written again, false since it first was.
+    let again =
+        conditions_after(&held, &Applied::NotCreated("denied".to_owned()), &time(2)).unwrap();
+    assert!(again[0].message.contains("denied"));
+    assert_eq!(again[0].last_transition_time, time(1));
+}
+
+#[test]
+fn a_gateway_whose_data_plane_cannot_be_updated_is_told_so_beside_its_controllers_conditions() {
+    let web = gateway("web", "edge");
+    let conditions = conditions_after(
+        &web,
+        &Applied::NotUpdated("denied by a policy".to_owned()),
+        &time(1),
+    )
+    .unwrap();
+    // Its Programmed left to its controller, which serves it as last applied.
+    assert_eq!(
+        said(&conditions),
+        [(NOT_APPLIED, "True", APPLY_REFUSED, Some(3))]
+    );
+    let message = &conditions[0].message;
+    assert!(message.contains("DataPlane shop/web-edge"), "{message}");
+    assert!(message.contains("denied by a policy"), "{message}");
+    assert!(message.contains("as last applied"), "{message}");
+    // Held beside its controller's, nothing is written again.
+    let controllers: Condition = serde_json::from_value(serde_json::json!({
+        "type": "Programmed", "status": "True", "reason": "Programmed", "message": "Served.",
+        "observedGeneration": 3, "lastTransitionTime": time(0),
+    }))
+    .unwrap();
+    let both = [controllers.clone(), conditions[0].clone()];
+    let held = told(gateway("web", "edge"), &both);
+    assert_eq!(
+        conditions_after(
+            &held,
+            &Applied::NotUpdated("denied by a policy".to_owned()),
+            &time(2)
+        ),
+        None
+    );
+    // Applied at last: the operator's taken back, which leaves its controller's.
+    assert_eq!(
+        conditions_after(&held, &Applied::Done, &time(3)),
+        Some(Vec::new())
+    );
+    // Its controller's alone: nothing to take back.
+    let served = told(gateway("web", "edge"), &[controllers]);
+    assert_eq!(conditions_after(&served, &Applied::Done, &time(3)), None);
+}
+
+#[test]
+fn a_data_plane_created_at_last_has_the_operators_condition_taken_back() {
+    let web = gateway("web", "edge");
+    let conditions =
+        conditions_after(&web, &Applied::NotCreated(QUOTA.to_owned()), &time(1)).unwrap();
+    let held = told(gateway("web", "edge"), &conditions);
+    assert_eq!(
+        conditions_after(&held, &Applied::Done, &time(2)),
+        Some(Vec::new())
+    );
+    // A Programmed of that reason not the operator's is its controller's to change.
+    let mut theirs = conditions[0].clone();
+    theirs.message = "Envoy replicas unavailable".to_owned();
+    let theirs = told(gateway("web", "edge"), &[theirs]);
+    assert_eq!(conditions_after(&theirs, &Applied::Done, &time(2)), None);
+    // Nothing held: nothing written.
+    assert_eq!(conditions_after(&web, &Applied::Done, &time(2)), None);
+}
+
+#[test]
+fn a_condition_of_the_operators_for_another_cause_is_written_over() {
+    // Not created, then there and not updated: the one wanted alone, so that its apply
+    // takes the other away.
+    let web = gateway("web", "edge");
+    let not_created =
+        conditions_after(&web, &Applied::NotCreated(QUOTA.to_owned()), &time(1)).unwrap();
+    let held = told(gateway("web", "edge"), &not_created);
+    let now = conditions_after(&held, &Applied::NotUpdated("denied".to_owned()), &time(2)).unwrap();
+    assert_eq!(said(&now), [(NOT_APPLIED, "True", APPLY_REFUSED, Some(3))]);
+    // Refused, then allowed and not created.
+    let no_entry = [gateway("web", "edge")];
+    let refusal = generation_of(&no_entry, &[], "All", true, &[]).refused[0]
+        .1
+        .clone();
+    let held = told(gateway("web", "edge"), &refusal);
+    let now = conditions_after(&held, &Applied::NotCreated(QUOTA.to_owned()), &time(2)).unwrap();
+    assert_eq!(said(&now), [("Programmed", "False", NO_RESOURCES, Some(3))]);
+    // Not updated, held, then refused: the refusal alone.
+    let not_updated =
+        conditions_after(&web, &Applied::NotUpdated("denied".to_owned()), &time(1)).unwrap();
+    let held = [told(gateway("web", "edge"), &not_updated)];
+    let made = generation_of(&held, &[], "Same", true, &["edge"]);
+    assert_eq!(
+        said(refused_one(&made)),
+        [
+            ("Accepted", "False", INVALID, Some(3)),
+            ("Programmed", "False", INVALID, Some(3)),
+        ]
+    );
+}
+
+#[test]
+fn a_data_plane_kept_without_its_entry_has_the_operators_condition_taken_back() {
+    let gateways = [gateway("web", "edge")];
+    let made = generation_of(&gateways, &[], "All", true, &["edge"]);
+    let generated = vec![stored(&made.data_planes[0].1)];
+    let not_updated = conditions_after(
+        &gateways[0],
+        &Applied::NotUpdated("denied".to_owned()),
+        &time(1),
+    )
+    .unwrap();
+    let held = [told(gateway("web", "edge"), &not_updated)];
+    // No longer applied: its status its controller's.
+    let now = generation_of(&held, &generated, "All", true, &[]);
+    assert!(names(&now).is_empty());
+    assert!(now.refused.is_empty());
+    assert_eq!(now.released.len(), 1);
+}
+
+#[test]
+fn a_message_is_cut_to_what_a_condition_holds() {
+    // Three bytes a character, so that the bound falls within one.
+    let long = "€".repeat(20_000);
+    let web = gateway("web", "edge");
+    for applied in [Applied::NotCreated(long.clone()), Applied::NotUpdated(long)] {
+        let conditions = conditions_after(&web, &applied, &time(1)).unwrap();
+        let message = &conditions[0].message;
+        assert!(message.len() <= MOST_MESSAGE, "{}", message.len());
+        assert!(message.len() > MOST_MESSAGE - 4, "{}", message.len());
+    }
+    let not_created =
+        conditions_after(&web, &Applied::NotCreated("€".repeat(20_000)), &time(1)).unwrap();
+    assert!(not_created[0].message.starts_with(NOT_CREATED));
 }

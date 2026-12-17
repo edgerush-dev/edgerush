@@ -275,6 +275,54 @@ spec:
   policyName: edgerush-data-plane-key-cap
   validationActions: [Deny]
 ---
+# A Gateway-first entry's dataPlane is what a DataPlane generated for a Gateway of its
+# class starts from (docs/05 §4), so its key cap is held to its memory limit as a
+# DataPlane's is, above: the operator's write of a DataPlane made from an entry whose cap
+# does not fit would be refused, and its Gateway would get no data plane.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: edgerush-platform-defaults-key-cap
+  labels: { app.kubernetes.io/part-of: edgerush }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [gateway.edgerush.dev]
+        apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE]
+        resources: [platformdefaults]
+  matchConditions:
+    - name: gateway-first-entries
+      expression: has(object.spec) && has(object.spec.gatewayClasses)
+  variables:
+    # Each class whose entry's key cap and half as much again is not below its memory
+    # limit: the limit less the cap not above half the cap, which overflows nothing however
+    # large the cap; the limit a quantity, or bytes written as a bare integer.
+    - name: over
+      expression: >-
+        object.spec.gatewayClasses.filter(entry, has(entry.dataPlane) &&
+        has(entry.dataPlane.rateLimiting) && has(entry.dataPlane.rateLimiting.maxKeyBytes) &&
+        has(entry.dataPlane.resources) && has(entry.dataPlane.resources.limits) &&
+        has(entry.dataPlane.resources.limits.memory) &&
+        !quantity(string(entry.dataPlane.resources.limits.memory)).sub(quantity(string(entry.dataPlane.rateLimiting.maxKeyBytes)))
+        .isGreaterThan(quantity(string(entry.dataPlane.rateLimiting.maxKeyBytes / 2))))
+        .map(entry, entry.name)
+  validations:
+    - expression: size(variables.over) == 0
+      message: a gatewayClasses entry's dataPlane.rateLimiting.maxKeyBytes and half as much again must be below its dataPlane.resources.limits.memory
+      messageExpression: "'a gatewayClasses entry\\'s dataPlane.rateLimiting.maxKeyBytes and half as much again must be below its dataPlane.resources.limits.memory; not so of: ' + variables.over.join(', ')"
+      reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: edgerush-platform-defaults-key-cap
+  labels: { app.kubernetes.io/part-of: edgerush }
+spec:
+  policyName: edgerush-platform-defaults-key-cap
+  validationActions: [Deny]
+---
 # A ControlPlane's rate-limiting service's key cap must be at most half its pods' memory
 # limit (docs/05 §1): the other half is kept for what copying keys to the other pods holds,
 # which the cap does not count. A pod holds a cap past it to half the limit its cgroup sets
@@ -370,7 +418,7 @@ spec:
 # A Gateway-first entry's dataPlane is what a DataPlane generated for a Gateway of its
 # class starts from (docs/05 §4), so its requests are held to their limits as a DataPlane's
 # are, above: the operator's write of a DataPlane made from an entry that is not would be
-# refused, which only the operator's log would say.
+# refused, and its Gateway would get no data plane.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

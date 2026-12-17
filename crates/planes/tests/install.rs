@@ -3,8 +3,8 @@
 //! the port; the five ClusterRoles the operator binds, the control plane's rights on RateLimitPolicies
 //! among them, the admission policies on a control plane's
 //! Services, as the code names them, on generated DataPlanes, as `operator.yaml` names
-//! the operator's ServiceAccount, on a DataPlane's key cap, and on requests above their
-//! limits; and the operator itself,
+//! the operator's ServiceAccount, on a DataPlane's and a Gateway-first entry's key cap,
+//! and on requests above their limits; and the operator itself,
 //! which grants by binding those five alone.
 
 #![allow(
@@ -436,6 +436,72 @@ fn the_key_cap_policy_judges_every_data_plane_stating_a_cap_and_a_limit_and_is_b
     assert_eq!(
         rule.operations.as_deref(),
         Some(&["CREATE".to_owned(), "UPDATE".to_owned()][..])
+    );
+}
+
+/// The entries' key cap's policy judges every PlatformDefaults written with Gateway-first
+/// entries, by whomever, each entry's cap as the DataPlane's policy judges a DataPlane's:
+/// a DataPlane generated from an entry it would refuse would be refused as the operator
+/// writes it (#861).
+#[test]
+fn the_entries_key_cap_policy_judges_each_entry_as_a_data_planes_and_is_bound() {
+    let policies = admission_policies();
+    let (_, conditions) = policies
+        .iter()
+        .find(|(name, _)| name == "edgerush-platform-defaults-key-cap")
+        .expect("the policy on a Gateway-first entry's key cap");
+    let [condition] = conditions.as_slice() else {
+        panic!("one condition: {conditions:?}");
+    };
+    assert!(condition.contains("spec.gatewayClasses"), "{condition}");
+    assert!(!condition.contains("userInfo"), "whoever writes it");
+    let shipped: Vec<Admission> = serde_saphyr::from_multiple(&read("admission.yaml")).unwrap();
+    let spec = shipped
+        .iter()
+        .find_map(|object| match object {
+            Admission::ValidatingAdmissionPolicy(policy)
+                if policy.metadata.name.as_deref()
+                    == Some("edgerush-platform-defaults-key-cap") =>
+            {
+                policy.spec.as_ref()
+            }
+            _ => None,
+        })
+        .expect("its spec");
+    assert_eq!(spec.failure_policy.as_deref(), Some("Fail"));
+    let rules = spec
+        .match_constraints
+        .as_ref()
+        .and_then(|constraints| constraints.resource_rules.as_deref())
+        .expect("its rules");
+    let [rule] = rules else {
+        panic!("one rule: {rules:?}");
+    };
+    assert_eq!(
+        rule.resources.as_deref(),
+        Some(&["platformdefaults".to_owned()][..])
+    );
+    assert_eq!(
+        rule.operations.as_deref(),
+        Some(&["CREATE".to_owned(), "UPDATE".to_owned()][..])
+    );
+    // The DataPlane's sum: the limit less the cap above half the cap, as quantities.
+    let judged: Vec<&str> = spec
+        .variables
+        .iter()
+        .flatten()
+        .map(|variable| variable.expression.as_str())
+        .collect();
+    let [over] = judged.as_slice() else {
+        panic!("one variable: {judged:?}");
+    };
+    assert!(
+        over.contains("limits.memory")
+            && over.contains("maxKeyBytes")
+            && over.contains(".sub(")
+            && over.contains(".isGreaterThan(")
+            && over.contains("maxKeyBytes / 2"),
+        "{over}"
     );
 }
 

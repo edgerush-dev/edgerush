@@ -12,10 +12,15 @@
 //! `InvalidParameters`, its control plane holding its last config until the field is taken
 //! away; and one whose class has no entry, `Invalid`, where it has no DataPlane. One that
 //! has, made before the entry was taken away, is served as it was last applied, its status
-//! its controller's: an entry taken away makes no more. Once allowed, a Gateway has the
-//! operator's conditions taken back, for its controller to write. A generated DataPlane
-//! whose Gateway has moved to another class is another name, so it is deleted, and the
-//! Gateway gets another; one whose Gateway is deleted goes with it, by its owner reference.
+//! its controller's: an entry taken away makes no more. A Gateway whose generated DataPlane
+//! the API server refuses is told so too ([`conditions_after`]): `Programmed` false,
+//! `NoResources`, where there is none, no controller serving it; and, where there is one,
+//! served as last applied, a condition of EdgeRush's own beside its controller's,
+//! [`NOT_APPLIED`]. Once allowed and its DataPlane applied, or no longer applied, a Gateway
+//! has the operator's conditions taken back, for its controller to write. A generated
+//! DataPlane whose Gateway has moved to another class is another name, so it is deleted,
+//! and the Gateway gets another; one whose Gateway is deleted goes with it, by its owner
+//! reference.
 //!
 //! A generated DataPlane is told apart by its owner, its Gateway, and its name, which that
 //! Gateway's name and class make: the shipped admission policy lets no one but the
@@ -40,6 +45,26 @@ pub const INVALID_PARAMETERS: &str = "InvalidParameters";
 /// The reason a Gateway not allowed a data plane is not accepted for: Gateway API's for
 /// one invalid, as it has none for one valid but not allowed (05 §4).
 pub const INVALID: &str = "Invalid";
+
+/// The reason a Gateway whose generated DataPlane cannot be created is not programmed for:
+/// Gateway API's for a Gateway whose infrastructure is not there (05 §4).
+pub const NO_RESOURCES: &str = "NoResources";
+
+/// The condition a Gateway holds while its generated DataPlane, there, cannot be applied
+/// as its entry and the Gateway now make it (05 §4): the operator's own, of EdgeRush's
+/// domain and true only while it holds, as GEP-1364 has an implementation's own conditions,
+/// beside its controller's, which keeps a type not its own (04 §6).
+pub const NOT_APPLIED: &str = "gateway.edgerush.dev/DataPlaneNotApplied";
+
+/// [`NOT_APPLIED`]'s reason: a DataPlane's for an object the API server refused (05 §1).
+pub const APPLY_REFUSED: &str = "ApplyRefused";
+
+/// How the message of a Gateway's `Programmed` starts where its generated DataPlane cannot
+/// be created: what tells the operator's condition from its controller's of that reason.
+const NOT_CREATED: &str = "No data plane is made for this Gateway: ";
+
+/// The most bytes a condition's message holds, as Gateway API's CRDs have it.
+const MOST_MESSAGE: usize = 32_768;
 
 /// What a Gateway with parameters is told.
 const PARAMETERS: &str = "spec.infrastructure.parametersRef names no kind EdgeRush reads: a \
@@ -92,6 +117,19 @@ impl Refusal {
     }
 }
 
+/// How the apply of a Gateway's generated DataPlane went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Applied {
+    /// Nothing refused: applied, or as it was last applied, nothing of it changed since,
+    /// or not the operator's to apply, one of its name not its own or being deleted.
+    Done,
+    /// There was none, and the API server refused it, as said.
+    NotCreated(String),
+    /// There is one, served as last applied, and the API server refused it as it now is,
+    /// as said.
+    NotUpdated(String),
+}
+
 /// What a step does for Gateway-first.
 #[derive(Debug, Default)]
 pub struct Generation<'a> {
@@ -101,8 +139,10 @@ pub struct Generation<'a> {
     /// to hold: one beyond the scope, one of parameters, or one of a class with no entry
     /// that has no DataPlane.
     pub refused: Vec<(&'a Gateway, Vec<Condition>)>,
-    /// Each Gateway whose status still holds the operator's refusal though it is no longer
-    /// refused: the conditions are taken back, for its controller to write.
+    /// Each Gateway neither refused nor given a DataPlane to apply whose status still
+    /// holds conditions of the operator's: they are taken back, for its controller to
+    /// write. One given a DataPlane has its status judged once the apply is done
+    /// ([`conditions_after`]).
     pub released: Vec<&'a Gateway>,
     /// Each generated DataPlane whose Gateway has moved to another class.
     pub stale: Vec<&'a DataPlane>,
@@ -132,6 +172,7 @@ pub fn generation<'a>(
         if gateway.metadata.deletion_timestamp.is_some() || made_from_a_data_plane(gateway) {
             continue;
         }
+        let mut generated = false;
         let refusal = class_of(gateway, control_planes, classes).and_then(|control_plane| {
             let parameters = gateway
                 .spec
@@ -145,7 +186,10 @@ pub fn generation<'a>(
                 Some(Refusal::Parameters)
             } else if let Some(entry) = entries.iter().find(|entry| &entry.name == class) {
                 match planes::data_plane(gateway, &entry.data_plane, control_plane) {
-                    Ok(data_plane) => generation.data_planes.push((gateway, data_plane)),
+                    Ok(data_plane) => {
+                        generation.data_planes.push((gateway, data_plane));
+                        generated = true;
+                    }
                     Err(error) => generation
                         .problems
                         .push(format!("{}: {error}", described(&gateway.metadata))),
@@ -164,7 +208,9 @@ pub fn generation<'a>(
                     generation.refused.push((gateway, conditions));
                 }
             }
-            None if holds_refusal(gateway) => generation.released.push(gateway),
+            // Judged once its DataPlane is applied, or refused.
+            None if generated => {}
+            None if held(gateway).iter().any(is_ours) => generation.released.push(gateway),
             None => {}
         }
     }
@@ -182,6 +228,59 @@ pub fn generation<'a>(
         })
         .collect();
     generation
+}
+
+/// The conditions the operator is to write of `gateway`'s status, its generated DataPlane
+/// `applied` so, at `now`, where they are not what it holds of the operator's: none, to take
+/// those back, where it is applied; `Programmed` false, [`NO_RESOURCES`], where none could
+/// be created, its `Accepted` left as it is, as no controller has judged its listeners; and
+/// [`NOT_APPLIED`] where the one there could not be applied, its `Programmed` its
+/// controller's, which serves it as last applied. Each says what the API server answered,
+/// and keeps the time of the one it holds of its type and status. `None` where it holds
+/// them already.
+#[must_use]
+pub fn conditions_after(
+    gateway: &Gateway,
+    applied: &Applied,
+    now: &Time,
+) -> Option<Vec<Condition>> {
+    let namespace = gateway.metadata.namespace.as_deref().unwrap_or_default();
+    let data_plane = data_plane_name(
+        gateway.metadata.name.as_deref().unwrap_or_default(),
+        &gateway.spec.gateway_class_name,
+    );
+    let wanted = match applied {
+        Applied::Done => Vec::new(),
+        Applied::NotCreated(error) => vec![condition(
+            gateway,
+            PROGRAMMED,
+            false,
+            NO_RESOURCES,
+            &format!(
+                "{NOT_CREATED}DataPlane {namespace}/{data_plane}, generated from its class's \
+                 PlatformDefaults entry, cannot be created: {error}. It is tried again."
+            ),
+            now,
+        )],
+        Applied::NotUpdated(error) => vec![condition(
+            gateway,
+            NOT_APPLIED,
+            true,
+            APPLY_REFUSED,
+            &format!(
+                "DataPlane {namespace}/{data_plane}, generated for this Gateway, cannot be \
+                 applied as its class's PlatformDefaults entry and this Gateway now make it: \
+                 {error}. It serves as last applied, and is tried again."
+            ),
+            now,
+        )],
+    };
+    let held = held(gateway);
+    let stale = held
+        .iter()
+        .filter(|condition| is_ours(condition))
+        .any(|condition| !wanted.iter().any(|wanted| wanted.type_ == condition.type_));
+    (stale || differs(held, &wanted)).then_some(wanted)
 }
 
 /// Whether `data_plane` is the one the operator generated for a Gateway of `gateways` as
@@ -310,13 +409,14 @@ fn held(gateway: &Gateway) -> &[Condition] {
         .unwrap_or_default()
 }
 
-/// Whether `gateway`'s status holds a refusal of the operator's.
-fn holds_refusal(gateway: &Gateway) -> bool {
-    held(gateway).iter().any(|condition| {
-        Refusal::ALL.iter().any(|refusal| {
+/// Whether `condition`, of a Gateway's status, is the operator's: a refusal's, one saying
+/// its generated DataPlane cannot be created, or [`NOT_APPLIED`].
+fn is_ours(condition: &Condition) -> bool {
+    condition.type_ == NOT_APPLIED
+        || (condition.reason == NO_RESOURCES && condition.message.starts_with(NOT_CREATED))
+        || Refusal::ALL.iter().any(|refusal| {
             condition.reason == refusal.reason() && condition.message == refusal.message()
         })
-    })
 }
 
 /// The conditions `gateway`, refused for `refusal`, is to hold: `Accepted` and
@@ -326,23 +426,58 @@ fn refused(gateway: &Gateway, refusal: Refusal, now: &Time) -> Vec<Condition> {
     [ACCEPTED, PROGRAMMED]
         .into_iter()
         .map(|type_| {
-            let since = held(gateway)
-                .iter()
-                .find(|condition| condition.type_ == type_ && condition.status == "False")
-                .map_or_else(
-                    || now.clone(),
-                    |condition| condition.last_transition_time.clone(),
-                );
-            Condition {
-                type_: type_.to_owned(),
-                status: "False".to_owned(),
-                reason: refusal.reason().to_owned(),
-                message: refusal.message().to_owned(),
-                observed_generation: gateway.metadata.generation,
-                last_transition_time: since,
-            }
+            condition(
+                gateway,
+                type_,
+                false,
+                refusal.reason(),
+                refusal.message(),
+                now,
+            )
         })
         .collect()
+}
+
+/// `gateway`'s condition of `type_`, `status`, `reason` and `message`, cut to what a
+/// condition holds, of its generation, keeping the time of the one it holds of that type
+/// and status, else `now`.
+fn condition(
+    gateway: &Gateway,
+    type_: &str,
+    status: bool,
+    reason: &str,
+    message: &str,
+    now: &Time,
+) -> Condition {
+    let status = if status { "True" } else { "False" };
+    let since = held(gateway)
+        .iter()
+        .find(|condition| condition.type_ == type_ && condition.status == status)
+        .map_or_else(
+            || now.clone(),
+            |condition| condition.last_transition_time.clone(),
+        );
+    Condition {
+        type_: type_.to_owned(),
+        status: status.to_owned(),
+        reason: reason.to_owned(),
+        message: cut(message).to_owned(),
+        observed_generation: gateway.metadata.generation,
+        last_transition_time: since,
+    }
+}
+
+/// `message` as a condition takes it: at most [`MOST_MESSAGE`] bytes, cut at a
+/// character's start.
+fn cut(message: &str) -> &str {
+    if message.len() <= MOST_MESSAGE {
+        return message;
+    }
+    let mut end = MOST_MESSAGE;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    &message[..end]
 }
 
 /// An object as `<namespace>/<name>`, as said: `Gateway shop/web`.
