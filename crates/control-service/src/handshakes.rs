@@ -17,7 +17,11 @@
 //!   delays the streams already served by one turn's handshake work at the most, never stops
 //!   them.
 //! - **Each handshake given its callers' own time**, the timeout they dial with: past it,
-//!   none of them still waits on it.
+//!   none of them still waits on it. A handshake runs from accept until HTTP/2's preface has
+//!   come (#852): hyper's server waits for the preface with no deadline of its own, and
+//!   pings a connection only once it has come, so that one that never sent it would be held
+//!   for the process's life, and keep its stop waiting as long. Every caller sends it as
+//!   soon as its TLS is done.
 //! - **A backlog of what one thread clears in about half its callers' second**, from the
 //!   process's CPUs ([`backlog`]).
 //!
@@ -36,7 +40,8 @@
 
 use crate::accept;
 use crate::cpus::Quota;
-use boring::ssl::{ErrorCode, SslAcceptor};
+use crate::preface::{self, Prefaced};
+use boring::ssl::{ErrorCode, SslAcceptor, SslRef};
 use boring::x509::X509VerifyError;
 use edgerush_telemetry::{Exposition, Kind};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -83,7 +88,7 @@ pub const TOLD_AGAIN: Duration = Duration::from_secs(60);
 /// Why a connection was refused, as refusals are counted and told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
-    /// Its handshake was not done within its callers' own time.
+    /// Its TLS handshake was not done within its callers' own time.
     TimedOut,
     /// Its caller closed or reset it before its handshake was done.
     Closed,
@@ -93,16 +98,20 @@ pub enum Why {
     Id,
     /// Any other failure of its handshake: not TLS 1.3, no protocol in common, or not TLS.
     Tls,
+    /// Its TLS was done, and taken, but HTTP/2's preface had not come within its callers'
+    /// own time (#852): a caller the authorities vouch for, sending nothing.
+    Preface,
 }
 
 impl Why {
     /// Every why, in the order the metrics show them.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::TimedOut,
         Self::Closed,
         Self::Certificate,
         Self::Id,
         Self::Tls,
+        Self::Preface,
     ];
 
     /// Its name in the metrics' `why` label.
@@ -114,12 +123,25 @@ impl Why {
             Self::Certificate => "certificate",
             Self::Id => "id",
             Self::Tls => "tls",
+            Self::Preface => "preface",
         }
     }
 
     /// Where it is kept among [`Self::ALL`].
     fn index(self) -> usize {
         self as usize
+    }
+
+    /// Why waiting for a connection's preface failed with `error`, once its TLS was done: its
+    /// caller left, or what it sent could not be read as TLS.
+    fn lost(error: &io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe => Self::Closed,
+            _ => Self::Tls,
+        }
     }
 
     /// Why a handshake failed as `error` says. A caller that left is taken first, as one
@@ -238,7 +260,7 @@ enum Telling {
 /// Of each why, when it was last told, and those refused since.
 #[derive(Debug, Default)]
 struct Tellings {
-    whys: [Untold; 5],
+    whys: [Untold; Why::ALL.len()],
 }
 
 /// A why's refusals since it was last told.
@@ -346,7 +368,7 @@ pub struct Handshakes {
     under_way: AtomicUsize,
     paused: AtomicU64,
     /// Those refused, by why, in [`Why::ALL`]'s order.
-    refused: [AtomicU64; 5],
+    refused: [AtomicU64; Why::ALL.len()],
     /// When each why's refusals were last told, and those since.
     tellings: Mutex<Tellings>,
 }
@@ -404,7 +426,8 @@ impl Handshakes {
         self.tellings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The connections in their handshake now, or secured and waiting to be handed on.
+    /// The connections in their handshake now, their preface not yet come, or secured and
+    /// waiting to be handed on.
     #[must_use]
     pub fn under_way(&self) -> usize {
         self.under_way.load(Ordering::Relaxed)
@@ -442,8 +465,8 @@ pub fn exposition(prefix: &str, listeners: &[(&[(&str, &str)], &Handshakes)]) ->
     let mut scrape = Exposition::new();
     let name = format!("{prefix}_handshakes");
     let help = format!(
-        "Connections taken and not yet secured and handed on, at most {MOST}: past it the next \
-         wait in the kernel's backlog."
+        "Connections taken and not yet secured, their HTTP/2 preface come, and handed on, at \
+         most {MOST}: past it the next wait in the kernel's backlog."
     );
     scrape.family(&name, Kind::Gauge, &help);
     for (labels, handshakes) in listeners {
@@ -457,9 +480,10 @@ pub fn exposition(prefix: &str, listeners: &[(&[(&str, &str)], &Handshakes)]) ->
         scrape.sample(&name, labels, handshakes.paused());
     }
     let name = format!("{prefix}_handshakes_refused_total");
-    let help = "Connections refused in their handshake, or once secured, by why: timed_out, past \
-                their callers' own time; closed, by their caller; certificate, none or one not \
-                vouched for; id, one carrying an ID not taken; tls, any other failure of TLS.";
+    let help = "Connections refused in their handshake, or once secured, by why: timed_out, TLS \
+                not done within their callers' own time; closed, by their caller; certificate, \
+                none or one not vouched for; id, one carrying an ID not taken; tls, any other \
+                failure of TLS; preface, TLS done but no HTTP/2 preface within that time.";
     scrape.family(&name, Kind::Counter, help);
     for (labels, handshakes) in listeners {
         for why in Why::ALL {
@@ -509,45 +533,81 @@ impl Acceptor for SslAcceptor {
 /// Where refusals are told, as [`accept()`] tells them.
 pub type Told = dyn Fn(Refused) + Send + Sync;
 
-/// Takes each connection on `listener` through its handshake with the latest of `tls`,
-/// within `within`, its callers' own dial timeout, and hands each secured to `secured`, with
-/// the TLS it was secured with and where it came from: its future hands the connection on,
-/// or says why it is refused. One connection is taken a turn, and at most as many are under
-/// way as `handshakes` has places, from accept until handed on or refused; past that the
-/// next wait in the kernel's backlog. The handshakes run apart, so that one slow caller holds
-/// up no other. Each connection refused, in its handshake or by `secured`, is counted in
-/// `handshakes` by why, and told to `refused`: the first of a why at once, then at most once
-/// every [`TOLD_AGAIN`], the last with how many since.
-pub async fn accept<T, F, H>(
+/// Takes each connection on `listener` through its handshake with the latest of `tls`, and
+/// hands each on with `hand`, with what `check` made of its caller and where it came from.
+/// A handshake runs from accept, within `within`, its callers' own dial timeout: TLS; then
+/// `check`, of the TLS it was secured with and its caller's session, which takes the caller
+/// or says why it is refused; then HTTP/2's preface, waited for so (#852), and given to
+/// whoever reads the connection handed on. A caller refused by `check` is refused at once,
+/// with no wait for its preface. One connection is taken a turn, and at most as many are
+/// under way as `handshakes` has places, from accept until handed on or refused; past that
+/// the next wait in the kernel's backlog. The handshakes run apart, so that one slow caller
+/// holds up no other. Each connection refused is counted in `handshakes` by why, and told
+/// to `refused`: the first of a why at once, then at most once every [`TOLD_AGAIN`], the
+/// last with how many since.
+pub async fn accept<T, C, K, H, F>(
     listener: TcpListener,
     tls: watch::Receiver<Arc<T>>,
     within: Duration,
     handshakes: Arc<Handshakes>,
     refused: Arc<Told>,
-    secured: F,
+    check: C,
+    hand: H,
 ) where
     T: Acceptor,
-    F: Fn(&T, SslStream<TcpStream>, SocketAddr) -> H + Send + Sync + 'static,
-    H: Future<Output = Result<(), Refusal>> + Send + 'static,
+    C: Fn(&T, &SslRef) -> Result<K, Refusal> + Send + Sync + 'static,
+    K: Send + 'static,
+    H: Fn(Prefaced<SslStream<TcpStream>>, K, SocketAddr) -> F + Send + Sync + 'static,
+    F: Future<Output = ()> + Send + 'static,
 {
-    let secured = Arc::new(secured);
+    let check = Arc::new(check);
+    let hand = Arc::new(hand);
     loop {
         let place = handshakes.place().await;
         let (socket, peer) = accept::next(|| listener.accept()).await;
+        let due = Instant::now() + within;
         let place = Place::new(Arc::clone(&handshakes), place);
         let _nodelay = socket.set_nodelay(true);
         let tls = tls.borrow().clone();
-        let secured = Arc::clone(&secured);
+        let check = Arc::clone(&check);
+        let hand = Arc::clone(&hand);
         let refused = Arc::clone(&refused);
         let handshakes = Arc::clone(&handshakes);
         tokio::spawn(async move {
-            let handshake =
-                tokio::time::timeout(within, tokio_boring::accept(tls.acceptor(), socket));
-            let handed = match handshake.await {
-                Ok(Ok(stream)) => secured(&tls, stream, peer).await,
-                Ok(Err(error)) => Err(Refusal::new(Why::failed(&error), error.to_string())),
-                Err(_) => Err(Refusal::new(Why::TimedOut, "the handshake took too long")),
+            let handed = async {
+                let handshake = tokio_boring::accept(tls.acceptor(), socket);
+                let stream = match tokio::time::timeout_at(due, handshake).await {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(error)) => {
+                        return Err(Refusal::new(Why::failed(&error), error.to_string()));
+                    }
+                    Err(_) => {
+                        return Err(Refusal::new(Why::TimedOut, "the handshake took too long"));
+                    }
+                };
+                let caller = check(&tls, stream.ssl())?;
+                let stream = match tokio::time::timeout_at(due, preface::read(stream)).await {
+                    Ok(Ok(prefaced)) => prefaced,
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                        return Err(Refusal::new(
+                            Why::Closed,
+                            "closed before its HTTP/2 preface",
+                        ));
+                    }
+                    Ok(Err(error)) => {
+                        return Err(Refusal::new(Why::lost(&error), error.to_string()));
+                    }
+                    Err(_) => {
+                        return Err(Refusal::new(
+                            Why::Preface,
+                            "its HTTP/2 preface did not come in time",
+                        ));
+                    }
+                };
+                hand(stream, caller, peer).await;
+                Ok(())
             };
+            let handed = handed.await;
             drop(place);
             if let Err(refusal) = handed {
                 handshakes.refuse(refusal, peer, &refused);
