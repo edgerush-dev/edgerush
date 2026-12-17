@@ -138,6 +138,7 @@ impl Worker {
                         admitted,
                         &self.watcher,
                         &self.files,
+                        &self.unacked,
                     )
                     .await?;
                     connected.set(true);

@@ -222,10 +222,11 @@ harness = false
 required-features = ["fuzzing"]
 
 # The workspace's lints, copied, but for one: `unsafe_code` is denied here rather than
-# forbidden, so that the one exception allowed, offering a TLS session to resume
-# (`upstream/secure.rs`, 09 §3 in the docs), can be allowed where it stands. A forbid cannot
-# be allowed anywhere, and a crate taking the workspace's cannot change one. Kept in step
-# with the workspace's `[workspace.lints]` by hand.
+# forbidden, so that the two exceptions allowed, offering a TLS session to resume
+# (`upstream/secure.rs`, 09 §3 in the docs) and reading what a socket's peer has
+# acknowledged (`sockets.rs`, 03 §9), can be allowed where they stand. A forbid cannot be
+# allowed anywhere, and a crate taking the workspace's cannot change one. Kept in step with
+# the workspace's `[workspace.lints]` by hand.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

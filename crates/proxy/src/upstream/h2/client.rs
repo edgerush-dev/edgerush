@@ -12,6 +12,7 @@ use super::pool::{Action, ConnectionId, Failure, Limits, Pool, Taken, WaiterId};
 use crate::descriptors::Descriptors;
 use crate::downstream::h2::writer::Outgoing;
 use crate::received::Received;
+use crate::unacked::Unacked;
 use crate::upstream::destination::{Aside, ReuseIdentity};
 use crate::upstream::dial::{self, Counted, InOrder, Receive};
 use ::h2::client::{Connection, SendRequest};
@@ -153,6 +154,9 @@ pub(crate) struct Client {
     received: Rc<Received>,
     /// The worker's open files, which each connection's socket counts against (03 §9).
     files: Rc<Descriptors>,
+    /// What the worker's sockets hold unacknowledged, which each connection's is charged
+    /// in (03 §9).
+    unacked: Rc<Unacked>,
 }
 
 impl std::fmt::Debug for Client {
@@ -261,11 +265,13 @@ impl Drop for Waiting<'_> {
 }
 
 impl Client {
-    /// A client with no connections yet, whose connections are charged in `received`.
+    /// A client with no connections yet, whose connections are charged in `received`, and
+    /// their sockets in `files` and `unacked`.
     pub(crate) fn new(
         settings: Settings,
         received: Rc<Received>,
         files: Rc<Descriptors>,
+        unacked: Rc<Unacked>,
     ) -> Rc<Self> {
         Rc::new(Self {
             settings,
@@ -276,6 +282,7 @@ impl Client {
             calmer: RefCell::new(HashMap::new()),
             received,
             files,
+            unacked,
         })
     }
 
@@ -475,7 +482,8 @@ impl Client {
             // Autotuned: h2 holds each stream to its window in buffers of its own, and a
             // fixed buffer would hold all of a worker's streams here to it a round trip
             // together (03 §9).
-            let connect = dial::connect_counted(address, Receive::Autotuned, &self.files);
+            let connect =
+                dial::connect_counted(address, Receive::Autotuned, &self.files, &self.unacked);
             let socket = match connect.await {
                 Ok(socket) => socket,
                 Err(unconnected) => {

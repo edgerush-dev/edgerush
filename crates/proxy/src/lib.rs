@@ -149,6 +149,7 @@ mod tunnel;
 pub mod udp;
 #[cfg(not(feature = "fuzzing"))]
 mod udp;
+mod unacked;
 // Private, save when the fuzz targets are being built: they are a crate of their own and
 // cannot otherwise reach what they drive.
 #[cfg(feature = "fuzzing")]

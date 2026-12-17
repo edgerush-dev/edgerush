@@ -285,6 +285,12 @@ impl Loads {
         self.cap.saturating_mul(self.held.len())
     }
 
+    /// Whether the process runs under a memory limit read from its cgroup, which what its
+    /// sockets hold unacknowledged is charged under (03 §9).
+    pub fn has_memory_limit(&self) -> bool {
+        self.memory.is_some()
+    }
+
     /// The memory all the workers' connections together may be charged, if it is limited.
     fn memory_limit(&self) -> Option<usize> {
         self.connections_memory()

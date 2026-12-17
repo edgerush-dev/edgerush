@@ -9,6 +9,7 @@
 //! a name of its own. The rest — refused, reset, unreachable — is the endpoint's.
 
 use crate::descriptors::{Descriptor, Descriptors};
+use crate::unacked::{Sending, Unacked};
 use crate::upstream::destination::Aside;
 use std::io;
 use std::net::SocketAddr;
@@ -125,7 +126,7 @@ async fn connect_receiving(
 
 /// The same, for a worker, counted against its share of the open files (03 §9): a socket
 /// past the share, with no idle one to close for it, is not made, the worker's own
-/// shortage.
+/// shortage. What it is handed is charged in `unacked` until acknowledged.
 ///
 /// # Errors
 ///
@@ -134,6 +135,7 @@ pub(crate) async fn connect_counted(
     address: SocketAddr,
     receive: Receive,
     files: &Rc<Descriptors>,
+    unacked: &Rc<Unacked>,
 ) -> Result<Counted, Unconnected> {
     let Some(file) = files.take() else {
         return Err(Unconnected::Short(io::Error::other(
@@ -141,7 +143,9 @@ pub(crate) async fn connect_counted(
         )));
     };
     let stream = connect_receiving(address, receive).await?;
+    let sending = unacked.sending(&stream);
     Ok(Counted {
+        sending,
         stream,
         _file: file,
         in_order: InOrder::default(),
@@ -149,12 +153,15 @@ pub(crate) async fn connect_counted(
 }
 
 /// A connection to an upstream, its file counted against its worker's share until it is
-/// dropped. Dropped, it is reset, unless whoever let go of it said it was closed in order
-/// (03 §9): a connection dropped part way through an exchange — given up on, shed, its
+/// dropped, and what it is handed charged to the worker's storage until the upstream has
+/// acknowledged it. Dropped, it is reset, unless whoever let go of it said it was closed in
+/// order (03 §9): a connection dropped part way through an exchange — given up on, shed, its
 /// client gone — would otherwise keep what the kernel holds for it behind a FIN, an orphan
 /// nothing counts, for as long as the upstream takes to read it or to be found gone.
 #[derive(Debug)]
 pub(crate) struct Counted {
+    /// First, to go before the socket it asks of is closed.
+    sending: Sending,
     stream: TcpStream,
     _file: Descriptor,
     in_order: InOrder,
@@ -177,6 +184,7 @@ impl Counted {
     /// holds, or a test's.
     pub(crate) fn uncounted(stream: TcpStream) -> Self {
         Self {
+            sending: Sending::off(),
             stream,
             _file: Descriptor::uncounted(),
             in_order: InOrder::default(),
@@ -234,7 +242,8 @@ impl AsyncWrite for Counted {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+        let this = self.get_mut();
+        this.sending.poll_write(Pin::new(&mut this.stream), cx, buf)
     }
 
     fn poll_write_vectored(
@@ -242,7 +251,9 @@ impl AsyncWrite for Counted {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        this.sending
+            .poll_write_vectored(Pin::new(&mut this.stream), cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -385,6 +396,35 @@ pub(crate) fn unreachable(address: SocketAddr, unreachable: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a worker's connection to an upstream is handed, plainly or in slices, is charged
+    /// to its storage, and given back as the connection is dropped.
+    #[tokio::test]
+    async fn what_a_connection_to_an_upstream_is_handed_is_charged() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let storage = crate::storage::Storage::new(crate::storage::LIMIT);
+        let unacked = Unacked::new(Rc::clone(&storage), true);
+        let files = Descriptors::new(None);
+        let mut counted = connect_counted(
+            listener.local_addr().unwrap(),
+            Receive::Held,
+            &files,
+            &unacked,
+        )
+        .await
+        .unwrap();
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        counted.write_all(b"head").await.unwrap();
+        let slices = [io::IoSlice::new(b" and"), io::IoSlice::new(b" body")];
+        assert_eq!(counted.write_vectored(&slices).await.unwrap(), 9);
+        assert_eq!((unacked.charged(), storage.used()), (13, 13));
+        let mut thirteen = [0; 13];
+        upstream.read_exact(&mut thirteen).await.unwrap();
+        assert_eq!(&thirteen, b"head and body");
+        drop(counted);
+        assert_eq!((unacked.charged(), storage.used()), (0, 0));
+    }
 
     #[test]
     fn a_connect_is_the_endpoints_but_for_ports_and_memory() {

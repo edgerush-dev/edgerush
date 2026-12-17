@@ -31,11 +31,16 @@
 //! buffer, and that is the first size until it is read. The start says what this network
 //! namespace has, which elsewhere (host networking, a standalone run) is the node's.
 //!
+//! **What a socket has had acknowledged** (`TCP_INFO`), read for what storage charges each
+//! socket for what it holds unacknowledged (`crate::unacked`): the bytes its peer has
+//! acknowledged all told, and its smoothed round trip. No safe crate reads it (socket2,
+//! nix and rustix were checked), so `acknowledged` is one of the crate's two `unsafe` calls,
+//! allowed where it stands (the other offers a TLS session to resume).
+//!
 //! Linux only; elsewhere nothing is asked. A socket that refuses any of them goes without
 //! it, as it would on a kernel that has none.
 
 use socket2::SockRef;
-#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 /// How much of what a socket was given may be unsent before it reports itself full. 16 KiB,
@@ -134,6 +139,68 @@ fn first_receive_read_back() -> Option<usize> {
 /// Off Linux, the kernel's sizes are not the ones the proxy counts with.
 #[cfg(not(target_os = "linux"))]
 const fn first_receive_read_back() -> Option<usize> {
+    None
+}
+
+/// A socket as the kernel numbers it.
+#[cfg(unix)]
+pub(crate) type Raw = std::os::fd::RawFd;
+/// A socket as the kernel numbers it.
+#[cfg(windows)]
+pub(crate) type Raw = std::os::windows::io::RawSocket;
+
+/// What a socket's peer has acknowledged, as `TCP_INFO` says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(dead_code, reason = "only Linux says it")
+)]
+pub(crate) struct Acknowledged {
+    /// The bytes acknowledged since the connection began.
+    pub(crate) bytes: u64,
+    /// The smoothed round trip.
+    pub(crate) round_trip: Duration,
+}
+
+/// What `socket`'s peer has acknowledged, from `TCP_INFO`: about 0.5 µs a call. None where
+/// the kernel does not say: a socket that is not TCP, or one already closed.
+///
+/// `socket` should be open for as long as this is called with it: one closed and its number
+/// handed to another socket would be answered for that socket. Asking never writes past
+/// what it is given, whatever the number names.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub(crate) fn acknowledged(socket: Raw) -> Option<Acknowledged> {
+    use nix::libc;
+    // SAFETY: `tcp_info` is plain integers, for which all zeroes is a value.
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::tcp_info>();
+    let mut length = libc::socklen_t::try_from(size).ok()?;
+    // SAFETY: the pointer and the length describe `info`, which outlives the call; the
+    // kernel writes no more than `length` bytes of it, and says how many it wrote.
+    let done = unsafe {
+        libc::getsockopt(
+            socket,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&raw mut info).cast(),
+            &raw mut length,
+        )
+    };
+    // An older kernel writes less, and one without the count of bytes acknowledged (before
+    // 4.1) is no use here.
+    let reaches = std::mem::offset_of!(libc::tcp_info, tcpi_bytes_acked)
+        + std::mem::size_of_val(&info.tcpi_bytes_acked);
+    let written = usize::try_from(length).ok()?;
+    (done == 0 && written >= reaches).then(|| Acknowledged {
+        bytes: info.tcpi_bytes_acked,
+        round_trip: Duration::from_micros(u64::from(info.tcpi_rtt)),
+    })
+}
+
+/// Never anything: only Linux says what a socket has had acknowledged.
+#[cfg(not(target_os = "linux"))]
+pub(crate) const fn acknowledged(_socket: Raw) -> Option<Acknowledged> {
     None
 }
 
@@ -248,6 +315,33 @@ mod tests {
         assert_eq!(asked(SockRef::from(&stream)), (0, None), "the kernel's own");
         mark(SockRef::from(&stream));
         assert_eq!(asked(SockRef::from(&stream)), (MARK, None));
+    }
+
+    /// What a peer has read is acknowledged, and said with a round trip; a socket that is
+    /// not TCP is not answered for.
+    #[test]
+    fn a_socket_says_what_its_peer_has_acknowledged() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        let before = acknowledged(stream.as_raw_fd()).unwrap().bytes;
+        stream.write_all(&[7; 100_000]).unwrap();
+        let mut read = vec![0; 100_000];
+        accepted.read_exact(&mut read).unwrap();
+        let waited = std::time::Instant::now();
+        let told = loop {
+            let told = acknowledged(stream.as_raw_fd()).unwrap();
+            if told.bytes >= before + 100_000 || waited.elapsed() > Duration::from_secs(5) {
+                break told;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(told.bytes - before, 100_000);
+        assert!(told.round_trip > Duration::ZERO, "{told:?}");
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_eq!(acknowledged(udp.as_raw_fd()), None);
     }
 
     #[test]

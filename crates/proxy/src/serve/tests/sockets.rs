@@ -3,7 +3,9 @@
 //! it, and a reset where it gives the client up part way through an answer: read back
 //! through a second handle on the worker's end of the connection, which outlives the
 //! worker's. For an upstream's, the receive buffer held for HTTP/1 and tunnels and not for
-//! HTTP/2: read back as each connection is made.
+//! HTTP/2: read back as each connection is made. For every socket a worker under a memory
+//! limit writes to, what it is handed charged to storage until the kernel says it was
+//! acknowledged.
 
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -315,6 +317,210 @@ async fn a_tunnel_whose_backend_failed_resets_its_client() {
             failing.notify_one();
             until(|| linger(&kept).is_some()).await;
             assert_eq!(linger(&kept), Some(Duration::ZERO));
+        })
+        .await;
+}
+
+/// A worker for `config` under a memory limit, as a pod's worker is: what its sockets are
+/// handed is charged to its storage, `storage` bytes, until acknowledged (03 §9).
+fn charging_for(config: &Config, storage: usize) -> Rc<Worker> {
+    let proxy = Proxy::new(compile(config).unwrap(), NonZeroUsize::MIN).unwrap();
+    let limits = H1Limits {
+        storage,
+        ..H1Limits::default()
+    };
+    let loads = Loads::new(1, 64, Some(1 << 30), 1);
+    Worker::made(Arc::new(proxy), limits, SHORT, 0, Some(loads))
+}
+
+/// Reads from `client` until its answer's body, `ok`, has come.
+async fn until_ok(client: &mut TcpStream) -> String {
+    let mut seen = Vec::new();
+    let mut read = [0; 4096];
+    while !seen.windows(2).any(|two| two == b"ok") {
+        let count = within(client.read(&mut read)).await.unwrap();
+        assert_ne!(count, 0, "closed: {}", String::from_utf8_lossy(&seen));
+        seen.extend_from_slice(&read[..count]);
+    }
+    String::from_utf8_lossy(&seen).into_owned()
+}
+
+/// Under a memory limit, what a client's connection is handed and what its HTTP/1
+/// upstream's is are charged to the worker's storage until acknowledged; an answer that
+/// small never asks, so both still hold theirs. With no memory limit, nothing is charged.
+#[tokio::test]
+async fn under_a_memory_limit_a_client_and_its_upstream_are_charged() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _) = counting_upstream().await;
+            let config = everything_config(upstream);
+            let storage = H1Limits::default().storage;
+            for (worker, sockets) in [
+                (worker_for(&config), 0),
+                (charging_for(&config, storage), 2),
+            ] {
+                let (mut client, _kept) = handed(&worker).await;
+                client.write_all(ASKED).await.unwrap();
+                answered(&mut client).await;
+                assert_eq!(worker.unacked.sockets(), sockets);
+                assert_eq!(worker.unacked.charged() > 0, sockets > 0);
+            }
+        })
+        .await;
+}
+
+/// Under a memory limit, what an HTTP/2 upstream's connection is handed is charged too.
+#[tokio::test]
+async fn under_a_memory_limit_an_http2_upstreams_connection_is_charged() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _seen, _gate) = h2_upstream(UpstreamH2::default()).await;
+            let mut config = everything_config(upstream);
+            config.upstreams.get_mut("up").unwrap().protocol = UpstreamProtocol::Http2;
+            let worker = charging_for(&config, H1Limits::default().storage);
+            let (mut client, _kept) = handed(&worker).await;
+            client.write_all(ASKED).await.unwrap();
+            let answer = until_ok(&mut client).await;
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+            assert_eq!(
+                worker.unacked.sockets(),
+                2,
+                "the client's and the upstream's"
+            );
+        })
+        .await;
+}
+
+/// Under a memory limit, what a passed-through client and its backend are handed is
+/// charged, each side's.
+#[tokio::test]
+async fn under_a_memory_limit_a_passed_through_client_and_its_backend_are_charged() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            // Says `a`, then reads to the end.
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend = socket.local_addr().unwrap();
+            tokio::task::spawn_local(async move {
+                while let Ok((mut stream, _)) = socket.accept().await {
+                    tokio::task::spawn_local(async move {
+                        stream.write_all(b"a").await.unwrap();
+                        let mut rest = Vec::new();
+                        let _ended = stream.read_to_end(&mut rest).await;
+                    });
+                }
+            });
+            let config: Config = serde_saphyr::from_str(&tcp_to(backend, "")).unwrap();
+            let worker = charging_for(&config, H1Limits::default().storage);
+            let (mut client, _kept) = handed(&worker).await;
+            let mut said = [0; 1];
+            within(client.read_exact(&mut said)).await.unwrap();
+            client.write_all(b"b").await.unwrap();
+            until(|| worker.unacked.sockets() == 2).await;
+        })
+        .await;
+}
+
+/// A socket of a worker whose storage is full waits to be handed anything, and is handed
+/// it once there is room, asking again after its round trip; the wait is counted, and what
+/// the worker's sockets hold said, at its sweep.
+#[tokio::test]
+async fn at_full_storage_a_socket_waits_for_room_and_goes_on_once_there_is() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _) = counting_upstream().await;
+            let worker = charging_for(&everything_config(upstream), H1Limits::default().storage);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (accepted, _) = listener.accept().await.unwrap();
+            let sending = worker.unacked.sending(&accepted);
+            let (mut lent, _back) = Lent::new(accepted, sending);
+            let storage = Rc::clone(worker.blocks.borrow().storage());
+            let full = storage.reserve(storage.room()).unwrap();
+            let mut writing = Box::pin(lent.write_all(b"hello"));
+            let early = tokio::time::timeout(Duration::from_millis(300), &mut writing).await;
+            assert!(early.is_err(), "handed to the kernel at full storage");
+            assert_eq!(worker.unacked.waits(), 1);
+            drop(full);
+            within(writing).await.unwrap();
+            let mut said = [0; 5];
+            within(client.read_exact(&mut said)).await.unwrap();
+            assert_eq!(&said, b"hello");
+            worker.look_over(false);
+            let scrape = worker.proxy().metrics();
+            assert!(
+                scrape.contains("\nedgerush_worker_unacknowledged_waits_total 1\n"),
+                "{scrape}"
+            );
+            assert!(
+                scrape.contains("\nedgerush_worker_unacknowledged_bytes 5\n"),
+                "{scrape}"
+            );
+        })
+        .await;
+}
+
+/// An HTTP/1 upstream that answers each request with `length` bytes.
+async fn sized_upstream(length: usize) -> SocketAddr {
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    tokio::task::spawn_local(async move {
+        while let Ok((mut stream, _)) = socket.accept().await {
+            tokio::task::spawn_local(async move {
+                let mut head = [0; 4096];
+                let _read = stream.read(&mut head).await;
+                let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n");
+                if stream.write_all(answer.as_bytes()).await.is_ok() {
+                    let _sent = stream.write_all(&vec![b'x'; length]).await;
+                }
+            });
+        }
+    });
+    address
+}
+
+/// A download four times the worker's storage goes through under a memory limit: what the
+/// client acknowledges is given back as it goes, learned from the kernel, so its socket
+/// never holds more than storage allows.
+#[tokio::test]
+async fn a_download_larger_than_storage_goes_through_as_it_is_acknowledged() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let length = 4 << 20;
+            let upstream = sized_upstream(length).await;
+            let worker = charging_for(&everything_config(upstream), 1 << 20);
+            let (mut client, _kept) = handed(&worker).await;
+            client.write_all(ASKED).await.unwrap();
+            let mut taken = 0;
+            let mut read = vec![0; 64 << 10];
+            let mut head = Vec::new();
+            loop {
+                let count = within(client.read(&mut read)).await.unwrap();
+                assert_ne!(count, 0, "closed after {taken} bytes");
+                if head.windows(4).any(|end| end == b"\r\n\r\n") {
+                    taken += count;
+                } else {
+                    head.extend_from_slice(&read[..count]);
+                    if let Some(at) = head.windows(4).position(|end| end == b"\r\n\r\n") {
+                        taken += head.len() - at - 4;
+                    }
+                }
+                if taken >= length {
+                    break;
+                }
+            }
+            assert_eq!(taken, length);
+            assert!(
+                worker.unacked.charged() < 1 << 20,
+                "{}",
+                worker.unacked.charged()
+            );
         })
         .await;
 }

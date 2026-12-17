@@ -583,6 +583,8 @@ pub struct Worker {
     watcher: Rc<watched::Watcher>,
     /// Its open files, client connections and upstream sockets, held to its share (03 §9).
     files: Rc<crate::descriptors::Descriptors>,
+    /// What its sockets hold unacknowledged, charged to its storage (03 §9).
+    unacked: Rc<crate::unacked::Unacked>,
     /// What its `udp` listeners read datagrams into, made by the first it serves (24 §4).
     udp_buffer: std::cell::OnceCell<Rc<RefCell<Box<[u8]>>>>,
 }

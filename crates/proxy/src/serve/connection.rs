@@ -144,10 +144,17 @@ impl Worker {
             return;
         };
         // Lent rather than given, so that it comes back once the engine is done with it.
-        let (lent, back) = Lent::new(stream);
+        let (lent, back) = self.lend(stream);
         let due = Instant::now() + self.deadlines.first_request;
         self.serve_settled(connection, tls, client, lent, back, due)
             .await;
+    }
+
+    /// Lends `stream` to the engine, what it is handed charged as every socket of the
+    /// worker's is (03 §9), and says where it comes back to.
+    fn lend(&self, stream: TcpStream) -> (Lent, linger::Returned) {
+        let sending = self.unacked.sending(&stream);
+        Lent::new(stream, sending)
     }
 
     /// Serves a connection as HTTP, from accept to close, once it is known whose it is:
@@ -283,7 +290,7 @@ impl Worker {
             self.blocks.borrow_mut().give(block);
             return;
         };
-        let (mut lent, back) = Lent::new(stream);
+        let (mut lent, back) = self.lend(stream);
         // What was read is the start of what the handshake reads.
         let length = block.len();
         lent.read_first(block.take_frame(0..length, length));
@@ -342,7 +349,7 @@ impl Worker {
                 .sort(connection, stream, tls, said, Some(after), due)
                 .await;
         }
-        let (mut lent, back) = Lent::new(stream);
+        let (mut lent, back) = self.lend(stream);
         // What came after the header is the start of what the engine reads.
         let length = after.len();
         lent.read_first(after.take_frame(0..length, length));

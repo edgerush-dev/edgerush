@@ -9,9 +9,10 @@
 //! reserves the new size before the old charge goes, because for a moment both are live.
 //!
 //! A reservation that would pass the limit fails at once, once memory freed since the last
-//! sweep has been looked for. Nothing here waits for memory to come free, and what a
-//! refusal means — closing a connection, cancelling an exchange — is the caller's to decide
-//! (14 §8).
+//! sweep has been looked for, and what is held for memory gone elsewhere has been asked
+//! back ([`Storage::when_short`]: what sockets have had acknowledged, 03 §9). Nothing here
+//! waits for memory to come free, and what a refusal means — closing a connection,
+//! cancelling an exchange — is the caller's to decide (14 §8).
 //!
 //! Memory its owner lets go of is not always gone: a frame cut from a block shares the
 //! block's memory, and holds all of it for as long as the frame lives. So an owner that lets
@@ -47,6 +48,15 @@ pub const LIMIT: usize = edgerush_config::memory::STORAGE_CEILING;
 /// enough for a worker that has run out to say so rather than close (14 §8).
 pub const PROVISION: usize = 1024 * 1024;
 
+/// What [`Storage::when_short`] asks.
+struct Short(Box<dyn Fn()>);
+
+impl std::fmt::Debug for Short {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Short")
+    }
+}
+
 /// One worker's account of the storage it holds for requests.
 #[derive(Debug)]
 pub struct Storage {
@@ -54,6 +64,10 @@ pub struct Storage {
     /// How far past `limit` a charge for the worker's own answers may go.
     provision: usize,
     used: Cell<usize>,
+    /// Asked before a reservation is refused ([`Storage::when_short`]).
+    short: RefCell<Option<Short>>,
+    /// Whether `short` is being asked: what it gives back must not ask it again.
+    asking: Cell<bool>,
     /// Memory its owner let go of while something else still held a piece of it, and what
     /// it is charged: the longest waiting first, but for any passed over while still held.
     outlived: RefCell<VecDeque<(BytesMut, usize)>>,
@@ -84,8 +98,32 @@ impl Storage {
             limit,
             provision,
             used: Cell::new(0),
+            short: RefCell::new(None),
+            asking: Cell::new(false),
             outlived: RefCell::new(VecDeque::new()),
         })
+    }
+
+    /// Has `short` asked before any reservation is refused, at most once a refusal, and the
+    /// reservation tried again: what it gives back of charges held for memory that has gone
+    /// elsewhere, which only it can learn of — what the worker's sockets have had
+    /// acknowledged, given back otherwise only as they write (03 §9). One at a time: a
+    /// second replaces the first.
+    pub fn when_short(&self, short: impl Fn() + 'static) {
+        *self.short.borrow_mut() = Some(Short(Box::new(short)));
+    }
+
+    /// Asks [`Storage::when_short`]'s, unless it is being asked already; whether it was.
+    fn ask_short(&self) -> bool {
+        if self.asking.replace(true) {
+            return false;
+        }
+        let asked = match self.short.try_borrow() {
+            Ok(short) => short.as_ref().map(|short| (short.0)()).is_some(),
+            Err(_) => false,
+        };
+        self.asking.set(false);
+        asked
     }
 
     /// Releases the charges of memory handed over by [`Charge::outlive`] that nothing else
@@ -140,6 +178,13 @@ impl Storage {
         self.limit.saturating_sub(self.used.get())
     }
 
+    /// What is left under seven eighths of the limit, for what the kernel holds past each
+    /// socket's first 64 KiB: the last eighth stays requests' (03 §9). Memory outlived and
+    /// freed since the last sweep is not counted back.
+    pub fn room_within_seven_eighths(&self) -> usize {
+        seven_eighths(self.limit).saturating_sub(self.used.get())
+    }
+
     /// How far it holds past the limit: what was charged past it, and the worker's own
     /// answers drawing on the provision.
     pub fn over(&self) -> usize {
@@ -176,6 +221,21 @@ impl Storage {
         self.charge(bytes, Ceiling::Provision)
     }
 
+    /// Reserves `bytes` for what the kernel holds of a socket's past its first 64 KiB,
+    /// which may take the account to seven eighths of its limit and no further: the last
+    /// eighth stays requests' (03 §9).
+    ///
+    /// # Errors
+    ///
+    /// [`Exhausted`] if they do not fit under seven eighths of the limit with everything
+    /// already held.
+    pub fn reserve_within_seven_eighths(
+        self: &Rc<Self>,
+        bytes: usize,
+    ) -> Result<Charge, Exhausted> {
+        self.charge(bytes, Ceiling::SevenEighths)
+    }
+
     /// Charges `bytes` of memory already held, which cannot be refused: counted whether or
     /// not they fit, past the limit if need be, so that the account says what is held while
     /// room is made by letting other memory go (15 §3).
@@ -200,6 +260,7 @@ impl Storage {
     /// Counts `bytes` more as held, if they fit under `ceiling`.
     fn take(&self, bytes: usize, ceiling: Ceiling) -> Result<(), Exhausted> {
         let limit = match ceiling {
+            Ceiling::SevenEighths => seven_eighths(self.limit),
             Ceiling::Limit => self.limit,
             Ceiling::Provision => self.limit.saturating_add(self.provision),
         };
@@ -210,6 +271,9 @@ impl Storage {
             // fast frees far more than its limit in the time between two. Looked for only
             // here, where the answer would otherwise be a refusal.
             self.sweep();
+            used = self.used.get();
+        }
+        if fits(used).is_none() && self.ask_short() {
             used = self.used.get();
         }
         match fits(used) {
@@ -244,9 +308,12 @@ pub struct Charge {
     ceiling: Ceiling,
 }
 
-/// Which of an account's two ceilings a charge is made under.
+/// Which of an account's ceilings a charge is made under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ceiling {
+    /// Seven eighths of the limit, for what the kernel holds past each socket's first
+    /// 64 KiB.
+    SevenEighths,
     /// The limit, which everything is held to.
     Limit,
     /// The limit and the provision above it, for the worker's own answers alone.
@@ -320,6 +387,11 @@ impl Charge {
             self.storage.wait_on(memory, bytes);
         }
     }
+}
+
+/// Seven eighths of `limit`, rounded up: the last eighth is requests'.
+const fn seven_eighths(limit: usize) -> usize {
+    limit - limit / 8
 }
 
 /// Whether `memory` is all its owner's: whether all `size` bytes of it can be taken back.
@@ -456,6 +528,63 @@ mod tests {
             "the limit counts the answer's charge"
         );
         drop(answer);
+        assert_eq!(storage.used(), 0);
+    }
+
+    /// A reservation that would be refused asks first what may give back what it holds, and
+    /// is tried again; one that fits asks nothing, and the asking asks nothing of itself.
+    #[test]
+    fn a_reservation_short_of_room_asks_first_for_what_may_be_given_back() {
+        let storage = Storage::new(100);
+        let held = Rc::new(RefCell::new(Some(storage.reserve(100).unwrap())));
+        let asked = Rc::new(Cell::new(0));
+        {
+            let (account, held, asked) =
+                (Rc::downgrade(&storage), Rc::clone(&held), Rc::clone(&asked));
+            storage.when_short(move || {
+                asked.set(asked.get() + 1);
+                held.borrow_mut().take();
+                // What gives back may itself reserve: that asks nothing more.
+                if let Some(account) = account.upgrade() {
+                    assert!(account.reserve(1000).is_err());
+                }
+            });
+        }
+        let taken = storage.reserve(60).unwrap();
+        assert_eq!((asked.get(), storage.used()), (1, 60));
+        assert!(storage.reserve(41).is_err(), "nothing more was given back");
+        assert_eq!(asked.get(), 2);
+        let _fits = storage.reserve(40).unwrap();
+        assert_eq!(asked.get(), 2, "asked of a reservation that fitted");
+        drop(taken);
+    }
+
+    /// What the kernel holds past a socket's first 64 KiB stops at seven eighths of the
+    /// limit, everything else held counted toward it, and grows no further; the last eighth
+    /// stays for everything else.
+    #[test]
+    fn the_last_eighth_is_kept_from_the_kernels_charges() {
+        let storage = Storage::new(800);
+        let request = storage.reserve(300).unwrap();
+        assert_eq!(storage.room_within_seven_eighths(), 400);
+        let mut kernel = storage.reserve_within_seven_eighths(400).unwrap();
+        assert_eq!(storage.room_within_seven_eighths(), 0);
+        assert!(kernel.grow(1).is_err(), "grew past seven eighths");
+        assert_eq!(
+            storage.reserve_within_seven_eighths(1).unwrap_err(),
+            Exhausted {
+                wanted: 1,
+                used: 700,
+                limit: 700
+            }
+        );
+        let last = storage.reserve(100).unwrap();
+        assert_eq!((storage.used(), storage.room()), (800, 0));
+        drop(request);
+        assert!(kernel.grow(201).is_err(), "the last eighth's 100 counted");
+        assert!(kernel.grow(200).is_ok());
+        assert_eq!(storage.room_within_seven_eighths(), 0);
+        drop((kernel, last));
         assert_eq!(storage.used(), 0);
     }
 

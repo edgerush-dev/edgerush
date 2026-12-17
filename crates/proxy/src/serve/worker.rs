@@ -16,6 +16,7 @@ use crate::slots::WorkerSlots;
 use crate::storage::Storage;
 use crate::timers::Timers;
 use crate::tls::Tls;
+use crate::unacked::Unacked;
 use crate::upstream::balancing;
 use crate::upstream::h1::H1Limits;
 use crate::upstream::h1::blocks::{Blocks, SMALL, Sizes};
@@ -105,6 +106,15 @@ impl Worker {
             Storage::new(limits.storage),
         )));
         let received = Received::new(Rc::clone(blocks.borrow().storage()));
+        // Charged only under a memory limit read from the pod's cgroup, which only Linux
+        // has (03 §9).
+        let unacked = Unacked::new(
+            Rc::clone(blocks.borrow().storage()),
+            cfg!(target_os = "linux")
+                && connections
+                    .as_ref()
+                    .is_some_and(|loads| loads.has_memory_limit()),
+        );
         let (validations, validated) = {
             let snapshot = proxy.current.load();
             let validations: Vec<Validation> = (0..snapshot.slots.names.len())
@@ -146,6 +156,7 @@ impl Worker {
                 h2_settings(&limits),
                 Rc::clone(&received),
                 Rc::clone(&files),
+                Rc::clone(&unacked),
             ),
             balancing: RefCell::default(),
             limiter: RefCell::new(None),
@@ -171,6 +182,7 @@ impl Worker {
             limiter_said: LimiterSaid::default(),
             watcher: Rc::default(),
             files,
+            unacked,
             udp_buffer: std::cell::OnceCell::new(),
         })
     }
@@ -458,6 +470,7 @@ impl Worker {
         // piece to go is held until a sweep finds it free, and said after one it would
         // never show (14 §3).
         let storage = self.blocks.borrow().storage().used();
+        let unacked = self.unacked.charged();
         // Borrowed for the sweep and let go of before anything is waited on again.
         let swept = self.pool.borrow_mut().sweep(&self.limits);
         // And what a burst left parked of the blocks, down to what a quiet worker keeps.
@@ -476,6 +489,8 @@ impl Worker {
             self.places.held(),
             self.idle_connections(),
             storage,
+            unacked,
+            self.unacked.waits(),
         );
         self.let_go_of_old_limits();
         // And its rate limiter's keys, none when it has none (06 §8).

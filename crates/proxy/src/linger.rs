@@ -13,8 +13,9 @@
 //! bounds. None of what is read is looked at: the engine has finished with the
 //! connection, and nothing more on it is a request.
 
+use crate::unacked::Sending;
 use bytes::{Buf, Bytes};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
 use std::io;
 use std::mem::MaybeUninit;
@@ -35,16 +36,36 @@ pub(crate) const QUIET: Duration = Duration::from_secs(5);
 pub(crate) const MOST: Duration = Duration::from_secs(30);
 
 /// Where a lent connection comes back to once the engine lets go of it.
-pub(crate) type Returned = Rc<Cell<Option<TcpStream>>>;
+pub(crate) type Returned = Rc<Returning>;
+
+/// What a lent connection and its lender share: where it comes back to, and how what it is
+/// handed is charged while it is lent (03 §9). The charge is kept here rather than in the
+/// connection lent, which a connection's future holds more than one copy of, so that a word
+/// there would cost several in every connection's task (14 §3).
+pub(crate) struct Returning {
+    stream: Cell<Option<TcpStream>>,
+    sending: RefCell<Sending>,
+}
+
+impl Returning {
+    /// The connection, once the engine has let go of it.
+    pub(crate) fn take(&self) -> Option<TcpStream> {
+        self.stream.take()
+    }
+}
 
 /// A connection lent to the engine, which comes back when the engine drops it.
 ///
 /// The engine owns what it serves and has no way to hand it back, so this does it on the
-/// engine's behalf: reads and writes go straight through, and dropping it puts the
-/// connection where the lender can take it up again.
+/// engine's behalf: reads go straight through, writes too once storage is charged what they
+/// hand the kernel (03 §9), and dropping it puts the connection where the lender can take
+/// it up again.
 pub(crate) struct Lent {
     /// Always there until the drop; an `Option` only so that the drop can move it out.
     stream: Option<TcpStream>,
+    /// Where it comes back to, and how what it is handed is charged until the client
+    /// acknowledges it: given back as it is dropped, the connection being the lender's
+    /// again.
     back: Returned,
     /// Bytes the client sent that were read before the engine had the connection, to be
     /// read first: what came with a PROXY header (20 §3). Boxed, as only a listener that
@@ -61,9 +82,13 @@ impl std::fmt::Debug for Lent {
 }
 
 impl Lent {
-    /// Lends `stream`, and says where it will come back to.
-    pub(crate) fn new(stream: TcpStream) -> (Self, Returned) {
-        let back = Rc::new(Cell::new(None));
+    /// Lends `stream`, what it is handed charged as `sending` says, and says where it will
+    /// come back to.
+    pub(crate) fn new(stream: TcpStream, sending: Sending) -> (Self, Returned) {
+        let back = Rc::new(Returning {
+            stream: Cell::new(None),
+            sending: RefCell::new(sending),
+        });
         let lent = Self {
             stream: Some(stream),
             back: Rc::clone(&back),
@@ -89,8 +114,10 @@ impl Lent {
 
 impl Drop for Lent {
     fn drop(&mut self) {
+        // Its charge first, while the socket it asks of is still open.
+        drop(self.back.sending.take());
         if let Some(stream) = self.stream.take() {
-            self.back.set(Some(stream));
+            self.back.stream.set(Some(stream));
         }
     }
 }
@@ -124,9 +151,14 @@ impl AsyncWrite for Lent {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match self.get_mut().stream() {
-            Ok(stream) => stream.poll_write(cx, buf),
-            Err(error) => Poll::Ready(Err(error)),
+        let this = self.get_mut();
+        match this.stream.as_mut() {
+            Some(stream) => this
+                .back
+                .sending
+                .borrow_mut()
+                .poll_write(Pin::new(stream), cx, buf),
+            None => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
         }
     }
 
@@ -135,9 +167,15 @@ impl AsyncWrite for Lent {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        match self.get_mut().stream() {
-            Ok(stream) => stream.poll_write_vectored(cx, bufs),
-            Err(error) => Poll::Ready(Err(error)),
+        let this = self.get_mut();
+        match this.stream.as_mut() {
+            Some(stream) => {
+                this.back
+                    .sending
+                    .borrow_mut()
+                    .poll_write_vectored(Pin::new(stream), cx, bufs)
+            }
+            None => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
         }
     }
 
@@ -323,12 +361,32 @@ mod tests {
         assert!(size < 1024, "{size} bytes");
     }
 
+    /// What a lent connection is handed, plainly or in slices, is charged as its account
+    /// says, and given back as it is dropped.
+    #[tokio::test]
+    async fn a_lent_connection_is_charged_what_it_is_handed() {
+        let storage = crate::storage::Storage::new(crate::storage::LIMIT);
+        let unacked = crate::unacked::Unacked::new(std::rc::Rc::clone(&storage), true);
+        let (mut client, server) = pair().await;
+        let sending = unacked.sending(&server);
+        let (mut lent, _back) = Lent::new(server, sending);
+        lent.write_all(b"out").await.unwrap();
+        let slices = [io::IoSlice::new(b"in "), io::IoSlice::new(b"slices")];
+        assert_eq!(lent.write_vectored(&slices).await.unwrap(), 9);
+        assert_eq!((unacked.charged(), storage.used()), (12, 12));
+        let mut twelve = [0; 12];
+        client.read_exact(&mut twelve).await.unwrap();
+        assert_eq!(&twelve, b"outin slices");
+        drop(lent);
+        assert_eq!((unacked.charged(), storage.used()), (0, 0));
+    }
+
     /// Lent to something that drops it, the connection comes back, and reads and writes
     /// went through to it while it was away.
     #[tokio::test]
     async fn a_lent_connection_comes_back_when_it_is_dropped() {
         let (mut client, server) = pair().await;
-        let (mut lent, back) = Lent::new(server);
+        let (mut lent, back) = Lent::new(server, Sending::off());
         lent.write_all(b"out").await.unwrap();
         client.write_all(b"in").await.unwrap();
         let mut two = [0; 2];

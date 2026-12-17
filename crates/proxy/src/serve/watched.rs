@@ -23,6 +23,7 @@
 
 use super::Admitted;
 use crate::descriptors::Descriptors;
+use crate::unacked::Unacked;
 use crate::upstream::destination::ReuseIdentity;
 use crate::upstream::dial::{self, Counted, Receive, Unconnected};
 use std::cell::{Cell, RefCell};
@@ -219,20 +220,21 @@ pub(super) struct Connecting<'a> {
 
 impl<'a> Connecting<'a> {
     /// The connect begun, by `deadline`, for a try whose place is in `admitted`, its socket
-    /// counted against the worker's `files`.
+    /// counted against the worker's `files` and what it is handed charged in `unacked`.
     pub(super) fn new(
         identity: &'a Arc<ReuseIdentity>,
         deadline: Instant,
         admitted: &'a mut Option<Admitted>,
         watcher: &'a Rc<Watcher>,
         files: &Rc<Descriptors>,
+        unacked: &Rc<Unacked>,
     ) -> Self {
         watcher.start();
         let address = identity.address();
-        let files = Rc::clone(files);
+        let (files, unacked) = (Rc::clone(files), Rc::clone(unacked));
         Self {
             connect: Some(Box::pin(async move {
-                dial::connect_counted(address, Receive::Held, &files).await
+                dial::connect_counted(address, Receive::Held, &files, &unacked).await
             })),
             identity,
             deadline,

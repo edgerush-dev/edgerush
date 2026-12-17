@@ -12,6 +12,7 @@ use crate::random::random;
 use crate::routed::Through;
 use crate::timers::Alarm;
 use crate::tunnel::{Bounds as TunnelBounds, Carried, carry};
+use crate::unacked::Charged;
 use crate::upstream::balancing::InFlight;
 use crate::upstream::destination::{Aside, ReuseIdentity};
 use crate::upstream::dial::{self, Receive};
@@ -209,7 +210,12 @@ impl Worker {
         // connection's task makes room for (14 §3).
         let connected = Box::pin(connect_within(
             self.limits.connect,
-            dial::connect_counted(endpoint.address(), Receive::Held, &self.files),
+            dial::connect_counted(
+                endpoint.address(),
+                Receive::Held,
+                &self.files,
+                &self.unacked,
+            ),
         ));
         let mut backend = match connected.await {
             Ok(backend) => backend,
@@ -280,8 +286,11 @@ impl Worker {
             drain_within: self.deadlines.drain,
             websocket: false,
         };
+        // What the client is handed is charged until it is acknowledged, as an HTTP
+        // client's is (03 §9).
+        let sending = self.unacked.sending(client);
         let carried = carry(
-            client,
+            &mut Charged::new(&mut *client, sending),
             &mut backend,
             hello,
             None,
