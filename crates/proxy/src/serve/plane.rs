@@ -374,7 +374,7 @@ impl Snapshot {
                 crate::way_back::alt_svc(at.and_then(|at| config.listeners().get(at))?, (*port)?)
             })
             .collect();
-        let upstream_slots = config
+        let upstream_slots: Vec<usize> = config
             .upstreams()
             .iter()
             .map(|upstream| metrics.upstream_slot(&upstream.name))
@@ -419,6 +419,7 @@ impl Snapshot {
             previous_destinations,
             keys,
             &secure,
+            &upstream_slots,
         );
         let (pods, protected) = crate::upstream::protected::protected(
             &config,

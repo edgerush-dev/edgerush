@@ -55,7 +55,7 @@ use crate::slots::{Slots, WorkerSlots};
 use crate::storage::Exhausted;
 use crate::timers::{Alarm, Timers};
 use crate::tls::{self, Tls, TlsError};
-use crate::unread::HeldBack;
+use crate::unread::{Failure, HeldBack};
 use crate::upstream::balancing::{self, Balancing, InFlight, Picked, Unpicked};
 use crate::upstream::destination::{Destinations, Keys, ReuseIdentity};
 use crate::upstream::dial::Unconnected;
@@ -294,13 +294,13 @@ impl BodyError {
         !matches!(self, Self::Ours(ExchangeError::Exhausted(_)) | Self::Shed)
     }
 
-    /// What a server answers in place of the answer it failed before any of the head went:
-    /// 503 where the worker's own storage ran out (14 §8), 502 otherwise.
-    fn replacement(&self) -> StatusCode {
-        if self.answer() == Answer::Exhausted {
-            StatusCode::SERVICE_UNAVAILABLE
-        } else {
-            StatusCode::BAD_GATEWAY
+    /// Why the answer failed, as the server it was going out on tells it: what it answers in
+    /// its place, and why it cuts the connection after its head.
+    fn failure(&self) -> Failure {
+        match self.answer() {
+            Answer::DeadlineExceeded => Failure::Deadline,
+            Answer::Exhausted => Failure::Storage,
+            _ => Failure::Upstream,
         }
     }
 
@@ -331,8 +331,8 @@ impl HeldBack for Body {
         }
     }
 
-    fn replacement(error: &BodyError) -> StatusCode {
-        error.replacement()
+    fn failure(error: &BodyError) -> Failure {
+        error.failure()
     }
 }
 
@@ -618,6 +618,8 @@ pub struct Worker {
     files: Rc<crate::descriptors::Descriptors>,
     /// What its sockets hold unacknowledged, charged to its storage (03 §9).
     unacked: Rc<crate::unacked::Unacked>,
+    /// What counts its upstream connections reset as they are let go of (03 §9).
+    resets: crate::upstream::dial::Resets,
     /// What the kernel holds unread for its sockets while it does not read them, charged to
     /// its storage (03 §9).
     unread: Rc<crate::unread::Unread>,
@@ -687,17 +689,19 @@ where
         &connection.drain,
         respond,
         |went| connection.went(went),
-        |why| {
-            cut_by.cut(why);
-            if let Some(counters) = worker.proxy.metrics.listener(listener) {
-                counters.closed(why);
-            }
-        },
+        |why| cut_by.cut(why),
         &slots,
     )
     .await;
     if ended.resets() {
         connection.resets.set(true);
+    }
+    // Counted here, however the end was reached; a WebSocket's end is counted as its
+    // tunnel's.
+    if let Some(why) = ended.reset_for()
+        && let Some(counters) = worker.proxy.metrics.listener(listener)
+    {
+        counters.closed(why);
     }
     // A head refused before the core had a request has a record of what is known of it
     // (21 §4); the server closes the connection after it.

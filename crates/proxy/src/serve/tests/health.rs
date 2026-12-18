@@ -1371,6 +1371,7 @@ async fn a_connect_that_ended_as_its_try_goes_hands_nothing_on() {
                 &crate::descriptors::Descriptors::new(None),
                 &crate::unacked::Unacked::off(),
                 &crate::unread::Unread::off(),
+                &crate::upstream::dial::Resets::none(),
             );
             let connected = within(connecting).await.unwrap();
             assert!(admitted.is_some(), "the place left the try");
@@ -1412,6 +1413,7 @@ async fn connects_let_go_of_while_one_is_queued_are_not_queued_beside_it() {
                     &crate::descriptors::Descriptors::new(None),
                     &crate::unacked::Unacked::off(),
                     &crate::unread::Unread::off(),
+                    &crate::upstream::dial::Resets::none(),
                 ));
                 let mut two = Box::pin(Connecting::new(
                     &identity,
@@ -1421,6 +1423,7 @@ async fn connects_let_go_of_while_one_is_queued_are_not_queued_beside_it() {
                     &crate::descriptors::Descriptors::new(None),
                     &crate::unacked::Unacked::off(),
                     &crate::unread::Unread::off(),
+                    &crate::upstream::dial::Resets::none(),
                 ));
                 std::future::poll_fn(|cx| {
                     assert!(one.as_mut().poll(cx).is_pending());
@@ -1472,6 +1475,7 @@ fn a_connect_let_go_of_after_its_watcher_ended_holds_nothing() {
             &crate::descriptors::Descriptors::new(None),
             &crate::unacked::Unacked::off(),
             &crate::unread::Unread::off(),
+            &crate::upstream::dial::Resets::none(),
         ))
     };
     local.block_on(&runtime, async {
@@ -1575,6 +1579,7 @@ fn a_worker_ending_before_its_watcher_ran_holds_nothing() {
             &crate::descriptors::Descriptors::new(None),
             &crate::unacked::Unacked::off(),
             &crate::unread::Unread::off(),
+            &crate::upstream::dial::Resets::none(),
         ));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
@@ -1614,6 +1619,7 @@ async fn a_connect_let_go_of_past_its_bound_unpolled_sets_its_endpoint_aside() {
                     &crate::descriptors::Descriptors::new(None),
                     &crate::unacked::Unacked::off(),
                     &crate::unread::Unread::off(),
+                    &crate::upstream::dial::Resets::none(),
                 ));
                 std::future::poll_fn(|cx| {
                     assert!(connecting.as_mut().poll(cx).is_pending());

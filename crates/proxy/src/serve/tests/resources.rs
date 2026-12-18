@@ -1254,6 +1254,28 @@ fn only_the_upstreams_cuts_count_against_it() {
     assert!(BodyError::H2(reset).is_the_upstreams());
 }
 
+/// Why an answer's body failed, as its server tells it: the worker's own storage for what
+/// is not the upstream's to answer for, the deadline for a deadline passed, and the
+/// upstream for anything else.
+#[test]
+fn an_answers_failure_says_whose_it_was() {
+    use crate::unread::Failure;
+    let exhausted = crate::storage::Storage::new(0).reserve(1).unwrap_err();
+    let reset = crate::request_body::RequestBodyError::TimedOut;
+    for (error, failure) in [
+        (
+            BodyError::Ours(ExchangeError::Exhausted(exhausted)),
+            Failure::Storage,
+        ),
+        (BodyError::Shed, Failure::Storage),
+        (BodyError::DeadlinePassed, Failure::Deadline),
+        (BodyError::Ours(ExchangeError::Closed), Failure::Upstream),
+        (BodyError::H2(reset), Failure::Upstream),
+    ] {
+        assert_eq!(error.failure(), failure, "{error:?}");
+    }
+}
+
 /// A sample of `name` with `labels`, by the worker's scrape; none if there is none.
 fn sampled(worker: &Worker, series: &str) -> Option<u64> {
     worker

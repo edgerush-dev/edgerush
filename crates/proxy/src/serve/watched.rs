@@ -26,7 +26,7 @@ use crate::descriptors::Descriptors;
 use crate::unacked::Unacked;
 use crate::unread::Unread;
 use crate::upstream::destination::ReuseIdentity;
-use crate::upstream::dial::{self, Counted, Receive, Unconnected};
+use crate::upstream::dial::{self, Counted, Receive, Resets, Unconnected};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::future::{Future, poll_fn};
@@ -221,8 +221,9 @@ pub(super) struct Connecting<'a> {
 
 impl<'a> Connecting<'a> {
     /// The connect begun, by `deadline`, for a try whose place is in `admitted`, its socket
-    /// counted against the worker's `files`, what it is handed charged in `unacked` and what
-    /// the kernel holds unread for it in `unread`.
+    /// counted against the worker's `files`, what it is handed charged in `unacked`, what
+    /// the kernel holds unread for it in `unread`, and its reset, if it is, in `resets`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         identity: &'a Arc<ReuseIdentity>,
         deadline: Instant,
@@ -231,14 +232,24 @@ impl<'a> Connecting<'a> {
         files: &Rc<Descriptors>,
         unacked: &Rc<Unacked>,
         unread: &Rc<Unread>,
+        resets: &Resets,
     ) -> Self {
         watcher.start();
-        let address = identity.address();
-        let (files, unacked) = (Rc::clone(files), Rc::clone(unacked));
+        let (address, upstream) = (identity.address(), identity.slot());
+        let (files, unacked, resets) = (Rc::clone(files), Rc::clone(unacked), resets.clone());
         let receiving = unread.upstream();
         Self {
             connect: Some(Box::pin(async move {
-                dial::connect_counted(address, Receive::Held, &files, &unacked, receiving).await
+                dial::connect_counted(
+                    address,
+                    Receive::Held,
+                    &files,
+                    &unacked,
+                    receiving,
+                    &resets,
+                    upstream,
+                )
+                .await
             })),
             identity,
             deadline,

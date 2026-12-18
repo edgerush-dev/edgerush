@@ -318,6 +318,10 @@ async fn a_tunnel_whose_backend_failed_resets_its_client() {
             failing.notify_one();
             until(|| linger(&kept).is_some()).await;
             assert_eq!(linger(&kept), Some(Duration::ZERO));
+            // And its backend's connection, the tunnel having failed, is reset and counted
+            // so.
+            let reset = "edgerush_upstream_connections_reset_total{upstream=\"up\"} 1";
+            until(|| worker.proxy.metrics().lines().any(|line| line == reset)).await;
         })
         .await;
 }

@@ -128,7 +128,8 @@ async fn connect_receiving(
 /// The same, for a worker, counted against its share of the open files (03 §9): a socket
 /// past the share, with no idle one to close for it, is not made, the worker's own
 /// shortage. What it is handed is charged in `unacked` until acknowledged, and what the
-/// kernel holds unread for it as `receiving` says.
+/// kernel holds unread for it as `receiving` says; a reset as it is let go of is told to
+/// `resets`, against the slot of `upstream`, whose connection it is.
 ///
 /// # Errors
 ///
@@ -139,6 +140,8 @@ pub(crate) async fn connect_counted(
     files: &Rc<Descriptors>,
     unacked: &Rc<Unacked>,
     receiving: Receiving,
+    resets: &Resets,
+    upstream: usize,
 ) -> Result<Counted, Unconnected> {
     let Some(file) = files.take() else {
         return Err(Unconnected::Short(io::Error::other(
@@ -153,7 +156,33 @@ pub(crate) async fn connect_counted(
         stream,
         _file: file,
         in_order: InOrder::default(),
+        resets: Some((resets.clone(), upstream)),
     })
+}
+
+/// What a worker counts its upstream connections reset by, told of each as it is let go of,
+/// with its upstream's slot: given every socket it dials, as its count of files and its
+/// account of what is unacknowledged are.
+#[derive(Clone)]
+pub(crate) struct Resets(Rc<dyn Fn(usize)>);
+
+impl Resets {
+    /// Counting each reset with `count`, given its upstream's slot.
+    pub(crate) fn new(count: impl Fn(usize) + 'static) -> Self {
+        Self(Rc::new(count))
+    }
+
+    /// Counting nothing: a test's.
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self::new(|_| {})
+    }
+}
+
+impl std::fmt::Debug for Resets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Resets")
+    }
 }
 
 /// A connection to an upstream, its file counted against its worker's share until it is
@@ -162,7 +191,8 @@ pub(crate) async fn connect_counted(
 /// it is reset, unless whoever let go of it said it was closed in
 /// order (03 §9): a connection dropped part way through an exchange — given up on, shed, its
 /// client gone — would otherwise keep what the kernel holds for it behind a FIN, an orphan
-/// nothing counts, for as long as the upstream takes to read it or to be found gone.
+/// nothing counts, for as long as the upstream takes to read it or to be found gone. Each
+/// reset is told to its worker's [`Resets`].
 #[derive(Debug)]
 pub(crate) struct Counted {
     /// First, to go before the socket it asks of is closed.
@@ -171,6 +201,8 @@ pub(crate) struct Counted {
     stream: TcpStream,
     _file: Descriptor,
     in_order: InOrder,
+    /// What counts its reset, and its upstream's slot; none where it is no worker's.
+    resets: Option<(Resets, usize)>,
 }
 
 /// Says a connection to an upstream is closed in order as it is dropped, rather than reset:
@@ -195,6 +227,7 @@ impl Counted {
             stream,
             _file: Descriptor::uncounted(),
             in_order: InOrder::default(),
+            resets: None,
         }
     }
 
@@ -221,6 +254,9 @@ impl Drop for Counted {
         } else {
             // Reset: the kernel frees what it holds at once, and the upstream hears of it.
             let _abortive = self.stream.set_zero_linger();
+            if let Some((resets, upstream)) = &self.resets {
+                (resets.0)(*upstream);
+            }
         }
     }
 }
@@ -435,6 +471,8 @@ mod tests {
             &Descriptors::new(None),
             &unacked,
             unread.upstream(),
+            &Resets::none(),
+            0,
         )
         .await
         .unwrap();
@@ -464,6 +502,8 @@ mod tests {
             &files,
             &unacked,
             Receiving::off(),
+            &Resets::none(),
+            0,
         )
         .await
         .unwrap();
@@ -477,6 +517,54 @@ mod tests {
         assert_eq!(&thirteen, b"head and body");
         drop(counted);
         assert_eq!((unacked.charged(), storage.used()), (0, 0));
+    }
+
+    /// A worker's connection to an upstream let go of other than in order is counted as
+    /// reset, once, against its upstream; one closed in order, or taken back into order, is
+    /// not, and a socket that is no worker's counts nothing.
+    #[tokio::test]
+    async fn a_workers_connection_reset_as_it_is_let_go_of_is_counted_against_its_upstream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unacked = Unacked::new(crate::storage::Storage::new(crate::storage::LIMIT), false);
+        let files = Descriptors::new(None);
+        let counted = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let resets = {
+            let counted = Rc::clone(&counted);
+            Resets::new(move |upstream| counted.borrow_mut().push(upstream))
+        };
+        let connect = || {
+            connect_counted(
+                listener.local_addr().unwrap(),
+                Receive::Held,
+                &files,
+                &unacked,
+                Receiving::off(),
+                &resets,
+                7,
+            )
+        };
+        for (in_order, reset) in [
+            (&[][..], &[7][..]),
+            (&[true][..], &[][..]),
+            (&[false][..], &[7][..]),
+            (&[true, false][..], &[7][..]),
+            (&[false, true][..], &[][..]),
+        ] {
+            let connection = connect().await.unwrap();
+            let _accepted = listener.accept().await.unwrap();
+            for &in_order in in_order {
+                connection.closes_in_order(in_order);
+            }
+            counted.borrow_mut().clear();
+            drop(connection);
+            assert_eq!(*counted.borrow(), reset, "{in_order:?}");
+        }
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        counted.borrow_mut().clear();
+        drop(Counted::uncounted(stream));
+        assert!(counted.borrow().is_empty(), "a probe's counted");
     }
 
     #[test]

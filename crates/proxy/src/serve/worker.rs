@@ -19,6 +19,7 @@ use crate::tls::Tls;
 use crate::unacked::Unacked;
 use crate::unread::Unread;
 use crate::upstream::balancing;
+use crate::upstream::dial::Resets;
 use crate::upstream::h1::H1Limits;
 use crate::upstream::h1::blocks::{Blocks, SMALL, Sizes};
 use crate::upstream::h1::pool::Pool;
@@ -143,6 +144,14 @@ impl Worker {
             idle.upgrade()
                 .is_some_and(|pool| pool.try_borrow_mut().is_ok_and(|mut pool| pool.close_one()))
         });
+        let resets = {
+            let proxy = Arc::clone(&proxy);
+            Resets::new(move |slot| {
+                if let Some(counters) = proxy.metrics.upstream(slot) {
+                    counters.resets.inc();
+                }
+            })
+        };
         Rc::new_cyclic(|me| Self {
             proxy,
             pool,
@@ -158,6 +167,7 @@ impl Worker {
                 Rc::clone(&received),
                 Rc::clone(&files),
                 Rc::clone(&unacked),
+                resets.clone(),
             ),
             balancing: RefCell::default(),
             limiter: RefCell::new(None),
@@ -184,6 +194,7 @@ impl Worker {
             watcher: Rc::default(),
             files,
             unacked,
+            resets,
             unread,
             sockets,
             udp_buffer: std::cell::OnceCell::new(),

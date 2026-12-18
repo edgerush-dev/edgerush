@@ -140,6 +140,7 @@ impl Worker {
                         &self.files,
                         &self.unacked,
                         &self.unread,
+                        &self.resets,
                     )
                     .await?;
                     connected.set(true);

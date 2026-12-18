@@ -249,12 +249,14 @@ pub(crate) struct Requester {
 }
 
 /// Why the gateway closed a connection with requests under way: what their records say in
-/// place of a client that left ([21 §3](../../docs/21-access-logs.md)).
+/// place of a client that left ([21 §3](../../docs/21-access-logs.md)), and what the
+/// connections it closed so are counted by ([08](../../docs/08-observability.md)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cut {
     /// The drain's time was up.
     Drained,
-    /// The worker's storage ran out and the connection held the most of it.
+    /// The worker's storage ran out: the connection held the most of it, or an HTTP/1
+    /// answer could not be paid for part way.
     Exhausted,
     /// Its client had too many of its streams reset.
     TooManyResets,
@@ -265,17 +267,28 @@ pub(crate) enum Cut {
     /// Its client went on sending what asks for an answer — PINGs, SETTINGS, streams to
     /// refuse — while taking none of the answers.
     TooManyOwed,
+    /// Its HTTP/1 client took nothing of its answer for the write's idle bound.
+    WriteTimedOut,
+    /// Its HTTP/1 answer's body failed upstream after the head had gone; its record says so
+    /// as the body did.
+    UpstreamFailed,
+    /// Its HTTP/1 answer's deadline passed after the head had gone; its record says so as
+    /// the body did.
+    DeadlineExceeded,
 }
 
 impl Cut {
     /// Every one, in the order a scrape shows them.
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Drained,
         Self::Exhausted,
         Self::TooManyResets,
         Self::TooManyRefused,
         Self::SettingsTimeout,
         Self::TooManyOwed,
+        Self::WriteTimedOut,
+        Self::UpstreamFailed,
+        Self::DeadlineExceeded,
     ];
 
     /// Its name in a record, and in a scrape.
@@ -287,6 +300,9 @@ impl Cut {
             Self::TooManyRefused => "too_many_refused",
             Self::SettingsTimeout => "settings_timeout",
             Self::TooManyOwed => "too_many_owed",
+            Self::WriteTimedOut => "write_timed_out",
+            Self::UpstreamFailed => "upstream_failed",
+            Self::DeadlineExceeded => "deadline_exceeded",
         }
     }
 }

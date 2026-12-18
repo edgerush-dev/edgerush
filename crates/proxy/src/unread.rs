@@ -458,11 +458,33 @@ pub trait HeldBack: http_body::Body {
         Ok(())
     }
 
-    /// The status a server answers in place of an answer whose body failed with `error`
-    /// before any of its head went: 503 where the worker ran short of storage (14 §8), 502
-    /// otherwise.
-    fn replacement(_error: &Self::Error) -> http::StatusCode {
-        http::StatusCode::BAD_GATEWAY
+    /// Why an answer's body failed with `error`: what a server answers in its place before
+    /// any of its head went ([`Failure::replacement`]), and why it cut the connection after.
+    fn failure(_error: &Self::Error) -> Failure {
+        Failure::Upstream
+    }
+}
+
+/// Why an answer's body failed, as the server it was going out on tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// The upstream failed it, or anything else did but the two below.
+    Upstream,
+    /// The request's deadline passed before the answer's end.
+    Deadline,
+    /// The worker ran short of storage (14 §8).
+    Storage,
+}
+
+impl Failure {
+    /// The status a server answers in place of an answer whose body failed so before any
+    /// of its head went: 503 where the worker ran short of storage (14 §8), 502 otherwise.
+    #[must_use]
+    pub fn replacement(self) -> http::StatusCode {
+        match self {
+            Self::Storage => http::StatusCode::SERVICE_UNAVAILABLE,
+            Self::Upstream | Self::Deadline => http::StatusCode::BAD_GATEWAY,
+        }
     }
 }
 

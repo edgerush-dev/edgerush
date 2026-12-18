@@ -1188,6 +1188,10 @@ pub(crate) struct UpstreamCounters {
     /// the status has been counted and the client has been told
     /// ([13 §7](../../docs/13-http1-upstream.md)).
     pub(crate) body_failures: Counter,
+    /// Its connections let go of other than closed in order — part way through an
+    /// exchange, or after it failed — and so reset
+    /// ([03 §9](../../docs/03-data-plane.md)).
+    pub(crate) resets: Counter,
     /// Requests sent again: because the upstream showed it never processed them (15 §6),
     /// or because a rule's retry said to (03 §6).
     pub(crate) retries: Counter,
@@ -1914,13 +1918,17 @@ impl Metrics {
             }
         }
         let name = "edgerush_listener_connections_closed_total";
-        let help = "HTTP/2 and HTTP/3 connections the gateway closed with what was under way \
-                    on them, by why: drained at the drain's bound, for the worker's storage \
-                    running out (exhausted), for their clients' resets, or for their \
-                    clients going on opening streams past their limit (too_many_refused), \
-                    for their clients not acknowledging their settings in time \
-                    (settings_timeout), or for their clients going on sending what asks for \
-                    an answer while taking none of the answers (too_many_owed).";
+        let help = "Connections the gateway closed with what was under way on them, by \
+                    why: drained at the drain's bound, for the worker's storage running out \
+                    (exhausted), for their clients' resets, or for their clients going on \
+                    opening streams past their limit (too_many_refused), for their clients \
+                    not acknowledging their settings in time (settings_timeout), or for \
+                    their clients going on sending what asks for an answer while taking \
+                    none of the answers (too_many_owed); and HTTP/1 connections reset part \
+                    way through an answer, for its client taking none of it for the write's \
+                    idle bound (write_timed_out), or for its body failing after its head \
+                    went (upstream_failed, deadline_exceeded, exhausted). A WebSocket's end \
+                    is counted among the tunnels'.";
         scrape.family(name, Kind::Counter, help);
         for (listener, series) in listeners() {
             for (position, why) in Cut::ALL.iter().enumerate() {
@@ -1958,9 +1966,9 @@ impl Metrics {
             }
         }
         let name = "edgerush_listener_tunnels_total";
-        let help = "Connections of tcp and tls listeners, by how they ended: carried to \
-                    their close, closed idle or at the drain's bound, failed part way, or \
-                    never carried.";
+        let help = "Connections of tcp and tls listeners, and WebSockets, by how they \
+                    ended: carried to their close, closed idle or at the drain's bound, \
+                    failed part way, or never carried.";
         scrape.family(name, Kind::Counter, help);
         for (listener, series) in listeners() {
             for ended in Tunnel::ALL {
@@ -2086,6 +2094,15 @@ impl Metrics {
         for (upstream, series) in upstreams() {
             let labels = [("upstream", upstream)];
             scrape.sample(name, &labels, series.sum(|shard| shard.body_failures.get()));
+        }
+
+        let name = "edgerush_upstream_connections_reset_total";
+        let help = "Connections to the upstream let go of other than closed in order, part \
+                    way through an exchange or after it failed, and so reset.";
+        scrape.family(name, Kind::Counter, help);
+        for (upstream, series) in upstreams() {
+            let labels = [("upstream", upstream)];
+            scrape.sample(name, &labels, series.sum(|shard| shard.resets.get()));
         }
 
         let name = "edgerush_upstream_retries_total";

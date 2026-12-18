@@ -15,7 +15,7 @@ use crate::received::Received;
 use crate::unacked::Unacked;
 use crate::unread::Receiving;
 use crate::upstream::destination::{Aside, ReuseIdentity};
-use crate::upstream::dial::{self, Counted, InOrder, Receive};
+use crate::upstream::dial::{self, Counted, InOrder, Receive, Resets};
 use ::h2::client::{Connection, SendRequest};
 use edgerush_config::Keepalive;
 use std::cell::{Cell, RefCell};
@@ -169,6 +169,8 @@ pub(crate) struct Client {
     /// What the worker's sockets hold unacknowledged, which each connection's is charged
     /// in (03 §9).
     unacked: Rc<Unacked>,
+    /// What counts the worker's upstream connections reset as they are let go of (03 §9).
+    resets: Resets,
 }
 
 impl std::fmt::Debug for Client {
@@ -278,12 +280,13 @@ impl Drop for Waiting<'_> {
 
 impl Client {
     /// A client with no connections yet, whose connections are charged in `received`, and
-    /// their sockets in `files` and `unacked`.
+    /// their sockets in `files` and `unacked`, and their resets counted in `resets`.
     pub(crate) fn new(
         settings: Settings,
         received: Rc<Received>,
         files: Rc<Descriptors>,
         unacked: Rc<Unacked>,
+        resets: Resets,
     ) -> Rc<Self> {
         Rc::new(Self {
             settings,
@@ -295,6 +298,7 @@ impl Client {
             received,
             files,
             unacked,
+            resets,
         })
     }
 
@@ -502,6 +506,8 @@ impl Client {
                 // h2 reads its connection throughout, holding what it reads to each
                 // stream's window in buffers it counts (15 §3).
                 Receiving::off(),
+                &self.resets,
+                destination.slot(),
             );
             let socket = match connect.await {
                 Ok(socket) => socket,

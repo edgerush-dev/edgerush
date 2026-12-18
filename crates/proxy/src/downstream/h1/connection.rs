@@ -39,7 +39,7 @@ use crate::slots::Slots;
 use crate::storage::{Charge, Exhausted, Storage};
 use crate::timers::{Alarm, Timers};
 use crate::tunnel::{Carried, Switched};
-use crate::unread::{HeldBack, Receives, Receiving, Within};
+use crate::unread::{Failure, HeldBack, Receives, Receiving, Within};
 use crate::upstream::h1::H1Limits;
 use crate::upstream::h1::blocks::{Block, Blocks};
 use bytes::{Buf, Bytes};
@@ -176,9 +176,9 @@ pub(crate) enum Ended {
     TimedOut(Clock),
     /// The client went, or the socket failed, before an answer was done.
     Gone,
-    /// The answer's body failed after its head had gone, and the client was left with a
-    /// message it can tell is unfinished.
-    Cut,
+    /// The answer's body failed after its head had gone, so, and the client was left with
+    /// a message it can tell is unfinished.
+    Cut(Failure),
     /// The worker could not pay for what a request under way needed — to read its body,
     /// or to queue its answer — and its exchange goes with the connection (14 §8).
     Exhausted,
@@ -204,7 +204,7 @@ impl Ended {
                 Clock::FirstRequest | Clock::NextHead | Clock::KeepAlive
             ),
             Self::Gone
-            | Self::Cut
+            | Self::Cut(_)
             | Self::Exhausted
             | Self::ExhaustedBetween
             | Self::Switched(_) => false,
@@ -219,7 +219,7 @@ impl Ended {
     /// reset takes nothing the client could use: what it was being sent was unfinished.
     pub(crate) fn resets(self) -> bool {
         match self {
-            Self::Cut | Self::Exhausted => true,
+            Self::Cut(_) | Self::Exhausted => true,
             Self::TimedOut(clock) => matches!(clock, Clock::WriteIdle | Clock::Drained),
             Self::Switched(carried) => matches!(
                 carried,
@@ -231,6 +231,39 @@ impl Ended {
             | Self::Gone
             | Self::ExhaustedBetween => false,
         }
+    }
+
+    /// Why the connection was reset as it closed, as the connections the gateway closes with
+    /// what was under way are counted ([08](../../../../docs/08-observability.md)): every
+    /// end that resets but a WebSocket's, whose tunnel's end is counted as a tunnel's.
+    pub(crate) fn reset_for(self) -> Option<Cut> {
+        match self {
+            Self::Cut(Failure::Upstream) => Some(Cut::UpstreamFailed),
+            Self::Cut(Failure::Deadline) => Some(Cut::DeadlineExceeded),
+            Self::Cut(Failure::Storage) | Self::Exhausted => Some(Cut::Exhausted),
+            Self::TimedOut(clock) => cut_by(clock),
+            Self::Closed
+            | Self::Answered
+            | Self::Refused(_)
+            | Self::Gone
+            | Self::ExhaustedBetween
+            | Self::Switched(_) => None,
+        }
+    }
+}
+
+/// Why a request under way is cut off with its connection when `clock` runs out, if it is:
+/// what its record says in place of a client that left, and its connection is counted by.
+fn cut_by(clock: Clock) -> Option<Cut> {
+    match clock {
+        Clock::Drained => Some(Cut::Drained),
+        Clock::WriteIdle => Some(Cut::WriteTimedOut),
+        Clock::FirstRequest
+        | Clock::NextHead
+        | Clock::KeepAlive
+        | Clock::BodyIdle
+        | Clock::LingerQuiet
+        | Clock::LingerMost => None,
     }
 }
 
@@ -480,11 +513,18 @@ enum Stop {
     Exhausted,
 }
 
-/// Tells `cut` the connection is closed at the drain's bound, if that is what `stop` is:
-/// before the request's future goes, whose record ends with it.
-fn drained(stop: &Stop, cut: &impl Fn(Cut)) {
-    if *stop == Stop::TimedOut(Clock::Drained) {
-        cut(Cut::Drained);
+/// Tells `cut` why the request under way goes with its connection, where `stop` is the
+/// gateway cutting it off — the drain's bound, the write's idle bound, storage: before the
+/// request's future goes, whose record ends with it, so that the record says why rather
+/// than that its client left (21 §3).
+fn say_cut(stop: Stop, cut: &impl Fn(Cut)) {
+    let why = match stop {
+        Stop::TimedOut(clock) => cut_by(clock),
+        Stop::Exhausted => Some(Cut::Exhausted),
+        Stop::Gone => None,
+    };
+    if let Some(why) = why {
+        cut(why);
     }
 }
 
@@ -1377,7 +1417,7 @@ where
             let answer = {
                 let mut responding =
                     slots.start(|| respond(head, RequestBody::Ours(body), interim.clone()));
-                poll_fn(|context| -> Poll<Result<Answered<B>, Stop>> {
+                let answer = poll_fn(|context| -> Poll<Result<Answered<B>, Stop>> {
                     connection.inbound.borrow_mut().heard_by(context);
                     if drain.poll_on(draining.as_mut(), context).is_ready() {
                         connection.deadlines.draining(now());
@@ -1423,14 +1463,17 @@ where
                         }
                         connection.hold_ahead()?;
                         if !moved {
-                            connection
-                                .poll_deadline(context)
-                                .inspect_err(|stop| drained(stop, &cut))?;
+                            connection.poll_deadline(context)?;
                             return connection.wait();
                         }
                     }
                 })
-                .await
+                .await;
+                // Said before the request's future goes, whose record ends with it.
+                if let Err(stop) = answer {
+                    say_cut(stop, &cut);
+                }
+                answer
             };
             match answer {
                 Ok(response) => response,
@@ -1570,9 +1613,7 @@ where
                     return Poll::Ready(Ok(None));
                 }
                 if !moved {
-                    connection
-                        .poll_deadline(context)
-                        .inspect_err(|stop| drained(stop, &cut))?;
+                    connection.poll_deadline(context)?;
                     return connection.wait();
                 }
             }
@@ -1583,7 +1624,7 @@ where
         connection.streaming = false;
         // Whose head the client gets is known now, and said before the body is let go of:
         // whatever ends with it, a record, is to say the same. The error goes here, and is
-        // not kept across what is waited on next: only the status that would replace it.
+        // not kept across what is waited on next: only why it failed.
         let failed = match sent {
             Ok(None) => {
                 if !told {
@@ -1592,18 +1633,20 @@ where
                 None
             }
             Ok(Some(error)) => {
-                let status = B::replacement(&error);
+                let failure = B::failure(&error);
                 if !told {
                     let replacing = !matches!(connection.outbound.on_failure(), OnFailure::Close);
                     went(if replacing {
-                        Went::Replaced(&error, status)
+                        Went::Replaced(&error, failure.replacement())
                     } else {
                         Went::Core
                     });
                 }
-                Some(status)
+                Some(failure)
             }
             Err(stop) => {
+                // Said before the body goes, whose record ends with it.
+                say_cut(stop, &cut);
                 if !told {
                     went(Went::Core);
                 }
@@ -1612,8 +1655,8 @@ where
             }
         };
         drop(body);
-        if let Some(status) = failed {
-            break 'serving replace_or_cut(&mut connection, asked, status, &date).await;
+        if let Some(failure) = failed {
+            break 'serving replace_or_cut(&mut connection, asked, failure, &date).await;
         }
         // A kept connection's request had ended when its answer began (`persistent`), and
         // nothing is read while the answer is written unless that request's body asks.
@@ -1660,18 +1703,18 @@ async fn switch<S: AsyncRead + AsyncWrite + Unpin + Receives>(
 /// Ends a connection whose answer's body failed. Before any byte of the final head has
 /// gone the answer can still be put right: what is queued is dropped — all but the rest of
 /// an informational head part-written, which must be finished first — and the client is
-/// answered `status` in its place — 502, or 503 where the worker ran short of storage — the
-/// connection closing after it, with the request's ID the head it replaces carried (08 §3).
-/// After, the answer is the upstream's, and the client is left with a message it can tell
-/// is unfinished (14 §4).
+/// answered in its place as `failure` says — 502, or 503 where the worker ran short of
+/// storage — the connection closing after it, with the request's ID the head it replaces
+/// carried (08 §3). After, the answer is the upstream's, and the client is left with a
+/// message it can tell is unfinished (14 §4).
 async fn replace_or_cut<S: AsyncRead + AsyncWrite + Unpin + Receives>(
     connection: &mut Connection<S>,
     asked: Asked,
-    status: StatusCode,
+    failure: Failure,
     date: &impl Fn() -> HttpDate,
 ) -> Ended {
     let keep = match connection.outbound.on_failure() {
-        OnFailure::Close => return Ended::Cut,
+        OnFailure::Close => return Ended::Cut(failure),
         OnFailure::Answer => 0,
         OnFailure::FinishThenAnswer(left) => left,
     };
@@ -1689,7 +1732,7 @@ async fn replace_or_cut<S: AsyncRead + AsyncWrite + Unpin + Receives>(
     let mut head = Vec::with_capacity(128);
     if write_head(
         &mut head,
-        status,
+        failure.replacement(),
         &fields,
         Content::Empty,
         asked,
@@ -1821,6 +1864,42 @@ mod tests {
                 },
                 went,
                 |_| {},
+                &slots,
+            ))
+            .await
+    }
+
+    /// The same, telling `cut` why a request under way goes with its connection.
+    async fn serve_cutting<S, R, F, B>(
+        socket: S,
+        settings: Settings,
+        blocks: Rc<RefCell<Blocks>>,
+        mut respond: R,
+        cut: impl Fn(Cut),
+    ) -> Ended
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Receives,
+        R: FnMut(Request<RequestBody>, Interim) -> F,
+        F: Future<Output = Response<B>>,
+        B: Body<Data = Bytes> + Unpin + HeldBack,
+    {
+        let never = Drain::default();
+        let timers = Timers::new();
+        let slots = Slots::default();
+        timers
+            .driving(super::serve(
+                socket,
+                &settings,
+                blocks,
+                Rc::clone(&timers),
+                date,
+                &never,
+                |head: RawHead, body, interim| {
+                    let answering = respond(Request::from_parts(head.into_parts(), body), interim);
+                    async move { Answered::Map(answering.await) }
+                },
+                |_| {},
+                cut,
                 &slots,
             ))
             .await
@@ -2597,7 +2676,12 @@ mod tests {
                 Ended::Answered,
                 "replaced by 502 Bad Gateway: the upstream's body could not be read",
             ),
-            (1, "HTTP/1.1 200 OK\r\n", Ended::Cut, "core"),
+            (
+                1,
+                "HTTP/1.1 200 OK\r\n",
+                Ended::Cut(Failure::Upstream),
+                "core",
+            ),
         ] {
             let failing = move |_: Request<RequestBody>, _: Interim| async move {
                 Response::new(Failing { pending })
@@ -3630,19 +3714,23 @@ mod tests {
 
     /// A connection is reset as it closes only where it was given up on part way through an
     /// answer, or carried to a WebSocket's backend until the tunnel failed, ran short or was
-    /// drained (03 §9); never where it ended in order, nor with nothing under way.
+    /// drained (03 §9); never where it ended in order, nor with nothing under way. Each reset
+    /// but a WebSocket's, which is counted as its tunnel's, is counted by why.
     #[test]
-    fn only_a_connection_given_up_on_part_way_is_reset() {
-        for ended in [
-            Ended::Cut,
-            Ended::Exhausted,
-            Ended::TimedOut(Clock::WriteIdle),
-            Ended::TimedOut(Clock::Drained),
-            Ended::Switched(Carried::Failed),
-            Ended::Switched(Carried::Exhausted),
-            Ended::Switched(Carried::Drained),
+    fn only_a_connection_given_up_on_part_way_is_reset_and_each_is_counted_by_why() {
+        for (ended, why) in [
+            (Ended::Cut(Failure::Upstream), Some(Cut::UpstreamFailed)),
+            (Ended::Cut(Failure::Deadline), Some(Cut::DeadlineExceeded)),
+            (Ended::Cut(Failure::Storage), Some(Cut::Exhausted)),
+            (Ended::Exhausted, Some(Cut::Exhausted)),
+            (Ended::TimedOut(Clock::WriteIdle), Some(Cut::WriteTimedOut)),
+            (Ended::TimedOut(Clock::Drained), Some(Cut::Drained)),
+            (Ended::Switched(Carried::Failed), None),
+            (Ended::Switched(Carried::Exhausted), None),
+            (Ended::Switched(Carried::Drained), None),
         ] {
             assert!(ended.resets(), "{ended:?}");
+            assert_eq!(ended.reset_for(), why, "{ended:?}");
         }
         for ended in [
             Ended::Closed,
@@ -3657,6 +3745,20 @@ mod tests {
             Ended::Switched(Carried::Idle),
         ] {
             assert!(!ended.resets(), "{ended:?}");
+            assert_eq!(ended.reset_for(), None, "{ended:?}");
+        }
+    }
+
+    /// Why a body failed says what answers in its place before its head went: 503 for the
+    /// worker's own storage, 502 for anything else.
+    #[test]
+    fn a_failures_replacement_is_503_only_for_storage() {
+        for (failure, status) in [
+            (Failure::Upstream, StatusCode::BAD_GATEWAY),
+            (Failure::Deadline, StatusCode::BAD_GATEWAY),
+            (Failure::Storage, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            assert_eq!(failure.replacement(), status, "{failure:?}");
         }
     }
 
@@ -4759,6 +4861,97 @@ mod tests {
             assert!(ended.resets());
         }
 
+        /// A request's record, as the server keeps one: it says, as it goes, what its
+        /// connection had been told by then of why the gateway cut it off.
+        struct Record {
+            told: Rc<RefCell<Vec<Cut>>>,
+            seen: Rc<RefCell<Option<Vec<Cut>>>>,
+        }
+
+        impl Drop for Record {
+            fn drop(&mut self) {
+                *self.seen.borrow_mut() = Some(self.told.borrow().clone());
+            }
+        }
+
+        /// An answer's body that carries its request's record, as the server's does.
+        struct Recorded {
+            body: Full<Bytes>,
+            _record: Record,
+        }
+
+        impl HeldBack for Recorded {}
+
+        impl Body for Recorded {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+                Pin::new(&mut self.get_mut().body).poll_frame(context)
+            }
+        }
+
+        /// Why the gateway cuts a request off with its connection — the write's idle bound,
+        /// the worker's storage — is told before the request goes, whose record ends with
+        /// it, so that the record says why rather than that its client left (21 §3).
+        #[tokio::test(start_paused = true)]
+        async fn why_a_request_is_cut_off_is_told_before_its_record_goes() {
+            for short in [false, true] {
+                let (mut client, server) = tokio::io::duplex(if short { 1 << 20 } else { 1024 });
+                let (blocks, _unread, socket, _grown) = charged(1 << 20, server);
+                let storage = Rc::clone(blocks.borrow().storage());
+                let _held = short.then(|| storage.reserve((1 << 20) - 36 * 1024).unwrap());
+                client.write_all(GET).await.unwrap();
+                if short {
+                    // Past its read-ahead, with no room for its socket's buffer.
+                    client.write_all(&[b'x'; 20 * 1024]).await.unwrap();
+                }
+                let told = Rc::new(RefCell::new(Vec::new()));
+                let seen = Rc::new(RefCell::new(None));
+                let respond = {
+                    let (told, seen) = (Rc::clone(&told), Rc::clone(&seen));
+                    move |_: Request<RequestBody>, _: Interim| {
+                        let record = Record {
+                            told: Rc::clone(&told),
+                            seen: Rc::clone(&seen),
+                        };
+                        async move {
+                            for _ in 0..8 {
+                                tokio::task::yield_now().await;
+                            }
+                            // Queued whole and not read, the write's bound starts at once.
+                            let body = if short { 5 } else { 8 * 1024 };
+                            Response::new(Recorded {
+                                body: Full::new(Bytes::from(vec![b'x'; body])),
+                                _record: record,
+                            })
+                        }
+                    }
+                };
+                let cut = {
+                    let told = Rc::clone(&told);
+                    move |why: Cut| told.borrow_mut().push(why)
+                };
+                let ended = tokio::time::timeout(
+                    Duration::from_secs(600),
+                    serve_cutting(socket, settings(), blocks, respond, cut),
+                )
+                .await
+                .unwrap();
+                let (end, why) = if short {
+                    (Ended::Exhausted, Cut::Exhausted)
+                } else {
+                    (Ended::TimedOut(Clock::WriteIdle), Cut::WriteTimedOut)
+                };
+                assert_eq!(ended, end, "short {short}");
+                assert_eq!(*seen.borrow(), Some(vec![why]), "short {short}");
+                drop(client);
+            }
+        }
+
         /// An answer's body that hands over 16 KiB frames for ever, and counts how many
         /// times it was held back; `short`, it fails then, as a body whose socket storage had
         /// no room for does, its next poll saying so.
@@ -4785,8 +4978,8 @@ mod tests {
                 Ok(())
             }
 
-            fn replacement(_error: &&'static str) -> StatusCode {
-                StatusCode::SERVICE_UNAVAILABLE
+            fn failure(_error: &&'static str) -> Failure {
+                Failure::Storage
             }
         }
 

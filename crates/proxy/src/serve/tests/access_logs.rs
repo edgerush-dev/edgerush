@@ -363,6 +363,45 @@ async fn a_client_that_leaves_during_its_answer_is_logged() {
             assert_eq!(record["status"], 200);
             assert_eq!(record["reason"], "client_closed");
             assert!(record["bytes_out"].as_u64().unwrap() > 0, "{record}");
+            // Its upstream's connection, let go of part way through the answer, is reset,
+            // and counted so.
+            let reset = "edgerush_upstream_connections_reset_total{upstream=\"up\"} 1";
+            until(|| {
+                logged
+                    .worker
+                    .proxy
+                    .metrics()
+                    .lines()
+                    .any(|line| line == reset)
+            })
+            .await;
+        })
+        .await;
+}
+
+/// An HTTP/1 client that takes none of its answer for the write's idle bound has not left:
+/// the gateway cut it off, and its record says why, as its connection is counted.
+#[tokio::test]
+async fn an_http1_client_taking_nothing_is_cut_at_the_write_bound_and_logged_as_that() {
+    use tokio::io::AsyncWriteExt;
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _held) = scripted_upstream().await;
+            let logged = recording("write-bound", everything_config(upstream)).await;
+            let mut stream = TcpStream::connect(logged.front).await.unwrap();
+            stream
+                .write_all(b"GET /a/endless HTTP/1.1\r\nhost: example.test\r\n\r\n")
+                .await
+                .unwrap();
+            // Nothing read: the answer stops moving, and the write's bound runs out.
+            let records = logged.records(1).await;
+            let record = &records[0];
+            assert_eq!(record["status"], 200);
+            assert_eq!(record["reason"], "write_timed_out", "{record}");
+            let line = "edgerush_listener_connections_closed_total{listener=\"web\",reason=\"write_timed_out\"} 1";
+            until(|| logged.worker.proxy.metrics().lines().any(|shown| shown == line)).await;
+            drop(stream);
         })
         .await;
 }
@@ -382,6 +421,9 @@ async fn an_answer_cut_short_upstream_is_logged() {
             assert_eq!(record["status"], 200);
             assert_eq!(record["reason"], "upstream_failed");
             assert_eq!(record["bytes_out"], 5);
+            // Its connection reset after the head, and counted for why.
+            let line = "edgerush_listener_connections_closed_total{listener=\"web\",reason=\"upstream_failed\"} 1";
+            until(|| logged.worker.proxy.metrics().lines().any(|shown| shown == line)).await;
         })
         .await;
 }
@@ -1121,6 +1163,21 @@ async fn a_drained_websocket_counts_only_what_it_carried() {
             assert_eq!(closed["reason"], "drained");
             assert_eq!(closed["bytes_in"], HI.len());
             assert_eq!(closed["bytes_out"], hello.len());
+            // Counted as its tunnel's end, and not again among the connections closed.
+            let tunnel = "edgerush_listener_tunnels_total{listener=\"web\",outcome=\"drained\"} 1";
+            until(|| {
+                logged
+                    .worker
+                    .proxy
+                    .metrics()
+                    .lines()
+                    .any(|shown| shown == tunnel)
+            })
+            .await;
+            let scrape = logged.worker.proxy.metrics();
+            let closed =
+                "edgerush_listener_connections_closed_total{listener=\"web\",reason=\"drained\"} 0";
+            assert!(scrape.lines().any(|shown| shown == closed), "{scrape}");
         })
         .await;
 }
@@ -1354,6 +1411,18 @@ async fn an_answer_cut_by_the_workers_shortage_is_logged_as_that() {
             assert_eq!(record["path"], "/read", "{record}");
             assert_eq!(record["status"], 200);
             assert_eq!(record["reason"], "exhausted", "{record}");
+            // The HTTP/2 upstream's connection, closed to make room with streams on it, is
+            // reset, and counted so.
+            let reset = "edgerush_upstream_connections_reset_total{upstream=\"up\"} 1";
+            until(|| {
+                logged
+                    .worker
+                    .proxy
+                    .metrics()
+                    .lines()
+                    .any(|line| line == reset)
+            })
+            .await;
         })
         .await;
 }

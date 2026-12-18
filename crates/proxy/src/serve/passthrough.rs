@@ -216,6 +216,8 @@ impl Worker {
                 &self.files,
                 &self.unacked,
                 self.unread.upstream(),
+                &self.resets,
+                endpoint.slot(),
             ),
         ));
         let mut backend = match connected.await {

@@ -80,6 +80,9 @@ pub struct ReuseIdentity {
     /// The upstream this belongs to. Two upstreams pointing at one address are two
     /// destinations: what they are for differs, whatever they currently resolve to.
     upstream: Box<str>,
+    /// Its upstream's slot among the data plane's series, where what becomes of its
+    /// connections is counted.
+    slot: usize,
     address: SocketAddr,
     protocol: UpstreamProtocol,
     /// What its connections are secured with; none is plain TCP.
@@ -127,6 +130,11 @@ impl ReuseIdentity {
     /// The name of the upstream it belongs to.
     pub(crate) fn upstream(&self) -> &str {
         &self.upstream
+    }
+
+    /// Its upstream's slot among the data plane's series.
+    pub(crate) fn slot(&self) -> usize {
+        self.slot
     }
 
     /// Where to connect for it.
@@ -369,7 +377,8 @@ impl Destinations {
             .iter()
             .map(|upstream| upstream.endpoints.clone())
             .collect();
-        let (destinations, retiring) = Self::prepare(config, &listed, &[], previous, keys, secure);
+        let (destinations, retiring) =
+            Self::prepare(config, &listed, &[], previous, keys, secure, &[]);
         retiring.retire();
         destinations
     }
@@ -379,6 +388,8 @@ impl Destinations {
     /// which must leave the running one's connections as they are. `endpoints` are each
     /// upstream's, by position: those the config lists, or those discovered for it; and
     /// `refused` the addresses refused it, one of `previous` among them retired as refused.
+    /// `slots` are each upstream's slot among the data plane's series, by position; one not
+    /// given is the shared slot, as the tests' and benchmarks' are.
     pub(crate) fn prepare(
         config: &Compiled,
         endpoints: &[Vec<SocketAddr>],
@@ -386,6 +397,7 @@ impl Destinations {
         previous: &Self,
         keys: &Keys,
         secure: &[Option<Arc<Secure>>],
+        slots: &[usize],
     ) -> (Self, Retiring) {
         type Same<'a> = (
             &'a str,
@@ -446,6 +458,7 @@ impl Destinations {
                                     let made = Arc::new(ReuseIdentity {
                                         key: keys.next(),
                                         upstream: upstream.name.as_str().into(),
+                                        slot: slots.get(position).copied().unwrap_or(0),
                                         address: *address,
                                         protocol: upstream.protocol,
                                         tickets: secure
@@ -865,7 +878,7 @@ mod tests {
         let (second, secure) = secured(Some(60));
         let listed = vec![second.upstreams()[0].endpoints.clone()];
         let (after, retiring) =
-            Destinations::prepare(&second, &listed, &[], &before, &keys, &secure);
+            Destinations::prepare(&second, &listed, &[], &before, &keys, &secure, &[]);
         assert_eq!(
             after.at(0, 0).unwrap().key(),
             identity.key(),
@@ -924,7 +937,7 @@ mod tests {
         let listed = vec![vec![kept.address()]];
         let refusing = vec![vec![(refused.address(), Refusal::Gateway)]];
         let (_after, retiring) =
-            Destinations::prepare(&next, &listed, &refusing, &before, &keys, &[]);
+            Destinations::prepare(&next, &listed, &refusing, &before, &keys, &[], &[]);
         assert!(!refused.is_refused(), "not before it is taken in");
         retiring.retire();
         assert!(refused.is_retired() && refused.is_refused());
