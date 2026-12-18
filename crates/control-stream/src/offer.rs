@@ -1,10 +1,12 @@
 //! What the control plane offers, and the versions it names it by.
 
 use crate::encode::{CONFIG_VERSION, ConfigVersion, OLDEST_CONFIG_VERSION, encode};
-use crate::{Held, Hidden, SetKind, SetName, wire};
+use crate::{Held, Hidden, SetKind, SetName, split, wire};
+use bytes::Bytes;
 use edgerush_config::{Certificate, Config, Limits};
 use prost::Message;
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// The longest message the control plane sends and a data plane takes: 64 MiB, for a config
 /// is sent whole, in one.
@@ -45,20 +47,145 @@ pub struct Versioned<T> {
     pub value: T,
 }
 
+/// A message for a data plane, as the bytes that are sent: a [`wire::ToDataPlane`], written
+/// once. A resource's is its offer's own, shared by every stream it is sent on, so that a
+/// config sent to a fleet is held once and not once a data plane (#858). Never printed, as
+/// it may carry a certificate's key or a set's hashes: only its length is.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Sent(Bytes);
+
+impl Sent {
+    /// `resource`, as the message that carries it.
+    pub(crate) fn of(resource: wire::Resource) -> Self {
+        Self::from(wire::ToDataPlane {
+            resource: Some(resource),
+        })
+    }
+
+    /// Its bytes, shared with whoever else holds the message.
+    #[must_use]
+    pub fn bytes(&self) -> Bytes {
+        self.0.clone()
+    }
+
+    /// How long it is.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether it is no bytes at all, as a message that carries nothing is.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `other` is the same bytes in memory, not a copy of them.
+    #[must_use]
+    pub fn shares(&self, other: &Self) -> bool {
+        self.0.as_ptr() == other.0.as_ptr() && self.0.len() == other.0.len()
+    }
+
+    /// The message it is.
+    ///
+    /// # Errors
+    ///
+    /// None for one this crate wrote: for a caller's own bytes read as one.
+    pub fn read(&self) -> Result<wire::ToDataPlane, prost::DecodeError> {
+        wire::ToDataPlane::decode(self.0.clone())
+    }
+}
+
+impl From<wire::ToDataPlane> for Sent {
+    /// `message`, written.
+    fn from(message: wire::ToDataPlane) -> Self {
+        Self(Bytes::from(message.encode_to_vec()))
+    }
+}
+
+impl fmt::Debug for Sent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "(a message of {} bytes)", self.0.len())
+    }
+}
+
+/// A resource at its version, and the message that carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Carried<T> {
+    /// Its version.
+    pub(crate) version: String,
+    /// The resource.
+    pub(crate) value: T,
+    /// The message it is sent in.
+    pub(crate) message: Sent,
+}
+
+impl Carried<Certificate> {
+    /// The certificate `name` at `version`.
+    fn certificate(name: &str, version: String, value: Certificate) -> Self {
+        let message = Sent::of(wire::Resource::Certificate(wire::Certificate {
+            name: name.to_owned(),
+            version: version.clone(),
+            chain: value.chain.clone(),
+            key: value.key.clone(),
+        }));
+        Self {
+            version,
+            value,
+            message,
+        }
+    }
+}
+
+impl Carried<Hidden> {
+    /// The set of `kind` called `name`, at `version`.
+    fn set(kind: SetKind, name: &str, version: String, value: Hidden) -> Self {
+        let sent = wire::Set {
+            name: name.to_owned(),
+            version: version.clone(),
+            text: value.0.clone(),
+        };
+        let message = Sent::of(match kind {
+            SetKind::ApiKeys => wire::Resource::ApiKeys(sent),
+            SetKind::Users => wire::Resource::Users(sent),
+        });
+        Self {
+            version,
+            value,
+            message,
+        }
+    }
+}
+
+impl Carried<Limits> {
+    /// The limits at `version`, written as `json`.
+    fn limits(version: String, value: Limits, json: Vec<u8>) -> Self {
+        let message = Sent::of(wire::Resource::Limits(wire::Limits {
+            version: version.clone(),
+            json,
+        }));
+        Self {
+            version,
+            value,
+            message,
+        }
+    }
+}
+
 /// What the control plane offers its data planes: the latest config, and each certificate
-/// and set it names, and its limits.
+/// and set it names, and its limits, each with the message that carries it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
     /// The config, without its certificates, sets or limits.
     pub(crate) config: Versioned<Config>,
-    /// The config as sent to each config version served, oldest first.
-    pub(crate) json: Vec<Vec<u8>>,
+    /// The config's message for each config version served, oldest first.
+    pub(crate) written: Vec<Sent>,
     /// Its certificates, by name.
-    pub(crate) certificates: BTreeMap<String, Versioned<Certificate>>,
+    pub(crate) certificates: BTreeMap<String, Carried<Certificate>>,
     /// Its sets, by kind and name.
-    pub(crate) sets: BTreeMap<SetName, Versioned<Hidden>>,
-    /// Its limits, if it has them, and their JSON.
-    pub(crate) limits: Option<(Versioned<Limits>, Vec<u8>)>,
+    pub(crate) sets: BTreeMap<SetName, Carried<Hidden>>,
+    /// Its limits, if it has them.
+    pub(crate) limits: Option<Carried<Limits>>,
 }
 
 /// A config that cannot be offered.
@@ -115,94 +242,112 @@ impl Offer {
         let mut bare = config.clone();
         let mut certificates = BTreeMap::new();
         for (name, certificate) in std::mem::take(&mut bare.certificates) {
-            let versioned = match last.and_then(|last| last.certificates.get(&name)) {
+            let carried = match last.and_then(|last| last.certificates.get(&name)) {
                 Some(kept) if kept.value == certificate => kept.clone(),
-                _ => Versioned {
-                    version: versions.next(),
-                    value: certificate,
-                },
+                _ => Carried::certificate(&name, versions.next(), certificate),
             };
-            certificates.insert(name, versioned);
+            certificates.insert(name, carried);
         }
         let mut sets = BTreeMap::new();
         for kind in SetKind::ALL {
             for (name, text) in std::mem::take(kind.of_mut(&mut bare)) {
                 let key = (kind, name);
-                let versioned = match last.and_then(|last| last.sets.get(&key)) {
+                let carried = match last.and_then(|last| last.sets.get(&key)) {
                     Some(kept) if kept.value.0 == text => kept.clone(),
-                    _ => Versioned {
-                        version: versions.next(),
-                        value: Hidden(text),
-                    },
+                    _ => Carried::set(kind, &key.1, versions.next(), Hidden(text)),
                 };
-                sets.insert(key, versioned);
+                sets.insert(key, carried);
             }
         }
         let limits = match bare.limits.take() {
             None => None,
             Some(limits) => match last.and_then(|last| last.limits.as_ref()) {
-                Some(kept) if kept.0.value == limits => Some(kept.clone()),
+                Some(kept) if kept.value == limits => Some(kept.clone()),
                 _ => {
                     let json = serde_json::to_vec(&limits)?;
-                    let versioned = Versioned {
-                        version: versions.next(),
-                        value: limits,
-                    };
-                    Some((versioned, json))
+                    Some(Carried::limits(versions.next(), limits, json))
                 }
             },
         };
         // A config names the versions of its certificates, sets and limits, so one changed
         // is a new config.
-        let (config, json) = match last {
+        let (config, written) = match last {
             Some(last)
                 if last.config.value == bare
                     && last.certificates == certificates
                     && last.sets == sets
                     && last.limits == limits =>
             {
-                (last.config.clone(), last.json.clone())
+                (last.config.clone(), last.written.clone())
             }
             _ => {
-                let json = ConfigVersion::all()
+                let json: Vec<Vec<u8>> = ConfigVersion::all()
                     .map(|version| encode(&bare, version))
                     .collect::<Result<_, _>>()?;
+                let version = versions.next();
+                let named = sets
+                    .iter()
+                    .map(|(key, set)| (key.clone(), set.version.clone()))
+                    .collect();
+                let (api_keys, users) = split(&named);
+                // One for each version served, so the version's place is in it.
+                let written = json
+                    .into_iter()
+                    .map(|json| {
+                        Sent::of(wire::Resource::Config(wire::Config {
+                            version: version.clone(),
+                            json,
+                            requires: certificates
+                                .iter()
+                                .map(|(name, certificate)| {
+                                    (name.clone(), certificate.version.clone())
+                                })
+                                .collect(),
+                            limits: limits
+                                .as_ref()
+                                .map(|limits| limits.version.clone())
+                                .unwrap_or_default(),
+                            api_keys: api_keys.clone(),
+                            users: users.clone(),
+                        }))
+                    })
+                    .collect();
                 let config = Versioned {
-                    version: versions.next(),
+                    version,
                     value: bare,
                 };
-                (config, json)
+                (config, written)
             }
         };
         let offer = Self {
             config,
-            json,
+            written,
             certificates,
             sets,
             limits,
         };
-        // Refused here, where it can be said, rather than by the stream as it is sent.
-        let too_large = |what: String, bytes: usize| OfferError::TooLarge { what, bytes, limit };
-        for version in ConfigVersion::all() {
-            for message in crate::Session::holding_nothing(version).send(&offer) {
-                let bytes = message.encoded_len();
-                if bytes > limit {
-                    return Err(match message.resource {
-                        Some(wire::Resource::Certificate(certificate)) => {
-                            too_large(format!("the certificate {}", certificate.name), bytes)
-                        }
-                        Some(wire::Resource::Limits(_)) => {
-                            too_large("the limits".to_owned(), bytes)
-                        }
-                        Some(wire::Resource::ApiKeys(set)) => {
-                            too_large(format!("{} {}", SetKind::ApiKeys.said(), set.name), bytes)
-                        }
-                        Some(wire::Resource::Users(set)) => {
-                            too_large(format!("{} {}", SetKind::Users.said(), set.name), bytes)
-                        }
-                        _ => too_large("the config".to_owned(), bytes),
-                    });
-                }
+        // Refused here, where it can be said, rather than by the stream as it is sent: in
+        // the order a stream sends them.
+        let certificates = offer
+            .certificates
+            .iter()
+            .map(|(name, certificate)| (format!("the certificate {name}"), &certificate.message));
+        let sets = offer
+            .sets
+            .iter()
+            .map(|((kind, name), set)| (format!("{} {name}", kind.said()), &set.message));
+        let limits = offer
+            .limits
+            .iter()
+            .map(|limits| ("the limits".to_owned(), &limits.message));
+        let configs = offer
+            .written
+            .iter()
+            .map(|config| ("the config".to_owned(), config));
+        for (what, message) in certificates.chain(sets).chain(limits).chain(configs) {
+            let bytes = message.len();
+            if bytes > limit {
+                return Err(OfferError::TooLarge { what, bytes, limit });
             }
         }
         // Nor is one offered that a data plane could not say it holds: it opens each stream
@@ -247,9 +392,7 @@ impl Offer {
 
     /// The limits' version, if the config has limits.
     pub fn limits(&self) -> Option<&str> {
-        self.limits
-            .as_ref()
-            .map(|(limits, _)| limits.version.as_str())
+        self.limits.as_ref().map(|limits| limits.version.as_str())
     }
 
     /// Each certificate's version, by name.

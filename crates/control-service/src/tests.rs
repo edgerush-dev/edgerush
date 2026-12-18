@@ -2141,9 +2141,12 @@ async fn a_listeners_account_takes_sixteen_mebibytes_and_tells_the_streams_it_en
     stream.keeps(STREAM_BYTES);
     assert!(told.try_recv().is_err(), "ended within the most");
     stream.keeps(STREAM_BYTES + 1);
-    let ended = told.try_recv().expect("not told");
+    let Notice::Ended(ended) = told.try_recv().expect("not told") else {
+        panic!("not a stream ended for room");
+    };
     assert_eq!((ended.call, ended.ended), (SUBSCRIBE, 1));
     assert_eq!(counts.bytes.ended(), 1);
+    assert_eq!(counts.writes.at_once(), writes::AT_ONCE);
 }
 
 /// On real sockets, what has come of a message a data plane sends and does not finish is
@@ -2321,4 +2324,143 @@ async fn a_stream_waits_to_read_on_while_as_many_as_may_wait_are_heard() {
         .unwrap()
         .unwrap();
     assert_eq!(left, None);
+}
+
+/// On real sockets, a data plane that opens its stream and does not read it has the stream
+/// cut once the message being written to it has had its time, counted, told and heard, and
+/// is given no other stream on that connection; the turn it held passes to the data plane
+/// that waited for it, which is sent the offer whole (#858). Left alone it held its offer
+/// for good, and with as many as there are turns no other data plane was written to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_plane_that_does_not_read_is_cut_at_its_time_and_its_turn_passes() {
+    let authority = Authority::new("stream");
+    // One turn, and two seconds for a message: an offer whose certificate is more than
+    // a caller that does not read leaves room for.
+    let (tell, mut told) = mpsc::unbounded_channel();
+    let counts = ListenerCounts {
+        writes: writes::Turns::paced(
+            1,
+            |_| Duration::from_secs(2),
+            move |late| {
+                let _ = tell.send(late);
+            },
+        ),
+        ..ListenerCounts::default()
+    };
+    let mut plane = Plane::counting(&credentials(&authority, &["control.test"]), counts);
+    let mut large = config(80);
+    let certificate = large.certificates.get_mut("shop/secure").unwrap();
+    certificate.chain = "c".repeat(1 << 20);
+    plane.offer(Offer::new(&large, None, &mut Versions::new(7)).unwrap());
+    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
+    // It grants the windows HTTP/2 starts with, and reads nothing of its stream.
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{}", plane.address))
+        .unwrap()
+        .initial_stream_window_size(65_535)
+        .initial_connection_window_size(65_535)
+        .connect_with_connector(client::Dialler::new(&plane.address, "control.test", &tls))
+        .await
+        .unwrap();
+    let open = async || {
+        let mut grpc = tonic::client::Grpc::new(channel.clone());
+        grpc.ready().await.unwrap();
+        let (up, sending) = mpsc::channel(1);
+        up.send(prost::Message::decode(hello().as_slice()).unwrap())
+            .await
+            .unwrap();
+        let opened = grpc.streaming(
+            tonic::Request::new(Received(sending)),
+            http::uri::PathAndQuery::from_static(SUBSCRIBE),
+            Prost::<wire::FromDataPlane, wire::ToDataPlane>::default(),
+        );
+        let opened = tokio::time::timeout(Duration::from_secs(5), opened)
+            .await
+            .expect("no answer");
+        opened.map(|response| (up, response.into_inner()))
+    };
+    let (_up, mut unread) = open().await.expect("served");
+    assert!(matches!(plane.next().await, Heard::Opened { .. }));
+    until("the certificate being written", || {
+        plane.counts.writes.writing() == 1
+    })
+    .await;
+    // Another data plane dials meanwhile, and waits its turn.
+    let (mut running, _following) =
+        follower(&plane.address, "control.test", tls.clone(), |_| false);
+    until("the next waiting its turn", || {
+        plane.counts.writes.waiting() == 1
+    })
+    .await;
+    let late = tokio::time::timeout(Duration::from_secs(5), told.recv())
+        .await
+        .expect("not told")
+        .unwrap();
+    assert!(late.bytes > 1 << 20, "{late:?}");
+    assert!(late.written < late.bytes, "{late:?}");
+    assert_eq!((late.late, late.within), (1, Duration::from_secs(2)));
+    assert!(late.peer.is_some(), "{late:?}");
+    assert_eq!(plane.counts.writes.late(), 1);
+    // Its turn is the next's: that data plane runs the offer, whole.
+    assert_eq!(ran(&mut running).await, large);
+    let closed = loop {
+        if let Heard::Closed(Some(why)) = plane.next().await {
+            break why;
+        }
+    };
+    assert!(closed.contains("had not left in 2 s"), "{closed}");
+    // Reading on, it finds its stream reset, part-way through the message.
+    let reset = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match unread.message().await {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("ended as if all were well"),
+                Err(status) => break status,
+            }
+        }
+    })
+    .await
+    .expect("not reset");
+    assert_ne!(reset.code(), tonic::Code::Ok, "{reset}");
+    // And its connection is given no other stream.
+    let again = open().await.expect_err("served again");
+    assert_eq!(again.code(), tonic::Code::ResourceExhausted, "{again}");
+    plane.signal();
+    plane.join().await;
+}
+
+/// A call that says its messages are compressed is refused as gRPC's server refuses it,
+/// `UNIMPLEMENTED`, saying what is taken: the stream reads its messages itself, and takes
+/// none compressed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_is_compressed_is_refused() {
+    let authority = Authority::new("stream");
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), None).await;
+    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
+    let mut channel = tonic::transport::Endpoint::from_shared(format!("http://{}", plane.address))
+        .unwrap()
+        .connect_with_connector(client::Dialler::new(&plane.address, "control.test", &tls))
+        .await
+        .unwrap();
+    let request = http::Request::post(format!("http://{}{SUBSCRIBE}", plane.address))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .header("grpc-encoding", "gzip")
+        .body(tonic::body::Body::empty())
+        .unwrap();
+    std::future::poll_fn(|cx| tower_service::Service::poll_ready(&mut channel, cx))
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        tower_service::Service::call(&mut channel, request),
+    )
+    .await
+    .expect("no answer")
+    .unwrap();
+    let refused = Status::from_header_map(response.headers()).expect("no status");
+    assert_eq!(refused.code(), tonic::Code::Unimplemented, "{refused}");
+    assert!(refused.message().contains("gzip"), "{refused}");
+    assert_eq!(response.headers()["grpc-accept-encoding"], "identity");
+    plane.signal();
+    plane.join().await;
 }

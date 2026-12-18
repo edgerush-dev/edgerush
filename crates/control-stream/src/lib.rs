@@ -13,7 +13,9 @@
 //! likewise, then the rate-limiting engine's limits, if the config has
 //! them and the data plane does not hold them at their version (07 §2), then the config,
 //! which names each certificate and set it needs and its limits, each at its version, then
-//! the names of certificates and sets no longer offered ([`Session`]). The stream is ordered and lasts until it breaks, so what is sent
+//! the names of certificates and sets no longer offered ([`Session`]). A resource's message
+//! is written once, as its offer is made, and every stream it is sent on is handed those
+//! same bytes ([`Sent`]). The stream is ordered and lasts until it breaks, so what is sent
 //! is taken as held; a data plane that dials again says again what it holds. The data
 //! plane holds the latest config until it has every certificate and set the config names,
 //! and its limits, at the version it names, then runs them together, whole, and answers with
@@ -37,7 +39,7 @@ mod staging;
 pub mod wire;
 
 pub use encode::{CONFIG_VERSION, ConfigVersion, OLDEST_CONFIG_VERSION};
-pub use offer::{MAX_FROM_DATA_PLANE, MAX_MESSAGE, Offer, OfferError, Versioned, Versions};
+pub use offer::{MAX_FROM_DATA_PLANE, MAX_MESSAGE, Offer, OfferError, Sent, Versioned, Versions};
 pub use session::{OpenError, Session};
 pub use staging::{Staging, Taken};
 

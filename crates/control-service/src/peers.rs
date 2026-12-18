@@ -142,6 +142,8 @@ pub async fn serve_peers<S: Send + Sync + 'static>(
         streams,
         connections,
         bytes,
+        // A replica's snapshot is written to its followers, a few, as gRPC writes it.
+        writes: _,
     } = counts;
     let open = Open::new();
     let accepting = tokio::spawn(accept(

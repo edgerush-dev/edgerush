@@ -3,8 +3,7 @@
 //! kind, through the wire and run.
 
 use edgerush_config::{Certificate, Config, HarnessFile};
-use edgerush_control_stream::{Offer, Session, Staging, Taken, Versions, wire};
-use prost::Message;
+use edgerush_control_stream::{Offer, Session, Staging, Taken, Versions};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -60,8 +59,7 @@ fn every_config_sent_arrives_the_same() {
         let mut session = Session::open(staging.hello()).unwrap();
         let mut ran = None;
         for message in session.send(&offer) {
-            let message = wire::ToDataPlane::decode(message.encode_to_vec().as_slice()).unwrap();
-            match staging.take(message).unwrap() {
+            match staging.take(message.read().unwrap()).unwrap() {
                 Taken::Run(run) => ran = Some(*run),
                 Taken::Nothing => {}
                 Taken::Say(report) => panic!("{name}: {report:?}"),
@@ -105,8 +103,7 @@ limits:
     let mut session = Session::open(staging.hello()).unwrap();
     let mut ran = None;
     for message in session.send(&offer) {
-        let message = wire::ToDataPlane::decode(message.encode_to_vec().as_slice()).unwrap();
-        if let Taken::Run(run) = staging.take(message).unwrap() {
+        if let Taken::Run(run) = staging.take(message.read().unwrap()).unwrap() {
             ran = Some(*run);
         }
     }

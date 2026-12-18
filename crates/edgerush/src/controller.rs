@@ -15,6 +15,7 @@ use edgerush_control_service::open_files::{self, OpenFiles};
 use edgerush_control_service::stalls::{self, Stalls};
 use edgerush_control_service::streams;
 use edgerush_control_service::webhook::{self, Bounds};
+use edgerush_control_service::writes;
 use edgerush_control_service::{
     CertificateFiles, Credentials, Files, FilesError, Heard, ListenerCounts, Served, SslAcceptor,
     acceptor, reread, serve, webhook_acceptor,
@@ -1135,6 +1136,11 @@ fn read_as_asked(
         read.push_str(&streams::exposition("edgerush_control_plane", &refused));
         read.push_str(&caps::exposition("edgerush_control_plane", &held));
         read.push_str(&account::held::exposition("edgerush_control_plane", &bytes));
+        // The config stream's alone: a replica's snapshot waits for no turn.
+        if let Some((counts, _)) = stream {
+            let written = [(of_stream, &*counts.writes)];
+            read.push_str(&writes::exposition("edgerush_control_plane", &written));
+        }
         read
     };
     if let Some(probes) = probes {
@@ -1268,8 +1274,8 @@ async fn control_until(
     // metrics where each listens.
     let counts_of = |listener: &'static str| {
         let stalled = stalled.clone();
-        ListenerCounts::telling(move |ended| {
-            let _gone = stalled.send(format!("{listener}: {ended}"));
+        ListenerCounts::telling(move |told| {
+            let _gone = stalled.send(format!("{listener}: {told}"));
         })
     };
     let stream_counts = counts_of("the stream's listener");

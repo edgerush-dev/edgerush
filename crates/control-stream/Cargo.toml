@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# A resource's message, written once and shared by the streams it is sent on (#858).
+bytes.workspace = true
 edgerush-config.workspace = true
 prost.workspace = true
 # A config travels as the model's own JSON (02 §4).

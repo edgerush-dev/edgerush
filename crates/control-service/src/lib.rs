@@ -19,7 +19,9 @@
 //! preface waited for within it, [`preface`]; how a gRPC server lets go of a connection
 //! whose socket takes nothing written to it, [`stalls`]; how long a gRPC server told to
 //! stop waits for its connections, [`stopping`]; what a stream ends with when its caller's
-//! next message cannot be read, [`reading`]; how each tells what repeats, [`telling`]; and
+//! next message cannot be read, [`reading`]; how the config stream writes to its data
+//! planes, a few at once and each in its time, [`writes`]; how each tells what repeats,
+//! [`telling`]; and
 //! the memory limit the
 //! data plane and the rate-limiting service size their keys by, [`memory_limit`].
 
@@ -56,12 +58,15 @@ pub mod telling;
 mod tls;
 pub mod unread;
 pub mod webhook;
+pub mod writes;
 
 pub use boring::ssl::{SslAcceptor, SslConnector};
 pub use client::{Ended, follow};
 pub use files::{CertificateFiles, Files, FilesError, Reread, reread};
 pub use peers::{Followed, PEERS, Unfollowed, follow_peer, serve_peers};
-pub use server::{HEARD, Heard, ListenerCounts, STREAM_BYTES, ServeError, Served, Unserved, serve};
+pub use server::{
+    HEARD, Heard, ListenerCounts, Notice, STREAM_BYTES, ServeError, Served, Unserved, serve,
+};
 pub use subscribe::{Backoff, Following, Subscription, subscribe};
 pub use tls::{
     Credentials, TlsError, acceptor, acceptor_of, connector, connector_to, webhook_acceptor,

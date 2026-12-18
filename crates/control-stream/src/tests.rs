@@ -66,13 +66,10 @@ fn limited(port: u16, certificates: &[(&str, &str)], burst: u64) -> Config {
 }
 
 /// Each message sent, through the wire, taken.
-fn take(staging: &mut Staging, messages: Vec<wire::ToDataPlane>) -> Vec<Taken> {
+fn take(staging: &mut Staging, messages: Vec<impl Into<Sent>>) -> Vec<Taken> {
     messages
         .into_iter()
-        .map(|message| {
-            let message = wire::ToDataPlane::decode(message.encode_to_vec().as_slice()).unwrap();
-            staging.take(message).unwrap()
-        })
+        .map(|message| staging.take(message.into().read().unwrap()).unwrap())
         .collect()
 }
 
@@ -142,14 +139,69 @@ fn a_config_is_written_at_the_older_end_and_refused_outside_either_window() {
 #[test]
 fn an_offer_is_written_for_every_config_version_served() {
     let offer = Offer::new(&config(80, &[]), None, &mut Versions::new(7)).unwrap();
-    assert_eq!(offer.json.len(), ConfigVersion::all().count());
+    assert_eq!(offer.written.len(), ConfigVersion::all().count());
     for version in ConfigVersion::all() {
         let sent = Session::holding_nothing(version).send(&offer);
-        let Some(wire::Resource::Config(config)) = &sent[0].resource else {
+        assert!(sent[0].shares(&offer.written[version.index()]));
+        let Some(wire::Resource::Config(config)) = sent[0].read().unwrap().resource else {
             panic!("no config")
         };
-        assert_eq!(config.json, offer.json[version.index()]);
+        assert_eq!(
+            config.json,
+            crate::encode::encode(&offer.config.value, version).unwrap()
+        );
     }
+}
+
+/// A resource is written once, as its offer is made, and every stream it is sent on is
+/// handed those same bytes (#858): a config sent to a fleet is held once, where each stream
+/// was made a copy of its own. A resource the next offer keeps is still the same bytes.
+#[test]
+fn a_resource_is_written_once_and_shared_by_every_stream_it_is_sent_on() {
+    let whole = with_sets(
+        limited(80, &[("a", "1")], 20),
+        &[("shop", "1")],
+        &[("staff", "1")],
+    );
+    let mut versions = Versions::new(7);
+    let offer = Offer::new(&whole, None, &mut versions).unwrap();
+    let first = Session::holding_nothing(served()).send(&offer);
+    let second = hello(&Staging::new()).send(&offer);
+    assert_eq!(
+        sent(&first),
+        [
+            "certificate a",
+            "api keys shop",
+            "users staff",
+            "limits",
+            "config"
+        ]
+    );
+    assert_eq!(first.len(), second.len());
+    for (one, other) in first.iter().zip(&second) {
+        assert!(one.shares(other), "{:?}", sent(std::slice::from_ref(one)));
+    }
+    // Not the same bytes by being equal: a copy is told apart.
+    let copy = Sent::from(first[0].read().unwrap());
+    assert_eq!(copy, first[0]);
+    assert!(!copy.shares(&first[0]));
+    // The next offer changes the certificate alone: what it keeps is not written again.
+    let mut changed = whole.clone();
+    changed.certificates.insert(
+        "a".to_owned(),
+        Certificate {
+            chain: "chain 2".to_owned(),
+            key: "key 2".to_owned(),
+        },
+    );
+    let next = Offer::new(&changed, Some(&offer), &mut versions).unwrap();
+    let again = Session::holding_nothing(served()).send(&next);
+    let shared: Vec<bool> = first
+        .iter()
+        .zip(&again)
+        .map(|(one, other)| one.shares(other))
+        .collect();
+    assert_eq!(shared, [false, true, true, true, false]);
 }
 
 fn running(offer: &Offer) -> Held {
@@ -179,10 +231,10 @@ fn kinds(taken: &[Taken]) -> Vec<&'static str> {
         .collect()
 }
 
-fn sent(messages: &[wire::ToDataPlane]) -> Vec<String> {
+fn sent(messages: &[Sent]) -> Vec<String> {
     messages
         .iter()
-        .map(|message| match &message.resource {
+        .map(|message| match &message.read().unwrap().resource {
             Some(wire::Resource::Certificate(certificate)) => {
                 format!("certificate {}", certificate.name)
             }
@@ -751,7 +803,7 @@ fn limits_longer_than_a_message_are_not_offered() {
     let lengths: Vec<usize> = Session::holding_nothing(served())
         .send(&Offer::new(&whole, None, &mut versions).unwrap())
         .iter()
-        .map(Message::encoded_len)
+        .map(Sent::len)
         .collect();
     let [limits, config] = lengths[..] else {
         panic!("{lengths:?}")
@@ -773,7 +825,7 @@ fn a_resource_longer_than_a_message_is_not_offered() {
     let lengths: Vec<usize> = Session::holding_nothing(served())
         .send(&Offer::new(&whole, None, &mut versions).unwrap())
         .iter()
-        .map(Message::encoded_len)
+        .map(Sent::len)
         .collect();
     let (certificate, config) = (lengths[0], lengths[1]);
     let fits = certificate.max(config);
@@ -872,7 +924,10 @@ fn a_data_plane_between_two_offers_can_say_what_it_holds() {
     let mut sent = session.send(&after);
     let last = sent.pop().unwrap();
     assert!(
-        matches!(last.resource, Some(wire::Resource::Removed(_))),
+        matches!(
+            last.read().unwrap().resource,
+            Some(wire::Resource::Removed(_))
+        ),
         "{last:?}"
     );
     take(&mut staging, sent);
@@ -1065,7 +1120,7 @@ fn a_set_longer_than_a_message_is_not_offered() {
     let lengths: Vec<usize> = Session::holding_nothing(served())
         .send(&Offer::new(&whole, None, &mut versions).unwrap())
         .iter()
-        .map(Message::encoded_len)
+        .map(Sent::len)
         .collect();
     let [set, config] = lengths[..] else {
         panic!("{lengths:?}")
@@ -1084,7 +1139,7 @@ fn a_set_longer_than_a_message_is_not_offered() {
 /// that it is an offer's config, whole, with that offer's own certificates.
 fn deliver(
     staging: &mut Staging,
-    messages: Vec<wire::ToDataPlane>,
+    messages: Vec<Sent>,
     offers: &[(Offer, Config)],
     failed: &mut BTreeSet<String>,
     fail: &mut dyn FnMut() -> bool,
@@ -1130,6 +1185,110 @@ enum Step {
     Restart,
 }
 
+/// The config a property test's step offers: on `port`, with each certificate's content,
+/// each set's kind (users or not), name and content, and limits of `burst`, if any.
+fn stepped(
+    port: u16,
+    certificates: &[(u8, u8)],
+    sets: Vec<(bool, u8, u8)>,
+    burst: Option<u8>,
+) -> Config {
+    let names = ["a", "b", "c"];
+    let contents = ["0", "1", "2"];
+    let certificates: Vec<(&str, &str)> = certificates
+        .iter()
+        .map(|&(name, content)| (names[name as usize], contents[content as usize]))
+        .collect();
+    let mut whole = config(port, &certificates);
+    for (users, name, content) in sets {
+        let text = format!("{}\n", contents[content as usize]);
+        let name = names[name as usize].to_owned();
+        if users {
+            whole.users.insert(name, text);
+        } else {
+            whole.api_keys.insert(name, text);
+        }
+    }
+    whole.limits = burst.map(|burst| limits(20 + u64::from(burst)));
+    whole
+}
+
+/// What is sent for `offer` to a data plane that holds `held`, worked out the plain way, all
+/// at once, as [`sent`] names messages: what [`Session::next`] is held to.
+fn plainly_sent(held: &Held, offer: &Offer) -> Vec<String> {
+    let mut all = Vec::new();
+    for (name, version) in offer.certificates() {
+        if held.certificates.get(name).map(String::as_str) != Some(version) {
+            all.push(format!("certificate {name}"));
+        }
+    }
+    for ((kind, name), version) in offer.sets() {
+        if held.sets.get(&(*kind, name.clone())).map(String::as_str) != Some(version) {
+            all.push(match kind {
+                SetKind::ApiKeys => format!("api keys {name}"),
+                SetKind::Users => format!("users {name}"),
+            });
+        }
+    }
+    if offer.limits().is_some() && held.limits.as_deref() != offer.limits() {
+        all.push("limits".to_owned());
+    }
+    if held.config.as_deref() != Some(offer.version()) {
+        all.push("config".to_owned());
+    }
+    let offered: BTreeSet<&str> = offer.certificates().map(|(name, _)| name).collect();
+    let certificates = held
+        .certificates
+        .keys()
+        .filter(|name| !offered.contains(name.as_str()))
+        .cloned();
+    let offered: BTreeSet<&SetName> = offer.sets().map(|(name, _)| name).collect();
+    let gone = |kind: SetKind, said: &'static str| {
+        let offered = &offered;
+        held.sets
+            .keys()
+            .filter(move |key| key.0 == kind && !offered.contains(key))
+            .map(move |(_, name)| format!("{said} {name}"))
+    };
+    let removed: Vec<String> = certificates
+        .chain(gone(SetKind::ApiKeys, "api keys"))
+        .chain(gone(SetKind::Users, "users"))
+        .collect();
+    if !removed.is_empty() {
+        all.push(format!("removed {}", removed.join(" ")));
+    }
+    all
+}
+
+/// What a step of the property test of messages sent one at a time does.
+#[derive(Debug, Clone)]
+enum Turn {
+    /// The control plane offers this, as [`Step::Offer`] has it: what is sent from now is
+    /// from it.
+    Offer(u16, Vec<(u8, u8)>, Vec<(bool, u8, u8)>, Option<u8>),
+    /// The data plane is sent, and takes, at most this many messages more.
+    Take(usize),
+    /// The stream breaks, and is dialled again.
+    Break,
+    /// The data plane starts again, holding nothing.
+    Restart,
+}
+
+fn turn() -> impl Strategy<Value = Turn> {
+    prop_oneof![
+        3 => (
+            80u16..83,
+            proptest::collection::vec((0u8..3, 0u8..3), 0..3),
+            proptest::collection::vec((any::<bool>(), 0u8..2, 0u8..3), 0..3),
+            proptest::option::of(0u8..2),
+        )
+            .prop_map(|(port, certificates, sets, limits)| Turn::Offer(port, certificates, sets, limits)),
+        4 => (0usize..5).prop_map(Turn::Take),
+        1 => Just(Turn::Break),
+        1 => Just(Turn::Restart),
+    ]
+}
+
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         3 => (
@@ -1158,29 +1317,13 @@ proptest! {
         let mut offers: Vec<(Offer, Config)> = Vec::new();
         let mut staging = Staging::new();
         let mut session = hello(&staging);
-        let mut queue: Vec<wire::ToDataPlane> = Vec::new();
+        let mut queue: Vec<Sent> = Vec::new();
         let mut failed: BTreeSet<String> = BTreeSet::new();
         let mut failures = failures.into_iter().cycle();
         for step in steps {
             match step {
                 Step::Offer(port, certificates, sets, burst) => {
-                    let names = ["a", "b", "c"];
-                    let contents = ["0", "1", "2"];
-                    let certificates: Vec<(&str, &str)> = certificates
-                        .iter()
-                        .map(|&(name, content)| (names[name as usize], contents[content as usize]))
-                        .collect();
-                    let mut whole = config(port, &certificates);
-                    for (users, name, content) in sets {
-                        let text = format!("{}\n", contents[content as usize]);
-                        let name = names[name as usize].to_owned();
-                        if users {
-                            whole.users.insert(name, text);
-                        } else {
-                            whole.api_keys.insert(name, text);
-                        }
-                    }
-                    whole.limits = burst.map(|burst| limits(20 + u64::from(burst)));
+                    let whole = stepped(port, &certificates, sets, burst);
                     let offer = Offer::new(&whole, offers.last().map(|(offer, _)| offer), &mut versions).unwrap();
                     queue.extend(session.send(&offer));
                     offers.push((offer, whole));
@@ -1212,6 +1355,80 @@ proptest! {
         // The stream lasts, and the rest is taken, each config running.
         let rest = std::mem::take(&mut queue);
         deliver(&mut staging, rest, &offers, &mut failed, &mut || false)?;
+        let report = staging.report();
+        if let Some((offer, _)) = offers.last() {
+            if failed.contains(offer.version()) {
+                prop_assert_eq!(report.refused.map(|refusal| refusal.config), Some(offer.version().to_owned()));
+            } else {
+                prop_assert_eq!(report.running, running(offer));
+                prop_assert_eq!(report.refused, None);
+            }
+        } else {
+            prop_assert_eq!(report, Report::default());
+        }
+    }
+}
+
+proptest! {
+    /// Sent one message at a time, each from the latest offer, an offer replaced part-way
+    /// through never sent on: whatever is offered and whenever, however streams break and
+    /// data planes start again, a config runs only whole, as it was offered, and the data
+    /// plane ends running the last offer, unless that very config failed to run. And what a
+    /// stream sends of an offer from where it stands is what the plain way sends, in its
+    /// order.
+    #[test]
+    fn sent_one_at_a_time_a_data_plane_ends_on_the_last_offer(
+        turns in proptest::collection::vec(turn(), 1..32),
+        failures in proptest::collection::vec(any::<bool>(), 32),
+    ) {
+        let mut versions = Versions::new(7);
+        let mut offers: Vec<(Offer, Config)> = Vec::new();
+        let mut staging = Staging::new();
+        let mut session = hello(&staging);
+        let mut failed: BTreeSet<String> = BTreeSet::new();
+        let mut failures = failures.into_iter().cycle();
+        // What the plain way leaves to send of the latest offer, until another is offered
+        // or the stream is opened again.
+        let mut expected: Option<Vec<String>> = None;
+        for turn in turns {
+            match turn {
+                Turn::Offer(port, certificates, sets, burst) => {
+                    let whole = stepped(port, &certificates, sets, burst);
+                    let offer = Offer::new(&whole, offers.last().map(|(offer, _)| offer), &mut versions).unwrap();
+                    offers.push((offer, whole));
+                    expected = None;
+                }
+                Turn::Take(most) => {
+                    let Some((offer, _)) = offers.last() else { continue };
+                    for _ in 0..most {
+                        let left = expected.get_or_insert_with(|| plainly_sent(session.held(), offer));
+                        let Some(message) = session.next(offer) else {
+                            prop_assert!(left.is_empty(), "not sent: {left:?}");
+                            break;
+                        };
+                        prop_assert!(!left.is_empty(), "sent unasked: {:?}", sent(std::slice::from_ref(&message)));
+                        prop_assert_eq!(sent(std::slice::from_ref(&message)), [left.remove(0)]);
+                        deliver(&mut staging, vec![message], &offers, &mut failed, &mut || failures.next().unwrap_or(false))?;
+                    }
+                }
+                Turn::Break => {
+                    session = hello(&staging);
+                    expected = None;
+                }
+                Turn::Restart => {
+                    staging = Staging::new();
+                    failed.clear();
+                    session = hello(&staging);
+                    expected = None;
+                }
+            }
+        }
+        // The stream lasts, and the rest of the last offer is taken, each config running.
+        if let Some((offer, _)) = offers.last() {
+            let rest = session.send(offer);
+            deliver(&mut staging, rest, &offers, &mut failed, &mut || false)?;
+            prop_assert!(session.next(offer).is_none());
+        }
         let report = staging.report();
         if let Some((offer, _)) = offers.last() {
             if failed.contains(offer.version()) {

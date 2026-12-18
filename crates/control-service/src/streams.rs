@@ -53,17 +53,34 @@ impl One {
         self.0
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
-            .then(|| Held(Arc::clone(&self.0)))
+            .then(|| Held {
+                one: Arc::clone(&self.0),
+                kept: false,
+            })
     }
 }
 
-/// A connection's one stream, held: given back as it is dropped.
+/// A connection's one stream, held: given back as it is dropped, unless it is kept.
 #[derive(Debug)]
-pub struct Held(Arc<AtomicBool>);
+pub struct Held {
+    one: Arc<AtomicBool>,
+    /// Whether it is never given back.
+    kept: bool,
+}
+
+impl Held {
+    /// Keeps the connection's one stream for good: no other is served on that connection,
+    /// as none is after a stream cut for a message its caller did not read in time.
+    pub fn keep(mut self) {
+        self.kept = true;
+    }
+}
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if !self.kept {
+            self.one.store(false, Ordering::Release);
+        }
     }
 }
 

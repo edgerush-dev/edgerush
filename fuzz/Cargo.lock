@@ -290,6 +290,7 @@ dependencies = [
 name = "edgerush-control-stream"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "edgerush-config",
  "prost",
  "serde_json",

@@ -10,12 +10,11 @@ use crate::stalls::{Stalls, Watched};
 use crate::stopping::{self, Counted, Left, Open};
 use crate::streams::{self, One, Second};
 use crate::unread;
+use crate::writes::{self, Answering, Turns, Unwritten};
 use crate::{Prost, Received, SERVICE, SUBSCRIBE};
 use boring::ssl::{SslAcceptor, SslRef};
 use edgerush_certificates::spiffe_id;
-use edgerush_control_stream::{
-    Held, MAX_FROM_DATA_PLANE, MAX_MESSAGE, Offer, OpenError, Report, Session, wire,
-};
+use edgerush_control_stream::{Held, MAX_FROM_DATA_PLANE, Offer, OpenError, Report, Session, wire};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
@@ -32,15 +31,15 @@ use tokio::sync::{mpsc, watch};
 use tokio_boring::SslStream;
 use tonic::server::NamedService;
 use tonic::transport::server::Connected;
-use tonic::{Request, Response, Status, Streaming};
+use tonic::{Status, Streaming};
 
 /// How often a quiet connection is pinged, and how long an answer may take before the data
 /// plane is taken as gone.
 const KEEPALIVE: Duration = Duration::from_secs(30);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How many messages wait to be sent down one stream: an offer's resources are sent one
-/// after another, each waiting for room.
+/// How many connections secured wait for the server to take them, and how many parts of a
+/// snapshot wait to be sent down a follower's stream, each waiting for room.
 pub(crate) const WAITING: usize = 16;
 
 /// How many things heard of data planes wait for the stream's caller to take them (#858): a
@@ -219,18 +218,46 @@ pub struct ListenerCounts {
     /// The bytes its streams hold of messages not yet whole, and the most they may: past
     /// it the stream that has held its own the longest is ended.
     pub bytes: Arc<Holds>,
+    /// The messages being written to its callers, the most that may be at once, and the
+    /// streams cut as one did not leave in its time: the config stream's alone, as a
+    /// replica's snapshot is its followers' few.
+    pub writes: Arc<Turns>,
+}
+
+/// What a listener tells of its streams, each as its events that repeat are told: the first
+/// at once, then at most once a minute with how many since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// A stream ended for the room of the bytes it held.
+    Ended(account::Ended),
+    /// A stream cut as a message written on it did not leave in its time.
+    Late(writes::Late),
+}
+
+impl std::fmt::Display for Notice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ended(ended) => ended.fmt(f),
+            Self::Late(late) => late.fmt(f),
+        }
+    }
 }
 
 impl ListenerCounts {
     /// A listener's, nothing counted yet, each stream it ends for the room of the bytes it
-    /// held told to `ended`.
+    /// held, or cuts as a message did not leave in its time, told to `told`.
     #[must_use]
-    pub fn telling(ended: impl Fn(account::Ended) + Send + Sync + 'static) -> Self {
+    pub fn telling(told: impl Fn(Notice) + Send + Sync + 'static) -> Self {
+        let told = Arc::new(told);
+        let ended = Arc::clone(&told);
         Self {
             handshakes: Handshakes::new(),
             streams: streams::Refused::new(),
             connections: Arc::default(),
-            bytes: Holds::new(STREAM_BYTES, ended),
+            bytes: Holds::new(STREAM_BYTES, move |ended_now| {
+                ended(Notice::Ended(ended_now))
+            }),
+            writes: Turns::new(writes::AT_ONCE, move |late| told(Notice::Late(late))),
         }
     }
 }
@@ -320,6 +347,7 @@ pub async fn serve(
         streams,
         connections,
         bytes,
+        writes,
     } = counts;
     let open = Open::new();
     let accepting = tokio::spawn(accept(
@@ -340,6 +368,7 @@ pub async fn serve(
         runtime,
         streams,
         bytes,
+        writes,
     };
     let (stop, told) = stopping::telling(async move {
         stop.await;
@@ -479,6 +508,7 @@ struct Control {
     runtime: Handle,
     streams: Arc<streams::Refused>,
     bytes: Arc<Holds>,
+    writes: Arc<Turns>,
 }
 
 impl NamedService for Control {
@@ -501,14 +531,8 @@ impl tower_service::Service<http::Request<tonic::body::Body>> for Control {
         Box::pin(async move {
             Ok(match request.uri().path() {
                 SUBSCRIBE => {
-                    let mut grpc = tonic::server::Grpc::new(Prost::<
-                        wire::ToDataPlane,
-                        wire::FromDataPlane,
-                    >::default())
-                    .max_decoding_message_size(MAX_FROM_DATA_PLANE)
-                    .max_encoding_message_size(MAX_MESSAGE);
                     let request = counted(&control.bytes, SUBSCRIBE, request);
-                    grpc.streaming(Subscribe(control), request).await
+                    control.subscribe(request)
                 }
                 _ => Status::unimplemented("no such method").into_http(),
             })
@@ -529,55 +553,109 @@ pub(crate) fn counted(
     request.map(|read| tonic::body::Body::new(account::Counted::new(read, stream)))
 }
 
-struct Subscribe(Control);
-
-impl tonic::server::StreamingService<wire::FromDataPlane> for Subscribe {
-    type Response = wire::ToDataPlane;
-    type ResponseStream = Received<Result<wire::ToDataPlane, Status>>;
-    type Future = Boxed<Result<Response<Self::ResponseStream>, Status>>;
-
-    fn call(&mut self, request: Request<Streaming<wire::FromDataPlane>>) -> Self::Future {
-        let control = self.0.clone();
-        Box::pin(async move {
-            let peer = request
-                .extensions()
-                .get::<Peer>()
-                .cloned()
-                .ok_or_else(|| Status::internal("a connection without its address"))?;
-            let address = peer.address;
-            let second = {
-                let (runtime, heard) = (control.runtime.clone(), control.heard.clone());
-                move |second| hand_on(&runtime, &heard, address, Heard::Second(second))
-            };
-            let held = control
-                .streams
-                .take(Some(&peer.stream), Some(address), second)?;
-            let (sent, sending) = mpsc::channel(WAITING);
-            tokio::spawn(async move {
-                let heard = control.heard.clone();
-                let closed = subscribed(control, peer, request.into_inner(), sent).await;
+impl Control {
+    /// Answers a data plane's call to subscribe: its stream served on a task of its own,
+    /// what it says read as gRPC's messages, and its answer written by hand ([`writes`]),
+    /// not by gRPC's encoder, which would copy each message whole for each stream. Refused
+    /// with a status alone where it is not served at all.
+    fn subscribe(
+        self,
+        request: http::Request<tonic::body::Body>,
+    ) -> http::Response<tonic::body::Body> {
+        let (parts, body) = request.into_parts();
+        let Some(peer) = parts.extensions.get::<Peer>().cloned() else {
+            return Status::internal("a connection without its address").into_http();
+        };
+        // No compression is taken, as gRPC's server says it.
+        if let Some(encoding) = parts.headers.get("grpc-encoding")
+            && encoding.as_bytes() != b"identity"
+        {
+            let encoding = String::from_utf8_lossy(encoding.as_bytes());
+            let mut refused = Status::unimplemented(format!(
+                "Content is compressed with `{encoding}` which isn't supported"
+            ));
+            let identity = tonic::metadata::MetadataValue::from_static("identity");
+            refused
+                .metadata_mut()
+                .insert("grpc-accept-encoding", identity);
+            return refused.into_http();
+        }
+        let address = peer.address;
+        let second = {
+            let (runtime, heard) = (self.runtime.clone(), self.heard.clone());
+            move |second| hand_on(&runtime, &heard, address, Heard::Second(second))
+        };
+        let held = match self.streams.take(Some(&peer.stream), Some(address), second) {
+            Ok(held) => held,
+            Err(refused) => return refused.into_http(),
+        };
+        let said = Streaming::new_request(
+            Prost::<wire::ToDataPlane, wire::FromDataPlane>::default(),
+            body,
+            None,
+            Some(MAX_FROM_DATA_PLANE),
+        );
+        let (answering, answer) = writes::answer();
+        tokio::spawn(async move {
+            let heard = self.heard.clone();
+            let closed = subscribed(self, peer, said, answering).await;
+            match (closed.cut, held) {
+                // A stream cut has had its turn: its connection is given no other.
+                (true, Some(held)) => held.keep(),
                 // The connection's one stream is given back before this one is said closed.
-                drop(held);
-                let _nobody = heard.send((address, Heard::Closed(closed))).await;
-            });
-            Ok(Response::new(Received(sending)))
-        })
+                (_, held) => drop(held),
+            }
+            let _nobody = heard.send((address, Heard::Closed(closed.why))).await;
+        });
+        let mut response = http::Response::new(tonic::body::Body::new(answer));
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/grpc"),
+        );
+        response
     }
 }
 
-/// Serves one data plane's stream, from `peer`, until either end ends it: why, if not by
-/// the data plane closing it.
+/// How a stream served ended.
+struct Closed {
+    /// Why, if not by the data plane closing it.
+    why: Option<String>,
+    /// Whether it was cut, a message of its own not read in its time.
+    cut: bool,
+}
+
+impl Closed {
+    /// Ended by the data plane closing it.
+    const BY_ITS_CALLER: Self = Self {
+        why: None,
+        cut: false,
+    };
+
+    /// Ended for `why`.
+    fn ended(why: impl Into<String>) -> Self {
+        Self {
+            why: Some(why.into()),
+            cut: false,
+        }
+    }
+}
+
+/// Serves one data plane's stream, from `peer`, until either end ends it: how it ended.
+/// What it is sent is written a message at a time, each at its turn among the listener's
+/// streams and to have left in its time ([`writes`]), and each the next of the offer that
+/// is the latest as its turn comes.
 async fn subscribed(
     control: Control,
     peer: Peer,
     mut said: Streaming<wire::FromDataPlane>,
-    sent: mpsc::Sender<Result<wire::ToDataPlane, Status>>,
-) -> Option<String> {
+    answering: Answering,
+) -> Closed {
     let Control {
         mut served,
         mut gateway,
         mut stopped,
         heard,
+        writes,
         ..
     } = control;
     let Peer {
@@ -586,20 +664,20 @@ async fn subscribed(
     // Nothing is heard of a data plane not served, nor sent to it.
     let unserved = served.borrow().offer_to(id.as_deref()).err();
     if let Some(unserved) = unserved {
-        return Some(refuse(&sent, unserved.status()).await);
+        return refuse(&answering, unserved.status());
     }
     let first = match said.message().await {
         Ok(Some(first)) => first,
-        Ok(None) => return None,
-        Err(error) => return Some(refuse(&sent, reading::ended_with(error)).await),
+        Ok(None) => return Closed::BY_ITS_CALLER,
+        Err(error) => return refuse(&answering, reading::ended_with(error)),
     };
     let mut session = match Session::open(first) {
         Ok(session) => session,
         Err(error @ (OpenError::DataPlaneTooOld { .. } | OpenError::ControlPlaneTooOld { .. })) => {
-            return Some(refuse(&sent, Status::failed_precondition(error.to_string())).await);
+            return refuse(&answering, Status::failed_precondition(error.to_string()));
         }
         Err(error) => {
-            return Some(refuse(&sent, Status::invalid_argument(error.to_string())).await);
+            return refuse(&answering, Status::invalid_argument(error.to_string()));
         }
     };
     let opened = Heard::Opened {
@@ -613,6 +691,11 @@ async fn subscribed(
     // Whether the gateway's addresses can still change: once whoever says them is gone,
     // the last are all there are, and the stream goes on.
     let mut saying = true;
+    let stopping = |answering: &Answering| {
+        let stopping = "the control plane is stopping";
+        answering.end(Status::unavailable(stopping));
+        Closed::ended(stopping)
+    };
     loop {
         // Whether it is served still, and what is offered to it.
         let offer = served
@@ -621,43 +704,43 @@ async fn subscribed(
             .map(Option::<&Arc<Offer>>::cloned);
         let offer = match offer {
             Ok(offer) => offer,
-            Err(unserved) => {
-                return Some(refuse(&sent, unserved.status()).await);
-            }
+            Err(unserved) => return refuse(&answering, unserved.status()),
         };
         // The gateway's addresses first, so that none is sent to by a config it runs; and
-        // nothing until they are known.
+        // nothing until they are known. Then the next of the latest offer the data plane
+        // does not hold: one message, so that an offer replaced meanwhile is not sent on.
         let addresses = gateway.borrow_and_update().clone();
-        if let Some(addresses) = addresses {
-            if let Some(message) = session.gateway(&addresses)
-                && sent.send(Ok(message)).await.is_err()
-            {
-                return Some("the data plane is gone".to_owned());
-            }
-            // The latest offer, as far as the data plane does not hold it already.
-            if let Some(offer) = offer {
-                for message in session.send(&offer) {
-                    if sent.send(Ok(message)).await.is_err() {
-                        return Some("the data plane is gone".to_owned());
+        let next = addresses.and_then(|addresses| {
+            session
+                .gateway(&addresses)
+                .or_else(|| offer.and_then(|offer| session.next(&offer)))
+        });
+        if let Some(message) = next {
+            tokio::select! {
+                written = writes.write(&answering, message.bytes(), Some(peer)) => match written {
+                    Ok(()) => continue,
+                    Err(Unwritten::Gone) => return Closed::ended("the data plane is gone"),
+                    Err(Unwritten::Late(cut)) => {
+                        return Closed {
+                            why: Some(cut.message().to_owned()),
+                            cut: true,
+                        };
                     }
-                }
+                },
+                // Only ever an error, once the server stops: nothing is sent on it.
+                _ = stopped.changed() => return stopping(&answering),
             }
         }
         tokio::select! {
             changed = served.changed() => {
                 if changed.is_err() {
-                    return Some("the control plane stopped offering".to_owned());
+                    return Closed::ended("the control plane stopped offering");
                 }
             }
             changed = gateway.changed(), if saying => {
                 saying = changed.is_ok();
             }
-            // Only ever an error, once the server stops: nothing is sent on it.
-            _ = stopped.changed() => {
-                let stopping = "the control plane is stopping";
-                let _gone = sent.send(Err(Status::unavailable(stopping))).await;
-                return Some(stopping.to_owned());
-            }
+            _ = stopped.changed() => return stopping(&answering),
             message = said.message() => match message {
                 Ok(Some(message)) => match session.heard(message) {
                     Ok(Some(report)) => {
@@ -666,11 +749,11 @@ async fn subscribed(
                     Ok(None) => {}
                     Err(malformed) => {
                         let why = Status::invalid_argument(malformed.to_string());
-                        return Some(refuse(&sent, why).await);
+                        return refuse(&answering, why);
                     }
                 },
-                Ok(None) => return None,
-                Err(error) => return Some(refuse(&sent, reading::ended_with(error)).await),
+                Ok(None) => return Closed::BY_ITS_CALLER,
+                Err(error) => return refuse(&answering, reading::ended_with(error)),
             },
         }
     }
@@ -678,8 +761,8 @@ async fn subscribed(
 
 /// Ends a stream the control plane does not serve: says why to the data plane, and returns
 /// it.
-async fn refuse(sent: &mpsc::Sender<Result<wire::ToDataPlane, Status>>, why: Status) -> String {
+fn refuse(answering: &Answering, why: Status) -> Closed {
     let said = why.message().to_owned();
-    let _gone = sent.send(Err(why)).await;
-    said
+    answering.end(why);
+    Closed::ended(said)
 }
