@@ -18,7 +18,7 @@ use edgerush_proxy::{AcceptPause, Forwarding, H1Limits, Proxy};
 use std::cell::RefCell;
 use std::future::Future;
 use std::io;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::thread;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -137,6 +137,9 @@ impl Workers {
     /// each could not do. The listener has its share of the workers' room from now on.
     pub(crate) fn add(&self, slot: usize, name: &str, sockets: Vec<Sockets>) -> Vec<String> {
         self.loads.listener_added();
+        if matches!(sockets.first(), Some(Sockets::Stream(..))) {
+            self.loads.tcp_listener_added(slot);
+        }
         let (said, saying) = std::sync::mpsc::channel();
         let mut forwarding = Forwarding::group(sockets.len()).into_iter();
         let mut posted = 0;
@@ -204,7 +207,7 @@ impl Workers {
     /// UDP sockets close once its QUIC connections have ended ([`Workers::closed`]). It has
     /// no share of the workers' room from now on.
     pub(crate) fn stop(&self, slot: usize) {
-        self.loads.listener_removed();
+        self.loads.listener_removed(slot);
         for worker in &self.changing {
             // A worker that has gone stops nothing; the main loop hears it went.
             let _gone = worker.send(Change::Stop(slot));
@@ -366,6 +369,19 @@ struct Worker {
     accept: Accept,
     running: Rc<Running>,
     tell: std::sync::mpsc::Sender<Told>,
+    /// The TCP listening sockets it accepts on, each held by its accepting, and the backlog
+    /// it gave each ([`Worker::follow_room`]).
+    listening: Rc<RefCell<Vec<Given>>>,
+}
+
+/// A TCP listening socket a worker accepts on, and the backlog it gave it.
+#[derive(Debug)]
+struct Given {
+    /// The listener's slot.
+    slot: usize,
+    socket: Weak<TcpListener>,
+    /// 0 until it is given one.
+    backlog: usize,
 }
 
 /// A worker's sockets for one listener.
@@ -410,6 +426,11 @@ pub(crate) fn start(
         names.len(),
     );
     loads.listening(listeners);
+    for (slot, socket) in sockets.first().into_iter().flatten().enumerate() {
+        if matches!(socket, Sockets::Stream(..)) {
+            loads.tcp_listener_added(slot);
+        }
+    }
     let (workers, handed_over): (Vec<_>, Vec<_>) = sockets
         .iter()
         .map(|_| mpsc::channel::<HandedOver>(ON_THEIR_WAY))
@@ -491,10 +512,15 @@ pub(crate) fn start(
                     accept,
                     running: Rc::new(running),
                     tell: tell.clone(),
+                    listening: Rc::default(),
                 };
                 for (listener, socket) in sockets {
                     local.spawn_local(worker.accepting(listener, name(listener), socket));
                 }
+                local.spawn_local(watched(
+                    worker.clone().follow_room(),
+                    essential("backlogs".to_owned()),
+                ));
                 for (listener, socket) in udp_listeners {
                     match Rc::clone(&worker.plane).serve_udp(listener, socket) {
                         Ok(serving) => {
@@ -576,11 +602,68 @@ impl Worker {
             self.position
         );
         let essential = Essential::new(what, &self.tell);
+        let socket = Rc::new(socket);
+        self.listening.borrow_mut().push(Given {
+            slot,
+            socket: Rc::downgrade(&socket),
+            backlog: 0,
+        });
+        // Opened with the least; given its backlog with the others'.
+        self.loads.give_backlog(self.position);
         let accepting = self.clone().accept(slot, socket);
+        let worker = self.clone();
         async move {
             let _task = task;
             watched_unless_stopped(accepting, essential).await;
+            // The socket went with its accepting.
+            worker.forget_closed();
         }
+    }
+
+    /// Gives its TCP listening sockets the backlog the room its connections have left
+    /// allows, and again each time that changes, for as long as the worker runs
+    /// ([`Loads::backlog`]). Lowering one keeps what it has queued and stops new arrivals
+    /// until it holds less; raising it takes more at once.
+    async fn follow_room(self) {
+        loop {
+            let backlog = self.loads.backlog(self.position);
+            // Said before it is given, so that a change meanwhile is told after it.
+            self.loads.backlog_given(self.position, backlog);
+            self.give(backlog);
+            if self.loads.backlog(self.position) == backlog {
+                self.loads.backlog_changed(self.position).await;
+            }
+        }
+    }
+
+    /// Gives every TCP listening socket of the worker's `backlog`, but those that have it,
+    /// and shows it.
+    fn give(&self, backlog: usize) {
+        self.forget_closed();
+        let proxy = self.plane.proxy();
+        let asked = i32::try_from(backlog).unwrap_or(i32::MAX);
+        for given in self.listening.borrow_mut().iter_mut() {
+            let Some(socket) = given.socket.upgrade() else {
+                continue;
+            };
+            // A socket the kernel refuses keeps what it had, and is shown with it.
+            if given.backlog != backlog && socket2::SockRef::from(&*socket).listen(asked).is_ok() {
+                proxy.backlog_given(given.slot, given.backlog, backlog);
+                given.backlog = backlog;
+            }
+        }
+    }
+
+    /// Forgets the listening sockets that have closed: their backlogs are shown no more.
+    fn forget_closed(&self) {
+        let proxy = self.plane.proxy();
+        self.listening.borrow_mut().retain(|given| {
+            let open = given.socket.strong_count() > 0;
+            if !open {
+                proxy.backlog_given(given.slot, given.backlog, 0);
+            }
+            open
+        });
     }
 
     /// `serving`, `what` on a UDP socket of the listener whose slot is `slot` — HTTP/3, or
@@ -608,7 +691,7 @@ impl Worker {
 
     /// Accepts on `socket` until the worker drains, or the listener is taken away: whether
     /// it was taken away.
-    async fn accept(self, listener: usize, socket: TcpListener) -> bool {
+    async fn accept(self, listener: usize, socket: Rc<TcpListener>) -> bool {
         loop {
             // A worker at its cap leaves what comes in the backlog until one of its
             // connections ends, rather than take on what it has no room for; and a listener
@@ -822,6 +905,20 @@ mod tests {
         Arc<Proxy>,
         std::sync::mpsc::Receiver<Told>,
     ) {
+        workers_within(count, accept, capped(connections))
+    }
+
+    /// The same, each within `connections`.
+    fn workers_within(
+        count: usize,
+        accept: Accept,
+        connections: Connections,
+    ) -> (
+        SocketAddr,
+        Arc<Loads>,
+        Arc<Proxy>,
+        std::sync::mpsc::Receiver<Told>,
+    ) {
         let yaml = r#"
 listeners:
   web: { address: "127.0.0.1:0", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
@@ -853,7 +950,7 @@ upstreams:
             sockets,
             accept,
             H1Limits::default(),
-            capped(connections),
+            connections,
             &tell,
         )
         .unwrap()
@@ -943,6 +1040,53 @@ upstreams:
             "{}",
             String::from_utf8_lossy(&answer)
         );
+    }
+
+    /// A worker gives its socket the backlog its room allows as it takes it on: opened with
+    /// the least, the socket of a worker at its cap with no memory limit queues as many as
+    /// asked of it, not 17.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_worker_gives_its_socket_the_backlog_its_room_allows() {
+        let (address, loads, proxy, _told) = capped_workers(1, Accept::Balanced, 1);
+        let mut first = std::net::TcpStream::connect(address).unwrap();
+        assert_eq!(request(&mut first), "HTTP/1.1 503 Service Unavailable");
+        assert_eq!(loads.now(), [1]);
+        let most = "edgerush_listener_backlog{listener=\"web\"} 1024\n";
+        let scrape = scraped(&proxy, most);
+        assert!(scrape.contains(most), "{scrape}");
+        assert_eq!(crate::bind::queued(address, 64).unwrap(), 64);
+    }
+
+    /// A worker's backlog follows the room its connections have left: 80 TCP connections'
+    /// worth on one listener, a sixteenth 5, is 74 idle; at its cap, 63 held with 17 kept
+    /// for the backlog's floor, it is 16, so that 17 wait and no more.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_workers_backlog_follows_the_room_its_connections_have_left() {
+        let place = edgerush_proxy::connections::Kind::Tcp.cost();
+        let room = Connections {
+            each: CONNECTIONS_PER_WORKER,
+            set_by: "the test",
+            memory: Some(80 * place),
+        };
+        let (address, loads, proxy, _told) = workers_within(1, Accept::Balanced, room);
+        let idle = "edgerush_listener_backlog{listener=\"web\"} 74\n";
+        let scrape = scraped(&proxy, idle);
+        assert!(scrape.contains(idle), "{scrape}");
+
+        let held: Vec<std::net::TcpStream> = (0..63)
+            .map(|_| std::net::TcpStream::connect(address).unwrap())
+            .collect();
+        assert_eq!(eventually(&loads, |now| now == [63]), [63]);
+        assert!(!loads.has_room(0));
+        let least = "edgerush_listener_backlog{listener=\"web\"} 16\n";
+        let scrape = scraped(&proxy, least);
+        assert!(scrape.contains(least), "{scrape}");
+        assert_eq!(crate::bind::queued(address, 64).unwrap(), 17);
+        drop(held);
+        let scrape = scraped(&proxy, idle);
+        assert!(scrape.contains(idle), "{scrape}");
     }
 
     /// One worker holding no more than `connections`, with two listeners, `a` and `b`, each
@@ -1120,6 +1264,21 @@ upstreams:
         Arc<Proxy>,
         std::sync::mpsc::Receiver<Told>,
     ) {
+        added_later_within(count, port, capped(connections))
+    }
+
+    /// The same, each within `connections`.
+    fn added_later_within(
+        count: usize,
+        port: Port,
+        connections: Connections,
+    ) -> (
+        SocketAddr,
+        SocketAddr,
+        Workers,
+        Arc<Proxy>,
+        std::sync::mpsc::Receiver<Told>,
+    ) {
         let config = |listeners: &str| -> Compiled {
             let yaml = format!(
                 r#"
@@ -1157,7 +1316,7 @@ upstreams:
             sockets,
             Accept::Balanced,
             H1Limits::default(),
-            capped(connections),
+            connections,
             &tell,
         )
         .unwrap();
@@ -1209,6 +1368,39 @@ upstreams:
         };
         // A long header whose version is 0.
         read > 5 && answer[0] & 0x80 != 0 && answer[1..5] == [0; 4]
+    }
+
+    /// A TCP listener added while the workers run has its backlog's floor kept from their
+    /// room, and shares what is free with the others: 80 connections' worth a worker, a
+    /// sixteenth 5, gives `web` alone 74 a worker and each of two 36 (shown for both
+    /// workers together, 148 and 72); once `api` is stopped, `web` has 74 again.
+    #[test]
+    fn a_tcp_listener_added_or_stopped_changes_every_workers_backlog() {
+        let place = edgerush_proxy::connections::Kind::Tcp.cost();
+        let room = Connections {
+            each: CONNECTIONS_PER_WORKER,
+            set_by: "the test",
+            memory: Some(80 * place),
+        };
+        let (_, _, running, proxy, _told) = added_later_within(2, Port::Shared, room);
+        let shared = "edgerush_listener_backlog{listener=\"web\"} 72\n";
+        let scrape = scraped(&proxy, shared);
+        assert!(scrape.contains(shared), "{scrape}");
+        let api = "edgerush_listener_backlog{listener=\"api\"} 72\n";
+        assert!(scrape.contains(api), "{scrape}");
+        // Each worker keeps 17 places a listener.
+        let held: Vec<Held> = (0..80 - 34).map(|_| running.loads.hold(0, 0)).collect();
+        assert!(!running.loads.has_room(0));
+        drop(held);
+
+        running.stop(1);
+        let alone = "edgerush_listener_backlog{listener=\"web\"} 148\n";
+        let scrape = scraped(&proxy, alone);
+        assert!(scrape.contains(alone), "{scrape}");
+        // Its sockets closed, `api` shows none.
+        let closed = "edgerush_listener_backlog{listener=\"api\"} 0\n";
+        let scrape = scraped(&proxy, closed);
+        assert!(scrape.contains(closed), "{scrape}");
     }
 
     /// A listener added while a worker runs is accepted on, as the listener its slot names,

@@ -1022,6 +1022,8 @@ pub(crate) struct ListenerCounters {
     pub(crate) accepted: Counter,
     pub(crate) active: Gauge,
     pub(crate) accept_errors: Counter,
+    /// The backlog its sockets are given, each worker adding what it changes by.
+    backlog: Gauge,
     paused: [Counter; AcceptPause::ALL.len()],
     responses: [Counter; 5],
     answers: Answers,
@@ -1084,6 +1086,14 @@ impl ListenerCounters {
         if let Some(counter) = self.quic.get(event as usize) {
             counter.inc();
         }
+    }
+
+    /// A worker gave the listener's socket `now` for a backlog, where it gave `was`
+    /// (none at first).
+    pub(crate) fn backlog_given(&self, was: usize, now: usize) {
+        let was = i64::try_from(was).unwrap_or(i64::MAX);
+        let now = i64::try_from(now).unwrap_or(i64::MAX);
+        self.backlog.add(now.saturating_sub(was));
     }
 
     /// The listener stopped accepting, for `why`.
@@ -1809,6 +1819,15 @@ impl Metrics {
         for (listener, series) in listeners() {
             let labels = [("listener", listener.as_str())];
             scrape.sample(name, &labels, series.sum(|shard| shard.accept_errors.get()));
+        }
+        let name = "edgerush_listener_backlog";
+        let help = "The backlog the listener's sockets are given, every worker's together: \
+                    each worker's follows the room its connections have left, 16 at the \
+                    least, 1,024 at the most.";
+        scrape.family(name, Kind::Gauge, help);
+        for (listener, series) in listeners() {
+            let labels = [("listener", listener.as_str())];
+            scrape.sample(name, &labels, series.sum(|shard| shard.backlog.get()));
         }
         let name = "edgerush_listener_accept_paused_total";
         let help = "Times the listener stopped accepting, its next connections left in the \

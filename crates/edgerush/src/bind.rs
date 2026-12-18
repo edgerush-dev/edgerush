@@ -1,13 +1,10 @@
 //! Opening the sockets that are listened on.
 
+use edgerush_proxy::connections::BACKLOG_LEAST;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
-
-/// Connections the kernel holds for us until they are accepted; tokio's own choice. The
-/// kernel lowers it to its limit (`net.core.somaxconn`).
-const BACKLOG: i32 = 1024;
 
 /// Whether a socket has its address to itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,12 +16,19 @@ pub(crate) enum Port {
     Shared,
 }
 
-/// Listens on `address`, ready to be handed to the runtime. An IPv6 socket takes IPv4 as
-/// well, so that `[::]` is every address whatever the host's default
-/// (`net.ipv6.bindv6only`) says. It has the mark, which the kernel gives every connection
-/// accepted on it ([`edgerush_proxy::sockets`]).
+/// Listens on `address`, ready to be handed to the runtime, for a worker to accept on:
+/// opened with the least backlog, which its worker raises as it takes it on
+/// ([`edgerush_proxy::connections::Loads::backlog`]), so that nothing queues past its room
+/// meanwhile. An IPv6 socket takes IPv4 as well, so that `[::]` is every address whatever
+/// the host's default (`net.ipv6.bindv6only`) says. It has the mark, which the kernel gives
+/// every connection accepted on it ([`edgerush_proxy::sockets`]).
 pub(crate) fn listen(address: SocketAddr, port: Port) -> io::Result<TcpListener> {
-    listening(address, port, BACKLOG, None)
+    listening(
+        address,
+        port,
+        i32::try_from(BACKLOG_LEAST).unwrap_or(i32::MAX),
+        None,
+    )
 }
 
 /// Listens on `address`, a port of its own, for the readiness probe
@@ -124,8 +128,8 @@ pub(crate) enum Refused {
     Udp(SocketAddr, io::Error),
 }
 
-/// A TCP listener on `address` and HTTP/3's UDP socket on the port it was given (16 §5), as
-/// [`listen`] and [`datagrams`] open them. Where `address` leaves the port to the operating
+/// A TCP listener on `address`, accepted on by a worker, and HTTP/3's UDP socket on the
+/// port it was given (16 §5), as [`listen`] and [`datagrams`] open them. Where `address` leaves the port to the operating
 /// system, one whose UDP is refused — taken, or in a range the host excludes from UDP — is
 /// let go and another drawn at random, up to [`DRAWS`] times: any port was asked for, so
 /// long as both sockets have it. A port named is tried once.
@@ -205,10 +209,40 @@ fn share(_: &Socket) -> io::Result<()> {
     ))
 }
 
+/// How many connections to `address` the kernel queues for a listener that does not accept
+/// them, at most `most`: each connects at once until one does not, its SYN dropped (it would
+/// be sent again after a second), and those connected are kept open meanwhile. A listener
+/// whose backlog is `n` queues `n + 1`. Any other failure to connect is returned.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn queued(address: SocketAddr, most: usize) -> io::Result<usize> {
+    let mut connected = Vec::new();
+    while connected.len() < most {
+        match std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(300))
+        {
+            Ok(stream) => connected.push(stream),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(connected.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpStream;
+
+    /// A socket a worker accepts on opens with the least backlog, which its worker raises as
+    /// it takes it on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_workers_socket_opens_with_the_least_backlog() {
+        let worker = listen("127.0.0.1:0".parse().unwrap(), Port::Own).unwrap();
+        assert_eq!(
+            queued(worker.local_addr().unwrap(), 64).unwrap(),
+            BACKLOG_LEAST + 1
+        );
+    }
 
     fn port_of(socket: &TcpListener) -> u16 {
         socket.local_addr().unwrap().port()
@@ -307,8 +341,10 @@ mod tests {
             io::ErrorKind::AddrInUse
         );
 
-        // Every connection is given to one of the two, and none is lost.
-        let clients: Vec<TcpStream> = (0..32)
+        // Every connection is given to one of the two, and none is lost. None is accepted
+        // until all have connected, so no more connect than one socket's queue holds: the
+        // kernel deals them out unevenly, and one dealt past its queue would be dropped.
+        let clients: Vec<TcpStream> = (0..=BACKLOG_LEAST)
             .map(|_| TcpStream::connect(address).unwrap())
             .collect();
         let mut accepted = 0;

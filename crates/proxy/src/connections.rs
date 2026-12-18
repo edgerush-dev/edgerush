@@ -36,12 +36,35 @@
 //! connection's worker owns it from its first packet, and a UDP session's worker its
 //! client, so neither is ever placed elsewhere; without room an Initial, or a new client's
 //! datagram, is dropped, and the client sends it again.
+//!
+//! What waits in the kernel's backlog is paid for from the same memory: a connection there
+//! holds its receive buffer, 32 KiB at first in a data plane's pod, as a connection costs.
+//! So each of a worker's TCP listening sockets is given a backlog that follows the room its
+//! connections have left ([`Loads::backlog`]): its even part of the free room in whole
+//! sixteenths, less a sixteenth as a margin, the one the kernel holds past a backlog
+//! among it, given again with `listen()` as the room
+//! crosses a sixteenth. Never under [`BACKLOG_LEAST`], whose room is kept from the
+//! connections: Linux bounds the handshakes under way on a socket by its backlog too, and
+//! answers those past it with SYN cookies, which cost a client sending no TCP timestamps
+//! (Windows, by default) window scaling and SACK for its connection's life
+//! ([03 §9](../../../docs/03-data-plane.md)).
 
 use crate::share::over_share;
 use edgerush_config::memory::{CONNECTION_COST, QUIC_CONNECTION_COST, UDP_SESSION_COST};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Notify;
+
+/// The deepest backlog a TCP listener's socket is given, and the one it keeps where no
+/// memory limit can be read: the data plane's own choice. The kernel lowers it to its
+/// limit (`net.core.somaxconn`).
+pub const BACKLOG: usize = 1024;
+
+/// The shallowest backlog a worker's TCP listening socket is given, its room kept from the
+/// worker's connections, so that a worker near its cap answers ordinary arrivals' SYNs
+/// with no cookies (O20): 1–3 handshakes under way at once on a port at ~30 new
+/// connections a second from 50–100 ms away, and 2.7% cookied at ten (#801's run26).
+pub const BACKLOG_LEAST: usize = 16;
 
 /// What a connection is, for what it is charged of its worker's memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +79,8 @@ pub enum Kind {
 }
 
 impl Kind {
+    const ALL: [Self; 3] = [Self::Tcp, Self::Quic, Self::Udp];
+
     /// What a connection of this kind is charged of its worker's memory, in bytes
     /// ([`edgerush_config::memory`]).
     #[must_use]
@@ -67,6 +92,37 @@ impl Kind {
         };
         usize::try_from(cost).unwrap_or(usize::MAX)
     }
+
+    /// What the dearest kind costs: what a worker's memory always keeps room for.
+    fn dearest() -> usize {
+        Self::ALL.map(Self::cost).into_iter().max().unwrap_or(0)
+    }
+}
+
+/// [`Loads::backlog`] for a worker whose connections may be charged `memory` bytes, `charged`
+/// of them now, with `listeners` TCP listeners, of which `reserved` bytes are kept for their
+/// backlogs at the floor.
+fn backlog(memory: usize, charged: usize, listeners: usize, reserved: usize) -> usize {
+    let place = Kind::Tcp.cost().max(1);
+    let listeners = listeners.max(1);
+    // What the reserve holds a socket, the one the kernel holds past its backlog aside:
+    // the floor, but in a room too small for it, and never under one.
+    let least = (reserved / listeners / place)
+        .saturating_sub(1)
+        .clamp(1, BACKLOG_LEAST);
+    let sixteenth = memory / 16;
+    let free = memory.saturating_sub(charged);
+    // The whole sixteenths free, less one as the margin for what is taken before the
+    // backlog is given again; each socket's even part of it holds its backlog and the one
+    // the kernel holds past it.
+    let spare = free
+        .checked_div(sixteenth)
+        .unwrap_or(0)
+        .saturating_sub(1)
+        .saturating_mul(sixteenth);
+    (spare / listeners / place)
+        .saturating_sub(1)
+        .clamp(least, BACKLOG)
 }
 
 /// The worker that a connection accepted by `own` goes to: the one with the fewest. `own`
@@ -123,6 +179,14 @@ pub struct Loads {
     /// For every worker and listener, at `worker * listeners + listener`, what wakes the
     /// worker's accepting on the listener when the listener has room again.
     listener_room: Vec<Notify>,
+    /// By listener's slot, whether it is a TCP listener: one whose sockets have a backlog.
+    tcp: Vec<AtomicBool>,
+    /// How many TCP listeners there are; every worker has a socket for each.
+    tcp_listening: AtomicUsize,
+    /// For every worker, the backlog it last gave its TCP listeners' sockets.
+    backlogs: Vec<AtomicUsize>,
+    /// For every worker, what tells it its backlog may have changed since.
+    backlog_changed: Vec<Notify>,
 }
 
 impl Loads {
@@ -152,6 +216,10 @@ impl Loads {
             listening: AtomicUsize::new(listeners),
             holding: AtomicUsize::new(0),
             listener_room: (0..workers * listeners).map(|_| Notify::new()).collect(),
+            tcp: (0..listeners).map(|_| AtomicBool::new(false)).collect(),
+            tcp_listening: AtomicUsize::new(0),
+            backlogs: counted(workers),
+            backlog_changed: (0..workers).map(|_| Notify::new()).collect(),
         })
     }
 
@@ -165,11 +233,43 @@ impl Loads {
         self.listening.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A slot's listener takes no more connections from now on: it has no share to keep.
-    pub fn listener_removed(&self) {
+    /// The listener whose slot is `slot` is a TCP listener from now on: every worker's
+    /// connections keep room for its socket's backlog at the floor ([`BACKLOG_LEAST`]), and
+    /// every worker's backlog is worked out again.
+    pub fn tcp_listener_added(&self, slot: usize) {
+        if let Some(tcp) = self.tcp.get(slot)
+            && !tcp.swap(true, Ordering::Relaxed)
+        {
+            self.tcp_listening.fetch_add(1, Ordering::Relaxed);
+            self.listeners_changed();
+        }
+    }
+
+    /// The listener whose slot is `slot` takes no more connections from now on: it has no
+    /// share to keep, and no backlog to keep room for.
+    pub fn listener_removed(&self, slot: usize) {
         let _was = self
             .listening
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        if let Some(tcp) = self.tcp.get(slot)
+            && tcp.swap(false, Ordering::Relaxed)
+        {
+            let _was = self
+                .tcp_listening
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+            self.listeners_changed();
+        }
+    }
+
+    /// The TCP listeners changed: so did every worker's backlog, and the room its
+    /// connections have beside the backlogs, so whoever waits for either looks again.
+    fn listeners_changed(&self) {
+        for changed in &self.backlog_changed {
+            changed.notify_one();
+        }
+        for room in self.room.iter().chain(&self.listener_room) {
+            room.notify_one();
+        }
     }
 
     /// Whether any worker holds a connection of the listener `listener`, over TCP or QUIC.
@@ -187,8 +287,80 @@ impl Loads {
 
     /// The memory all the workers' connections together may be charged, if it is limited.
     fn memory_limit(&self) -> Option<usize> {
-        self.memory
+        self.connections_memory()
             .map(|memory| memory.saturating_mul(self.held.len()))
+    }
+
+    /// The memory a worker's connections may be charged, if it is limited: its memory less
+    /// what its TCP listeners' backlogs keep ([`Loads::reserved`]).
+    fn connections_memory(&self) -> Option<usize> {
+        self.memory
+            .map(|memory| memory.saturating_sub(self.reserved(memory)))
+    }
+
+    /// What of a worker's `memory` its TCP listeners' backlogs keep at their floor:
+    /// [`BACKLOG_LEAST`] and the one the kernel holds past it, at a TCP connection's cost,
+    /// for each listener; but never so much that the worker has no room for one connection
+    /// of the dearest kind, which it always has.
+    fn reserved(&self, memory: usize) -> usize {
+        let listeners = self.tcp_listening.load(Ordering::Relaxed);
+        (BACKLOG_LEAST + 1)
+            .saturating_mul(Kind::Tcp.cost())
+            .saturating_mul(listeners)
+            .min(memory.saturating_sub(Kind::dearest()))
+    }
+
+    /// The backlog for each of `worker`'s TCP listening sockets: its even part of what the
+    /// worker's connections' room has free, in whole sixteenths of the room, less a
+    /// sixteenth as a margin, a TCP connection's cost a place, the one the kernel holds past
+    /// the backlog among them; at most [`BACKLOG`], and at least [`BACKLOG_LEAST`], whose
+    /// room is kept from the connections, but in a room too small for it. [`BACKLOG`]
+    /// where no memory limit can be read, and for a worker that is not there.
+    #[must_use]
+    pub fn backlog(&self, worker: usize) -> usize {
+        let (Some(memory), Some(charged)) = (self.memory, self.charged.get(worker)) else {
+            return BACKLOG;
+        };
+        let listeners = self.tcp_listening.load(Ordering::Relaxed);
+        backlog(
+            memory,
+            charged.load(Ordering::Relaxed),
+            listeners,
+            self.reserved(memory),
+        )
+    }
+
+    /// `worker` has given its TCP listening sockets `backlog`.
+    pub fn backlog_given(&self, worker: usize, backlog: usize) {
+        if let Some(given) = self.backlogs.get(worker) {
+            given.store(backlog, Ordering::Relaxed);
+        }
+    }
+
+    /// Waits until `worker`'s backlog may differ from the one it last gave
+    /// ([`Loads::backlog_given`]), or it is asked to give it again
+    /// ([`Loads::give_backlog`]). Never, for a worker that is not there.
+    pub async fn backlog_changed(&self, worker: usize) {
+        match self.backlog_changed.get(worker) {
+            Some(changed) => changed.notified().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Asks `worker` to give its sockets their backlog: one it has just taken among them.
+    pub fn give_backlog(&self, worker: usize) {
+        if let Some(changed) = self.backlog_changed.get(worker) {
+            changed.notify_one();
+        }
+    }
+
+    /// Tells `worker` its backlog has changed, if it has since it was last given.
+    fn follow(&self, worker: usize) {
+        if let Some(given) = self.backlogs.get(worker)
+            && self.backlog(worker) != given.load(Ordering::Relaxed)
+        {
+            self.give_backlog(worker);
+        }
     }
 
     /// Whether `listener` may take another connection: always, but where seven eighths of
@@ -243,10 +415,10 @@ impl Loads {
             && self.has_memory_for(worker, kind)
     }
 
-    /// Whether `worker`'s memory has room for a connection of `kind`: always without a
-    /// limit. One that is not there has.
+    /// Whether `worker`'s memory has room for a connection of `kind`, beside what its
+    /// listeners' backlogs keep: always without a limit. One that is not there has.
     fn has_memory_for(&self, worker: usize, kind: Kind) -> bool {
-        match (self.memory, self.charged.get(worker)) {
+        match (self.connections_memory(), self.charged.get(worker)) {
             (Some(memory), Some(charged)) => {
                 charged.load(Ordering::Relaxed).saturating_add(kind.cost()) <= memory
             }
@@ -341,6 +513,7 @@ impl Loads {
             if let Some(charged) = self.charged_by_listener.get(listener) {
                 charged.fetch_add(cost, Ordering::Relaxed);
             }
+            self.follow(worker);
         }
         Held {
             loads: Arc::clone(self),
@@ -410,6 +583,7 @@ impl Drop for Held {
                 .charged
                 .get(self.worker)
                 .map(|charged| charged.fetch_sub(cost, Ordering::Relaxed));
+            loads.follow(self.worker);
         }
         // Only past seven eighths of either can a listener be waiting for its share, so
         // only then is there anyone to wake; and any connection that ends may be what gives
@@ -432,7 +606,7 @@ impl Drop for Held {
         // then is there anyone to wake: every one of its listeners, as each may be waiting.
         let had_no_room = before >= loads.cap
             || loads
-                .memory
+                .connections_memory()
                 .zip(charged_before)
                 .is_some_and(|(memory, before)| before.saturating_add(Kind::Tcp.cost()) > memory);
         let listeners = loads.by_listener.len();
@@ -1013,5 +1187,220 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    /// 40 MiB of a worker's memory for its connections, as in a 512 MiB pod on 4 workers:
+    /// 1,280 TCP connections' worth, a sixteenth 80 of them.
+    const ROOM: usize = 1_280 * TCP;
+
+    /// One worker with `ROOM` and `listeners` TCP listeners.
+    fn tcp_listening(listeners: usize) -> Arc<Loads> {
+        let loads = Loads::new(1, usize::MAX, Some(ROOM), listeners);
+        for slot in 0..listeners {
+            loads.tcp_listener_added(slot);
+        }
+        loads
+    }
+
+    /// Each of two listeners' backlogs is its half of the whole sixteenths the worker's room
+    /// has free, less a sixteenth, a TCP connection a place, less the one the kernel holds
+    /// past it: 599 idle, 279 half full, 39 at seven eighths, and from there to the cap the
+    /// floor, 16. One listener alone would have 1,199 idle, and has the most, 1,024;
+    /// without a memory limit it is 1,024 always.
+    #[test]
+    fn a_listeners_backlog_follows_the_room_its_worker_has_left() {
+        let loads = tcp_listening(2);
+        assert_eq!(loads.backlog(0), 599);
+        let mut held: Vec<Held> = (0..640).map(|_| loads.hold(0, 0)).collect();
+        assert_eq!(loads.backlog(0), 279);
+        // A sixteenth less one: still seven sixteenths free in whole.
+        held.extend((0..79).map(|_| loads.hold(0, 0)));
+        assert_eq!(loads.backlog(0), 239);
+        held.extend((0..401).map(|_| loads.hold(0, 0)));
+        assert_eq!(loads.backlog(0), 39);
+        held.extend((0..80).map(|_| loads.hold(0, 0)));
+        assert_eq!(loads.backlog(0), BACKLOG_LEAST);
+        while loads.has_room(0) {
+            held.push(loads.hold(0, 0));
+        }
+        assert_eq!(loads.backlog(0), BACKLOG_LEAST);
+        drop(held);
+        assert_eq!(loads.backlog(0), 599);
+
+        assert_eq!(tcp_listening(1).backlog(0), BACKLOG);
+        let unlimited = Loads::new(1, usize::MAX, None, 1);
+        unlimited.tcp_listener_added(0);
+        assert_eq!(unlimited.backlog(0), BACKLOG);
+    }
+
+    /// A worker's connections leave room for each TCP listener's backlog at its floor, and
+    /// the one the kernel holds past it: two listeners keep 34 of 1,280 places, and a
+    /// listener that goes gives its 17 back. A UDP listener's sockets have no backlog.
+    #[test]
+    fn the_floors_room_is_kept_from_the_connections() {
+        let loads = tcp_listening(2);
+        let mut held = Vec::new();
+        while loads.has_room(0) {
+            held.push(loads.hold(0, 0));
+        }
+        assert_eq!(held.len(), 1_280 - 34);
+        loads.listener_removed(1);
+        while loads.has_room(0) {
+            held.push(loads.hold(0, 0));
+        }
+        assert_eq!(held.len(), 1_280 - 17);
+
+        let udp = Loads::new(1, usize::MAX, Some(ROOM), 2);
+        udp.tcp_listener_added(0);
+        let _held: Vec<Held> = (0..1_280 - 17).map(|_| udp.hold(0, 0)).collect();
+        assert!(
+            !udp.has_room(0),
+            "room kept for a listener without a backlog"
+        );
+    }
+
+    /// A worker always has room for one connection of the dearest kind: where the floor's
+    /// room would leave it none, the reserve gives way, and the backlog is what it holds,
+    /// one at the least.
+    #[test]
+    fn a_room_too_small_for_the_floor_still_takes_a_connection() {
+        let smallest = Loads::new(1, usize::MAX, Some(Kind::dearest()), 2);
+        smallest.tcp_listener_added(0);
+        smallest.tcp_listener_added(1);
+        assert!(smallest.take(0, 0, Kind::Quic).is_some(), "no room for one");
+        assert_eq!(smallest.backlog(0), 1);
+
+        // Ten TCP connections' worth: the reserve takes all but the dearest kind's, 8.5
+        // places, 4 a listener, so each backlog is 3.
+        let small = Loads::new(1, usize::MAX, Some(10 * TCP), 2);
+        small.tcp_listener_added(0);
+        small.tcp_listener_added(1);
+        let first = small.hold(0, 0);
+        assert!(!small.has_room(0));
+        assert_eq!(small.backlog(0), 3);
+        assert!(TCP + 2 * (small.backlog(0) + 1) * TCP <= 10 * TCP);
+        drop(first);
+    }
+
+    proptest! {
+        /// However connections of every kind come and go on a worker that takes them only
+        /// with room, what they are charged and what its TCP listeners' backlogs can hold,
+        /// one past each backlog as the kernel holds, together stay within its memory —
+        /// for backlogs given at that moment, as they are once the room crosses a sixteenth.
+        /// Any number of listeners, in a room with places for two a listener beside the
+        /// dearest connection: one smaller gives each backlog less than its least, one.
+        #[test]
+        fn connections_and_backlogs_stay_within_the_room(
+            more in 0_usize..4_096,
+            odd in 0_usize..TCP,
+            listeners in 1_usize..120,
+            events in prop::collection::vec((any::<bool>(), 0_usize..64, 0_usize..3), 0..600),
+        ) {
+            let memory = (2 * listeners + 2 + more) * TCP + odd;
+            let loads = Loads::new(1, usize::MAX, Some(memory), listeners);
+            for slot in 0..listeners {
+                loads.tcp_listener_added(slot);
+            }
+            let mut held: Vec<Held> = Vec::new();
+            for (ends, which, kind) in events {
+                let kind = Kind::ALL[kind];
+                if ends && !held.is_empty() {
+                    held.swap_remove(which % held.len());
+                } else if kind == Kind::Tcp {
+                    if loads.has_room(0) {
+                        held.push(loads.hold(0, which % listeners));
+                    }
+                } else if let Some(taken) = loads.take(0, which % listeners, kind) {
+                    held.push(taken);
+                }
+                let backlog = loads.backlog(0);
+                let queued = listeners * (backlog + 1) * TCP;
+                let charged = loads.charged()[0];
+                prop_assert!(
+                    charged + queued <= memory,
+                    "{} charged and {} a backlog on {} listeners past {}",
+                    charged, backlog, listeners, memory
+                );
+                prop_assert!((1..=BACKLOG).contains(&backlog));
+            }
+        }
+    }
+
+    /// A worker is told when the room its connections have left crosses a sixteenth, so
+    /// that it gives its sockets their backlog again, and not while it stays within one.
+    #[test]
+    fn a_worker_is_told_when_its_backlog_changes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(told_when_its_backlog_changes());
+    }
+
+    async fn told_when_its_backlog_changes() {
+        let soon = std::time::Duration::from_millis(50);
+        let told = |loads: Arc<Loads>| async move {
+            tokio::time::timeout(soon, loads.backlog_changed(0))
+                .await
+                .is_ok()
+        };
+        let loads = tcp_listening(2);
+        // Told as the listeners came.
+        assert!(told(Arc::clone(&loads)).await);
+        loads.backlog_given(0, loads.backlog(0));
+        assert!(!told(Arc::clone(&loads)).await, "told with nothing changed");
+
+        // All free, then a connection's worth less: fifteen whole sixteenths.
+        let mut held = vec![loads.hold(0, 0)];
+        assert!(
+            told(Arc::clone(&loads)).await,
+            "not told of the first sixteenth"
+        );
+        assert_eq!(loads.backlog(0), 559);
+        loads.backlog_given(0, 559);
+        // Up to 80 held is fifteen whole sixteenths free.
+        held.extend((0..79).map(|_| loads.hold(0, 0)));
+        assert!(!told(Arc::clone(&loads)).await, "told within a sixteenth");
+        held.push(loads.hold(0, 0));
+        assert!(
+            told(Arc::clone(&loads)).await,
+            "not told as the room crossed one"
+        );
+        loads.backlog_given(0, loads.backlog(0));
+        held.pop();
+        assert!(
+            told(Arc::clone(&loads)).await,
+            "not told as it crossed back"
+        );
+        loads.backlog_given(0, loads.backlog(0));
+
+        // A listener that goes changes every worker's backlog, and so does one that comes.
+        loads.listener_removed(1);
+        assert!(told(Arc::clone(&loads)).await, "not told a listener went");
+        assert_eq!(loads.backlog(0), BACKLOG);
+        loads.tcp_listener_added(1);
+        assert!(told(Arc::clone(&loads)).await, "not told a listener came");
+        drop(held);
+    }
+
+    /// Without a memory limit nothing is charged, so nothing changes a worker's backlog
+    /// but its listeners: it keeps the most.
+    #[test]
+    fn without_a_memory_limit_a_backlog_stays_the_most() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let loads = Loads::new(1, usize::MAX, None, 1);
+            loads.backlog_given(0, BACKLOG);
+            let _held: Vec<Held> = (0..100).map(|_| loads.hold(0, 0)).collect();
+            assert_eq!(loads.backlog(0), BACKLOG);
+            let told = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                loads.backlog_changed(0),
+            );
+            assert!(told.await.is_err(), "told with no limit to follow");
+        });
     }
 }

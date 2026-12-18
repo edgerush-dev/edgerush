@@ -1510,6 +1510,16 @@ impl Proxy {
             counters.paused(why);
         }
     }
+
+    /// Shows that a worker gave its socket of the listener at position `listener` the
+    /// backlog `now`, where it gave `was` (0 for a socket it had given none, and `now` 0
+    /// for one that has closed) ([`crate::connections::Loads::backlog`]). For whoever
+    /// accepts by themselves.
+    pub fn backlog_given(&self, listener: usize, was: usize, now: usize) {
+        if let Some(counters) = self.metrics.listener(listener) {
+            counters.backlog_given(was, now);
+        }
+    }
 }
 
 /// Tells `told`, if anyone, of each address `refusals` holds.
