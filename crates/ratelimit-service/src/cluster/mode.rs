@@ -11,6 +11,7 @@ use edgerush_cluster::NodeId;
 use edgerush_cluster_asynchronous::{Message as AsyncMessage, TurnedAway};
 use edgerush_cluster_modes::{Message as BothMessage, Pod as BothPod, Value as BothValue};
 use edgerush_cluster_synchronous::Message as SyncMessage;
+use edgerush_control_service::account::held::Stream as Holding;
 use edgerush_control_service::streams::Held;
 use std::future::Future;
 use std::pin::Pin;
@@ -22,7 +23,8 @@ pub const EXCHANGE: &str = "/edgerush.cluster.v1.Cluster/Exchange";
 pub type Served = Pin<Box<dyn Future<Output = http::Response<tonic::body::Body>> + Send>>;
 
 /// How a pod serves one of the data planes' streams: the call, served as the stream's.
-pub type PlaneServer = fn(StorePod, http::Request<tonic::body::Body>, Option<Held>) -> Served;
+pub type PlaneServer =
+    fn(StorePod, http::Request<tonic::body::Body>, Option<Held>, Holding) -> Served;
 
 /// The data planes' stream of `method`, if it is one, as the pod serves it: each mode's.
 #[must_use]
@@ -38,6 +40,10 @@ pub fn plane(method: &str) -> Option<PlaneServer> {
 pub trait Stream: Send + 'static {
     /// Its method's path, as gRPC calls it.
     const PATH: &'static str;
+    /// Whether its answers waiting for a data plane to read are held in the pod's account
+    /// (#858): where one can be large. A stream whose answers are small is bounded by how
+    /// many may wait, which is inside what its connection is taken to hold.
+    const ANSWERS_HELD: bool = false;
     /// What a data plane sends up it.
     type Asking: prost::Message + Default + Send + 'static;
     /// What it is told down it.
@@ -106,6 +112,8 @@ impl Stream for Decide {
 
 impl Stream for Exchange {
     const PATH: &'static str = EXCHANGE;
+    /// An answer is as large as its batch's entries, up to 1 MiB.
+    const ANSWERS_HELD: bool = true;
     type Asking = asynchronous::Batch;
     type Telling = asynchronous::Answering;
 

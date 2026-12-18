@@ -305,6 +305,64 @@ async fn a_stream_whose_next_message_begins_as_one_ends_is_held_anew() {
     assert!(!busy_stream.is_ended());
 }
 
+/// Answers waiting for a stream's caller to read are held with the rest, as one hold: said
+/// as each is queued and as it is written, by whoever does either.
+#[tokio::test]
+async fn answers_waiting_to_be_read_are_held_until_written() {
+    let (holds, _told) = holds(1_000);
+    let (_feed, _body, stream) = stream(&holds, "/a/Exchange");
+    stream.queued(300);
+    stream.queued(200);
+    assert_eq!(holds.held(), 500);
+    stream.written(300);
+    assert_eq!(holds.held(), 200);
+    // More said written than was queued takes it to nothing, not below.
+    stream.written(500);
+    assert_eq!(holds.held(), 0);
+}
+
+/// A stream whose answers have waited longest is ended once the account is past its most,
+/// and whoever waits on its end, as its server does on room to write, hears of it.
+#[tokio::test]
+async fn a_stream_ended_for_its_answers_waiting_is_heard_where_its_server_waits() {
+    let (holds, _told) = holds(1_000);
+    let (_feed, _body, behind) = stream(&holds, "/a/Exchange");
+    let (_other_feed, _other_body, other) = stream(&holds, "/a/Exchange");
+    behind.queued(600);
+    let waiting = behind.clone();
+    let heard = tokio::spawn(async move { waiting.until_ended().await });
+    tokio::task::yield_now().await;
+    assert!(!heard.is_finished());
+    other.queued(600);
+    tokio::time::timeout(std::time::Duration::from_secs(5), heard)
+        .await
+        .expect("not heard")
+        .unwrap();
+    assert!(behind.is_ended() && !other.is_ended());
+    assert_eq!(holds.held(), 600);
+    // One that asks once it has ended hears at once.
+    tokio::time::timeout(std::time::Duration::from_secs(5), behind.until_ended())
+        .await
+        .expect("not heard after the end");
+}
+
+/// A stream its server is done with holds nothing from then, whatever is still said of it:
+/// an answer queued for it as it ended is not held for good.
+#[tokio::test]
+async fn a_stream_its_server_is_done_with_holds_nothing_whatever_is_said_after() {
+    let (holds, _told) = holds(1_000);
+    let (_feed, _body, stream) = stream(&holds, "/a/Exchange");
+    stream.queued(300);
+    stream.keeps(100);
+    assert_eq!(holds.held(), 400);
+    stream.gone();
+    assert_eq!(holds.held(), 0);
+    stream.queued(200);
+    stream.keeps(50);
+    stream.written(10);
+    assert_eq!(holds.held(), 0);
+}
+
 /// A stream gone holds nothing: its body dropped, and its server's handle.
 #[tokio::test]
 async fn a_stream_gone_holds_nothing() {

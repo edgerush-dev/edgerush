@@ -1,6 +1,7 @@
 //! A listener's [`Account`] kept for its streams as they are served: each request's body
-//! counted as its bytes pass to tonic ([`Counted`]), and the stream the account names
-//! ended, wherever it waits.
+//! counted as its bytes pass to tonic ([`Counted`]), with what its server says it keeps of
+//! messages come whole ([`Stream::keeps`]) and the answers waiting for its caller to read
+//! ([`Stream::queued`]), and the stream the account names ended, wherever it waits.
 //!
 //! A stream whose messages come whole in one read, as a synchronous data plane's asks do,
 //! never holds anything, and never takes the account's lock: it is touched only when a
@@ -25,6 +26,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tonic::Status;
 
@@ -79,6 +81,8 @@ struct Slot {
     holding: AtomicBool,
     /// Whoever reads its body, waiting for more of it.
     waiting: Mutex<Option<Waker>>,
+    /// Whoever else waits to hear of its end ([`Stream::until_ended`]).
+    told: Notify,
 }
 
 impl Slot {
@@ -88,6 +92,7 @@ impl Slot {
         if let Some(waiting) = locked(&self.waiting).take() {
             waiting.wake();
         }
+        self.told.notify_waiters();
     }
 }
 
@@ -250,6 +255,19 @@ struct Held {
     /// The bytes its server keeps of messages come whole: pieces being joined, or a message
     /// waiting to be handed on.
     kept: u64,
+    /// The bytes of answers waiting for its caller to read.
+    waiting: u64,
+    /// Whether its server is done with it: it holds nothing then, whatever is said of it.
+    gone: bool,
+}
+
+impl Held {
+    /// All it holds, wherever.
+    const fn all(&self) -> u64 {
+        self.under_way
+            .saturating_add(self.kept)
+            .saturating_add(self.waiting)
+    }
 }
 
 /// One stream's parts, shared by its body and its server.
@@ -298,20 +316,64 @@ impl Stream {
     pub fn keeps(&self, bytes: u64) {
         let mut held = locked(&self.0.held);
         held.kept = bytes;
-        let all = held.under_way.saturating_add(bytes);
-        self.hold(&mut held, all);
+        self.hold(&mut held);
+    }
+
+    /// `bytes` more of answers wait for its caller to read, queued for it. Said by whoever
+    /// queues them, on whatever thread.
+    pub fn queued(&self, bytes: u64) {
+        let mut held = locked(&self.0.held);
+        held.waiting = held.waiting.saturating_add(bytes);
+        self.hold(&mut held);
+    }
+
+    /// `bytes` of answers that waited do so no more: handed to the transport, or not to be.
+    pub fn written(&self, bytes: u64) {
+        let mut held = locked(&self.0.held);
+        held.waiting = held.waiting.saturating_sub(bytes);
+        self.hold(&mut held);
+    }
+
+    /// Its server is done with it: it holds nothing from now, whatever is still said of it,
+    /// as an answer queued for a stream that has just ended may be.
+    pub fn gone(&self) {
+        let mut held = locked(&self.0.held);
+        *held = Held {
+            hold: held.hold,
+            gone: true,
+            ..Held::default()
+        };
+        self.0.slot.holding.store(false, Ordering::Release);
+        self.0.holds.set(&self.0, &mut held, 0);
+    }
+
+    /// Resolves once the account has ended this stream: for a server that waits on something
+    /// other than the stream's body, as one does on room to write an answer.
+    pub async fn until_ended(&self) {
+        loop {
+            let mut told = std::pin::pin!(self.0.slot.told.notified());
+            // Heard from here, so that an end between the look and the wait is not missed.
+            told.as_mut().enable();
+            if self.is_ended() {
+                return;
+            }
+            told.await;
+        }
     }
 
     /// `bytes` have come of a message not yet whole, none between messages.
     fn under_way(&self, bytes: u64) {
         let mut held = locked(&self.0.held);
         held.under_way = bytes;
-        let all = held.kept.saturating_add(bytes);
-        self.hold(&mut held, all);
+        self.hold(&mut held);
     }
 
-    /// It holds `all` bytes now, whatever of them is where.
-    fn hold(&self, held: &mut Held, all: u64) {
+    /// It holds what `held` says now, nothing once its server is done with it.
+    fn hold(&self, held: &mut Held) {
+        if held.gone {
+            return;
+        }
+        let all = held.all();
         self.0.slot.holding.store(all > 0, Ordering::Release);
         self.0.holds.set(&self.0, held, all);
     }
