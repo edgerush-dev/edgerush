@@ -31,6 +31,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::task::Waker;
 
+/// The most replies an HTTP/2 connection, a client's or an upstream's, may owe its peer
+/// unwritten — PING and SETTINGS acks, streams refused — before it is closed (03 §9). h2
+/// reads on while its socket takes none of them, so that a peer that stops reading cannot
+/// stop the connection reading; a healthy peer leaves ~100 owed at once at most (a refusal
+/// for each stream to its limit, a PING's ack, a SETTINGS ack), and past this one is sending
+/// what asks for an answer while taking none. About 17 KiB of frames.
+pub(crate) const OWED: usize = 1_000;
+
 /// A worker's HTTP/2 connections, server and client alike, and what each is charged.
 pub struct Received {
     storage: Rc<Storage>,

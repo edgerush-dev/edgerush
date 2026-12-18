@@ -262,16 +262,20 @@ pub(crate) enum Cut {
     TooManyRefused,
     /// Its client did not acknowledge its settings in time.
     SettingsTimeout,
+    /// Its client went on sending what asks for an answer — PINGs, SETTINGS, streams to
+    /// refuse — while taking none of the answers.
+    TooManyOwed,
 }
 
 impl Cut {
     /// Every one, in the order a scrape shows them.
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Drained,
         Self::Exhausted,
         Self::TooManyResets,
         Self::TooManyRefused,
         Self::SettingsTimeout,
+        Self::TooManyOwed,
     ];
 
     /// Its name in a record, and in a scrape.
@@ -282,6 +286,7 @@ impl Cut {
             Self::TooManyResets => "too_many_resets",
             Self::TooManyRefused => "too_many_refused",
             Self::SettingsTimeout => "settings_timeout",
+            Self::TooManyOwed => "too_many_owed",
         }
     }
 }

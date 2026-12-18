@@ -12,8 +12,8 @@ benchmarks, which are not here; nothing builds them.
 Every change is marked `EdgeRush:` in the source. Additions for idle connections (14 §3
 of the design docs), for charging what a connection holds and allocates and bounding what
 it decodes a poll (15 §3), checks RFC 9113 asks for that published h2 does not make
-(15 §3), the never-indexed mark RFC 7541 asks an intermediary to keep (15 §3), and one
-allowance, for fuzz builds:
+(15 §3), the never-indexed mark RFC 7541 asks an intermediary to keep (15 §3), reading on
+while replies are owed (03 §9), and one allowance, for fuzz builds:
 
 - **A server connection can give back its buffers.** h2 makes three buffers for every
   connection when it is handshaken, and keeps them for the connection's life: the 16 KiB
@@ -82,7 +82,8 @@ allowance, for fuzz builds:
   frames until its socket has nothing more, so a peer with many frames waiting keeps its
   task decoding while the worker's other tasks wait; a bound on the bytes read would not
   help, as what is already buffered is decoded all the same. `server::Connection::set_work`
-  sets an allowance (`codec/framed_read.rs`), unlimited until set: each frame read spends
+  and `client::Connection::set_work` set an allowance (`codec/framed_read.rs`), unlimited
+  until set: each frame read spends
   one unit, whatever becomes of it, and a frame of a header block one more for each whole
   KiB it carries. Once it is spent no further frame is read: `FramedRead::poll_next` wakes
   the task and returns `Pending`, as Tokio's own budget does, and a header block left part
@@ -118,6 +119,30 @@ allowance, for fuzz builds:
 - **Trailers with a pseudo-field are malformed** (§8.1). Published h2 dropped them and passed
   the rest of the section on. `recv_trailers` (`proto/streams/recv.rs`) resets the stream,
   on a client and a server alike; a server's reset counts as any malformed request's.
+- **A connection can read on while it owes its peer replies.** Published h2 wrote a PING's
+  ack, a SETTINGS ack and a stream's refusal each before it read another frame, holding
+  one of each, and read nothing more while its socket took none; so a peer that stopped
+  reading and sent one PING stopped its connection reading, and what it sent next waited
+  in the socket, counted by nobody (03 §9 of the design docs). Where its owner asks for it
+  (`server::Builder::read_on_owed`, `client::Builder::read_on_owed`), each is now queued —
+  the acks' payloads (`ping_pong.rs`), a count of SETTINGS acks (`settings.rs`), the
+  refused streams (`proto/connection.rs`) — and written as the socket takes them, in the
+  order h2 wrote them, the connection reading on meanwhile (`poll_ready`, always ready but
+  for an error). Its own frames waiting — a PING, its SETTINGS, a graceful GOAWAY, with
+  the shutdown PING behind it — stay one at a time and no longer stop it reading either; a
+  GOAWAY that closes the connection still waits. The peer's SETTINGS are applied as they
+  arrive, as RFC 9113 §6.5.3 has it, rather than when their ack is buffered; header blocks
+  are encoded whole as they are buffered, so a new table or frame size changes no block
+  part written. `server::Connection::owed` and `client::Connection::owed` say how many
+  replies are owed, `held` counts their queues' room on a server and
+  `client::Connection::owed_held` on a client, the room given back once a queue is empty.
+  h2 sets no limit: the owner decodes a connection an allowance at a time (`set_work`,
+  above), so a flood is read only so far between its looks, and closes one owing too many.
+  Published h2 had none either: its one-of-each and its write buffer bounded them. Off,
+  the default, a connection stops reading as published h2 does while any of them, or a
+  frame of its own, a graceful GOAWAY among them, waits for the socket, so every other
+  user of h2 in the workspace (tonic's and hyper's servers and clients, the Kubernetes
+  client, health probes) behaves as before; the queues then hold one of each at most.
 - **A field sent never indexed keeps the mark** (RFC 7541 §6.2.3: an intermediary
   re-encodes it the same way). Published h2 decoded it as any literal (a `TODO` in
   `hpack/decoder.rs`). The decoder now marks its value sensitive, which h2's encoder already
@@ -163,13 +188,15 @@ proxy by `a_client_refused_a_hundred_streams_in_a_row_for_its_limit_is_closed`,
 `a_burst_past_the_limit_before_it_is_acknowledged_leaves_the_client_open`,
 `a_client_that_never_acknowledges_is_closed_after_a_thousand_refused` and
 `a_client_that_never_acknowledges_is_closed_when_its_time_is_up`.
-The allowance is covered by the probes after "How much a server decodes" there:
+The allowance is covered by the probes after "How much a connection decodes" there:
 `a_server_reads_no_frame_past_its_work_and_wakes_itself_to_go_on`,
 `a_header_blocks_frame_counts_one_more_for_each_kib_it_carries`,
-`streams_refused_for_their_limit_spend_the_work_as_others_do` and
-`a_header_block_spent_part_way_is_finished_with_the_next_allowance`; through the proxy by
-`frames_waiting_in_a_connections_socket_are_decoded_a_turn_at_a_time` and
-`frames_sent_to_a_connection_told_to_go_are_decoded_a_turn_at_a_time`.
+`streams_refused_for_their_limit_spend_the_work_as_others_do`,
+`a_header_block_spent_part_way_is_finished_with_the_next_allowance` and, for a client,
+`a_client_reads_no_frame_past_its_work_and_wakes_itself_to_go_on`; through the proxy by
+`frames_waiting_in_a_connections_socket_are_decoded_a_turn_at_a_time`,
+`frames_sent_to_a_connection_told_to_go_are_decoded_a_turn_at_a_time` and, upstream,
+`an_http2_upstream_that_stops_reading_and_pings_on_is_let_go_past_a_thousand_owed`.
 Taking a decoded stream is covered through the proxy by
 `answers_made_at_once_to_streams_sent_together_go_out_in_one_write`, which fails with
 `poll_accept` in its place, and `streams_taken_up_together_are_each_charged_their_head`.
@@ -188,6 +215,22 @@ now refuses itself as it does an answer without `:status`, by
 never-indexed mark by `a_requests_field_sent_never_indexed_is_handed_over_sensitive` and
 `an_answers_field_sent_never_indexed_is_handed_over_sensitive`, and through the proxy by
 `a_field_sent_never_indexed_stays_never_indexed_both_ways_through_an_http2_upstream`.
+Reading on while replies are owed is covered by
+`ping_and_settings_floods_are_read_on_and_owed`,
+`refused_streams_hold_back_a_client_that_reads_nothing_unless_read_on`,
+`a_graceful_goaway_the_socket_does_not_take_stops_reading_unless_read_on` and
+`a_client_flooded_by_a_peer_that_reads_nothing_is_held_back_unless_read_on` (each both
+ways, the off run with the default as it comes),
+`ping_and_settings_floods_are_held_back_by_the_socket_not_queued` (the default, as
+published) and
+`what_a_connection_owes_is_held_while_it_waits_and_given_back_once_written` there, and
+through the proxy by
+`a_client_that_stops_reading_is_read_on_its_replies_owed`,
+`a_client_owed_more_than_a_thousand_replies_is_closed`,
+`a_clients_settings_take_effect_as_they_arrive_their_ack_owed`,
+`every_stream_refused_while_the_client_reads_nothing_is_reset_once_it_reads`,
+`a_graceful_goaway_the_socket_does_not_take_stops_no_reading` and
+`an_http2_upstream_that_stops_reading_and_pings_on_is_let_go_past_a_thousand_owed`.
 The allowance is covered by building any fuzz target with cargo-fuzz (the repository
 README).
 
@@ -203,9 +246,10 @@ version none of them affects.
 ## Carrying it to another version
 
 Read h2's advisories first (above). Copy the new version's `Cargo.toml`, `LICENSE`,
-`README.md` and `src/` over these, then make the changes marked `EdgeRush:` again
-(`grep -rl EdgeRush src` lists the seventeen files); a refusal the new version makes itself is
+`README.md` and `src/` over these, then make the changes marked `EdgeRush:` again (`grep
+-rl EdgeRush src` lists the nineteen files); a refusal the new version makes itself is
 dropped, with its probe kept. The buffers' changes change nothing h2 does unless a
-connection's buffers are given back, and the grant and the allowance nothing unless they are set. Update the version here, in the workspace's `Cargo.toml`, in `fuzz/Cargo.toml` and in
-`vendor/bases/Cargo.toml` (then `cargo generate-lockfile` there), and run the tests above
-and a fuzz target's build.
+connection's buffers are given back, and the grant, the allowance and reading on while
+replies are owed nothing unless they are set. Update the version here, in the workspace's
+`Cargo.toml`, in `fuzz/Cargo.toml` and in `vendor/bases/Cargo.toml` (then `cargo
+generate-lockfile` there), and run the tests above and a fuzz target's build.

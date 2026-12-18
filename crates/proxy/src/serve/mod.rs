@@ -816,9 +816,10 @@ async fn serve_h2<S>(
             if let Some(counters) = worker.proxy.metrics.listener(listener) {
                 counters.closed(why);
             }
-            // Shed for storage, or still under way at the drain's bound: reset as it closes,
-            // its answers unfinished (03 §9).
-            if matches!(why, Cut::Exhausted | Cut::Drained) {
+            // Shed for storage, still under way at the drain's bound, or owing its client
+            // more than any healthy one leaves owed: reset as it closes, its answers
+            // unfinished (03 §9).
+            if matches!(why, Cut::Exhausted | Cut::Drained | Cut::TooManyOwed) {
                 resetting.resets.set(true);
             }
         },

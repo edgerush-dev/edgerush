@@ -72,7 +72,11 @@ impl Settings {
             .max_send_buffer_size(self.send_buffer)
             .max_concurrent_reset_streams(50)
             .reset_stream_duration(Duration::from_secs(1))
-            .max_local_error_reset_streams(Some(1024));
+            .max_local_error_reset_streams(Some(1024))
+            // Read on while the upstream is owed replies its socket does not take, what it
+            // sends next counted rather than left in the socket; the driver judges what is
+            // owed (03 §9).
+            .read_on_owed(true);
         builder
     }
 }
@@ -96,6 +100,13 @@ pub(crate) enum PlaceError {
 
 /// The most a destination's keepalive interval is doubled: 64 times what was configured.
 const MOST_DOUBLINGS: u32 = 6;
+
+/// How much h2 may decode for a connection a turn, in frames, a frame of a header block
+/// counting one more for each whole KiB it carries: what an upstream sends that asks for a
+/// reply is looked at between turns, so one flooding them is let go owing at most this many
+/// past the limit. A megabyte of answers in 16 KiB frames a turn, as a client's connection
+/// is allowed for its uploads.
+const WORK: usize = 64;
 
 /// What a connection to an upstream is carried over, before HTTP/2 is spoken on it.
 enum Transport {
@@ -637,6 +648,14 @@ impl Client {
                 link.shed.set(true);
                 return Poll::Ready(());
             }
+            // An upstream that goes on sending what asks for an answer — PINGs, SETTINGS —
+            // while it takes none of them: h2 reads on and owes them, charged as the last
+            // turn left them, but no healthy peer leaves this many owed, and the connection
+            // goes with whatever is on it (03 §9). Each turn decodes at most `WORK` frames,
+            // so it goes owing no more than that past the limit.
+            if connection.owed() > crate::received::OWED {
+                return Poll::Ready(());
+            }
             if closing.is_none() && letting_go.as_mut().poll(cx).is_ready() {
                 watch = None;
                 closing = Some(Box::pin(tokio::time::sleep(self.settings.closing)));
@@ -647,6 +666,10 @@ impl Client {
             {
                 return Poll::Ready(());
             }
+            // Once the turn's decoding is spent h2 reads nothing more and wakes the task, so
+            // that what the upstream has sent is looked at between turns, not only once its
+            // socket has nothing more.
+            connection.set_work(WORK);
             if let Poll::Ready(ended) = std::pin::Pin::new(&mut connection).poll(cx) {
                 link.in_order.closes();
                 // Told to calm down: its PINGs, gRPC says, were too many. The next
@@ -662,11 +685,11 @@ impl Client {
                 }
                 return Poll::Ready(());
             }
-            // What h2 holds of what the upstream sent — answers not yet read — is the
-            // worker's storage as well (15 §3); a connection closed to make room for others
-            // goes now, and whatever is on it with it.
+            // What h2 holds of what the upstream sent — answers not yet read, and the
+            // replies it owes — is the worker's storage as well (15 §3); a connection closed
+            // to make room for others goes now, and whatever is on it with it.
             account.drive_with(cx.waker());
-            account.settle(connection.received_unreleased());
+            account.settle(connection.received_unreleased() + connection.owed_held());
             if account.is_shed() {
                 link.shed.set(true);
                 return Poll::Ready(());

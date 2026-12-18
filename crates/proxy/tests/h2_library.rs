@@ -1093,9 +1093,10 @@ async fn a_smaller_stream_window_applies_only_once_acknowledged() {
     );
 }
 
-/// Control frames are answered one at a time: h2 holds one pending PING acknowledgement
-/// and one pending SETTINGS acknowledgement, and stops reading until it has written them.
-/// A client that floods and never reads is held back by its own socket, not queued for.
+/// As published h2 has it, control frames are answered one at a time: h2 holds one pending
+/// PING acknowledgement and one pending SETTINGS acknowledgement, and stops reading until
+/// it has written them. A client that floods and never reads is held back by its own
+/// socket, not queued for. So every connection whose owner does not set `read_on_owed`.
 #[tokio::test]
 async fn ping_and_settings_floods_are_held_back_by_the_socket_not_queued() {
     for flood in [h2_peer::ping(*b"floodfld"), h2_peer::settings(&[])] {
@@ -1125,6 +1126,204 @@ async fn ping_and_settings_floods_are_held_back_by_the_socket_not_queued() {
             }
         }
         within(flooding).await.unwrap().unwrap();
+    }
+}
+
+/// A client that floods with PINGs or SETTINGS and never reads is read on where the owner
+/// has the connection read on (`read_on_owed`, vendored, 03 §9): each acknowledgement the
+/// socket does not take is owed, queued for the owner to count and judge (`owed`), rather
+/// than holding the connection back, which would leave what the client sends next waiting
+/// in the socket, counted by nobody. Once it reads, every one is answered.
+#[tokio::test]
+async fn ping_and_settings_floods_are_read_on_and_owed() {
+    for flood in [h2_peer::ping(*b"floodfld"), h2_peer::settings(&[])] {
+        let (near, far) = tokio::io::duplex(4096);
+        let client = Peer::open_as_client(far, &[]).await;
+        let connection = within(
+            server::Builder::new()
+                .read_on_owed(true)
+                .handshake::<_, Bytes>(near),
+        )
+        .await
+        .unwrap();
+        let _server = serve(connection, Serve::Answer);
+        let (mut reading, mut writing) = tokio::io::split(client.into_inner());
+        let frame = flood.encode();
+        let flooding = tokio::spawn(async move {
+            for _ in 0..10_000 {
+                tokio::io::AsyncWriteExt::write_all(&mut writing, &frame).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        // All of it read, though the client has read nothing.
+        within(async {
+            while !flooding.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+
+        // Once the client reads, every one is answered.
+        let mut answered = 0;
+        while answered < 10_000 {
+            let frame = h2_peer::read_frame(&mut reading).await.expect("an answer");
+            if frame.kind == flood.kind && frame.has(flag::ACK) {
+                answered += 1;
+            }
+        }
+        within(flooding).await.unwrap().unwrap();
+    }
+}
+
+/// What a connection owes a client that reads nothing is counted in what it holds while it
+/// waits (vendored, 03 §9), and given back once it is written: a connection that owes
+/// nothing again holds what it held before it was flooded.
+#[tokio::test]
+async fn what_a_connection_owes_is_held_while_it_waits_and_given_back_once_written() {
+    let (near, far) = tokio::io::duplex(4096);
+    let mut peer = Peer::open_as_client(far, &[]).await;
+    let mut connection = within(
+        server::Builder::new()
+            .read_on_owed(true)
+            .handshake::<_, Bytes>(near),
+    )
+    .await
+    .unwrap();
+    assert_eq!(peer.next().await.kind, kind::SETTINGS);
+    peer.send(&h2_peer::settings_ack()).await;
+    processed(&mut connection, &mut peer).await;
+    let idle = connection.held();
+    // A flood it cannot answer, the client reading nothing, the connection driven meanwhile.
+    let flooding = async {
+        for n in 0..2_000_u64 {
+            peer.send(&h2_peer::ping(n.to_be_bytes())).await;
+        }
+    };
+    let driving = poll_fn(|cx| {
+        let _ = connection.poll_closed(cx);
+        Poll::<()>::Pending
+    });
+    tokio::select! {
+        () = flooding => {}
+        () = driving => unreachable!("the driving never ends"),
+    }
+    let (owed, held) = (connection.owed(), connection.held());
+    assert!(owed > 500, "{owed} owed");
+    assert!(
+        held >= idle + owed * 8,
+        "{held} held, {idle} idle, {owed} owed"
+    );
+    // Read again: every ack written, and what they held given back.
+    processed(&mut connection, &mut peer).await;
+    assert_eq!(connection.owed(), 0);
+    assert_eq!(connection.held(), idle);
+}
+
+/// Streams refused hold a client that reads nothing back by its own socket, as published
+/// h2 has it, the refusals written one at a time; where the owner has the connection read
+/// on (`read_on_owed`), every one is read and its refusal owed. The run that reads on goes
+/// first, so that the other is judged by how long reading it all takes on this machine.
+#[tokio::test]
+async fn refused_streams_hold_back_a_client_that_reads_nothing_unless_read_on() {
+    let mut took = Duration::ZERO;
+    for read_on in [true, false] {
+        let (near, far) = tokio::io::duplex(4096);
+        let client = Peer::open_as_client(far, &[]).await;
+        let mut builder = server::Builder::new();
+        builder.max_concurrent_streams(0);
+        // Off by default: the off run leaves it as it comes.
+        if read_on {
+            builder.read_on_owed(true);
+        }
+        let connection = within(builder.handshake::<_, Bytes>(near)).await.unwrap();
+        let _server = serve(connection, Serve::Answer);
+        let (_reading, mut writing) = tokio::io::split(client.into_inner());
+        let flooding = tokio::spawn(async move {
+            for n in 0..10_000_u32 {
+                let frame = h2_peer::headers(2 * n + 1, h2_peer::request("GET", "/"), true);
+                tokio::io::AsyncWriteExt::write_all(&mut writing, &frame.encode()).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let began = std::time::Instant::now();
+        if read_on {
+            within(flooding).await.unwrap().unwrap();
+            took = began.elapsed();
+        } else {
+            // Four times as long as reading it all took: one that read on would be done.
+            tokio::time::sleep(QUIET.max(took * 4)).await;
+            assert!(!flooding.is_finished(), "the server read all it was sent");
+        }
+    }
+}
+
+/// A client whose peer floods it with PINGs and reads nothing is held back by its socket,
+/// as published h2 has it — so every client in the workspace but the proxy's upstream one —
+/// and reads them all where its owner has it read on (`read_on_owed`). The run that reads on
+/// goes first, so that the other is judged by how long reading it all takes on this machine.
+#[tokio::test]
+async fn a_client_flooded_by_a_peer_that_reads_nothing_is_held_back_unless_read_on() {
+    let mut took = Duration::ZERO;
+    for read_on in [true, false] {
+        let (near, far) = tokio::io::duplex(4096);
+        // Off by default: the off run leaves it as it comes.
+        let mut builder = client::Builder::new();
+        if read_on {
+            builder.read_on_owed(true);
+        }
+        let (_send, connection) = within(builder.handshake::<_, Bytes>(near)).await.unwrap();
+        let _driver = tokio::spawn(connection);
+        let (peer, _) = Peer::accept_as_server(far, &[]).await;
+        let (_reading, mut writing) = tokio::io::split(peer.into_inner());
+        let frame = h2_peer::ping(*b"floodfld").encode();
+        let flooding = tokio::spawn(async move {
+            for _ in 0..10_000 {
+                tokio::io::AsyncWriteExt::write_all(&mut writing, &frame).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let began = std::time::Instant::now();
+        if read_on {
+            within(flooding).await.unwrap().unwrap();
+            took = began.elapsed();
+        } else {
+            // Four times as long as reading it all took: one that read on would be done.
+            tokio::time::sleep(QUIET.max(took * 4)).await;
+            assert!(!flooding.is_finished(), "the client read all it was sent");
+        }
+    }
+}
+
+/// A graceful GOAWAY the socket does not take stops the connection reading, as published h2
+/// has it; where the owner has it read on (`read_on_owed`), what the client sends next is
+/// read all the same, a stream's reset among it.
+#[tokio::test]
+async fn a_graceful_goaway_the_socket_does_not_take_stops_reading_unless_read_on() {
+    for read_on in [false, true] {
+        let (near, far) = tokio::io::duplex(4096);
+        let mut peer = Peer::open_as_client(far, &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)]).await;
+        peer.send(&h2_peer::window_update(0, 1 << 20)).await;
+        // Off by default: the off run leaves it as it comes.
+        let mut builder = server::Builder::new();
+        if read_on {
+            builder.read_on_owed(true);
+        }
+        let connection = within(builder.handshake::<_, Bytes>(near)).await.unwrap();
+        let mut server = serve(connection, Serve::Hold);
+        peer.send(&h2_peer::headers(1, h2_peer::request("GET", "/"), true))
+            .await;
+        let (_request, mut respond) = within(server.accepted.recv()).await.unwrap();
+        let mut body = respond.send_response(Response::new(()), false).unwrap();
+        // An answer that fills the wire and h2's write buffer, the client reading nothing;
+        // then the connection is told to go, its GOAWAY waiting behind the answer.
+        body.send_data(Bytes::from(vec![0; 1 << 20]), false)
+            .unwrap();
+        tokio::time::sleep(QUIET).await;
+        server.shut_down();
+        tokio::time::sleep(QUIET).await;
+        peer.send(&h2_peer::rst_stream(1, code::CANCEL)).await;
+        let heard = tokio::time::timeout(QUIET, poll_fn(|cx| body.poll_reset(cx))).await;
+        assert_eq!(heard.is_ok(), read_on, "{heard:?}");
     }
 }
 
@@ -2480,7 +2679,7 @@ async fn refused_streams_are_not_counted_among_the_resets_a_client_provokes() {
     assert_eq!(goaway_in(&frames), None);
 }
 
-// ===== How much a server decodes before its owner next looks =====
+// ===== How much a connection decodes before its owner next looks =====
 //
 // EdgeRush's vendored h2 reads no frame past an allowance its owner sets (`set_work`), so
 // that a connection with frames waiting gives its turn back rather than decode them all:
@@ -2605,4 +2804,65 @@ async fn a_header_block_spent_part_way_is_finished_with_the_next_allowance() {
     connection.set_work(1);
     let request = accepted(&mut connection).expect("the block finished");
     assert_eq!(request.headers()["x-split"], "abcdef");
+}
+
+/// Polls a client `connection` once with a waker of its own, and says whether the poll woke
+/// it, as [`woke_itself`] does for a server.
+fn client_woke_itself(connection: &mut client::Connection<DuplexStream, Bytes>) -> bool {
+    let counted = std::sync::Arc::new(Counted(std::sync::atomic::AtomicUsize::new(0)));
+    let waker = std::task::Waker::from(std::sync::Arc::clone(&counted));
+    let _ = Pin::new(connection).poll(&mut Context::from_waker(&waker));
+    counted.0.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// A client reads no frame past what its owner allows, as a server does, and wakes its task
+/// to be polled again; given more, it goes on from there. The upstream hop looks at what its
+/// upstream has sent between turns so (03 §9).
+#[tokio::test]
+async fn a_client_reads_no_frame_past_its_work_and_wakes_itself_to_go_on() {
+    let (near, far) = wire();
+    let (_send, mut connection) = within(client::Builder::new().handshake::<_, Bytes>(near))
+        .await
+        .unwrap();
+    let mut peer = {
+        let driving = poll_fn(|cx| {
+            let _ = Pin::new(&mut connection).poll(cx);
+            Poll::<()>::Pending
+        });
+        tokio::select! {
+            (peer, _) = Peer::accept_as_server(far, &[]) => peer,
+            () = driving => unreachable!("the driving never ends"),
+        }
+    };
+    peer.send(&h2_peer::settings_ack()).await;
+    {
+        let driving = poll_fn(|cx| {
+            let _ = Pin::new(&mut connection).poll(cx);
+            Poll::<()>::Pending
+        });
+        tokio::select! {
+            _ = peer.barrier() => {}
+            () = driving => unreachable!("the driving never ends"),
+        }
+    }
+    connection.set_work(3);
+    for n in 0..10u8 {
+        peer.send(&h2_peer::ping([n; 8])).await;
+    }
+    assert!(
+        client_woke_itself(&mut connection),
+        "spent, and left to wait"
+    );
+    assert_eq!(connection.work_left(), 0);
+    assert_eq!(acks_in(&peer.drain_for(QUIET).await), 3);
+    // Spent, it reads nothing more however often it is polled.
+    assert!(client_woke_itself(&mut connection));
+    assert_eq!(acks_in(&peer.drain_for(QUIET).await), 0);
+    connection.set_work(1 << 20);
+    assert!(
+        !client_woke_itself(&mut connection),
+        "woken with nothing to read"
+    );
+    assert_eq!(acks_in(&peer.drain_for(QUIET).await), 7);
+    assert_eq!(connection.work_left(), (1 << 20) - 7);
 }

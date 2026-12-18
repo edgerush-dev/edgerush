@@ -8,6 +8,7 @@ use crate::proto::grant::Grant;
 
 use bytes::Bytes;
 use futures_core::Stream;
+use std::collections::VecDeque;
 use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -50,8 +51,13 @@ where
     /// Pending GOAWAY frames to write.
     go_away: GoAway,
 
-    /// A refused stream to reset before receiving another frame.
-    pending_refusal: Option<StreamId>,
+    // EdgeRush: every refused stream still to be reset, in order, rather than one reset
+    // before another frame is read: the connection reads on while its socket takes none of
+    // them (`owed`).
+    pending_refusals: VecDeque<StreamId>,
+
+    // EdgeRush: see `Config::read_on_owed`.
+    read_on_owed: bool,
 
     /// Ping/pong handler
     ping_pong: PingPong,
@@ -92,6 +98,9 @@ pub(crate) struct Config {
     pub local_error_reset_streams_max: Option<usize>,
     pub settings: frame::Settings,
     pub data_frame_budget: DataFrameBudget,
+    // EdgeRush: whether the connection reads on while replies it owes, or frames of its own,
+    // wait for the socket (`Builder::read_on_owed`); off, it stops reading, as published h2.
+    pub read_on_owed: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -173,7 +182,8 @@ where
                 state: State::Open,
                 error: None,
                 go_away: GoAway::new(),
-                pending_refusal: None,
+                pending_refusals: VecDeque::new(),
+                read_on_owed: config.read_on_owed,
                 ping_pong: PingPong::new(),
                 settings: Settings::new(config.settings),
                 streams,
@@ -223,7 +233,18 @@ where
 
     // EdgeRush: see `server::Connection::held`.
     pub(crate) fn held(&self) -> usize {
-        self.codec.held() + self.inner.streams.held()
+        self.codec.held() + self.inner.streams.held() + self.owed_held()
+    }
+
+    // EdgeRush: see `client::Connection::owed_held`.
+    pub(crate) fn owed_held(&self) -> usize {
+        self.inner.ping_pong.owed_held()
+            + self.inner.pending_refusals.capacity() * std::mem::size_of::<StreamId>()
+    }
+
+    // EdgeRush: see `server::Connection::owed`.
+    pub(crate) fn owed(&self) -> usize {
+        self.inner.ping_pong.owed() + self.inner.settings.owed() + self.inner.pending_refusals.len()
     }
 
     // EdgeRush: see `server::Connection::set_grant`.
@@ -261,24 +282,46 @@ where
         self.inner.streams.num_wired_streams()
     }
 
-    /// Returns `Ready` when the connection is ready to receive a frame.
+    /// Writes what the connection owes and its own frames waiting, as far as the socket
+    /// takes them.
     ///
     /// Returns `Error` as this may raise errors that are caused by delayed
     /// processing of received frames.
+    // EdgeRush: always `Ready` but for an error. Published h2 wrote each before reading
+    // another frame and read nothing more while its socket took none, so a peer that stopped
+    // reading and sent one PING stopped its connection reading; what it sent next waited in
+    // the socket, counted by nobody. What is not written now stays queued, counted
+    // (`held`, `owed`), and the flush that found the socket full wakes the connection once
+    // it takes more. One kind waits for the one before it, in the order published h2 wrote
+    // them.
     fn poll_ready(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
         let _e = self.inner.span.enter();
         let span = tracing::trace_span!("poll_ready");
         let _e = span.enter();
-        // The order of these calls don't really matter too much
-        ready!(self.inner.ping_pong.send_pending_pong(cx, &mut self.codec))?;
-        ready!(self.inner.ping_pong.send_pending_ping(cx, &mut self.codec))?;
-        ready!(self
+        // EdgeRush: what is owed, and frames of its own, written as the socket takes them; the
+        // refusals once the rest is out, in published h2's order.
+        let unwritten = self
             .inner
-            .settings
-            .poll_send(cx, &mut self.codec, &mut self.inner.streams))?;
-        if let Some(id) = self.inner.pending_refusal {
-            // Keep the refusal pending if making room requires socket progress.
-            ready!(self.codec.poll_ready(cx))?;
+            .ping_pong
+            .send_pending_pong(cx, &mut self.codec)?
+            .is_pending()
+            || self
+                .inner
+                .ping_pong
+                .send_pending_ping(cx, &mut self.codec)?
+                .is_pending()
+            || self
+                .inner
+                .settings
+                .poll_send(cx, &mut self.codec)?
+                .is_pending();
+        if unwritten {
+            return self.ready_unless_stopped();
+        }
+        while let Some(&id) = self.inner.pending_refusals.front() {
+            if self.codec.poll_ready(cx)?.is_pending() {
+                break;
+            }
             // EdgeRush: a refusal is not counted among the resets the peer provokes
             // (`max_local_error_reset_streams`), as published h2 0.4.20 counts it. One for the
             // stream limit is judged by its own count (`server::Connection::refused`), one
@@ -286,10 +329,28 @@ where
             self.codec
                 .buffer(frame::Reset::new(id, Reason::REFUSED_STREAM).into())
                 .expect("invalid RST_STREAM frame");
-            self.inner.pending_refusal = None;
+            self.inner.pending_refusals.pop_front();
+        }
+        // EdgeRush: the queue's room given back once it is empty, as the acks' is.
+        if self.inner.pending_refusals.is_empty() && self.inner.pending_refusals.capacity() > 0 {
+            self.inner.pending_refusals = VecDeque::new();
+        }
+        if !self.inner.pending_refusals.is_empty() {
+            return self.ready_unless_stopped();
         }
 
         Poll::Ready(Ok(()))
+    }
+
+    // EdgeRush: something waits for the socket: reading goes on only if the owner has it read
+    // on (`Config::read_on_owed`); otherwise the connection reads nothing more until it is
+    // written, as published h2 does, the socket's readiness having woken it.
+    fn ready_unless_stopped(&self) -> Poll<Result<(), Error>> {
+        if self.inner.read_on_owed {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
     }
 
     /// Send any pending GOAWAY frames.
@@ -418,24 +479,40 @@ where
             // The order here matters:
             // - poll_go_away may buffer a graceful shutdown GOAWAY frame
             // - If it has, we've also added a PING to be sent in poll_ready
-            if let Some(reason) = ready!(self.poll_go_away(cx)?) {
-                if self.inner.go_away.should_close_now() {
-                    if self.inner.go_away.is_user_initiated() {
-                        // A user initiated abrupt shutdown shouldn't return
-                        // the same error back to the user.
-                        return Poll::Ready(Ok(()));
-                    } else {
-                        return Poll::Ready(Err(Error::library_go_away(reason)));
+            // EdgeRush: a graceful GOAWAY the socket does not take yet stops nothing where the
+            // owner has the connection read on; what follows it waits for it (the shutdown PING
+            // among it). One that closes the connection now waits, as published h2 has it, and
+            // every one waits where it is not read on.
+            let go_away_unwritten = match self.poll_go_away(cx)? {
+                Poll::Ready(Some(reason)) => {
+                    if self.inner.go_away.should_close_now() {
+                        if self.inner.go_away.is_user_initiated() {
+                            // A user initiated abrupt shutdown shouldn't return
+                            // the same error back to the user.
+                            return Poll::Ready(Ok(()));
+                        } else {
+                            return Poll::Ready(Err(Error::library_go_away(reason)));
+                        }
                     }
+                    // Only NO_ERROR should be waiting for idle
+                    debug_assert_eq!(
+                        reason,
+                        Reason::NO_ERROR,
+                        "graceful GOAWAY should be NO_ERROR"
+                    );
+                    false
                 }
-                // Only NO_ERROR should be waiting for idle
-                debug_assert_eq!(
-                    reason,
-                    Reason::NO_ERROR,
-                    "graceful GOAWAY should be NO_ERROR"
-                );
+                Poll::Ready(None) => false,
+                Poll::Pending
+                    if self.inner.go_away.should_close_now() || !self.inner.read_on_owed =>
+                {
+                    return Poll::Pending;
+                }
+                Poll::Pending => true,
+            };
+            if !go_away_unwritten {
+                ready!(self.poll_ready(cx))?;
             }
-            ready!(self.poll_ready(cx))?;
 
             match self
                 .inner
@@ -450,8 +527,7 @@ where
                     )?;
                 }
                 ReceivedFrame::Refused(id) => {
-                    debug_assert!(self.inner.pending_refusal.is_none());
-                    self.inner.pending_refusal = Some(id);
+                    self.inner.pending_refusals.push_back(id);
                 }
                 ReceivedFrame::Continue => (),
                 ReceivedFrame::Done => {

@@ -25,7 +25,7 @@ use crate::grpc::call::Call;
 use crate::h2_stream::H2Stream;
 use crate::interim::Interim;
 use crate::metrics::Answer;
-use crate::received::Received;
+use crate::received::{Account, Received};
 use crate::request_body::RequestBody;
 use crate::storage::{Charge, Storage};
 use crate::unread::HeldBack;
@@ -186,6 +186,10 @@ impl Settings {
             .reset_stream_duration(std::time::Duration::from_secs(1))
             .max_pending_accept_reset_streams(20)
             .max_local_error_reset_streams(Some(1024))
+            // Read on while the client is owed replies its socket does not take, what it
+            // sends next counted rather than left in the socket; the driver judges what is
+            // owed (03 §9).
+            .read_on_owed(true)
             // WebSocket over HTTP/2 (RFC 8441), announced from the first SETTINGS: h2 has
             // no way to take it back, and RFC 8441 §3 forbids it ([19 §3]).
             //
@@ -421,6 +425,12 @@ async fn drive<S, R, F, B, D>(
             {
                 return Poll::Ready(Next::Refusing);
             }
+            // A client that goes on sending what asks for an answer — PINGs, SETTINGS,
+            // streams to refuse — while it takes none of them: h2 reads on and owes them,
+            // counted, but no healthy client leaves this many owed (03 §9).
+            if connection.owed() > crate::received::OWED {
+                return Poll::Ready(Next::Owing);
+            }
             match accepted {
                 Poll::Ready(accepted) => {
                     turn.accepts -= 1;
@@ -445,6 +455,7 @@ async fn drive<S, R, F, B, D>(
             Next::Resetting => cut(Cut::TooManyResets),
             Next::Refusing => cut(Cut::TooManyRefused),
             Next::Unacknowledged => cut(Cut::SettingsTimeout),
+            Next::Owing => cut(Cut::TooManyOwed),
             Next::Accepted(_) | Next::Idle | Next::Draining => {}
         }
         let (request, send) = match accepted {
@@ -468,6 +479,7 @@ async fn drive<S, R, F, B, D>(
             }
             Next::Unacknowledged => break Closing::Abrupt(::h2::Reason::SETTINGS_TIMEOUT),
             Next::Shed => break Closing::Shed,
+            Next::Owing => break Closing::Owing,
         };
         streams.seen.set(streams.seen.get() + 1);
         // Its head's charge, handed over, and what the stream holds beside it.
@@ -494,15 +506,24 @@ async fn drive<S, R, F, B, D>(
         // regardless.
         Closing::Idle => {
             connection.graceful_shutdown();
-            let _closing = tokio::time::timeout(settings.closing, closed(connection)).await;
+            if let Ok(Some(why)) =
+                tokio::time::timeout(settings.closing, closed(connection, &account)).await
+            {
+                cut(why);
+            }
         }
         Closing::Abrupt(reason) => {
             connection.abrupt_shutdown(reason);
-            let _closing = tokio::time::timeout(settings.closing, closed(connection)).await;
+            if let Ok(Some(why)) =
+                tokio::time::timeout(settings.closing, closed(connection, &account)).await
+            {
+                cut(why);
+            }
         }
-        // Closed to make room: told why if its socket takes the GOAWAY now, and gone either
-        // way, its memory with it, without waiting on a client slow to read.
-        Closing::Shed => {
+        // Closed to make room, or owing a client that does not read: told why if its socket
+        // takes the GOAWAY now, and gone either way, its memory with it, without waiting on
+        // a client slow to read.
+        Closing::Shed | Closing::Owing => {
             connection.abrupt_shutdown(::h2::Reason::ENHANCE_YOUR_CALM);
             poll_fn(|cx| {
                 connection.set_work(WORK);
@@ -525,21 +546,36 @@ fn give_back<T>(cx: &mut std::task::Context<'_>, turn: &mut Turn) -> Poll<T> {
 
 /// Polls a connection told to go until it has closed, a turn's decoding at a time: what its
 /// client still sends is read, as it may finish streams, but no more of it in one turn than
-/// in any other.
-async fn closed<S>(connection: &mut ::h2::server::Connection<S, Outgoing>)
+/// in any other. It is charged what h2 holds as it goes, as it was while it served, and goes
+/// at once, saying why, if it is closed to make room or owes its client more replies than a
+/// healthy one leaves owed, for then its client is not reading (03 §9).
+async fn closed<S>(
+    connection: &mut ::h2::server::Connection<S, Outgoing>,
+    account: &Account,
+) -> Option<Cut>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let _closed = poll_fn(|cx| {
+    poll_fn(|cx| {
         connection.set_work(WORK);
-        let closed = connection.poll_closed(cx);
+        if connection.poll_closed(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        account.drive_with(cx.waker());
+        account.settle(connection.received_unreleased() + connection.held());
+        if account.is_shed() {
+            return Poll::Ready(Some(Cut::Exhausted));
+        }
+        if connection.owed() > crate::received::OWED {
+            return Poll::Ready(Some(Cut::TooManyOwed));
+        }
         // Its decoding spent, h2 has woken the task for the next turn.
-        if closed.is_pending() && connection.work_left() == 0 {
+        if connection.work_left() == 0 {
             gate::defer();
         }
-        closed
+        Poll::Pending
     })
-    .await;
+    .await
 }
 
 /// What a connection's task may still do in its turn before it gives the turn back.
@@ -602,6 +638,9 @@ enum Closing {
     Abrupt(::h2::Reason),
     /// Closed to make room in the worker: at once, waiting on nothing.
     Shed,
+    /// Owing its client more replies than a healthy one leaves owed: at once, waiting on
+    /// nothing, for its client is not reading.
+    Owing,
 }
 
 /// What a connection with no stream open waits for next.
@@ -641,6 +680,8 @@ enum Next<T> {
     OutOfTime,
     /// Closed to make room in the worker's storage: it held the most (15 §3).
     Shed,
+    /// Owing its client more replies than a healthy one leaves owed (`received::OWED`).
+    Owing,
 }
 
 /// How a stream ended, as far as the driver cares.
@@ -2892,5 +2933,366 @@ mod tests {
             );
             assert_eq!(asked.get(), 0, "an unfinished head reached the core");
         });
+    }
+
+    /// What a client that stops reading is owed (03 §9): h2 reads on while the socket takes
+    /// none of the replies, counted, and the connection is closed once it owes more than
+    /// [`crate::received::OWED`].
+    mod owed {
+        use super::*;
+        use crate::h2_peer::{self, Peer, code, flag, kind};
+        use std::pin::Pin;
+        use tokio::io::DuplexStream;
+
+        /// Room each way in the pipe: a client that reads nothing fills it at once.
+        const ROOM: usize = 4096;
+
+        /// PINGs that fill what the server writes into before anything is owed: its write
+        /// buffer (16 KiB, ~960 acks) and the pipe's room.
+        const FILLING: usize = 1_200;
+
+        struct Owing {
+            peer: Peer<DuplexStream>,
+            drain: Rc<Drain>,
+            storage: Rc<Storage>,
+            told: Rc<RefCell<Vec<Cut>>>,
+            ended: Rc<Cell<bool>>,
+        }
+
+        /// A connection served with `settings` on a pipe of [`ROOM`] each way, `respond`
+        /// answering its requests; its client opened it with `parameters`, read and
+        /// acknowledged the server's settings, and from then on reads nothing.
+        async fn owing<R, F, B>(settings: Settings, parameters: &[(u16, u32)], respond: R) -> Owing
+        where
+            R: Fn(Request<RequestBody>, Interim) -> F + 'static,
+            F: Future<Output = Answered<B>> + 'static,
+            B: Body<Data = Bytes> + HeldBack + 'static,
+            B::Error: Into<Box<dyn StdError + Send + Sync>>,
+        {
+            let storage = Storage::new(crate::storage::LIMIT);
+            let (near, far) = tokio::io::duplex(ROOM);
+            let told = Rc::new(RefCell::new(Vec::new()));
+            let drain = Rc::new(Drain::default());
+            let ended = Rc::new(Cell::new(false));
+            let (serving, telling) = (Rc::clone(&storage), Rc::clone(&told));
+            let (draining, ending) = (Rc::clone(&drain), Rc::clone(&ended));
+            tokio::task::spawn_local(async move {
+                if let Ok(mut connection) = settings.builder().handshake::<_, Outgoing>(near).await
+                {
+                    let received = Received::new(Rc::clone(&serving));
+                    drive(
+                        &mut connection,
+                        settings,
+                        serving,
+                        &received,
+                        Rc::new(|| HttpDate::from_unix(0)),
+                        draining,
+                        Rc::new(respond),
+                        move |why| telling.borrow_mut().push(why),
+                        |_, _| {},
+                    )
+                    .await;
+                }
+                ending.set(true);
+            });
+            let mut peer = Peer::open_as_client(far, parameters).await;
+            within(peer.until(|frame| frame.kind == kind::SETTINGS && !frame.has(flag::ACK))).await;
+            peer.send(&h2_peer::settings_ack()).await;
+            Owing {
+                peer,
+                drain,
+                storage,
+                told,
+                ended,
+            }
+        }
+
+        /// Sends `count` PINGs, numbered from `from`.
+        async fn pings(peer: &mut Peer<DuplexStream>, from: u64, count: u64) {
+            for n in from..from + count {
+                peer.send(&h2_peer::ping(n.to_be_bytes())).await;
+            }
+        }
+
+        async fn until(done: impl Fn() -> bool) {
+            within(async {
+                while !done() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+        }
+
+        /// What a test's core answers with: never, here.
+        type Answering = Pin<Box<dyn Future<Output = Answered<Full<Bytes>>>>>;
+
+        /// A core that counts what it is asked and never answers; `dropped` is set when a
+        /// request's future is let go of.
+        fn counting(
+            asked: &Rc<Cell<usize>>,
+            dropped: &Rc<Cell<bool>>,
+        ) -> impl Fn(Request<RequestBody>, Interim) -> Answering + use<> {
+            struct Dropped(Rc<Cell<bool>>);
+            impl Drop for Dropped {
+                fn drop(&mut self) {
+                    self.0.set(true);
+                }
+            }
+            let (asked, dropped) = (Rc::clone(asked), Rc::clone(dropped));
+            move |_, _| {
+                asked.set(asked.get() + 1);
+                let guard = Dropped(Rc::clone(&dropped));
+                Box::pin(async move {
+                    let _guard = guard;
+                    std::future::pending().await
+                })
+            }
+        }
+
+        /// A client that stops reading and goes on sending PINGs is read on: their acks are
+        /// owed, and a request it sends after them reaches the core. Fewer than a thousand
+        /// owed leave it open. (What they hold is counted in what h2 holds, which the driver
+        /// charges: `what_a_connection_owes_is_held_while_it_waits_and_given_back_once_written`.)
+        #[test]
+        fn a_client_that_stops_reading_is_read_on_its_replies_owed() {
+            locally(async {
+                let (asked, dropped) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+                let mut owing = owing(Settings::default(), &[], counting(&asked, &dropped)).await;
+                pings(&mut owing.peer, 0, FILLING as u64 + 500).await;
+                owing
+                    .peer
+                    .send(&h2_peer::headers(1, h2_peer::request("GET", "/"), true))
+                    .await;
+                until(|| asked.get() == 1).await;
+                assert!(owing.told.borrow().is_empty(), "{:?}", owing.told.borrow());
+            });
+        }
+
+        /// A client that goes on past a thousand replies owed is closed, as `too_many_owed`.
+        #[test]
+        fn a_client_owed_more_than_a_thousand_replies_is_closed() {
+            locally(async {
+                let (asked, dropped) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+                let mut owing = owing(Settings::default(), &[], counting(&asked, &dropped)).await;
+                let ended = Rc::clone(&owing.ended);
+                within(async {
+                    let mut n = 0_u64;
+                    while !ended.get() {
+                        owing
+                            .peer
+                            .send_if_open(&h2_peer::ping(n.to_be_bytes()))
+                            .await;
+                        n += 1;
+                        assert!(n < 100_000, "never closed");
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await;
+                assert_eq!(*owing.told.borrow(), [Cut::TooManyOwed]);
+            });
+        }
+
+        /// An answer's body that says when it has been taken to its end, which h2 lets the
+        /// writer do only once its stream's window has room for it.
+        struct Watched {
+            data: Option<Bytes>,
+            ended: Rc<Cell<bool>>,
+        }
+
+        impl HeldBack for Watched {}
+
+        impl Body for Watched {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+                let this = self.get_mut();
+                match this.data.take() {
+                    Some(data) => Poll::Ready(Some(Ok(http_body::Frame::data(data)))),
+                    None => {
+                        this.ended.set(true);
+                        Poll::Ready(None)
+                    }
+                }
+            }
+        }
+
+        /// A client's SETTINGS take effect as they arrive, their acknowledgement owed while it
+        /// reads nothing, and a request it sends after them reaches the core: an answer
+        /// waiting on a stream window of nothing goes once SETTINGS give its window room.
+        /// Once it reads again, every acknowledgement owed is there.
+        #[test]
+        fn a_clients_settings_take_effect_as_they_arrive_their_ack_owed() {
+            const INITIAL_WINDOW_SIZE: u16 = 4;
+            locally(async {
+                let (asked, sent) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+                let (asking, sending) = (Rc::clone(&asked), Rc::clone(&sent));
+                let respond = move |_: Request<RequestBody>, _: Interim| {
+                    asking.set(asking.get() + 1);
+                    let ended = Rc::clone(&sending);
+                    async move {
+                        Answered::Map(Response::new(Watched {
+                            data: Some(Bytes::from_static(b"ok")),
+                            ended,
+                        }))
+                    }
+                };
+                let mut owing =
+                    owing(Settings::default(), &[(INITIAL_WINDOW_SIZE, 0)], respond).await;
+                pings(&mut owing.peer, 0, FILLING as u64).await;
+                owing
+                    .peer
+                    .send(&h2_peer::headers(1, h2_peer::request("GET", "/"), true))
+                    .await;
+                until(|| asked.get() == 1).await;
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(!sent.get(), "sent with no window");
+                owing
+                    .peer
+                    .send(&h2_peer::settings(&[(INITIAL_WINDOW_SIZE, 65_535)]))
+                    .await;
+                owing
+                    .peer
+                    .send(&h2_peer::headers(3, h2_peer::request("GET", "/"), true))
+                    .await;
+                until(|| sent.get() && asked.get() == 2).await;
+                // Read again: both its SETTINGS are acknowledged, the first and the one owed.
+                let frames = owing.peer.drain_for(Duration::from_millis(500)).await;
+                let acks = frames
+                    .iter()
+                    .filter(|frame| frame.kind == kind::SETTINGS && frame.has(flag::ACK))
+                    .count();
+                assert_eq!(acks, 2);
+            });
+        }
+
+        /// Streams refused while the client reads nothing are each reset once it reads
+        /// again, not only the last.
+        #[test]
+        fn every_stream_refused_while_the_client_reads_nothing_is_reset_once_it_reads() {
+            locally(async {
+                let (asked, dropped) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+                let settings = Settings {
+                    streams: 1,
+                    ..Settings::default()
+                };
+                let mut owing = owing(settings, &[], counting(&asked, &dropped)).await;
+                owing
+                    .peer
+                    .send(&h2_peer::headers(1, h2_peer::request("GET", "/"), true))
+                    .await;
+                until(|| asked.get() == 1).await;
+                pings(&mut owing.peer, 0, FILLING as u64).await;
+                for id in [3, 5, 7] {
+                    owing
+                        .peer
+                        .send(&h2_peer::headers(id, h2_peer::request("GET", "/"), true))
+                        .await;
+                }
+                let frames = owing.peer.drain_for(Duration::from_millis(500)).await;
+                let refused: Vec<u32> = frames
+                    .iter()
+                    .filter(|frame| {
+                        frame.kind == kind::RST_STREAM && frame.reset() == code::REFUSED_STREAM
+                    })
+                    .map(|frame| frame.stream)
+                    .collect();
+                assert_eq!(refused, [3, 5, 7]);
+            });
+        }
+
+        /// A graceful GOAWAY the socket does not take yet stops nothing: a client that reads
+        /// nothing as the connection drains still has its streams' resets read.
+        #[test]
+        fn a_graceful_goaway_the_socket_does_not_take_stops_no_reading() {
+            locally(async {
+                let (asked, dropped) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+                let mut owing = owing(Settings::default(), &[], counting(&asked, &dropped)).await;
+                owing
+                    .peer
+                    .send(&h2_peer::headers(1, h2_peer::request("GET", "/"), true))
+                    .await;
+                until(|| asked.get() == 1).await;
+                pings(&mut owing.peer, 0, FILLING as u64).await;
+                owing.drain.start();
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+                owing.peer.send(&h2_peer::rst_stream(1, code::CANCEL)).await;
+                until(|| dropped.get()).await;
+            });
+        }
+
+        /// A connection with no stream open, told to go gracefully at once and given long to
+        /// close: its client has read the GOAWAY and from then on reads nothing, so that what
+        /// ends the connection sooner is what it does as it closes.
+        async fn told_to_go() -> Owing {
+            let settings = Settings {
+                keep_alive: Duration::from_millis(100),
+                closing: Duration::from_secs(60),
+                ..Settings::default()
+            };
+            let (asked, dropped) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+            let mut owing = owing(settings, &[], counting(&asked, &dropped)).await;
+            within(owing.peer.until(|frame| frame.kind == kind::GOAWAY)).await;
+            owing
+        }
+
+        /// Sends PINGs until the connection has ended.
+        async fn pinging_until_ended(owing: &mut Owing) {
+            let ended = Rc::clone(&owing.ended);
+            within(async {
+                let mut n = 0_u64;
+                while !ended.get() {
+                    owing
+                        .peer
+                        .send_if_open(&h2_peer::ping(n.to_be_bytes()))
+                        .await;
+                    n += 1;
+                    assert!(n < 100_000, "never closed");
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+        }
+
+        /// A client owed more than a thousand replies as its connection closes is closed then,
+        /// as `too_many_owed`, not read on for the closing's time.
+        #[test]
+        fn a_client_owed_more_than_a_thousand_replies_as_it_closes_is_closed() {
+            locally(async {
+                let mut owing = told_to_go().await;
+                pinging_until_ended(&mut owing).await;
+                assert_eq!(*owing.told.borrow(), [Cut::TooManyOwed]);
+            });
+        }
+
+        /// What a connection owes as it closes is charged, as it was while it served.
+        #[test]
+        fn what_a_closing_connection_owes_is_charged() {
+            locally(async {
+                let mut owing = told_to_go().await;
+                let base = owing.storage.used();
+                pings(&mut owing.peer, 0, FILLING as u64 + 500).await;
+                let storage = Rc::clone(&owing.storage);
+                until(|| storage.used() >= base + 2048).await;
+            });
+        }
+
+        /// A connection closed to make room as it closes goes at once, as `exhausted`.
+        #[test]
+        fn a_closing_connection_closed_to_make_room_goes_at_once() {
+            locally(async {
+                let mut owing = told_to_go().await;
+                let _rest = owing.storage.reserve(owing.storage.room()).expect("room");
+                pinging_until_ended(&mut owing).await;
+                assert_eq!(*owing.told.borrow(), [Cut::Exhausted]);
+            });
+        }
     }
 }

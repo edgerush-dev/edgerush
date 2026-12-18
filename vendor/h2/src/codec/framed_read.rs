@@ -146,8 +146,8 @@ impl<T> FramedRead<T> {
     }
 }
 
-/// EdgeRush: decoding without limit, as published h2 does: a client's, and a server's whose
-/// owner never sets one.
+/// EdgeRush: decoding without limit, as published h2 does: a connection's whose owner never
+/// sets one.
 const UNLIMITED_WORK: usize = usize::MAX;
 
 /// EdgeRush: what decoding the frame `bytes` counts for (`FramedRead::set_work`): one, and

@@ -1596,3 +1596,88 @@ async fn refusing_the_first_stream() -> (SocketAddr, Rc<Cell<usize>>, Rc<RefCell
     });
     (scripted_h2_upstream(script).await, asked, bodies)
 }
+
+/// An HTTP/2 upstream that stops reading and goes on sending PINGs is read on, the acks
+/// owed charged to the worker's storage, and let go of once it is owed more than a
+/// thousand: its connection goes, and the request on it is answered 502 rather than left
+/// waiting (03 §9). It is read a turn's decoding at a time, so it goes owing no more than
+/// a turn's past the thousand, however much it has sent.
+#[tokio::test]
+async fn an_http2_upstream_that_stops_reading_and_pings_on_is_let_go_past_a_thousand_owed() {
+    use crate::h2_peer::{self, Peer, kind};
+    use tokio::io::AsyncWriteExt;
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = socket.local_addr().unwrap();
+            let pinging = Rc::new(Cell::new(false));
+            let started = Rc::clone(&pinging);
+            let _accepting = tokio::task::spawn_local(async move {
+                let Ok((stream, _)) = socket.accept().await else {
+                    return;
+                };
+                let (mut peer, _) = Peer::accept_as_server(stream, &[]).await;
+                let _asked = peer.until(|frame| frame.kind == kind::HEADERS).await;
+                // From now on nothing is read: PINGs until the connection goes, bounded, and
+                // the connection kept open after, so that only the proxy ends it. Written ten
+                // thousand at a time, so that as many wait in the socket at once as a peer
+                // of its own machine's would put there between two of the proxy's turns.
+                started.set(true);
+                let io = peer.io_mut();
+                let pings: Vec<u8> = (0..10_000_u64)
+                    .flat_map(|n| h2_peer::ping(n.to_be_bytes()).encode())
+                    .collect();
+                for _ in 0..20 {
+                    if io.write_all(&pings).await.is_err() {
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+            let (front, worker) = serving_worker_to_h2(upstream, H1Limits::default()).await;
+            let storage = Rc::clone(worker.blocks.borrow().storage());
+            // What is charged once the upstream starts its PINGs, and the most charged after.
+            // The watcher wakes itself to look again, as the connection does between its
+            // turns, so that it looks between them: `yield_now` would wait for the runtime's
+            // next look for I/O, which the connection's turns do not wait for.
+            let (base, most) = (Rc::new(Cell::new(None)), Rc::new(Cell::new(0)));
+            let (basing, watching) = (Rc::clone(&base), Rc::clone(&most));
+            let _watching = tokio::task::spawn_local(async move {
+                loop {
+                    if pinging.get() {
+                        if basing.get().is_none() {
+                            basing.set(Some(storage.used()));
+                        }
+                        watching.set(watching.get().max(storage.used()));
+                    }
+                    let mut looked = false;
+                    std::future::poll_fn(|cx| {
+                        if std::mem::replace(&mut looked, true) {
+                            return Poll::Ready(());
+                        }
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    })
+                    .await;
+                }
+            });
+            let answer = within(h1_answer(front, CLOSING_GET)).await;
+            assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+            let base = base.get().unwrap();
+            assert!(
+                most.get() >= base + 4096,
+                "{base} charged as the PINGs began, at most {} after",
+                most.get()
+            );
+            // The acks' queue, 8 bytes an ack, has room for 2,048 once past a thousand: a
+            // connection read to the end of what waits in its socket in one turn would owe
+            // tens of thousands.
+            assert!(
+                most.get() <= base + 32 * 1024,
+                "{base} charged as the PINGs began, {} at most after",
+                most.get()
+            );
+        })
+        .await;
+}

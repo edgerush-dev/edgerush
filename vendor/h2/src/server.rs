@@ -263,6 +263,9 @@ pub struct Builder {
     ///
     /// When this gets exhausted, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
     data_frame_budget: proto::DataFrameBudget,
+
+    // EdgeRush: see `Builder::read_on_owed`.
+    read_on_owed: bool,
 }
 
 /// Send a response back to the client
@@ -584,9 +587,9 @@ where
 
     /// What the connection holds of what its peer sent besides its DATA, by allocation: its
     /// streams' places and its queues' room (which never shrink), the decoded heads and
-    /// trailers waiting to be taken, a header block still being put together, and the HPACK
-    /// decoder's buffer and table. A head taken by [`accept`](Connection::accept) leaves
-    /// it, by what [`head_held`] says of it.
+    /// trailers waiting to be taken, a header block still being put together, the HPACK
+    /// decoder's buffer and table, and the replies [`owed`](Connection::owed). A head taken
+    /// by [`accept`](Connection::accept) leaves it, by what [`head_held`] says of it.
     ///
     /// Added by EdgeRush's vendored copy; not in h2 as published.
     pub fn held(&self) -> usize {
@@ -612,6 +615,17 @@ where
     /// Added by EdgeRush's vendored copy; not in h2 as published.
     pub fn wanted(&self) -> usize {
         self.connection.wanted()
+    }
+
+    /// The replies the connection owes its peer and has not yet written: PING acks,
+    /// SETTINGS acks and streams refused with REFUSED_STREAM. The connection reads on while
+    /// its socket takes none of them, so that a peer that stops reading cannot stop it
+    /// reading; what they hold is in [`held`](Connection::held). For the owner to judge a
+    /// peer that goes on sending what it does not take the answers to.
+    ///
+    /// Added by EdgeRush's vendored copy; not in h2 as published.
+    pub fn owed(&self) -> usize {
+        self.connection.owed()
     }
 
     /// The streams the peer opened that were refused with REFUSED_STREAM for the
@@ -785,7 +799,23 @@ impl Builder {
             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
             data_frame_budget: proto::DataFrameBudget::Auto,
+            read_on_owed: false,
         }
+    }
+
+    /// Sets whether the connection reads on while replies it owes its peer — PING and
+    /// SETTINGS acks, refused streams — or frames of its own wait for the socket to take
+    /// them. Off, as published h2 has it, it reads nothing more until they are written, so
+    /// that a peer that stops reading stops it, what it sends next waiting in the socket. On,
+    /// it queues them and reads on, and its owner counts what it owes (`owed`) and closes a
+    /// connection owing too many: h2 itself sets no limit.
+    ///
+    /// Default value: `false`.
+    ///
+    /// Added by EdgeRush's vendored copy; not in h2 as published.
+    pub fn read_on_owed(&mut self, enabled: bool) -> &mut Self {
+        self.read_on_owed = enabled;
+        self
     }
 
     /// Indicates the initial window size (in octets) for stream-level
@@ -1657,6 +1687,7 @@ where
                                 .local_max_error_reset_streams,
                             settings: self.builder.settings.clone(),
                             data_frame_budget: self.builder.data_frame_budget,
+                            read_on_owed: self.builder.read_on_owed,
                         },
                     );
 

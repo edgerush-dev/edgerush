@@ -1917,9 +1917,10 @@ impl Metrics {
         let help = "HTTP/2 and HTTP/3 connections the gateway closed with what was under way \
                     on them, by why: drained at the drain's bound, for the worker's storage \
                     running out (exhausted), for their clients' resets, or for their \
-                    clients going on opening streams past their limit (too_many_refused), or \
+                    clients going on opening streams past their limit (too_many_refused), \
                     for their clients not acknowledging their settings in time \
-                    (settings_timeout).";
+                    (settings_timeout), or for their clients going on sending what asks for \
+                    an answer while taking none of the answers (too_many_owed).";
         scrape.family(name, Kind::Counter, help);
         for (listener, series) in listeners() {
             for (position, why) in Cut::ALL.iter().enumerate() {

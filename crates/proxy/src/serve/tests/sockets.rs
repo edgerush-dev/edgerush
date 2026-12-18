@@ -1011,3 +1011,49 @@ async fn under_a_memory_limit_a_websocket_side_held_back_is_charged() {
         })
         .await;
 }
+
+/// A client's HTTP/2 connection closed for owing it more than a thousand replies it takes
+/// none of is reset as it closes: the client is not reading, and an orderly close would wait
+/// on it. The scrape says why it went.
+#[tokio::test]
+async fn an_http2_connection_owing_its_client_too_many_replies_is_reset() {
+    use crate::h2_peer::{self, Peer, flag, kind};
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _) = counting_upstream().await;
+            let worker = worker_for(&everything_config(upstream));
+            let (client, kept) = handed(&worker).await;
+            // Marked, as every socket a worker serves a client on is from its listener (03 §9):
+            // without the mark the kernel would take megabytes of acks before any is owed.
+            crate::sockets::mark(socket2::SockRef::from(&kept));
+            let mut peer = Peer::open_as_client(client, &[]).await;
+            within(peer.until(|frame| frame.kind == kind::SETTINGS && !frame.has(flag::ACK)))
+                .await;
+            peer.send(&h2_peer::settings_ack()).await;
+            // Nothing read from here: PINGs until the worker lets the connection go.
+            let io = peer.io_mut();
+            within(async {
+                for n in 0..200_000_u64 {
+                    if linger(&kept) == Some(Duration::ZERO)
+                        || io
+                            .write_all(&h2_peer::ping(n.to_be_bytes()).encode())
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+            .await;
+            until(|| linger(&kept) == Some(Duration::ZERO)).await;
+            let scrape = worker.proxy().metrics();
+            assert!(
+                scrape.contains(
+                    "edgerush_listener_connections_closed_total{listener=\"web\",reason=\"too_many_owed\"} 1\n"
+                ),
+                "{scrape}"
+            );
+        })
+        .await;
+}

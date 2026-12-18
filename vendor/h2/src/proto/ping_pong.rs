@@ -4,6 +4,7 @@ use crate::proto::{self, PingPayload};
 
 use atomic_waker::AtomicWaker;
 use bytes::Buf;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -14,7 +15,9 @@ use tokio::io::AsyncWrite;
 #[derive(Debug)]
 pub(crate) struct PingPong {
     pending_ping: Option<PendingPing>,
-    pending_pong: Option<PingPayload>,
+    // EdgeRush: every PING's ack owed, in order, rather than one: the connection reads on
+    // while its socket takes none of them (`proto::Connection::owed`).
+    pending_pongs: VecDeque<PingPayload>,
     user_pings: Option<UserPingsRx>,
 }
 
@@ -64,7 +67,7 @@ impl PingPong {
     pub(crate) fn new() -> Self {
         PingPong {
             pending_ping: None,
-            pending_pong: None,
+            pending_pongs: VecDeque::new(),
             user_pings: None,
         }
     }
@@ -95,10 +98,7 @@ impl PingPong {
 
     /// Process a ping
     pub(crate) fn recv_ping(&mut self, ping: Ping) -> ReceivedPing {
-        // The caller should always check that `send_pongs` returns ready before
-        // calling `recv_ping`.
-        assert!(self.pending_pong.is_none());
-
+        // EdgeRush: a PING is read while acks are still owed; its own joins them.
         if ping.is_ack() {
             if let Some(pending) = self.pending_ping.take() {
                 if &pending.payload == ping.payload() {
@@ -129,7 +129,7 @@ impl PingPong {
             ReceivedPing::Unknown
         } else {
             // Save the ping's payload to be sent as an acknowledgement.
-            self.pending_pong = Some(ping.into_payload());
+            self.pending_pongs.push_back(ping.into_payload());
             ReceivedPing::MustAck
         }
     }
@@ -144,17 +144,32 @@ impl PingPong {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        if let Some(pong) = self.pending_pong.take() {
+        // EdgeRush: as many as the socket takes, the rest kept for when it takes more; the
+        // queue's room given back once it is empty, so that a connection owing nothing holds
+        // nothing for it.
+        while let Some(&pong) = self.pending_pongs.front() {
             if !dst.poll_ready(cx)?.is_ready() {
-                self.pending_pong = Some(pong);
                 return Poll::Pending;
             }
 
             dst.buffer(Ping::pong(pong).into())
                 .expect("invalid pong frame");
+            self.pending_pongs.pop_front();
+        }
+        if self.pending_pongs.capacity() > 0 {
+            self.pending_pongs = VecDeque::new();
         }
 
         Poll::Ready(Ok(()))
+    }
+
+    // EdgeRush: how many PING acks are owed, and the room kept for them.
+    pub(crate) fn owed(&self) -> usize {
+        self.pending_pongs.len()
+    }
+
+    pub(crate) fn owed_held(&self) -> usize {
+        self.pending_pongs.capacity() * std::mem::size_of::<PingPayload>()
     }
 
     /// Send any pending pings.
