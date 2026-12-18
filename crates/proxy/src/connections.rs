@@ -49,10 +49,12 @@
 //! (Windows, by default) window scaling and SACK for its connection's life
 //! ([03 §9](../../../docs/03-data-plane.md)).
 
+use crate::pod_sockets::PodSockets;
 use crate::share::over_share;
 use edgerush_config::memory::{CONNECTION_COST, QUIC_CONNECTION_COST, UDP_SESSION_COST};
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::sync::Notify;
 
 /// The deepest backlog a TCP listener's socket is given, and the one it keeps where no
@@ -187,6 +189,9 @@ pub struct Loads {
     backlogs: Vec<AtomicUsize>,
     /// For every worker, what tells it its backlog may have changed since.
     backlog_changed: Vec<Notify>,
+    /// The pod's socket memory, where it is counted: under a memory limit, from the
+    /// cgroup's `memory.stat` (03 §9).
+    sockets: OnceLock<PodSockets>,
 }
 
 impl Loads {
@@ -220,7 +225,24 @@ impl Loads {
             tcp_listening: AtomicUsize::new(0),
             backlogs: counted(workers),
             backlog_changed: (0..workers).map(|_| Notify::new()).collect(),
+            sockets: OnceLock::new(),
         })
+    }
+
+    /// Has the workers count the pod's socket memory as the cgroup's `memory.stat`, `stat`,
+    /// says it, past what they charge for their sockets (03 §9). Only under a memory limit,
+    /// and only once: says whether it is counted from now on.
+    pub fn count_sockets(&self, stat: PathBuf) -> bool {
+        self.memory.is_some()
+            && self
+                .sockets
+                .set(PodSockets::new(stat, self.held.len()))
+                .is_ok()
+    }
+
+    /// The pod's socket memory, where it is counted.
+    pub fn sockets(&self) -> Option<&PodSockets> {
+        self.sockets.get()
     }
 
     /// How many of the slots are listeners' from now on.
@@ -961,6 +983,20 @@ mod tests {
                 .all(|charged| charged.load(Ordering::Relaxed) == 0)
         );
         assert_eq!(loads.holding.load(Ordering::Relaxed), 0);
+    }
+
+    /// The pod's socket memory is counted only under a memory limit, and the first `stat`
+    /// given is the one read.
+    #[test]
+    fn the_pods_socket_memory_is_counted_only_under_a_memory_limit() {
+        let stat = PathBuf::from("memory.stat");
+        let unlimited = Loads::new(2, 8, None, 1);
+        assert!(!unlimited.count_sockets(stat.clone()));
+        assert!(unlimited.sockets().is_none());
+        let limited = Loads::new(2, 8, Some(1 << 20), 1);
+        assert!(limited.count_sockets(stat.clone()));
+        assert!(!limited.count_sockets(stat));
+        assert!(limited.sockets().is_some());
     }
 
     /// Without a memory limit nothing is charged, and only the connections count.

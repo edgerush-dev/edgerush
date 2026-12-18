@@ -621,6 +621,9 @@ pub struct Worker {
     /// What the kernel holds unread for its sockets while it does not read them, charged to
     /// its storage (03 §9).
     unread: Rc<crate::unread::Unread>,
+    /// Its part of what the pod's sockets hold past what every worker charges for its
+    /// sockets, charged to its storage where the pod's socket memory is counted (03 §9).
+    sockets: RefCell<crate::storage::Charge>,
     /// What its `udp` listeners read datagrams into, made by the first it serves (24 §4).
     udp_buffer: std::cell::OnceCell<Rc<RefCell<Box<[u8]>>>>,
 }

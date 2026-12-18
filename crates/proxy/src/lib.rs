@@ -94,6 +94,7 @@ mod mirror;
 pub mod places;
 #[cfg(not(feature = "fuzzing"))]
 mod places;
+pub mod pod_sockets;
 // Private, save when the fuzz targets and benchmarks are being built.
 #[cfg(feature = "fuzzing")]
 pub mod proxy_protocol;

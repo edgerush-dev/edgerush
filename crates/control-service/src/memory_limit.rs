@@ -42,13 +42,9 @@ impl Memory {
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn memory() -> Memory {
-    let Ok(cgroups) = std::fs::read_to_string("/proc/self/cgroup") else {
+    let Some(directory) = own_cgroup() else {
         return Memory::NoLimit;
     };
-    let Some(own) = cgroup_of(&cgroups) else {
-        return Memory::NoLimit;
-    };
-    let directory = std::path::Path::new(CGROUPS).join(own.trim_start_matches('/'));
     let read = |file: &str| {
         std::fs::read_to_string(directory.join(file))
             .ok()
@@ -62,6 +58,29 @@ pub fn memory() -> Memory {
 #[must_use]
 pub fn memory() -> Memory {
     Memory::NoLimit
+}
+
+/// Where the process's own cgroup (Linux, cgroup v2) says what memory it holds, its
+/// sockets' among it: its `memory.stat`. Nothing is read here.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn memory_stat() -> Option<std::path::PathBuf> {
+    own_cgroup().map(|directory| directory.join("memory.stat"))
+}
+
+/// There are no cgroups to read.
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub fn memory_stat() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// The process's own cgroup's directory, if it is in a cgroup v2.
+#[cfg(target_os = "linux")]
+fn own_cgroup() -> Option<std::path::PathBuf> {
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let own = cgroup_of(&cgroups)?;
+    Some(std::path::Path::new(CGROUPS).join(own.trim_start_matches('/')))
 }
 
 /// The process's cgroup v2 path in what `/proc/self/cgroup` says: the line `0::<path>`,
@@ -185,5 +204,19 @@ mod tests {
             lower(file("memory.max"), file("memory.high"))
         });
         assert_eq!(memory(), expected);
+    }
+
+    /// The `memory.stat` given is the process's own cgroup's, beside its limits, where it is
+    /// in a cgroup v2.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pods_memory_stat_is_its_own_cgroups() {
+        let cgroups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let expected = cgroup_of(&cgroups).map(|own| {
+            std::path::Path::new(CGROUPS)
+                .join(own.trim_start_matches('/'))
+                .join("memory.stat")
+        });
+        assert_eq!(memory_stat(), expected);
     }
 }

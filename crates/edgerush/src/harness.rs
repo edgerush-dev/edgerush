@@ -616,6 +616,12 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
     }
     // Every worker runs on a thread of its own, which stays for as long as the process.
     let running = per_core::start(&proxy, sockets, accept, limits, connections, &stopping)?;
+    // What the pod's sockets hold past the workers' own charges, under a memory limit: taken
+    // up by the workers at their next sweep (03 §9).
+    let pod_sockets = crate::limits::pod_sockets(memory);
+    if let Some(stat) = &pod_sockets {
+        running.loads.count_sockets(stat.clone());
+    }
     let listening = Listening {
         proxy: &proxy,
         workers: &running,
@@ -652,6 +658,13 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
         format_args!(
             "{}",
             crate::limits::described_memory(memory, keys, limits.storage)
+        ),
+    );
+    say(
+        stderr,
+        format_args!(
+            "{}",
+            crate::limits::described_sockets(memory, pod_sockets.as_deref())
         ),
     );
     let receive_buffer = edgerush_proxy::sockets::receive_buffer();

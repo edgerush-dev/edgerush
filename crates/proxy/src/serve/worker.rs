@@ -115,6 +115,7 @@ impl Worker {
                 .is_some_and(|loads| loads.has_memory_limit());
         let unacked = Unacked::new(Rc::clone(blocks.borrow().storage()), charged);
         let unread = Unread::new(Rc::clone(blocks.borrow().storage()), charged);
+        let sockets = RefCell::new(blocks.borrow().storage().reserve_past(0));
         let (validations, validated) = {
             let snapshot = proxy.current.load();
             let validations: Vec<Validation> = (0..snapshot.slots.names.len())
@@ -184,6 +185,7 @@ impl Worker {
             files,
             unacked,
             unread,
+            sockets,
             udp_buffer: std::cell::OnceCell::new(),
         })
     }
@@ -470,6 +472,7 @@ impl Worker {
         // What it held before the sweep let go of anything: memory waiting on its last
         // piece to go is held until a sweep finds it free, and said after one it would
         // never show (14 §3).
+        let sockets = self.charge_pod_sockets();
         let storage = self.blocks.borrow().storage().used();
         let unacked = self.unacked.charged();
         let unread = self.unread.charged();
@@ -493,6 +496,7 @@ impl Worker {
             storage,
             unacked,
             unread,
+            sockets,
             self.unacked.waits(),
         );
         self.let_go_of_old_limits();
@@ -513,6 +517,31 @@ impl Worker {
         if finishing {
             self.batches.finished();
         }
+    }
+
+    /// Charges this worker's part of what the pod's sockets hold past what every worker
+    /// charges for its sockets, which the first worker reads (03 §9): past the limit if need
+    /// be, for the kernel holds it already, and given back as it falls. Says what it
+    /// charges: nothing where the pod's socket memory is not counted.
+    fn charge_pod_sockets(&self) -> usize {
+        let Some(sockets) = self.connections.as_ref().and_then(|loads| loads.sockets()) else {
+            return 0;
+        };
+        let position = usize::from(self.position);
+        let own = self.unacked.charged().saturating_add(self.unread.charged());
+        sockets.charges(position, own);
+        if position == 0 {
+            sockets.read();
+        }
+        let part = sockets.part(position);
+        let mut charged = self.sockets.borrow_mut();
+        let held = charged.bytes();
+        if part > held {
+            charged.grow_past(part - held);
+        } else {
+            charged.shrink(held - part);
+        }
+        part
     }
 
     /// How many connections this worker is keeping. For tests and, later, a gauge.

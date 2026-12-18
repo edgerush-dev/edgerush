@@ -45,7 +45,8 @@ pub const LOOKED_AT: usize = 2;
 pub const LIMIT: usize = edgerush_config::memory::STORAGE_CEILING;
 
 /// What a worker's own answers and refusals may draw on above the limit, and nothing else:
-/// enough for a worker that has run out to say so rather than close (14 §8).
+/// enough for a worker that has run out to say so rather than close (14 §8). Theirs
+/// whatever cannot be refused holds past the limit.
 pub const PROVISION: usize = 1024 * 1024;
 
 /// What [`Storage::when_short`] asks.
@@ -61,9 +62,12 @@ impl std::fmt::Debug for Short {
 #[derive(Debug)]
 pub struct Storage {
     limit: usize,
-    /// How far past `limit` a charge for the worker's own answers may go.
+    /// How far past `limit` a charge for the worker's own answers may go; and how much of
+    /// them it holds, whatever else holds the account past its limit.
     provision: usize,
     used: Cell<usize>,
+    /// What the worker's own answers hold: the charges made under [`Ceiling::Provision`].
+    answers: Cell<usize>,
     /// Asked before a reservation is refused ([`Storage::when_short`]).
     short: RefCell<Option<Short>>,
     /// Whether `short` is being asked: what it gives back must not ask it again.
@@ -98,6 +102,7 @@ impl Storage {
             limit,
             provision,
             used: Cell::new(0),
+            answers: Cell::new(0),
             short: RefCell::new(None),
             asking: Cell::new(false),
             outlived: RefCell::new(VecDeque::new()),
@@ -196,7 +201,7 @@ impl Storage {
     pub fn has_room(&self) -> bool {
         let room = self.take(1, Ceiling::Limit).is_ok();
         if room {
-            self.give(1);
+            self.give(1, Ceiling::Limit);
         }
         room
     }
@@ -212,11 +217,15 @@ impl Storage {
 
     /// Reserves `bytes` for the worker's own answer or refusal, which may go past the limit
     /// as far as the provision allows. Nothing else may use it: while such a charge takes
-    /// the account past its limit, [`Storage::reserve`] refuses everything.
+    /// the account past its limit, [`Storage::reserve`] refuses everything. What cannot be
+    /// refused ([`Storage::reserve_past`]) may hold the account past the limit and the
+    /// provision together; the worker's own answers still have the provision's worth, so
+    /// that a worker that has run out can say so rather than close (14 §8).
     ///
     /// # Errors
     ///
-    /// [`Exhausted`] if they do not fit under the limit and the provision together.
+    /// [`Exhausted`] if they fit neither under the limit and the provision together nor,
+    /// with the worker's other answers, within the provision.
     pub fn reserve_answer(self: &Rc<Self>, bytes: usize) -> Result<Charge, Exhausted> {
         self.charge(bytes, Ceiling::Provision)
     }
@@ -264,7 +273,18 @@ impl Storage {
             Ceiling::Limit => self.limit,
             Ceiling::Provision => self.limit.saturating_add(self.provision),
         };
-        let fits = |used: usize| used.checked_add(bytes).filter(|&total| total <= limit);
+        // The worker's own answers have the provision's worth whatever else holds the
+        // account: what cannot be refused may hold it past the limit and the provision.
+        let provided = ceiling == Ceiling::Provision
+            && self
+                .answers
+                .get()
+                .checked_add(bytes)
+                .is_some_and(|answers| answers <= self.provision);
+        let fits = |used: usize| {
+            used.checked_add(bytes)
+                .filter(|&total| total <= limit || provided)
+        };
         let mut used = self.used.get();
         if fits(used).is_none() && !self.outlived.borrow().is_empty() {
             // Memory outlived may have been freed since the last sweep: a worker streaming
@@ -279,6 +299,7 @@ impl Storage {
         match fits(used) {
             Some(total) => {
                 self.used.set(total);
+                self.answered(ceiling, bytes, 0);
                 Ok(())
             }
             None => Err(Exhausted {
@@ -291,10 +312,27 @@ impl Storage {
 
     /// Counts `bytes` fewer as held. Never short: only a charge gives back, and only what
     /// it took.
-    fn give(&self, bytes: usize) {
+    fn give(&self, bytes: usize, ceiling: Ceiling) {
         let used = self.used.get();
         debug_assert!(bytes <= used, "{bytes} released of {used}");
         self.used.set(used.saturating_sub(bytes));
+        self.answered(ceiling, 0, bytes);
+    }
+
+    /// Keeps the count of what the worker's own answers hold, for a charge under `ceiling`
+    /// that grew by `more` or shrank by `less`.
+    fn answered(&self, ceiling: Ceiling, more: usize, less: usize) {
+        if ceiling == Ceiling::Provision {
+            let answers = self.answers.get().saturating_add(more);
+            debug_assert!(less <= answers, "{less} answered of {answers}");
+            self.answers.set(answers.saturating_sub(less));
+        }
+    }
+
+    /// What the worker's own answers hold.
+    #[cfg(test)]
+    pub fn answers(&self) -> usize {
+        self.answers.get()
     }
 }
 
@@ -337,6 +375,7 @@ impl Charge {
     pub fn grow_past(&mut self, more: usize) {
         let storage = &self.storage;
         storage.used.set(storage.used.get().saturating_add(more));
+        storage.answered(self.ceiling, more, 0);
         self.bytes += more;
     }
 
@@ -344,7 +383,7 @@ impl Charge {
     /// it reserves.
     pub fn shrink(&mut self, less: usize) {
         let less = less.min(self.bytes);
-        self.storage.give(less);
+        self.storage.give(less, self.ceiling);
         self.bytes -= less;
     }
 
@@ -370,7 +409,11 @@ impl Charge {
     /// go of or reserved.
     pub fn absorb(&mut self, mut other: Charge) {
         debug_assert!(Rc::ptr_eq(&self.storage, &other.storage));
-        self.bytes += std::mem::take(&mut other.bytes);
+        let bytes = std::mem::take(&mut other.bytes);
+        // Held under this one's ceiling from now on: an answer's no longer, or now one.
+        self.storage.answered(other.ceiling, 0, bytes);
+        self.storage.answered(self.ceiling, bytes, 0);
+        self.bytes += bytes;
     }
 
     /// Lets go of `memory`, which this pays for, keeping its charge if anything else still
@@ -384,6 +427,8 @@ impl Charge {
     pub fn outlive(&mut self, mut memory: BytesMut) {
         if !held_by_nothing_else(&mut memory, self.bytes) {
             let bytes = std::mem::take(&mut self.bytes);
+            // Held by the account from now on, and no answer's.
+            self.storage.answered(self.ceiling, 0, bytes);
             self.storage.wait_on(memory, bytes);
         }
     }
@@ -403,7 +448,7 @@ fn held_by_nothing_else(memory: &mut BytesMut, size: usize) -> bool {
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.storage.give(self.bytes);
+        self.storage.give(self.bytes, self.ceiling);
     }
 }
 
@@ -531,6 +576,32 @@ mod tests {
         assert_eq!(storage.used(), 0);
     }
 
+    /// What cannot be refused may hold the account past the limit and the provision
+    /// together, as the pod's socket memory does (03 §9); the worker's own answers still
+    /// have the provision's worth, no more, and have it back as they go.
+    #[test]
+    fn the_provision_is_the_workers_own_answers_whatever_is_held_past_the_limit() {
+        let storage = Storage::with_provision(100, 50);
+        let past = storage.reserve_past(300);
+        assert!(storage.reserve(1).is_err());
+        let mut answer = storage.reserve_answer(40).unwrap();
+        assert!(answer.grow(10).is_ok());
+        assert!(answer.grow(1).is_err(), "grew past the provision");
+        assert!(storage.reserve_answer(1).is_err());
+        assert_eq!((storage.used(), storage.answers()), (350, 50));
+        answer.shrink(20);
+        let other = storage.reserve_answer(20).unwrap();
+        assert!(storage.reserve_answer(1).is_err());
+        drop((answer, other));
+        assert_eq!((storage.used(), storage.answers()), (300, 0));
+        assert!(
+            storage.reserve_answer(50).is_ok(),
+            "the provision is not whole again"
+        );
+        drop(past);
+        assert_eq!((storage.used(), storage.answers()), (0, 0));
+    }
+
     /// A reservation that would be refused asks first what may give back what it holds, and
     /// is tried again; one that fits asks nothing, and the asking asks nothing of itself.
     #[test]
@@ -557,6 +628,31 @@ mod tests {
         let _fits = storage.reserve(40).unwrap();
         assert_eq!(asked.get(), 2, "asked of a reservation that fitted");
         drop(taken);
+    }
+
+    /// An answer's bytes stop counting as an answer's as they go to a charge of another
+    /// kind, or are left with the account outliving their charge, and count as one as they
+    /// come to an answer's charge.
+    #[test]
+    fn what_the_answers_hold_follows_their_bytes() {
+        let storage = Storage::with_provision(1000, 100);
+        let mut answer = storage.reserve_answer(30).unwrap();
+        let mut ordinary = storage.reserve(20).unwrap();
+        let piece = answer.split(10);
+        assert_eq!(storage.answers(), 30, "split off, still an answer's");
+        ordinary.absorb(piece);
+        assert_eq!(storage.answers(), 20);
+        answer.absorb(storage.reserve(5).unwrap());
+        assert_eq!(storage.answers(), 25);
+        answer.grow_past(5);
+        assert_eq!(storage.answers(), 30);
+        let mut memory = BytesMut::zeroed(30);
+        let held = memory.split_to(1).freeze();
+        answer.outlive(memory);
+        assert_eq!(storage.answers(), 0);
+        drop((answer, ordinary, held));
+        storage.sweep();
+        assert_eq!((storage.used(), storage.answers()), (0, 0));
     }
 
     /// What the kernel holds past a socket's first 64 KiB stops at seven eighths of the

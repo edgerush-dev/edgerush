@@ -35,6 +35,7 @@ pub(crate) use edgerush_control_service::memory_limit::{Memory, memory};
 use edgerush_control_service::open_files::OpenFiles;
 use edgerush_proxy::{H1Limits, KeyCap};
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
 /// The least storage a worker is given, however small the limit: room for 128 heads of the
 /// largest size, so that no limit leaves a worker unable to read a request.
@@ -209,6 +210,30 @@ pub(crate) fn descriptors_per_worker(
     open_files.limit().map(|limit| {
         usize::try_from((limit - RESERVE.min(limit / 2)) / workers).unwrap_or(usize::MAX)
     })
+}
+
+/// Where the pod's socket memory is read under `memory`: its cgroup's `memory.stat`, where
+/// it says it (03 §9). None with no limit, or where it does not.
+pub(crate) fn pod_sockets(memory: Memory) -> Option<PathBuf> {
+    memory.bytes()?;
+    edgerush_control_service::memory_limit::memory_stat()
+        .filter(|stat| edgerush_proxy::pod_sockets::read(stat).is_some())
+}
+
+/// What the start says of the kernel's memory for the sockets under `memory`: counted, the
+/// pod's read from `stat`, or why not.
+pub(crate) fn described_sockets(memory: Memory, stat: Option<&Path>) -> String {
+    match (memory, stat) {
+        (Memory::NoLimit, _) => "kernel socket memory: not counted, no memory limit".to_owned(),
+        (Memory::Limit { .. }, Some(stat)) => format!(
+            "kernel socket memory: counted; the pod's read from {} each second",
+            stat.display()
+        ),
+        (Memory::Limit { .. }, None) => "kernel socket memory: counted as the workers' sockets \
+                                          hold it; the pod's not read, no sock in its cgroup's \
+                                          memory.stat"
+            .to_owned(),
+    }
 }
 
 /// How many connections a worker may hold, which limit set it, and how much memory they
@@ -394,6 +419,36 @@ mod tests {
             let cap = connections_per_worker(files, Memory::NoLimit, workers(4));
             assert_eq!(cap.memory, None, "{cap:?}");
         }
+    }
+
+    /// Under a memory limit, the pod's socket memory is read from its cgroup's `memory.stat`
+    /// wherever there is one: a cgroup v2's says its sockets' memory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn under_a_memory_limit_the_pods_socket_memory_is_read_from_its_cgroup() {
+        let there =
+            edgerush_control_service::memory_limit::memory_stat().filter(|stat| stat.exists());
+        assert_eq!(pod_sockets(limited(512 * MIB)), there);
+    }
+
+    /// The pod's socket memory is read only under a memory limit, and the start says whether
+    /// the kernel's memory for the sockets is counted, and where the pod's is read.
+    #[test]
+    fn the_start_says_whether_the_kernels_socket_memory_is_counted() {
+        assert_eq!(pod_sockets(Memory::NoLimit), None);
+        assert_eq!(
+            described_sockets(Memory::NoLimit, Some(Path::new("/x/memory.stat"))),
+            "kernel socket memory: not counted, no memory limit"
+        );
+        assert_eq!(
+            described_sockets(limited(512 * MIB), Some(Path::new("/x/memory.stat"))),
+            "kernel socket memory: counted; the pod's read from /x/memory.stat each second"
+        );
+        assert_eq!(
+            described_sockets(limited(512 * MIB), None),
+            "kernel socket memory: counted as the workers' sockets hold it; the pod's not read, \
+             no sock in its cgroup's memory.stat"
+        );
     }
 
     proptest::proptest! {

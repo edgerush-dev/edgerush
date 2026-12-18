@@ -503,6 +503,7 @@ fn what_became_of_a_connection_is_counted() {
             storage,
             worker.unacked.charged(),
             worker.unread.charged(),
+            worker.sockets.borrow().bytes(),
             worker.unacked.waits(),
         );
         let scrape = proxy.metrics.render(&[Some("web".to_owned())], &[], &[]);
@@ -1315,4 +1316,144 @@ async fn requests_refused_before_they_are_sent_are_not_counted_as_sent() {
             drop(waiting);
         })
         .await;
+}
+
+/// A `memory.stat` of the test's own, saying the pod's sockets hold `sock` bytes.
+fn pod_stat(test: &str, sock: usize) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "edgerush-{test}-{}-memory.stat",
+        std::process::id()
+    ));
+    std::fs::write(&path, format!("anon 4096\nsock {sock}\nshmem 0\n")).unwrap();
+    path
+}
+
+/// A worker for `proxy` under a memory limit, its storage `storage` bytes, counting the
+/// pod's socket memory as `stat` says.
+fn counting_pod_sockets(proxy: Arc<Proxy>, storage: usize, stat: std::path::PathBuf) -> Rc<Worker> {
+    let loads = Loads::new(1, 64, Some(1 << 30), 1);
+    assert!(loads.count_sockets(stat));
+    let limits = H1Limits {
+        storage,
+        ..H1Limits::default()
+    };
+    Worker::made(proxy, limits, SHORT, 0, Some(loads))
+}
+
+/// Under a memory limit, what the pod's sockets hold past what the workers charge for
+/// theirs is charged to storage at the sweep, and given back as it falls; the scrape says
+/// it (03 §9).
+#[test]
+fn what_the_pods_sockets_hold_past_the_workers_charges_is_charged_at_the_sweep() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    runtime.block_on(local.run_until(async {
+        let (upstream, _opened) = counting_upstream().await;
+        let proxy = sending_to(upstream);
+        let stat = pod_stat("pod-sockets-charged", 300_000);
+        let worker = counting_pod_sockets(
+            Arc::clone(&proxy),
+            H1Limits::default().storage,
+            stat.clone(),
+        );
+        let storage = Rc::clone(worker.blocks.borrow().storage());
+        worker.look_over(false);
+        let held = storage.used();
+        assert_eq!(worker.sockets.borrow().bytes(), 300_000);
+        assert!(held >= 300_000, "{held}");
+        let scrape = proxy.metrics.render(&[Some("web".to_owned())], &[], &[]);
+        assert!(
+            scrape.contains("\nedgerush_worker_socket_rest_bytes 300000\n"),
+            "{scrape}"
+        );
+        std::fs::write(&stat, "sock 100000\n").unwrap();
+        worker.look_over(false);
+        assert_eq!(held - storage.used(), 200_000);
+        std::fs::write(&stat, "sock 0\n").unwrap();
+        worker.look_over(false);
+        assert_eq!(held - storage.used(), 300_000);
+        std::fs::remove_file(&stat).unwrap();
+    }));
+}
+
+/// Under a memory limit, what the pod's sockets hold that takes a worker past its storage
+/// leaves it full, as storage full of anything does: what needs more storage is refused,
+/// and its sockets wait to be handed more (03 §9) — a request on a kept connection is not
+/// answered meanwhile, nor cut. Once it falls, the request goes on and is answered, and a
+/// new client is served.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_the_pods_sockets_hold_past_storage_holds_the_worker_full_and_cuts_nobody() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    runtime.block_on(local.run_until(async {
+        let (upstream, _opened) = counting_upstream().await;
+        let proxy = sending_to(upstream);
+        let storage = 1 << 20;
+        let stat = pod_stat("pod-sockets-past", 0);
+        let worker = counting_pod_sockets(Arc::clone(&proxy), storage, stat.clone());
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front = socket.local_addr().unwrap();
+        let _serving = serving(&worker, socket);
+        let mut kept = TcpStream::connect(front).await.unwrap();
+        kept.write_all(ASKED).await.unwrap();
+        answered(&mut kept).await;
+
+        std::fs::write(&stat, format!("sock {}\n", 2 * storage)).unwrap();
+        worker.look_over(false);
+        assert!(worker.blocks.borrow().storage().over() > 0);
+        kept.write_all(ASKED).await.unwrap();
+        let mut byte = [0; 1];
+        let meanwhile =
+            tokio::time::timeout(Duration::from_millis(300), kept.read(&mut byte)).await;
+        assert!(
+            meanwhile.is_err(),
+            "answered or cut while full: {meanwhile:?}"
+        );
+
+        std::fs::write(&stat, "sock 0\n").unwrap();
+        worker.look_over(false);
+        answered(&mut kept).await;
+        assert_eq!(status_over_http1(front).await, StatusCode::OK);
+        std::fs::remove_file(&stat).unwrap();
+    }));
+}
+
+/// What a worker charges for its own sockets is not charged again: only what the pod's
+/// sockets hold past it is (03 §9).
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_worker_charges_for_its_own_sockets_is_not_charged_again() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    runtime.block_on(local.run_until(async {
+        let (upstream, _opened) = counting_upstream().await;
+        let proxy = sending_to(upstream);
+        let stat = pod_stat("pod-sockets-own", 300_000);
+        let worker = counting_pod_sockets(
+            Arc::clone(&proxy),
+            H1Limits::default().storage,
+            stat.clone(),
+        );
+        // A client socket of the worker's, stopped: charged its buffer.
+        let client = worker.unread.client();
+        client
+            .held_back(crate::unread::Within::All, || None)
+            .unwrap();
+        let own = worker.unread.charged();
+        assert!(own > 0, "nothing charged for the socket");
+        worker.look_over(false);
+        assert_eq!(worker.sockets.borrow().bytes(), 300_000 - own);
+        std::fs::remove_file(&stat).unwrap();
+    }));
 }

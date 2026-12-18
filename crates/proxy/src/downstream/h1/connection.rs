@@ -3820,6 +3820,49 @@ mod tests {
         }
     }
 
+    /// And so it is while what cannot be refused holds the account past its limit by far
+    /// more than the provision, as the pod's socket memory may (03 §9): the worker still
+    /// says it has run out, rather than resetting the connection with nothing said.
+    #[tokio::test]
+    async fn a_local_answer_is_written_from_the_provision_whatever_is_held_past_the_limit() {
+        let small = crate::upstream::h1::blocks::Sizes::default().small;
+        let storage = crate::storage::Storage::with_provision(small, 4096);
+        let blocks = Rc::new(RefCell::new(Blocks::new(
+            crate::upstream::h1::blocks::Sizes::default(),
+            Rc::clone(&storage),
+        )));
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        client.write_all(GET).await.unwrap();
+        client.shutdown().await.unwrap();
+        let past = Rc::new(RefCell::new(None));
+        let answering = {
+            let (storage, past) = (Rc::clone(&storage), Rc::clone(&past));
+            move |_: Request<RequestBody>, _: Interim| {
+                // Once the request's head is in: ten provisions past the limit.
+                *past.borrow_mut() = Some(storage.reserve_past(10 * 4096));
+                async move {
+                    let mut response = Response::new(Answer::Full(Full::new(Bytes::new())));
+                    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                    response
+                        .extensions_mut()
+                        .insert(Local(crate::metrics::Answer::Exhausted));
+                    response
+                }
+            }
+        };
+        let ended = tokio::time::timeout(
+            Duration::from_secs(10),
+            serve(server, settings(), blocks, date, answering),
+        )
+        .await
+        .unwrap();
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        assert!(received.starts_with(b"HTTP/1.1 503 "), "{received:?}");
+        assert_eq!(ended, Ended::Closed);
+        assert!(past.borrow().is_some(), "the core was not asked");
+    }
+
     /// And an upstream's answer, which the core hands back raw, is paid for like any other
     /// it forwards: the provision is the data plane's own.
     #[tokio::test]
