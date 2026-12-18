@@ -2399,8 +2399,9 @@ async fn a_listeners_most_follows_what_it_is_made_from() {
 }
 
 /// What is read as the metrics are asked shows each listener's handshakes, the streams it
-/// refused and the connections it let go of for their writes, the readiness probe's
-/// connections and the webhook's, each only where it is served.
+/// refused, the connections it holds, the bytes its streams hold and the connections it let
+/// go of for their writes, the readiness probe's connections and the webhook's, each only
+/// where it is served.
 #[test]
 fn only_what_is_served_is_read_as_the_metrics_are_asked() {
     let (stream, peers) = (ListenerCounts::default(), ListenerCounts::default());
@@ -2448,6 +2449,9 @@ fn only_what_is_served_is_read_as_the_metrics_are_asked() {
         "\nedgerush_control_plane_streams_refused_total{listener=\"peers\"} 0\n",
         "\nedgerush_control_plane_connections{listener=\"stream\"} 0\n",
         "\nedgerush_control_plane_connections_most{listener=\"peers\"} 256\n",
+        "\nedgerush_control_plane_stream_bytes{listener=\"stream\"} 0\n",
+        "\nedgerush_control_plane_stream_bytes_most{listener=\"peers\"} 16777216\n",
+        "\nedgerush_control_plane_streams_ended_total{listener=\"stream\"} 0\n",
         "\nedgerush_control_plane_readiness_connections 0\n",
         "\nedgerush_control_plane_readiness_connections_given_up_total 0\n",
         "\nedgerush_control_plane_webhook_connections 0\n",

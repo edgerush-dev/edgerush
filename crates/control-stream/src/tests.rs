@@ -757,8 +757,8 @@ fn limits_longer_than_a_message_are_not_offered() {
         panic!("{lengths:?}")
     };
     assert!(limits > config, "{lengths:?}");
-    assert!(Offer::within(&whole, None, &mut versions, limits).is_ok());
-    match Offer::within(&whole, None, &mut versions, limits - 1) {
+    assert!(Offer::within(&whole, None, &mut versions, limits, MAX_FROM_DATA_PLANE).is_ok());
+    match Offer::within(&whole, None, &mut versions, limits - 1, MAX_FROM_DATA_PLANE) {
         Err(OfferError::TooLarge { what, bytes, .. }) => {
             assert_eq!((what.as_str(), bytes), ("the limits", limits));
         }
@@ -777,8 +777,14 @@ fn a_resource_longer_than_a_message_is_not_offered() {
         .collect();
     let (certificate, config) = (lengths[0], lengths[1]);
     let fits = certificate.max(config);
-    assert!(Offer::within(&whole, None, &mut versions, fits).is_ok());
-    let too_large = |limit| match Offer::within(&whole, None, &mut versions.clone(), limit) {
+    assert!(Offer::within(&whole, None, &mut versions, fits, MAX_FROM_DATA_PLANE).is_ok());
+    let too_large = |limit| match Offer::within(
+        &whole,
+        None,
+        &mut versions.clone(),
+        limit,
+        MAX_FROM_DATA_PLANE,
+    ) {
         Err(OfferError::TooLarge { what, bytes, .. }) => (what, bytes),
         other => panic!("{other:?}"),
     };
@@ -796,6 +802,83 @@ fn a_resource_longer_than_a_message_is_not_offered() {
         too_large(smaller - 1),
         ("the certificate a".to_owned(), certificate)
     );
+}
+
+/// A config and all it names, limits among them: what a data plane says it holds of it
+/// names each.
+fn named() -> Config {
+    with_sets(
+        limited(80, &[("a", "1"), ("shop/secure", "2")], 20),
+        &[("shop", "1")],
+        &[("staff", "1")],
+    )
+}
+
+/// A config is offered only if a data plane could say that it holds it, twice over, within
+/// what its own message may be (#858): the control plane takes no longer one, and a config
+/// no data plane could name back would leave each unable to open a stream.
+#[test]
+fn a_config_a_data_plane_could_not_say_it_holds_is_not_offered() {
+    let whole = named();
+    // Each time from the same versions: a version's length is part of what is said.
+    let versions = Versions::new(7);
+    let offer = Offer::new(&whole, None, &mut versions.clone()).unwrap();
+    // As a data plane that holds all of it says so.
+    let mut staging = Staging::new();
+    take(
+        &mut staging,
+        Session::holding_nothing(served()).send(&offer),
+    );
+    let bytes = staging.hello().encoded_len();
+    let within = |said| Offer::within(&whole, None, &mut versions.clone(), MAX_MESSAGE, said);
+    assert_eq!(within(2 * bytes).unwrap(), offer);
+    match within(2 * bytes - 1) {
+        Err(OfferError::Unnameable { bytes: said, limit }) => {
+            assert_eq!((said, limit), (bytes, 2 * bytes - 1));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Why twice over: a data plane taking an offer holds the last one's certificates and sets
+/// with this one's until it is told which are no longer offered, and says them all if it
+/// dials again meanwhile. Where a data plane's message is the least that has two offers
+/// both offered, it can still say that it holds both.
+#[test]
+fn a_data_plane_between_two_offers_can_say_what_it_holds() {
+    let first = named();
+    let second = with_sets(
+        limited(81, &[("b", "1"), ("shop/other", "2")], 30),
+        &[("store", "1")],
+        &[("guests", "1")],
+    );
+    let versions = Versions::new(7);
+    // The least a data plane's message may be for `config` to be offered, found by trying.
+    let least = |config: &Config, last: Option<&Offer>, versions: &Versions| {
+        let offered = |said: &usize| {
+            Offer::within(config, last, &mut versions.clone(), MAX_MESSAGE, *said).is_ok()
+        };
+        (0..4096).find(offered).expect("never offered")
+    };
+    let mut next = versions.clone();
+    let before = Offer::new(&first, None, &mut next).unwrap();
+    let said = least(&first, None, &versions).max(least(&second, Some(&before), &next));
+    let after = Offer::within(&second, Some(&before), &mut next, MAX_MESSAGE, said).unwrap();
+    // It took the first whole, and of the second all but which names are no longer offered.
+    let mut staging = Staging::new();
+    let mut session = hello(&staging);
+    take(&mut staging, session.send(&before));
+    let alone = staging.hello().encoded_len();
+    let mut sent = session.send(&after);
+    let last = sent.pop().unwrap();
+    assert!(
+        matches!(last.resource, Some(wire::Resource::Removed(_))),
+        "{last:?}"
+    );
+    take(&mut staging, sent);
+    let both = staging.hello().encoded_len();
+    assert!(both > alone, "it names both");
+    assert!(both <= said, "{both} of {said}");
 }
 
 #[test]
@@ -988,8 +1071,8 @@ fn a_set_longer_than_a_message_is_not_offered() {
         panic!("{lengths:?}")
     };
     assert!(set > config, "{lengths:?}");
-    assert!(Offer::within(&whole, None, &mut versions, set).is_ok());
-    match Offer::within(&whole, None, &mut versions, set - 1) {
+    assert!(Offer::within(&whole, None, &mut versions, set, MAX_FROM_DATA_PLANE).is_ok());
+    match Offer::within(&whole, None, &mut versions, set - 1, MAX_FROM_DATA_PLANE) {
         Err(OfferError::TooLarge { what, bytes, .. }) => {
             assert_eq!((what.as_str(), bytes), ("the set of users staff", set));
         }

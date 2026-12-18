@@ -1,5 +1,6 @@
 //! The control plane's side: the server data planes dial.
 
+use crate::account::held::{self as account, Holds};
 use crate::caps::{Cap, Place};
 use crate::client::DIAL;
 use crate::handshakes::{self, Handshakes, Refusal, Refused, Told, Why};
@@ -12,7 +13,9 @@ use crate::unread;
 use crate::{Prost, Received, SERVICE, SUBSCRIBE};
 use boring::ssl::{SslAcceptor, SslRef};
 use edgerush_certificates::spiffe_id;
-use edgerush_control_stream::{Held, MAX_MESSAGE, Offer, OpenError, Report, Session, wire};
+use edgerush_control_stream::{
+    Held, MAX_FROM_DATA_PLANE, MAX_MESSAGE, Offer, OpenError, Report, Session, wire,
+};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
@@ -24,6 +27,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio_boring::SslStream;
 use tonic::server::NamedService;
@@ -38,6 +42,18 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many messages wait to be sent down one stream: an offer's resources are sent one
 /// after another, each waiting for room.
 pub(crate) const WAITING: usize = 16;
+
+/// How many things heard of data planes wait for the stream's caller to take them (#858): a
+/// stream that finds as many waiting reads no further until one is taken, so that a data
+/// plane reporting without pause is held to its caller's pace, and nothing it says is lost.
+/// Each is as long as a data plane's message may be, at the most.
+pub const HEARD: usize = 64;
+
+/// The most bytes one of the control plane's gRPC listeners' streams hold of messages not
+/// yet whole (#858): 16 MiB, four of the longest a data plane's may be. What an honest
+/// caller says is kilobytes, whole within a read or two, so that at the most the stream that
+/// has held its own the longest is one held back ([`crate::account`]).
+pub const STREAM_BYTES: u64 = 16 << 20;
 
 /// What the control plane hears of a data plane, for its caller to log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,8 +205,9 @@ impl Served {
 }
 
 /// What one of the control plane's gRPC listeners counts, for its metrics: its handshakes
-/// (#832), the streams it refused as their connection held its one already, and the
-/// connections it holds, against the most it may (#858).
+/// (#832), the streams it refused as their connection held its one already, the
+/// connections it holds, against the most it may, and the bytes its streams hold of
+/// messages not yet whole, against the most they may (#858).
 #[derive(Debug, Clone)]
 pub struct ListenerCounts {
     /// Its handshakes.
@@ -199,17 +216,50 @@ pub struct ListenerCounts {
     pub streams: Arc<streams::Refused>,
     /// The connections it holds, and the most it may: one past it is refused, `full`.
     pub connections: Arc<Cap>,
+    /// The bytes its streams hold of messages not yet whole, and the most they may: past
+    /// it the stream that has held its own the longest is ended.
+    pub bytes: Arc<Holds>,
 }
 
-impl Default for ListenerCounts {
-    /// A listener's, nothing counted yet.
-    fn default() -> Self {
+impl ListenerCounts {
+    /// A listener's, nothing counted yet, each stream it ends for the room of the bytes it
+    /// held told to `ended`.
+    #[must_use]
+    pub fn telling(ended: impl Fn(account::Ended) + Send + Sync + 'static) -> Self {
         Self {
             handshakes: Handshakes::new(),
             streams: streams::Refused::new(),
             connections: Arc::default(),
+            bytes: Holds::new(STREAM_BYTES, ended),
         }
     }
+}
+
+impl Default for ListenerCounts {
+    /// A listener's, nothing counted yet, and nothing told.
+    fn default() -> Self {
+        Self::telling(|_| {})
+    }
+}
+
+/// Where what is heard of a listener's callers waits for whoever takes it, with where each
+/// came from.
+pub(crate) type Hearing<T> = mpsc::Sender<(SocketAddr, T)>;
+
+/// Hands on `said` of the caller at `peer` from where nothing can wait: on a task of its
+/// own, which waits for room among those heard. Only what is told at most once at first and
+/// then once a minute is handed on so, a handshake refused or a second stream, so that the
+/// tasks waiting are a few at the most.
+pub(crate) fn hand_on<T: Send + 'static>(
+    runtime: &Handle,
+    heard: &Hearing<T>,
+    peer: SocketAddr,
+    said: T,
+) {
+    let heard = heard.clone();
+    runtime.spawn(async move {
+        let _nobody = heard.send((peer, said)).await;
+    });
 }
 
 /// Why the server stopped other than as asked.
@@ -223,14 +273,18 @@ pub enum ServeError {
 /// Serves the config stream on `listener` until `stop`: each data plane that dials it is
 /// sent the latest of `gateway`, the addresses of the gateway's own pods, and each later
 /// one, then what the latest of `served` offers it, and each later one, and what it says
-/// goes to `heard`, with its address. Until those addresses are known it is sent nothing,
+/// goes to `heard`, with its address: a queue its caller makes [`HEARD`] long and takes
+/// from, a stream that finds it full waiting to read on (#858). Until those addresses are known it is sent nothing,
 /// however long that takes, so that one reconnecting keeps those it holds (03 §6). A data plane `served` does not serve is refused, with
 /// why, as it dials or once `served` no longer serves it. Each connection takes the latest
 /// of `tls`, so that certificates replaced serve the next, and its handshake as
 /// [`handshakes`] has it, counted in `counts`; one whose socket takes nothing written
 /// to it for as long as `stalls` gives it is let go of, counted and told there
 /// ([`crate::stalls`]). A connection holds one stream, as each data plane dials one for
-/// its own: a second is refused, and counted in `counts` too ([`streams`]). Streams end as
+/// its own: a second is refused, and counted in `counts` too ([`streams`]). A data plane's
+/// message may be [`MAX_FROM_DATA_PLANE`] long, and what has come of those not yet whole is
+/// held in `counts`' account, the stream that has held its own the longest ended once it
+/// is past its most ([`crate::account`]). Streams end as
 /// it stops, and its connections are given a data plane's own time to dial, 5 s, to end
 /// after them ([`stopping`]): those it did not wait for, if a caller held any open.
 ///
@@ -248,21 +302,24 @@ pub async fn serve(
     stalls: Arc<Stalls>,
     served: watch::Receiver<Served>,
     gateway: watch::Receiver<Option<Arc<[IpAddr]>>>,
-    heard: impl Fn(SocketAddr, Heard) + Send + Sync + 'static,
+    heard: mpsc::Sender<(SocketAddr, Heard)>,
     stop: impl Future<Output = ()> + Send,
 ) -> Result<Option<Left>, ServeError> {
-    let heard: Arc<dyn Fn(SocketAddr, Heard) + Send + Sync> = Arc::new(heard);
+    let runtime = Handle::current();
     // Nothing is sent on it: each stream ends once it is dropped.
     let (ending, stopped) = watch::channel(());
     let (secured, incoming) = mpsc::channel(WAITING);
     let refused: Arc<Told> = {
-        let heard = heard.clone();
-        Arc::new(move |refused: Refused| heard(refused.peer, Heard::Refused(refused)))
+        let (runtime, heard) = (runtime.clone(), heard.clone());
+        Arc::new(move |refused: Refused| {
+            hand_on(&runtime, &heard, refused.peer, Heard::Refused(refused));
+        })
     };
     let ListenerCounts {
         handshakes,
         streams,
         connections,
+        bytes,
     } = counts;
     let open = Open::new();
     let accepting = tokio::spawn(accept(
@@ -280,7 +337,9 @@ pub async fn serve(
         gateway,
         stopped,
         heard,
+        runtime,
         streams,
+        bytes,
     };
     let (stop, told) = stopping::telling(async move {
         stop.await;
@@ -415,8 +474,11 @@ struct Control {
     served: watch::Receiver<Served>,
     gateway: watch::Receiver<Option<Arc<[IpAddr]>>>,
     stopped: watch::Receiver<()>,
-    heard: Arc<dyn Fn(SocketAddr, Heard) + Send + Sync>,
+    heard: Hearing<Heard>,
+    /// Where what cannot wait to be heard is handed on from.
+    runtime: Handle,
     streams: Arc<streams::Refused>,
+    bytes: Arc<Holds>,
 }
 
 impl NamedService for Control {
@@ -443,14 +505,28 @@ impl tower_service::Service<http::Request<tonic::body::Body>> for Control {
                         wire::ToDataPlane,
                         wire::FromDataPlane,
                     >::default())
-                    .max_decoding_message_size(MAX_MESSAGE)
+                    .max_decoding_message_size(MAX_FROM_DATA_PLANE)
                     .max_encoding_message_size(MAX_MESSAGE);
+                    let request = counted(&control.bytes, SUBSCRIBE, request);
                     grpc.streaming(Subscribe(control), request).await
                 }
                 _ => Status::unimplemented("no such method").into_http(),
             })
         })
     }
+}
+
+/// `request`, its body counted in `bytes` as it passes to tonic: what its caller sends of
+/// a message and does not finish is held there, and bounded, where tonic alone would keep
+/// it out of sight (#858). `call` is its method's path.
+pub(crate) fn counted(
+    bytes: &Arc<Holds>,
+    call: &'static str,
+    request: http::Request<tonic::body::Body>,
+) -> http::Request<tonic::body::Body> {
+    let peer = request.extensions().get::<Peer>().map(|peer| peer.address);
+    let stream = bytes.stream(call, peer);
+    request.map(|read| tonic::body::Body::new(account::Counted::new(read, stream)))
 }
 
 struct Subscribe(Control);
@@ -470,8 +546,8 @@ impl tonic::server::StreamingService<wire::FromDataPlane> for Subscribe {
                 .ok_or_else(|| Status::internal("a connection without its address"))?;
             let address = peer.address;
             let second = {
-                let heard = control.heard.clone();
-                move |second| heard(address, Heard::Second(second))
+                let (runtime, heard) = (control.runtime.clone(), control.heard.clone());
+                move |second| hand_on(&runtime, &heard, address, Heard::Second(second))
             };
             let held = control
                 .streams
@@ -482,7 +558,7 @@ impl tonic::server::StreamingService<wire::FromDataPlane> for Subscribe {
                 let closed = subscribed(control, peer, request.into_inner(), sent).await;
                 // The connection's one stream is given back before this one is said closed.
                 drop(held);
-                heard(address, Heard::Closed(closed));
+                let _nobody = heard.send((address, Heard::Closed(closed))).await;
             });
             Ok(Response::new(Received(sending)))
         })
@@ -502,7 +578,7 @@ async fn subscribed(
         mut gateway,
         mut stopped,
         heard,
-        streams: _,
+        ..
     } = control;
     let Peer {
         address: peer, id, ..
@@ -526,14 +602,14 @@ async fn subscribed(
             return Some(refuse(&sent, Status::invalid_argument(error.to_string())).await);
         }
     };
-    heard(
-        peer,
-        Heard::Opened {
-            held: session.held().clone(),
-            version: session.reads(),
-            written: session.version().get(),
-        },
-    );
+    let opened = Heard::Opened {
+        held: session.held().clone(),
+        version: session.reads(),
+        written: session.version().get(),
+    };
+    // Heard in the order said, each waiting for room among those heard: the stream reads
+    // no further meanwhile.
+    let _nobody = heard.send((peer, opened)).await;
     // Whether the gateway's addresses can still change: once whoever says them is gone,
     // the last are all there are, and the stream goes on.
     let mut saying = true;
@@ -584,7 +660,9 @@ async fn subscribed(
             }
             message = said.message() => match message {
                 Ok(Some(message)) => match session.heard(message) {
-                    Ok(Some(report)) => heard(peer, Heard::Reported(report)),
+                    Ok(Some(report)) => {
+                        let _nobody = heard.send((peer, Heard::Reported(report))).await;
+                    }
                     Ok(None) => {}
                     Err(malformed) => {
                         let why = Status::invalid_argument(malformed.to_string());

@@ -7,6 +7,7 @@
 use bytes::Bytes;
 use edgerush_certificates::authority::{Kind, Written};
 use edgerush_config::{Certificate, Config};
+use edgerush_control_service::account;
 use edgerush_control_service::caps;
 use edgerush_control_service::cpus;
 use edgerush_control_service::handshakes;
@@ -1104,7 +1105,8 @@ fn replicas_of(planes: &Planes) -> impl Iterator<Item = Option<&DataPlaneReplica
 
 /// The metrics read as they are asked, of what changes too often to hand on each change:
 /// the handshakes of the `stream`'s listener and of the replicas' (`peers`), each with the
-/// streams it refused and the connections it let go of for their writes, the readiness
+/// streams it refused, the connections it holds, the bytes its streams hold of messages not
+/// yet whole and the connections it let go of for their writes, the readiness
 /// probe's connections (`probes`) and the webhook's (`hooks`), each where it is served.
 fn read_as_asked(
     stream: Option<(&ListenerCounts, &Stalls)>,
@@ -1115,12 +1117,13 @@ fn read_as_asked(
     let of_stream: &[(&str, &str)] = &[("listener", "stream")];
     let of_peers: &[(&str, &str)] = &[("listener", "peers")];
     let (mut shaken, mut refused, mut stalled) = (Vec::new(), Vec::new(), Vec::new());
-    let mut held = Vec::new();
+    let (mut held, mut bytes) = (Vec::new(), Vec::new());
     for (labels, listener) in [(of_stream, stream), (of_peers, peers)] {
         if let Some((counts, stalls)) = listener {
             shaken.push((labels, &*counts.handshakes));
             refused.push((labels, &*counts.streams));
             held.push((labels, &*counts.connections));
+            bytes.push((labels, &*counts.bytes));
             stalled.push((labels, stalls));
         }
     }
@@ -1131,6 +1134,7 @@ fn read_as_asked(
         read.push_str(&stalls::exposition("edgerush_control_plane", &stalled));
         read.push_str(&streams::exposition("edgerush_control_plane", &refused));
         read.push_str(&caps::exposition("edgerush_control_plane", &held));
+        read.push_str(&account::held::exposition("edgerush_control_plane", &bytes));
         read
     };
     if let Some(probes) = probes {
@@ -1248,12 +1252,10 @@ async fn control_until(
     };
     let scope = options.scope;
     let mut tasks = Vec::new();
-    // The stream's and the replicas' handshakes (#832) and the streams each refused (#858),
-    // shown with the metrics where each listens.
-    let stream_counts = ListenerCounts::default();
-    let peers_counts = ListenerCounts::default();
-    // The connections each let go of for their writes, shown with them, and said as the
-    // process says its other events, on its own thread, where `say` lives (#868).
+    // The connections each of the stream's and the replicas' listeners let go of for their
+    // writes (#868) and the streams each ended for the room of the bytes it held (#858),
+    // said as the process says its other events, on its own thread, where `say` lives: each
+    // is told at once the first time, then at most once a minute.
     let (stalled, mut stalling) = mpsc::unbounded_channel::<String>();
     let stalls_of = |listener: &'static str| {
         let stalled = stalled.clone();
@@ -1261,6 +1263,17 @@ async fn control_until(
             let _gone = stalled.send(format!("{listener}: {told}"));
         })
     };
+    // Each listener's handshakes (#832), the streams it refused, the connections it holds
+    // and the bytes its streams hold of messages not yet whole (#858), shown with the
+    // metrics where each listens.
+    let counts_of = |listener: &'static str| {
+        let stalled = stalled.clone();
+        ListenerCounts::telling(move |ended| {
+            let _gone = stalled.send(format!("{listener}: {ended}"));
+        })
+    };
+    let stream_counts = counts_of("the stream's listener");
+    let peers_counts = counts_of("the replicas' listener");
     let stream_stalls = stalls_of("the stream's listener");
     let peers_stalls = stalls_of("the replicas' listener");
     drop(stalled);
@@ -1519,11 +1532,9 @@ async fn control_until(
             let (stopping, stopped) = oneshot::channel::<()>();
             serving.listener.set_nonblocking(true)?;
             let listener = tokio::net::TcpListener::from_std(serving.listener)?;
-            // Heard on the server's own tasks, and said here, where `say` lives.
-            let (heard, mut hearing) = mpsc::unbounded_channel();
-            let hear = move |peer, said| {
-                let _stopped = heard.send((told_of(peer, &said), ran(peer, &said)));
-            };
+            // Heard on the server's own tasks, and said here, where `say` lives: as many
+            // wait as the stream gives room, its streams reading no further past it (#858).
+            let (hear, mut hearing) = mpsc::channel(edgerush_control_service::HEARD);
             let until = async move {
                 let _ = stopped.await;
             };
@@ -1698,9 +1709,9 @@ async fn control_until(
             }
             let (telling, taking, telling_pods) = (Rc::clone(&say), Rc::clone(&runs), pods.clone());
             tasks.push(tokio::task::spawn_local(async move {
-                while let Some((line, ran)) = hearing.recv().await {
-                    telling(&line);
-                    if let Some(ran) = ran {
+                while let Some((peer, said)) = hearing.recv().await {
+                    telling(&told_of(peer, &said));
+                    if let Some(ran) = ran(peer, &said) {
                         let mut runs = taking.borrow_mut();
                         ran.into(&mut runs);
                         said_runs(&telling_pods, &runs);

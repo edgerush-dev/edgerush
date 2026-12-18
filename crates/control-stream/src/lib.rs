@@ -37,7 +37,7 @@ mod staging;
 pub mod wire;
 
 pub use encode::{CONFIG_VERSION, ConfigVersion, OLDEST_CONFIG_VERSION};
-pub use offer::{MAX_MESSAGE, Offer, OfferError, Versioned, Versions};
+pub use offer::{MAX_FROM_DATA_PLANE, MAX_MESSAGE, Offer, OfferError, Versioned, Versions};
 pub use session::{OpenError, Session};
 pub use staging::{Staging, Taken};
 

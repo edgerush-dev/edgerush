@@ -8,9 +8,9 @@ use edgerush_certificates::Identity;
 use edgerush_certificates::testing::Authority;
 use edgerush_config::{Certificate, Config};
 use edgerush_control_stream::{
-    CONFIG_VERSION, MAX_MESSAGE, Malformed, Offer, Report, Staging, Versions, wire,
+    CONFIG_VERSION, MAX_FROM_DATA_PLANE, Malformed, Offer, Refusal, Report, Staging, Versions, wire,
 };
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -130,19 +130,45 @@ impl Plane {
         served: Served,
         stalls: Arc<Stalls>,
     ) -> Self {
+        Self::counted_on(
+            listener,
+            credentials,
+            served,
+            stalls,
+            ListenerCounts::default(),
+        )
+    }
+
+    /// One serving any data plane, offering nothing, its listener counting in `counts`.
+    fn counting(credentials: &Credentials, counts: ListenerCounts) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalls = Stalls::new(stalls::WITHIN, |_| {});
+        Self::counted_on(listener, credentials, Served::Anyone(None), stalls, counts)
+    }
+
+    fn counted_on(
+        listener: std::net::TcpListener,
+        credentials: &Credentials,
+        served: Served,
+        stalls: Arc<Stalls>,
+        counts: ListenerCounts,
+    ) -> Self {
         listener.set_nonblocking(true).unwrap();
         let listener = TcpListener::from_std(listener).unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let (tls, accepting) = watch::channel(Arc::new(acceptor(credentials).unwrap()));
         let (offers, offered) = watch::channel(served);
         let (gateway, addresses) = watch::channel::<Option<Arc<[IpAddr]>>>(Some(Arc::from([])));
+        // What it hears is taken as it comes, as its caller takes it, and kept for the test.
         let (said, heard) = mpsc::unbounded_channel();
+        let (hearing, mut taking) = mpsc::channel(HEARD);
+        tokio::spawn(async move {
+            while let Some((_peer, heard)) = taking.recv().await {
+                let _ = said.send(heard);
+            }
+        });
         let (stop, stopped) = oneshot::channel::<()>();
-        let streams = streams::Refused::new();
-        let counts = ListenerCounts {
-            streams: Arc::clone(&streams),
-            ..ListenerCounts::default()
-        };
+        let streams = Arc::clone(&counts.streams);
         let served = tokio::spawn(serve(
             listener,
             accepting,
@@ -150,9 +176,7 @@ impl Plane {
             stalls,
             offered,
             addresses,
-            move |_peer: SocketAddr, heard: Heard| {
-                let _ = said.send(heard);
-            },
+            hearing,
             async move {
                 let _ = stopped.await;
             },
@@ -976,7 +1000,7 @@ async fn a_stream_with_a_message_too_long_is_ended_with_why() {
     let authority = Authority::new("stream");
     let mut plane = Plane::start(&credentials(&authority, &["control.test"]), None).await;
     let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
-    let too_long = || vec![0; MAX_MESSAGE + 1];
+    let too_long = || vec![0; MAX_FROM_DATA_PLANE + 1];
     for (said, opened) in [(vec![too_long()], false), (vec![hello(), too_long()], true)] {
         let status = ended_on(&plane, &tls, said).await;
         assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status}");
@@ -1961,4 +1985,340 @@ async fn a_data_plane_that_reads_nothing_is_let_go_of() {
     );
     assert!(kept, "the data plane that reads was let go of");
     stalls::tests::let_go_of_once(&stalls, &mut told, peer, Some(WEB), unread).await;
+}
+
+/// A hello of this build's data plane that is `length` bytes as a message: what it says it
+/// holds is a config whose version makes up the length.
+fn hello_of(length: usize) -> Vec<u8> {
+    let of = |version: usize| {
+        prost::Message::encode_to_vec(&wire::FromDataPlane {
+            said: Some(wire::Said::Hello(wire::Hello {
+                held: Some(wire::Held {
+                    config: "v".repeat(version),
+                    ..wire::Held::default()
+                }),
+                config_version: CONFIG_VERSION,
+                oldest_config_version: CONFIG_VERSION,
+            })),
+        })
+    };
+    // What wraps the version is a few bytes, the same for any version about as long.
+    let around = of(length).len() - length;
+    let hello = of(length - around);
+    assert_eq!(hello.len(), length);
+    hello
+}
+
+/// A data plane's message may be 4 MiB, as a call on a rate-limiting pod may (#858): what
+/// it says names what it holds, and carries none of it. One as long opens its stream, and
+/// one a byte longer is refused before any of it is kept, where 64 MiB were taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_planes_message_may_be_four_mebibytes() {
+    assert_eq!(MAX_FROM_DATA_PLANE, 4 << 20);
+    let authority = Authority::new("stream");
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), None).await;
+    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
+    // As long as it may be: taken, and the stream then ended for its next, which is no
+    // message.
+    let said = vec![hello_of(MAX_FROM_DATA_PLANE), UNDECODABLE.to_vec()];
+    let status = ended_on(&plane, &tls, said).await;
+    assert_eq!(status.code(), tonic::Code::Internal, "{status}");
+    let Heard::Opened { held, .. } = plane.next().await else {
+        panic!("not opened");
+    };
+    assert!(held.config.is_some_and(|version| version.len() > 4_000_000));
+    assert!(matches!(plane.next().await, Heard::Closed(Some(_))));
+    // A byte longer: refused.
+    let status = ended_on(&plane, &tls, vec![hello_of(MAX_FROM_DATA_PLANE + 1)]).await;
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status}");
+    assert!(status.message().contains("too large"), "{status}");
+    assert_eq!(
+        plane.next().await,
+        Heard::Closed(Some(status.message().to_owned()))
+    );
+    plane.signal();
+    plane.join().await;
+}
+
+/// A stream on `path` to the server at `address`, dialled as `name` with `tls` on a
+/// connection of its own, sent the first `sent` bytes of a message of `declared` and then
+/// nothing: what feeds its body, kept to hold the stream open, and what the server ends it
+/// with.
+pub(crate) async fn short_of_its_end(
+    address: &str,
+    name: &str,
+    tls: &SslConnector,
+    path: &'static str,
+    declared: u32,
+    sent: usize,
+) -> (
+    mpsc::Sender<Result<hyper::body::Frame<bytes::Bytes>, Status>>,
+    JoinHandle<Status>,
+) {
+    use http_body_util::BodyExt;
+    let mut channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect_with_connector(client::Dialler::new(address, name, tls))
+        .await
+        .unwrap();
+    // As it is on the wire: a flag, its length, and what there is of it.
+    let mut message = vec![0];
+    message.extend_from_slice(&declared.to_be_bytes());
+    message.resize(sent, 7);
+    let (feed, fed) = mpsc::channel(4);
+    feed.send(Ok(hyper::body::Frame::data(message.into())))
+        .await
+        .unwrap();
+    let body = http_body_util::StreamBody::new(Received(fed));
+    let request = http::Request::post(format!("http://{address}{path}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(tonic::body::Body::new(body))
+        .unwrap();
+    std::future::poll_fn(|cx| tower_service::Service::poll_ready(&mut channel, cx))
+        .await
+        .unwrap();
+    let answered = tower_service::Service::call(&mut channel, request);
+    let ended = tokio::spawn(async move {
+        let response = match answered.await {
+            Ok(response) => response,
+            Err(error) => return Status::from_error(Box::new(error)),
+        };
+        if let Some(status) = Status::from_header_map(response.headers()) {
+            return status;
+        }
+        match response.into_body().collect().await {
+            Ok(read) => read
+                .trailers()
+                .and_then(Status::from_header_map)
+                .unwrap_or_else(|| Status::unknown("ended with no status")),
+            Err(status) => status,
+        }
+    });
+    (feed, ended)
+}
+
+/// Waits until `met`, at most five seconds: `what` it waited for, if it never was.
+pub(crate) async fn until(what: &str, met: impl Fn() -> bool) {
+    let waited = tokio::time::timeout(Duration::from_secs(5), async {
+        while !met() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(waited.await.is_ok(), "never: {what}");
+}
+
+/// A listener's counts whose account takes `limit` bytes, and each stream it ends as it is
+/// told.
+pub(crate) fn held_to(
+    limit: u64,
+) -> (
+    ListenerCounts,
+    mpsc::UnboundedReceiver<account::held::Ended>,
+) {
+    let (tell, told) = mpsc::unbounded_channel();
+    let counts = ListenerCounts {
+        bytes: account::held::Holds::new(limit, move |ended| {
+            let _ = tell.send(ended);
+        }),
+        ..ListenerCounts::default()
+    };
+    (counts, told)
+}
+
+/// A listener's account is 16 MiB, and a stream it ends is told where its caller says
+/// ([`ListenerCounts::telling`]).
+#[tokio::test]
+async fn a_listeners_account_takes_sixteen_mebibytes_and_tells_the_streams_it_ends() {
+    assert_eq!(STREAM_BYTES, 16 << 20);
+    assert_eq!(ListenerCounts::default().bytes.limit(), STREAM_BYTES);
+    let (tell, told) = std::sync::mpsc::channel();
+    let counts = ListenerCounts::telling(move |ended| {
+        let _ = tell.send(ended);
+    });
+    assert_eq!(counts.bytes.limit(), STREAM_BYTES);
+    let stream = counts.bytes.stream(SUBSCRIBE, None);
+    stream.keeps(STREAM_BYTES);
+    assert!(told.try_recv().is_err(), "ended within the most");
+    stream.keeps(STREAM_BYTES + 1);
+    let ended = told.try_recv().expect("not told");
+    assert_eq!((ended.call, ended.ended), (SUBSCRIBE, 1));
+    assert_eq!(counts.bytes.ended(), 1);
+}
+
+/// On real sockets, what has come of a message a data plane sends and does not finish is
+/// held in the stream's account, and once the account is past its most the stream that has
+/// held its own the longest is ended with `RESOURCE_EXHAUSTED` and why, counted, told and
+/// heard as closed; the stream whose bytes came last is kept (#858). Tonic keeps those
+/// bytes out of sight: sixteen such streams of 64 MiB had a controller of 1 GiB killed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_plane_holding_a_message_back_is_ended_once_it_is_the_longest_held() {
+    let authority = Authority::new("stream");
+    let (counts, mut told) = held_to(1_000);
+    let mut plane = Plane::counting(&credentials(&authority, &["control.test"]), counts);
+    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
+    let hold = || short_of_its_end(&plane.address, "control.test", &tls, SUBSCRIBE, 900, 600);
+    let (_first_fed, first) = hold().await;
+    until("the first held", || plane.counts.bytes.held() == 600).await;
+    let (second_fed, mut second) = hold().await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("not ended")
+        .unwrap();
+    assert_eq!(ended.code(), tonic::Code::ResourceExhausted, "{ended}");
+    assert!(
+        ended.message().contains("held its own the longest"),
+        "{ended}"
+    );
+    assert_eq!(plane.counts.bytes.ended(), 1);
+    assert_eq!(plane.counts.bytes.held(), 600, "the newcomer's");
+    let said = tokio::time::timeout(Duration::from_secs(5), told.recv())
+        .await
+        .expect("not told")
+        .unwrap();
+    assert_eq!((said.call, said.ended), (SUBSCRIBE, 1));
+    assert!(said.peer.is_some(), "{said:?}");
+    assert_eq!(
+        plane.next().await,
+        Heard::Closed(Some(ended.message().to_owned()))
+    );
+    // None held is ended but for room: the newcomer stays.
+    let kept = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+    assert!(kept.is_err(), "the newcomer was ended: {kept:?}");
+    // Its caller gone, it holds nothing.
+    drop(second_fed);
+    until("the newcomer's let go of", || {
+        plane.counts.bytes.held() == 0
+    })
+    .await;
+    assert_eq!(plane.counts.bytes.ended(), 1);
+    plane.signal();
+    plane.join().await;
+}
+
+/// What the stream hears of its data planes waits in a queue as long as its caller makes
+/// it, [`HEARD`], and a stream that finds it full reads no further until one is taken: a
+/// data plane reporting without pause is held to its caller's pace, where every report was
+/// kept, however many, in a queue with no end (#858). Nothing it says is lost, or heard out
+/// of its order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_waits_to_read_on_while_as_many_as_may_wait_are_heard() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const REPORTS: usize = 300;
+    let authority = Authority::new("stream");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let presented = credentials(&authority, &["control.test"]);
+    let (_tls, accepting) = watch::channel(Arc::new(acceptor(&presented).unwrap()));
+    let (_offers, offered) = watch::channel(Served::Anyone(None));
+    let (_gateway, addresses) = watch::channel::<Option<Arc<[IpAddr]>>>(Some(Arc::from([])));
+    // Heard by nobody, until the test takes from it.
+    let (hearing, mut heard) = mpsc::channel(HEARD);
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = tokio::spawn(serve(
+        listener,
+        accepting,
+        ListenerCounts::default(),
+        Stalls::new(stalls::WITHIN, |_| {}),
+        offered,
+        addresses,
+        hearing,
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect_with_connector(client::Dialler::new(&address, "control.test", &tls))
+        .await
+        .unwrap();
+    let mut grpc = tonic::client::Grpc::new(channel);
+    grpc.ready().await.unwrap();
+    // Each report told apart by the config it says was refused, and long enough that those
+    // the stream does not read fill what the connection may leave unread.
+    let report = |index: usize| {
+        wire::FromDataPlane::from(&Report {
+            refused: Some(Refusal {
+                config: index.to_string(),
+                why: "w".repeat(16 << 10),
+            }),
+            ..Report::default()
+        })
+    };
+    let (up, sending) = mpsc::channel(1);
+    let taken = Arc::new(AtomicUsize::new(0));
+    let saying = {
+        let taken = Arc::clone(&taken);
+        tokio::spawn(async move {
+            let hello = wire::FromDataPlane {
+                said: Some(wire::Said::Hello(wire::Hello {
+                    held: None,
+                    config_version: CONFIG_VERSION,
+                    oldest_config_version: CONFIG_VERSION,
+                })),
+            };
+            up.send(hello).await.unwrap();
+            for index in 0..REPORTS {
+                up.send(report(index)).await.unwrap();
+                taken.fetch_add(1, Ordering::Relaxed);
+            }
+            // Kept open, so that the stream ends only as the test has it.
+            up
+        })
+    };
+    let _down = grpc
+        .streaming(
+            tonic::Request::new(Received(sending)),
+            http::uri::PathAndQuery::from_static(SUBSCRIBE),
+            Prost::<wire::FromDataPlane, wire::ToDataPlane>::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    // As many wait as may, and the data plane's next are left with it: what it has handed
+    // over stops short of all it has to say, and stays there.
+    until("as many heard as may wait", || heard.len() == HEARD).await;
+    let settled = async {
+        let mut last = taken.load(Ordering::Relaxed);
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let now = taken.load(Ordering::Relaxed);
+            if now == last {
+                break now;
+            }
+            last = now;
+        }
+    };
+    let handed = tokio::time::timeout(Duration::from_secs(5), settled)
+        .await
+        .expect("it never stopped saying");
+    assert!(handed < REPORTS, "all {REPORTS} were read with none taken");
+    assert_eq!(heard.len(), HEARD);
+    // Taken, each is heard, in its order.
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(5), heard.recv())
+            .await
+            .expect("nothing heard")
+            .expect("the server is gone")
+            .1
+    };
+    assert!(matches!(next().await, Heard::Opened { .. }));
+    for index in 0..REPORTS {
+        let Heard::Reported(report) = next().await else {
+            panic!("not a report");
+        };
+        let refused = report.refused.expect("a refusal");
+        assert_eq!(refused.config, index.to_string());
+    }
+    assert_eq!(taken.load(Ordering::Relaxed), REPORTS);
+    drop(saying.await.unwrap());
+    assert_eq!(next().await, Heard::Closed(None));
+    let _ = stop.send(());
+    let left = tokio::time::timeout(Duration::from_secs(5), served)
+        .await
+        .expect("the server did not stop")
+        .unwrap()
+        .unwrap();
+    assert_eq!(left, None);
 }

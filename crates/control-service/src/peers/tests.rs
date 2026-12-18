@@ -43,6 +43,25 @@ impl Replica {
 
     /// One as [`Self::start`] makes, its connections' writes watched as `stalls` has it.
     fn watched(credentials: &Credentials, snapshot: Option<&[u8]>, stalls: Arc<Stalls>) -> Self {
+        Self::counted(credentials, snapshot, stalls, ListenerCounts::default())
+    }
+
+    /// One as [`Self::start`] makes, its listener counting in `counts`.
+    fn counting(
+        credentials: &Credentials,
+        snapshot: Option<&[u8]>,
+        counts: ListenerCounts,
+    ) -> Self {
+        let stalls = Stalls::new(stalls::WITHIN, |_| {});
+        Self::counted(credentials, snapshot, stalls, counts)
+    }
+
+    fn counted(
+        credentials: &Credentials,
+        snapshot: Option<&[u8]>,
+        stalls: Arc<Stalls>,
+        counts: ListenerCounts,
+    ) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let listener = TcpListener::from_std(listener).unwrap();
@@ -52,11 +71,7 @@ impl Replica {
         let (said, heard) = mpsc::unbounded_channel();
         let (wrote, written) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel::<()>();
-        let streams = streams::Refused::new();
-        let counts = ListenerCounts {
-            streams: Arc::clone(&streams),
-            ..ListenerCounts::default()
-        };
+        let streams = Arc::clone(&counts.streams);
         let served = tokio::spawn(serve_peers(
             listener,
             accepting,
@@ -476,6 +491,52 @@ async fn one_past_the_most_connections_is_refused_full() {
     let _next = dial().await;
     held(1).await;
     assert_eq!(replica.counts.handshakes.refused(Why::Full), 1);
+}
+
+/// On real sockets, what has come of a message a follower sends and does not finish is held
+/// in the replicas' listener's account, as the stream's is, and once the account is past its
+/// most the stream that has held its own the longest is ended with `RESOURCE_EXHAUSTED` and
+/// why, counted and told; the stream whose bytes came last is kept (#858). A follower's
+/// message is two numbers, and tonic takes 4 MiB of one, out of sight.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_holding_its_message_back_is_ended_once_it_is_the_longest_held() {
+    use crate::tests::{held_to, short_of_its_end, until};
+    let authority = Authority::new("replicas");
+    let own = credentials(&authority, OWN);
+    let (counts, mut told) = held_to(1_000);
+    let replica = Replica::counting(&own, None, counts);
+    let tls = connector_to(&own, OWN).unwrap();
+    let hold = || short_of_its_end(&replica.address, NAME, &tls, FOLLOW, 900, 600);
+    let (_first_fed, first) = hold().await;
+    until("the first held", || replica.counts.bytes.held() == 600).await;
+    let (second_fed, mut second) = hold().await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("not ended")
+        .unwrap();
+    assert_eq!(ended.code(), tonic::Code::ResourceExhausted, "{ended}");
+    assert!(
+        ended.message().contains("held its own the longest"),
+        "{ended}"
+    );
+    assert_eq!(replica.counts.bytes.ended(), 1);
+    assert_eq!(replica.counts.bytes.held(), 600, "the newcomer's");
+    let said = tokio::time::timeout(Duration::from_secs(5), told.recv())
+        .await
+        .expect("not told")
+        .unwrap();
+    assert_eq!((said.call, said.ended), (FOLLOW, 1));
+    assert!(said.peer.is_some(), "{said:?}");
+    // None held is ended but for room: the newcomer stays, until its caller is gone.
+    let kept = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+    assert!(kept.is_err(), "the newcomer was ended: {kept:?}");
+    drop(second_fed);
+    until("the newcomer's let go of", || {
+        replica.counts.bytes.held() == 0
+    })
+    .await;
+    assert_eq!(replica.counts.bytes.ended(), 1);
+    replica.stop().await;
 }
 
 /// A replica grants each connection, and each of its streams, the window stated (#858):

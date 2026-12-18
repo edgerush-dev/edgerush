@@ -1,14 +1,19 @@
 //! What the control plane offers, and the versions it names it by.
 
-use crate::encode::{ConfigVersion, encode};
-use crate::{Hidden, SetKind, SetName, wire};
+use crate::encode::{CONFIG_VERSION, ConfigVersion, OLDEST_CONFIG_VERSION, encode};
+use crate::{Held, Hidden, SetKind, SetName, wire};
 use edgerush_config::{Certificate, Config, Limits};
 use prost::Message;
 use std::collections::BTreeMap;
 
-/// The longest message either end of the stream sends or takes: 64 MiB, for a config is
-/// sent whole, in one.
+/// The longest message the control plane sends and a data plane takes: 64 MiB, for a config
+/// is sent whole, in one.
 pub const MAX_MESSAGE: usize = 64 << 20;
+
+/// The longest message of a data plane's the control plane takes: 4 MiB, as what it says
+/// names what it holds and carries none of it (#858). A config whose names a data plane
+/// could not say back within it is not offered ([`OfferError::Unnameable`]).
+pub const MAX_FROM_DATA_PLANE: usize = 4 << 20;
 
 /// Names resources' versions: a count from the control plane's start, marked with when
 /// it started, so that two of its runs never name two resources alike (02 §4).
@@ -72,6 +77,19 @@ pub enum OfferError {
         /// How long one may be.
         limit: usize,
     },
+    /// A data plane could not say that it holds it: the names and versions of the config,
+    /// its certificates, its sets and its limits, twice over, as one holds the last offer's
+    /// with this one's while it takes this one, are longer than its message may be.
+    #[error(
+        "a data plane says the names and versions of its certificates and sets in {bytes} \
+         bytes, and must be able to say them twice over in the {limit} its message may hold"
+    )]
+    Unnameable {
+        /// How long the message of a data plane that holds it all is.
+        bytes: usize,
+        /// How long a data plane's message may be.
+        limit: usize,
+    },
 }
 
 impl Offer {
@@ -82,15 +100,17 @@ impl Offer {
         last: Option<&Offer>,
         versions: &mut Versions,
     ) -> Result<Self, OfferError> {
-        Self::within(config, last, versions, MAX_MESSAGE)
+        Self::within(config, last, versions, MAX_MESSAGE, MAX_FROM_DATA_PLANE)
     }
 
-    /// As [`Offer::new`], each message at most `limit` long.
+    /// As [`Offer::new`], each message at most `limit` long, and a data plane's own at most
+    /// `said`.
     pub(crate) fn within(
         config: &Config,
         last: Option<&Offer>,
         versions: &mut Versions,
         limit: usize,
+        said: usize,
     ) -> Result<Self, OfferError> {
         let mut bare = config.clone();
         let mut certificates = BTreeMap::new();
@@ -185,7 +205,39 @@ impl Offer {
                 }
             }
         }
+        // Nor is one offered that a data plane could not say it holds: it opens each stream
+        // with the names and versions of all it was offered, and while it takes an offer
+        // those are the last one's too, until it is told which are no longer offered.
+        let bytes = offer.said_held();
+        if bytes.saturating_mul(2) > said {
+            return Err(OfferError::Unnameable { bytes, limit: said });
+        }
         Ok(offer)
+    }
+
+    /// How long the message is that a data plane holding all of this offer, and nothing
+    /// else, opens a stream with ([`Staging::hello`](crate::Staging::hello)).
+    fn said_held(&self) -> usize {
+        let held = Held {
+            config: Some(self.config.version.clone()),
+            certificates: self
+                .certificates()
+                .map(|(name, version)| (name.to_owned(), version.to_owned()))
+                .collect(),
+            sets: self
+                .sets()
+                .map(|(name, version)| (name.clone(), version.to_owned()))
+                .collect(),
+            limits: self.limits().map(str::to_owned),
+        };
+        let hello = wire::FromDataPlane {
+            said: Some(wire::Said::Hello(wire::Hello {
+                held: Some((&held).into()),
+                config_version: CONFIG_VERSION,
+                oldest_config_version: OLDEST_CONFIG_VERSION,
+            })),
+        };
+        hello.encoded_len()
     }
 
     /// The config's version.

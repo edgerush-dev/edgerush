@@ -11,9 +11,10 @@
 //! snapshot. What a snapshot holds is not known here: the caller's own function writes it,
 //! and the follower is handed its bytes.
 
+use crate::account::held::Holds;
 use crate::client::{DIAL, Dialler, error_chain};
 use crate::handshakes::{Refused, Told};
-use crate::server::{Peer, WAITING, accept};
+use crate::server::{Peer, WAITING, accept, counted};
 use crate::stalls::Stalls;
 use crate::stopping::{self, Left, Open};
 use crate::streams::{self, Second};
@@ -105,7 +106,9 @@ type Write<S> = dyn Fn(&S, ConfigVersion) -> Result<Vec<u8>, String> + Send + Sy
 /// its handshake as the stream's does, counted in `counts`; one whose socket takes
 /// nothing written to it for as long as `stalls` gives it is let go of, counted and told
 /// there ([`crate::stalls`]). A connection holds one stream, as each follower dials one
-/// for its own: a second is refused, and counted in `counts` too ([`streams`]). Streams
+/// for its own: a second is refused, and counted in `counts` too ([`streams`]). What has
+/// come of a follower's message not yet whole is held in `counts`' account, as the stream's
+/// is ([`crate::account`]). Streams
 /// end as it stops, and its connections are given a follower's own time to dial, 5 s, to
 /// end after them ([`stopping`]): those it did not wait for, if a caller held any open.
 ///
@@ -138,6 +141,7 @@ pub async fn serve_peers<S: Send + Sync + 'static>(
         handshakes,
         streams,
         connections,
+        bytes,
     } = counts;
     let open = Open::new();
     let accepting = tokio::spawn(accept(
@@ -156,6 +160,7 @@ pub async fn serve_peers<S: Send + Sync + 'static>(
         stopped,
         heard,
         streams,
+        bytes,
     };
     let (stop, told) = stopping::telling(async move {
         stop.await;
@@ -187,6 +192,7 @@ struct Peers<S> {
     stopped: watch::Receiver<()>,
     heard: Arc<dyn Fn(SocketAddr, Followed) + Send + Sync>,
     streams: Arc<streams::Refused>,
+    bytes: Arc<Holds>,
 }
 
 impl<S> Clone for Peers<S> {
@@ -197,6 +203,7 @@ impl<S> Clone for Peers<S> {
             stopped: self.stopped.clone(),
             heard: self.heard.clone(),
             streams: self.streams.clone(),
+            bytes: self.bytes.clone(),
         }
     }
 }
@@ -224,6 +231,7 @@ impl<S: Send + Sync + 'static> tower_service::Service<http::Request<tonic::body:
             Ok(match request.uri().path() {
                 FOLLOW => {
                     let mut grpc = tonic::server::Grpc::new(Prost::<Part, Follow>::default());
+                    let request = counted(&peers.bytes, FOLLOW, request);
                     grpc.server_streaming(Following(peers), request).await
                 }
                 _ => Status::unimplemented("no such method").into_http(),

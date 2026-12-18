@@ -786,6 +786,21 @@ fn refused_soon(address: SocketAddr) -> bool {
     false
 }
 
+/// Where the stream's server is to put what it hears, each handed to `taken` as it comes:
+/// the queue between them as long as the control plane's own. To be made on the runtime that
+/// serves.
+fn hearing(
+    taken: impl Fn(SocketAddr, Heard) + Send + 'static,
+) -> tokio::sync::mpsc::Sender<(SocketAddr, Heard)> {
+    let (heard, mut hearing) = tokio::sync::mpsc::channel(edgerush_control_service::HEARD);
+    tokio::spawn(async move {
+        while let Some((peer, heard)) = hearing.recv().await {
+            taken(peer, heard);
+        }
+    });
+    heard
+}
+
 /// The config `config` gives, as the control plane offers it.
 fn offered(yaml: &str, last: Option<&Offer>, versions: &mut Versions) -> Offer {
     let file: HarnessFile = serde_saphyr::from_str(yaml).expect("a config");
@@ -848,11 +863,11 @@ fn proxy_serves_what_its_control_plane_sends_and_follows_it() -> io::Result<()> 
     let (report, reports) = mpsc::channel();
     let _serving = runtime.spawn(async move {
         let listener = tokio::net::TcpListener::from_std(listener).expect("a listener");
-        let heard = move |_peer: SocketAddr, heard: Heard| {
+        let heard = hearing(move |_peer: SocketAddr, heard: Heard| {
             if let Heard::Reported(reported) = heard {
                 let _gone = report.send(reported);
             }
-        };
+        });
         let (_kept, addresses) =
             tokio::sync::watch::channel::<Option<Arc<[std::net::IpAddr]>>>(Some(Arc::from([])));
         serve(
@@ -1117,7 +1132,7 @@ fn readiness_waits_for_the_first_config_that_runs_and_holds_after() -> io::Resul
             Stalls::new(stalls::WITHIN, |_| {}),
             offered_rx,
             addresses,
-            |_peer: SocketAddr, _heard: Heard| {},
+            hearing(|_peer: SocketAddr, _heard: Heard| {}),
             std::future::pending(),
         )
         .await

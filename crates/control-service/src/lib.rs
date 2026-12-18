@@ -61,7 +61,7 @@ pub use boring::ssl::{SslAcceptor, SslConnector};
 pub use client::{Ended, follow};
 pub use files::{CertificateFiles, Files, FilesError, Reread, reread};
 pub use peers::{Followed, PEERS, Unfollowed, follow_peer, serve_peers};
-pub use server::{Heard, ListenerCounts, ServeError, Served, Unserved, serve};
+pub use server::{HEARD, Heard, ListenerCounts, STREAM_BYTES, ServeError, Served, Unserved, serve};
 pub use subscribe::{Backoff, Following, Subscription, subscribe};
 pub use tls::{
     Credentials, TlsError, acceptor, acceptor_of, connector, connector_to, webhook_acceptor,
