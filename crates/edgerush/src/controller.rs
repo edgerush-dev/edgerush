@@ -7,6 +7,7 @@
 use bytes::Bytes;
 use edgerush_certificates::authority::{Kind, Written};
 use edgerush_config::{Certificate, Config};
+use edgerush_control_service::caps;
 use edgerush_control_service::cpus;
 use edgerush_control_service::handshakes;
 use edgerush_control_service::open_files::{self, OpenFiles};
@@ -38,7 +39,7 @@ use edgerush_controller::{
 use edgerush_key_fetch::Fetcher;
 use edgerush_kubernetes::lease::{self, elect};
 use edgerush_kubernetes::{ApiError, ApiServer, Listed, Retry, SERVICE_ACCOUNT, Scope, follow};
-use edgerush_planes::data_plane::DataPlane;
+use edgerush_planes::data_plane::{DataPlane, DataPlaneReplicas};
 use edgerush_planes::platform_defaults::PlatformDefaults;
 use edgerush_translate::key_fetch::KeyFetch;
 use edgerush_translate::{Plane, Translation};
@@ -1052,6 +1053,55 @@ struct OwnPods {
     control_plane: String,
 }
 
+/// The most pods a DataPlane of `replicas` runs: its `max`, or its `min` where that is
+/// left out, as its autoscaler has it.
+fn most_replicas(replicas: &DataPlaneReplicas) -> usize {
+    let most = replicas
+        .max
+        .map_or(replicas.min, |max| max.max(replicas.min));
+    usize::try_from(most).unwrap_or(0)
+}
+
+/// The most connections the config stream holds (#858), `planes` each data plane's
+/// DataPlane's replicas: twice the pods they may run in all, and sixteen over. One of no
+/// DataPlane is a settings file's, which states no replicas: the fixed number then.
+fn stream_most<'a>(planes: impl IntoIterator<Item = Option<&'a DataPlaneReplicas>>) -> usize {
+    let mut pods = 0_usize;
+    for replicas in planes {
+        let Some(replicas) = replicas else {
+            return caps::FIXED;
+        };
+        pods = pods.saturating_add(most_replicas(replicas));
+    }
+    caps::fleet(pods)
+}
+
+/// Keeps `cap`'s most what `most` makes of `followed`, as it is and at each change, for as
+/// long as it is followed: a listener's most connections follow what the control plane
+/// serves (#858).
+async fn follow_most<T>(
+    cap: Arc<caps::Cap>,
+    mut followed: watch::Receiver<T>,
+    most: impl Fn(&T) -> usize,
+) {
+    loop {
+        cap.set_most(most(&followed.borrow_and_update()));
+        if followed.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Each of `planes`' DataPlane's replicas, none for one of no DataPlane.
+fn replicas_of(planes: &Planes) -> impl Iterator<Item = Option<&DataPlaneReplicas>> {
+    planes.values().map(|settings| {
+        settings
+            .data_plane
+            .as_ref()
+            .map(|of| &of.object.spec.replicas)
+    })
+}
+
 /// The metrics read as they are asked, of what changes too often to hand on each change:
 /// the handshakes of the `stream`'s listener and of the replicas' (`peers`), each with the
 /// streams it refused and the connections it let go of for their writes, the readiness
@@ -1065,10 +1115,12 @@ fn read_as_asked(
     let of_stream: &[(&str, &str)] = &[("listener", "stream")];
     let of_peers: &[(&str, &str)] = &[("listener", "peers")];
     let (mut shaken, mut refused, mut stalled) = (Vec::new(), Vec::new(), Vec::new());
+    let mut held = Vec::new();
     for (labels, listener) in [(of_stream, stream), (of_peers, peers)] {
         if let Some((counts, stalls)) = listener {
             shaken.push((labels, &*counts.handshakes));
             refused.push((labels, &*counts.streams));
+            held.push((labels, &*counts.connections));
             stalled.push((labels, stalls));
         }
     }
@@ -1078,6 +1130,7 @@ fn read_as_asked(
         let mut read = handshakes::exposition("edgerush_control_plane", &shaken);
         read.push_str(&stalls::exposition("edgerush_control_plane", &stalled));
         read.push_str(&streams::exposition("edgerush_control_plane", &refused));
+        read.push_str(&caps::exposition("edgerush_control_plane", &held));
         read
     };
     if let Some(probes) = probes {
@@ -1246,6 +1299,13 @@ async fn control_until(
     // The data planes' settings, as they are or as their DataPlanes say them. Held for as
     // long as the control plane runs, as nothing more is said of fixed ones.
     let (settings, planes) = watch::channel(Planes::new());
+    // The most connections the stream holds follows the data planes it serves (#858): from
+    // its first turn, which comes once the settings below are in place.
+    tasks.push(tokio::task::spawn_local(follow_most(
+        Arc::clone(&stream_counts.connections),
+        planes.clone(),
+        |planes: &Planes| stream_most(replicas_of(planes)),
+    )));
     // What the configs of DataPlanes that share counts need of the certificates' Secrets and
     // of their ControlPlane (05 §2), as the issuing follows them: only where this replica
     // signs certificates, and so has its DataPlanes' to give.
@@ -1434,6 +1494,13 @@ async fn control_until(
             let (gateway, addresses) = watch::channel::<Option<Arc<[IpAddr]>>>(known);
             gateway_addresses = Some(addresses.clone());
             let (replicas_out, replicas) = watch::channel::<Arc<[Replica]>>(Arc::from([]));
+            // The most connections the replicas' listener holds follows the replicas found,
+            // its own Service's pods (#858).
+            tasks.push(tokio::task::spawn_local(follow_most(
+                Arc::clone(&peers_counts.connections),
+                replicas.clone(),
+                |found: &Arc<[Replica]>| caps::fleet(found.len()),
+            )));
             if let Some(own) = serving.own {
                 let telling = Rc::clone(&say);
                 tasks.push(tokio::task::spawn_local(follow_own_pods(

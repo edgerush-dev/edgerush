@@ -1,7 +1,8 @@
 //! The control plane's side: the server data planes dial.
 
+use crate::caps::{Cap, Place};
 use crate::client::DIAL;
-use crate::handshakes::{self, Handshakes, Refused, Told};
+use crate::handshakes::{self, Handshakes, Refusal, Refused, Told, Why};
 use crate::preface::Prefaced;
 use crate::reading;
 use crate::stalls::{Stalls, Watched};
@@ -188,13 +189,16 @@ impl Served {
 }
 
 /// What one of the control plane's gRPC listeners counts, for its metrics: its handshakes
-/// (#832), and the streams it refused as their connection held its one already (#858).
+/// (#832), the streams it refused as their connection held its one already, and the
+/// connections it holds, against the most it may (#858).
 #[derive(Debug, Clone)]
 pub struct ListenerCounts {
     /// Its handshakes.
     pub handshakes: Arc<Handshakes>,
     /// The streams it refused.
     pub streams: Arc<streams::Refused>,
+    /// The connections it holds, and the most it may: one past it is refused, `full`.
+    pub connections: Arc<Cap>,
 }
 
 impl Default for ListenerCounts {
@@ -203,6 +207,7 @@ impl Default for ListenerCounts {
         Self {
             handshakes: Handshakes::new(),
             streams: streams::Refused::new(),
+            connections: Arc::default(),
         }
     }
 }
@@ -257,12 +262,14 @@ pub async fn serve(
     let ListenerCounts {
         handshakes,
         streams,
+        connections,
     } = counts;
     let open = Open::new();
     let accepting = tokio::spawn(accept(
         listener,
         tls,
         handshakes,
+        connections,
         stalls,
         secured,
         refused,
@@ -302,11 +309,18 @@ pub async fn serve(
 /// preface included, given its callers' own time to dial, [`DIAL`], each secured sent to
 /// `secured` with where it came from and the ID its certificate carries, its writes
 /// watched as `stalls` has it, and counted in `open` from then until the server drops it; a
-/// handshake that fails is told to `refused`, as [`handshakes::accept`] tells it.
+/// handshake that fails is told to `refused`, as [`handshakes::accept`] tells it. Each is
+/// held in `connections` from when its TLS is done until the server drops it, and one past
+/// the most that holds is refused there, `full`, with no wait for its preface (#858).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each a part of taking a listener's connections, as its server holds them"
+)]
 pub(crate) async fn accept(
     listener: TcpListener,
     tls: watch::Receiver<Arc<SslAcceptor>>,
     handshakes: Arc<Handshakes>,
+    connections: Arc<Cap>,
     stalls: Arc<Stalls>,
     secured: mpsc::Sender<Result<Secured, io::Error>>,
     refused: Arc<Told>,
@@ -314,9 +328,13 @@ pub(crate) async fn accept(
 ) {
     // Any caller is taken: what each may ask is said by the ID, read once, as its
     // certificate is the handshake's for the connection's life.
-    let check =
-        |_: &SslAcceptor, ssl: &SslRef| Ok(ssl.peer_certificate().as_deref().and_then(spiffe_id));
-    let hand = move |stream, id: Option<String>, address| {
+    let check = move |_: &SslAcceptor, ssl: &SslRef| {
+        let place = connections
+            .take()
+            .map_err(|full| Refusal::new(Why::Full, full.to_string()))?;
+        Ok((ssl.peer_certificate().as_deref().and_then(spiffe_id), place))
+    };
+    let hand = move |stream, (id, place): (Option<String>, Place), address| {
         let secured = secured.clone();
         let caller = id.as_deref().map(Arc::from);
         let one = Secured {
@@ -327,6 +345,7 @@ pub(crate) async fn accept(
                 stream: One::default(),
             },
             _counted: open.one(),
+            _place: place,
         };
         async move {
             let _stopped = secured.send(Ok(one)).await;
@@ -341,6 +360,8 @@ pub(crate) struct Secured {
     peer: Peer,
     /// Its place among the server's open connections, given up as the server drops it.
     _counted: Counted,
+    /// Its place among the connections its listener holds, against the most it may.
+    _place: Place,
 }
 
 /// Where a peer dialled from, the ID its certificate carries, if one, and its connection's

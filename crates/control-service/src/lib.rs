@@ -33,6 +33,7 @@ use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 
 pub mod accept;
 pub mod account;
+pub mod caps;
 mod client;
 pub mod cpus;
 mod files;

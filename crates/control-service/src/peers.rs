@@ -137,12 +137,14 @@ pub async fn serve_peers<S: Send + Sync + 'static>(
     let ListenerCounts {
         handshakes,
         streams,
+        connections,
     } = counts;
     let open = Open::new();
     let accepting = tokio::spawn(accept(
         listener,
         tls,
         handshakes,
+        connections,
         stalls,
         secured,
         refused,

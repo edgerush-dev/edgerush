@@ -2349,6 +2349,55 @@ async fn a_certificate_handed_out_expired_is_said_and_its_expiry_scraped() {
     );
 }
 
+/// The config stream holds twice the pods its DataPlanes may run and sixteen over, each
+/// DataPlane's most its `max`, or its `min` where that is left out; and the fixed number
+/// where a plane is a settings file's, of no DataPlane (#858).
+#[test]
+fn the_streams_most_connections_follows_the_data_planes_served() {
+    use edgerush_planes::data_plane::DataPlaneReplicas;
+    let fixed = DataPlaneReplicas { max: None, min: 2 };
+    let scaled = DataPlaneReplicas {
+        max: Some(20),
+        min: 1,
+    };
+    // Stated under its least, as no API server lets it be: the least stands.
+    let under = DataPlaneReplicas {
+        max: Some(1),
+        min: 3,
+    };
+    assert_eq!(stream_most([]), 16);
+    assert_eq!(stream_most([Some(&fixed)]), 20);
+    assert_eq!(stream_most([Some(&fixed), Some(&scaled)]), 60);
+    assert_eq!(stream_most([Some(&under)]), 22);
+    assert_eq!(stream_most([None]), 256);
+    assert_eq!(stream_most([Some(&scaled), None]), 256);
+}
+
+/// A listener's most connections is what is made of what it follows, from the start and at
+/// each change, and stays as it last was once that is followed no more (#858).
+#[tokio::test]
+async fn a_listeners_most_follows_what_it_is_made_from() {
+    let cap = caps::Cap::new(1);
+    let (found, followed) = watch::channel(3_usize);
+    let following = tokio::spawn(follow_most(Arc::clone(&cap), followed, |found: &usize| {
+        caps::fleet(*found)
+    }));
+    let becomes = async |most: usize| {
+        let waited = tokio::time::timeout(Duration::from_secs(5), async {
+            while cap.most() != most {
+                tokio::task::yield_now().await;
+            }
+        });
+        assert!(waited.await.is_ok(), "never {most}: {}", cap.most());
+    };
+    becomes(22).await;
+    found.send_replace(10);
+    becomes(36).await;
+    drop(found);
+    following.await.unwrap();
+    assert_eq!(cap.most(), 36);
+}
+
 /// What is read as the metrics are asked shows each listener's handshakes, the streams it
 /// refused and the connections it let go of for their writes, the readiness probe's
 /// connections and the webhook's, each only where it is served.
@@ -2397,6 +2446,8 @@ fn only_what_is_served_is_read_as_the_metrics_are_asked() {
         "\nedgerush_control_plane_connections_stalled_total{listener=\"peers\"} 0\n",
         "\nedgerush_control_plane_streams_refused_total{listener=\"stream\"} 0\n",
         "\nedgerush_control_plane_streams_refused_total{listener=\"peers\"} 0\n",
+        "\nedgerush_control_plane_connections{listener=\"stream\"} 0\n",
+        "\nedgerush_control_plane_connections_most{listener=\"peers\"} 256\n",
         "\nedgerush_control_plane_readiness_connections 0\n",
         "\nedgerush_control_plane_readiness_connections_given_up_total 0\n",
         "\nedgerush_control_plane_webhook_connections 0\n",

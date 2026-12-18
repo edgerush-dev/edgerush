@@ -77,6 +77,8 @@ struct Plane {
     tls: watch::Sender<Arc<SslAcceptor>>,
     /// The streams it refused as their connection held its one.
     streams: Arc<streams::Refused>,
+    /// What its listener counts, the connections it holds and their most among it.
+    counts: ListenerCounts,
     stop: Option<oneshot::Sender<()>>,
     served: JoinHandle<Result<Option<stopping::Left>, ServeError>>,
 }
@@ -137,13 +139,14 @@ impl Plane {
         let (said, heard) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel::<()>();
         let streams = streams::Refused::new();
+        let counts = ListenerCounts {
+            streams: Arc::clone(&streams),
+            ..ListenerCounts::default()
+        };
         let served = tokio::spawn(serve(
             listener,
             accepting,
-            ListenerCounts {
-                handshakes: handshakes::Handshakes::new(),
-                streams: Arc::clone(&streams),
-            },
+            counts.clone(),
             stalls,
             offered,
             addresses,
@@ -161,6 +164,7 @@ impl Plane {
             gateway,
             tls,
             streams,
+            counts,
             stop: Some(stop),
             served,
         }
@@ -821,6 +825,62 @@ async fn a_connection_is_told_the_streams_it_may_have_open() {
         .await
         .unwrap();
     assert_eq!(streams::told(secured).await.streams, Some(streams::MOST));
+    plane.signal();
+    plane.join().await;
+}
+
+/// The stream holds the most connections it may and refuses the next once its TLS is done,
+/// `full`, counted and heard, with no wait for its preface; none held is ended for it, and
+/// the place of one that ends is the next's (#858).
+#[tokio::test(flavor = "multi_thread")]
+async fn one_past_the_most_connections_is_refused_full() {
+    use tokio::io::AsyncReadExt;
+    let authority = Authority::new("stream");
+    let mut plane = Plane::start(&credentials(&authority, &["control.test"]), None).await;
+    plane.counts.connections.set_most(1);
+    let tls = connector(&credentials(&authority, &["data-plane"])).unwrap();
+    let dial = || async {
+        let socket = tokio::net::TcpStream::connect(&plane.address)
+            .await
+            .unwrap();
+        tokio_boring::connect(tls.configure().unwrap(), "control.test", socket)
+            .await
+            .unwrap()
+    };
+    let held = async |most: usize| {
+        let waited = tokio::time::timeout(Duration::from_secs(5), async {
+            while plane.counts.connections.held() != most {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        assert!(waited.await.is_ok(), "never held {most}");
+    };
+    let first = dial().await;
+    held(1).await;
+    // One past the most: closed by the stream, having sent no preface.
+    let mut second = dial().await;
+    let closed = tokio::time::timeout(Duration::from_secs(2), second.read(&mut [0; 1])).await;
+    assert!(
+        matches!(closed, Ok(Ok(0) | Err(_))),
+        "not closed at once: {closed:?}"
+    );
+    assert_eq!(plane.counts.handshakes.refused(handshakes::Why::Full), 1);
+    assert_eq!(plane.counts.connections.held(), 1, "one held was ended");
+    drop(first);
+    held(0).await;
+    let _next = dial().await;
+    held(1).await;
+    assert_eq!(plane.counts.handshakes.refused(handshakes::Why::Full), 1);
+    // What was heard of the one refused says why, and how many are held.
+    let refused = loop {
+        match plane.next().await {
+            Heard::Refused(refused) if refused.refusal.why == handshakes::Why::Full => {
+                break refused;
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(refused.refusal.said, "the most connections are held, 1");
     plane.signal();
     plane.join().await;
 }
