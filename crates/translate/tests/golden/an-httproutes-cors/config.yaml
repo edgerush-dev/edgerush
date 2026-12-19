@@ -1,0 +1,48 @@
+listeners:
+  port-8080:
+    address: "0.0.0.0:8080"
+    protocol: http
+    proxy_protocol: off
+    forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }
+    request_id: generate
+routes:
+  - name: httproute/shop/cors/http
+    listeners: [port-8080]
+    hostnames: [{ name: shop.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /api } }]
+        forward: { backends: [{ upstream: shop/web/http, weight: 1 }] }
+        cors:
+          allow_origins: ["https://app.example.com", "https://admin.example.com", "http://localhost", "https://*.corp.example.com:8443"]
+          allow_methods: [GET, PUT]
+          allow_headers: [Content-Type, Authorization]
+          expose_headers: [X-Total]
+          allow_credentials: true
+          max_age_s: 600
+      - matches:
+          - { path: { prefix: /items }, method: PUT }
+          - { path: { prefix: /items }, method: DELETE, headers: [{ name: X-Version, value: { exact: "2" } }] }
+          - { path: { prefix: /items }, method: OPTIONS }
+          - { path: { prefix: /items }, method: OPTIONS, headers: [{ name: origin, value: { regex: "[^,]+" } }, { name: access-control-request-method, value: { exact: PUT } }] }
+          - { path: { prefix: /items }, method: OPTIONS, headers: [{ name: X-Version, value: { exact: "2" } }, { name: origin, value: { regex: "[^,]+" } }, { name: access-control-request-method, value: { exact: DELETE } }] }
+        forward: { backends: [{ upstream: shop/web/http, weight: 1 }] }
+        cors: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
+      - matches:
+          - { path: { prefix: /v1 }, method: POST }
+          - { path: { prefix: /v1 }, method: OPTIONS, headers: [{ name: origin, value: { regex: "[^,]+" } }, { name: access-control-request-method, value: { exact: POST } }] }
+        filters: [{ type: url_rewrite, path: { replace_prefix: /v2 } }]
+        forward: { backends: [{ upstream: shop/web/http, weight: 1 }] }
+        cors: { allow_origins: ["https://app.example.com"], allow_methods: ["*"], allow_headers: ["*"], allow_credentials: false, max_age_s: 5 }
+      - matches:
+          - { path: { prefix: /old }, method: GET }
+          - { path: { prefix: /old }, method: OPTIONS, headers: [{ name: origin, value: { regex: "[^,]+" } }, { name: access-control-request-method, value: { exact: GET } }] }
+        redirect: { status: 302, host: example.org, port: 8080, query: keep }
+        cors: { allow_origins: ["https://app.example.com"], allow_credentials: false, max_age_s: 5 }
+      - matches: [{ path: { prefix: /clash }, method: PUT }]
+        forward: { backends: [{ invalid: "the data plane would refuse it: route `httproute`, rules[0], filters[0]: `cors` makes the `access-control-` headers; `response_header_modifier` cannot name one", weight: 1 }] }
+      - matches: [{ path: { prefix: /odd } }]
+        forward: { backends: [{ invalid: "the data plane would refuse it: route `httproute`, rules[0]: cors origin `https://app.example.com:0443`: `*`, or `http://` or `https://`, a host in lower case (a DNS name or an IPv4 address, one of those after `*.`, or `*`) and a port unless it is the scheme's own", weight: 1 }] }
+      - matches: [{ path: { prefix: /none } }]
+        forward: { backends: [{ invalid: "a CORS filter of no settings", weight: 1 }] }
+upstreams:
+  shop/web/http: { load_balancer: p2c, endpoints: { kubernetes: "web.shop.svc.cluster.local:http" } }

@@ -19,7 +19,7 @@ routes:
     hostnames: [{ name: left.example.com, falls_through: false }]
     rules:
       - matches: [{ path: { prefix: / } }]
-        forward: { backends: [{ invalid: "not supported yet: CORS", weight: 1 }] }
+        forward: { backends: [{ invalid: "a filter of example.com/Login all is not one EdgeRush has", weight: 1 }] }
   - name: httproute/shop/odd-kind/http
     listeners: [port-8080]
     hostnames: [{ name: odd.example.com, falls_through: false }]

@@ -67,7 +67,7 @@ spec:
   parentRefs: [{ name: web, namespace: edge }]
   hostnames: [left.example.com]
   rules:
-    - filters: [{ type: CORS, cors: { allowOrigins: ["https://app.example.com"] } }]
+    - filters: [{ type: ExtensionRef, extensionRef: { group: example.com, kind: Login, name: all } }]
 ---
 # A route whose only backend is of a kind translation does not read: accepted, its share
 # answered 500, `ResolvedRefs` false as `InvalidKind`.

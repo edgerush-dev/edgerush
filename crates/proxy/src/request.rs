@@ -1907,6 +1907,85 @@ upstreams:
         assert_eq!(corsed(slash), Err("bad_path".to_owned()));
     }
 
+    /// A rule for `PUT /items` with CORS, its matches as translation writes them for an
+    /// HTTPRoute's (04 §2): its own, and beside it the match of its preflights; and a rule
+    /// that takes everything else.
+    const PREFLIGHT_MATCHED: &str = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: shop
+    listeners: [web]
+    hostnames: [{ name: shop.example.com, falls_through: false }]
+    rules:
+      - matches:
+          - { path: { prefix: /items }, method: PUT }
+          - { path: { prefix: /items }, method: OPTIONS, headers: [{ name: origin, value: { regex: "[^,]+" } }, { name: access-control-request-method, value: { exact: PUT } }] }
+        forward: { backends: [{ upstream: items, weight: 1 }] }
+        cors: { allow_origins: ["https://app.example"], allow_methods: [PUT], allow_credentials: false, max_age_s: 5 }
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: other, weight: 1 }] }
+upstreams:
+  items: { load_balancer: p2c, endpoints: { listed: [] } }
+  other: { load_balancer: p2c, endpoints: { listed: [] } }
+"#;
+
+    /// The match translation writes beside one that names a method takes that method's
+    /// preflights and nothing else: every request it brings to the rule is one the rule
+    /// answers itself, so that nothing reaches the rule's backend that its own match does
+    /// not send it. An `OPTIONS` that asks about another method, says no origin or two, or
+    /// asks about none, is another rule's.
+    #[test]
+    fn a_preflight_s_match_takes_preflights_of_its_method_and_nothing_else() {
+        let compiled =
+            compile(&serde_saphyr::from_str::<Config>(PREFLIGHT_MATCHED).unwrap()).unwrap();
+        let web = &compiled.listeners()[0];
+        let became =
+            |mut head: Parts| match decide(&compiled, web, &mut head, &peer(), &mut || 0, None)
+                .unwrap()
+            {
+                Decision::Preflight(preflighted) => {
+                    format!("preflight of rule {}", preflighted.id.rule)
+                }
+                Decision::Forward(forward) => {
+                    format!("to {}", compiled.upstream(forward.upstream).unwrap().name)
+                }
+                other => panic!("{other:?}"),
+            };
+        let origin = ("origin", "https://app.example");
+        let asks = |method| ("access-control-request-method", method);
+        assert_eq!(
+            became(options("/items/7", &[origin, asks("PUT")])),
+            "preflight of rule 0"
+        );
+        // From an origin the rule does not allow, its preflight all the same, to refuse.
+        let evil = ("origin", "https://evil.example");
+        assert_eq!(
+            became(options("/items/7", &[evil, asks("PUT")])),
+            "preflight of rule 0"
+        );
+        for not_its_preflight in [
+            vec![origin, asks("DELETE")],
+            vec![origin, asks("put")],
+            vec![origin, asks("PUT"), asks("PUT")],
+            vec![origin, origin, asks("PUT")],
+            vec![asks("PUT")],
+            vec![origin],
+            vec![("origin", ""), asks("PUT")],
+            vec![],
+        ] {
+            let said = format!("{not_its_preflight:?}");
+            assert_eq!(
+                became(options("/items/7", &not_its_preflight)),
+                "to other",
+                "{said}"
+            );
+        }
+        let mut put = options("/items/7", &[origin]);
+        put.method = Method::PUT;
+        assert_eq!(became(put), "to items");
+    }
+
     /// A config whose rule `/orders` asks a service, `authz`, before it goes to `orders`,
     /// copying `x-account` and `authorization` from the allow; and then sets `x-rule`,
     /// copies the request for its mirror and rewrites its path to `/v2`.

@@ -1400,7 +1400,7 @@
           ]
         },
         {
-          "description": "The rule's one match, a prefix, is replaced by this, by whole segments; it may be\nempty.",
+          "description": "The prefix the rule matches is replaced by this, by whole segments; it may be empty.\nEvery match of the rule is of that one prefix.",
           "type": "object",
           "properties": {
             "replace_prefix": {

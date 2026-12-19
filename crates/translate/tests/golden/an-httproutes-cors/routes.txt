@@ -1,0 +1,1 @@
+HTTPRoute shop/cors, section http: attached to http (shop.example.com)

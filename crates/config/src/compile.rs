@@ -3201,17 +3201,20 @@ fn path_modifier(rule: &Rule, change: &PathChange) -> Result<Option<PathModifier
     let modifier = match change {
         PathChange::ReplaceFull(path) => PathModifier::full(path),
         PathChange::ReplacePrefix(replacement) => {
-            // The prefix replaced is known when the config is compiled: the rule has one
-            // match, and that a prefix, as Gateway API's validation has it.
-            let [
-                Match {
-                    path: Some(PathMatch::Prefix(prefix)),
-                    ..
-                },
-            ] = rule.matches.as_slice()
-            else {
+            // The prefix replaced is known when the config is compiled: every match of the
+            // rule is of the one prefix. Gateway API's validation has such a rule one match;
+            // a rule's preflights have matches of their own beside it, of the same path
+            // (04 §2).
+            let mut prefixes = rule.matches.iter().map(|matching| match &matching.path {
+                Some(PathMatch::Prefix(prefix)) => Some(prefix),
+                _ => None,
+            });
+            let Some(Some(prefix)) = prefixes.next() else {
                 return Err(Problem::ReplacePrefixMatch);
             };
+            if prefixes.any(|other| other != Some(prefix)) {
+                return Err(Problem::ReplacePrefixMatch);
+            }
             let Ok(prefix) = PathPattern::prefix_with(prefix, encoded_slash(rule)) else {
                 return Ok(None);
             };
@@ -3898,7 +3901,7 @@ pub enum Problem {
     #[error("{0}")]
     Rewrite(RewriteError),
     /// A prefix to replace that the rule's matches do not give.
-    #[error("`replace_prefix` needs the rule to have exactly one match, and that a prefix")]
+    #[error("`replace_prefix` needs every match of the rule to be of the one prefix")]
     ReplacePrefixMatch,
     /// A filter that acts on what goes upstream, beside a redirect.
     #[error("`{0}` has nothing to act on beside a `redirect`: nothing goes upstream")]
@@ -4703,8 +4706,8 @@ upstreams:
                 "route `a`, rules[0], filters[1]: a rule may have one `url_rewrite`",
                 "route `a`, rules[0], filters[1]: rewrite host `One.example.org` is not a DNS \
                  name in lower case",
-                "route `a`, rules[1], filters[0]: `replace_prefix` needs the rule to have \
-                 exactly one match, and that a prefix",
+                "route `a`, rules[1], filters[0]: `replace_prefix` needs every match of the rule to be of \
+                 the one prefix",
                 "route `a`, rules[2], filters[0]: replacement: path contains a `.` or `..` \
                  segment",
                 "route `a`, rules[3], filters[0]: `url_rewrite` has nothing to act on beside \
@@ -4924,6 +4927,42 @@ upstreams: {}
         assert!(rule.response_headers.is_some());
     }
 
+    /// A prefix replacement takes a rule of several matches where each is of the one
+    /// prefix, as a rule's preflights' matches are beside its own (04 §2): the prefix it
+    /// replaces is still known. Matches of two prefixes, or one that is no prefix, give none.
+    #[test]
+    fn a_prefix_replacement_takes_matches_of_one_prefix() {
+        let problems = rule_problems(
+            r#"      - matches:
+          - { path: { prefix: /a }, method: PUT }
+          - { path: { prefix: /a }, method: OPTIONS, headers: [{ name: origin, value: { regex: "[^,]+" } }] }
+        filters: [{ type: url_rewrite, path: { replace_prefix: /b } }]
+        forward: { backends: [{ upstream: u, weight: 1 }] }
+      - matches: [{ path: { prefix: /c }, method: PUT }, { path: { prefix: /c }, method: POST }]
+        redirect: { status: 301, path: { replace_prefix: /d }, query: keep }
+      - matches: [{ path: { prefix: /a } }, { path: { prefix: /a/ } }]
+        filters: [{ type: url_rewrite, path: { replace_prefix: /b } }]
+        forward: { backends: [{ upstream: u, weight: 1 }] }
+      - matches: [{ path: { prefix: /a } }, { path: { exact: /a } }]
+        filters: [{ type: url_rewrite, path: { replace_prefix: /b } }]
+        forward: { backends: [{ upstream: u, weight: 1 }] }
+      - matches: [{ path: { exact: /a } }, { path: { prefix: /a } }]
+        filters: [{ type: url_rewrite, path: { replace_prefix: /b } }]
+        forward: { backends: [{ upstream: u, weight: 1 }] }"#,
+        );
+        assert_eq!(
+            problems,
+            [
+                "route `a`, rules[2], filters[0]: `replace_prefix` needs every match of the \
+                 rule to be of the one prefix",
+                "route `a`, rules[3], filters[0]: `replace_prefix` needs every match of the \
+                 rule to be of the one prefix",
+                "route `a`, rules[4], filters[0]: `replace_prefix` needs every match of the \
+                 rule to be of the one prefix",
+            ]
+        );
+    }
+
     #[test]
     fn every_redirect_problem_is_reported_with_its_place() {
         let problems = rule_problems(
@@ -4948,10 +4987,10 @@ upstreams: {}
             problems,
             [
                 "route `a`, rules[0]: redirect status 200: 301, 302, 303, 307 or 308",
-                "route `a`, rules[1]: `replace_prefix` needs the rule to have exactly one \
-                 match, and that a prefix",
-                "route `a`, rules[2]: `replace_prefix` needs the rule to have exactly one \
-                 match, and that a prefix",
+                "route `a`, rules[1]: `replace_prefix` needs every match of the rule to be of \
+                 the one prefix",
+                "route `a`, rules[2]: `replace_prefix` needs every match of the rule to be of \
+                 the one prefix",
                 "route `a`, rules[3]: replacement holds a `?` or `#`: a path cannot",
                 "route `a`, rules[4]: replacement: path contains an empty segment (`//`)",
                 "route `a`, rules[5], filters[0]: `request_header_modifier` has nothing to \

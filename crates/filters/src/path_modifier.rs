@@ -38,8 +38,8 @@ impl PathModifier {
         Ok(Self::Full(canonical(replacement)?.into()))
     }
 
-    /// A change of the prefix `matched` — the rule's one match — to `replacement`, which
-    /// may be empty.
+    /// A change of the prefix `matched` — the one prefix the rule's matches are of — to
+    /// `replacement`, which may be empty.
     ///
     /// # Errors
     ///

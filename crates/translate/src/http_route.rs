@@ -14,14 +14,14 @@ use crate::protection::Unprotected;
 use crate::rate_limits::{Place, RateLimits};
 use crate::{Calls, Cluster, Object, Plane, RefProblem, RefReason, backend_upstream, namespace};
 use edgerush_config::{
-    Backend, Filter, Forward, Fraction, Header, HeaderChanges, Hostname, Match, Mirror, PathChange,
-    PathMatch, Query, Redirect, Retry, Route, Rule, Scheme, Timeouts, Upstream, UrlRewrite,
-    ValueMatch, ValuePredicate, Wildcard,
+    Backend, Cors, Filter, Forward, Fraction, Header, HeaderChanges, Hostname, Match, Mirror,
+    PathChange, PathMatch, Query, Redirect, Retry, Route, Rule, Scheme, Timeouts, Upstream,
+    UrlRewrite, ValueMatch, ValuePredicate, Wildcard,
 };
 use edgerush_gateway_api::grpc_route::GRPCRoute;
 use edgerush_gateway_api::http_route::{
-    HTTPRoute, HTTPRouteRules, HTTPRouteRulesFilters, HTTPRouteRulesFiltersRequestRedirect,
-    HTTPRouteRulesRetry, HTTPRouteRulesTimeouts,
+    HTTPRoute, HTTPRouteRules, HTTPRouteRulesFilters, HTTPRouteRulesFiltersCors,
+    HTTPRouteRulesFiltersRequestRedirect, HTTPRouteRulesRetry, HTTPRouteRulesTimeouts,
 };
 use edgerush_gateway_api::tcp_route::TCPRoute;
 use edgerush_gateway_api::tls_route::TLSRoute;
@@ -704,26 +704,28 @@ pub(crate) fn translated(
                 Filtered {
                     filters,
                     redirect: Some(redirect),
+                    cors,
                 },
                 _,
             )) => Rule {
-                matches: matches.clone(),
+                matches: with_preflights(&matches, cors.is_some()),
                 filters: filters.clone(),
                 forward: None,
                 redirect: Some(redirect.clone()),
                 paths: None,
                 rate_limits: Vec::new(),
                 auth: None,
-                cors: None,
+                cors: cors.clone(),
             },
             Ok((
                 Filtered {
                     filters,
                     redirect: None,
+                    cors,
                 },
                 settings,
             )) => Rule {
-                matches: matches.clone(),
+                matches: with_preflights(&matches, cors.is_some()),
                 filters: filters.clone(),
                 forward: Some(Forward {
                     backends: backends(
@@ -751,7 +753,7 @@ pub(crate) fn translated(
                 paths: None,
                 rate_limits: Vec::new(),
                 auth: None,
-                cors: None,
+                cors: cors.clone(),
             },
         };
         if let Some(why) = refused(&compiled, &upstreams) {
@@ -960,6 +962,46 @@ fn matches(rule: &HTTPRouteRules) -> Result<Vec<Match>, String> {
         .collect()
 }
 
+/// A rule's matches, and with them, for a rule with CORS, those of its preflights (04 §2).
+/// A browser asks before a `PUT` with an `OPTIONS`, which a match that says `PUT` does not
+/// take, so that the rule would never answer the preflights of its own requests. Each match
+/// that names a method is given one beside it: the same, but for the method `OPTIONS`, one
+/// `Origin`, and `Access-Control-Request-Method` the match's own method. Those are what make
+/// a request a preflight to the data plane (03 §5), which answers every one itself: nothing
+/// an added match takes reaches a backend that the rule as written does not send it. A
+/// match that names no method takes its preflights already, and one of `OPTIONS` is its own.
+fn with_preflights(matches: &[Match], cors: bool) -> Vec<Match> {
+    let mut all = matches.to_vec();
+    if cors {
+        all.extend(matches.iter().filter_map(preflight_of));
+    }
+    all
+}
+
+/// The match of the preflights of the requests `written` takes, if it names their method.
+fn preflight_of(written: &Match) -> Option<Match> {
+    let method = written
+        .method
+        .as_deref()
+        .filter(|method| *method != "OPTIONS")?;
+    let mut headers = written.headers.clone();
+    // One field, and not empty: a repeated header is judged by its fields joined by a comma
+    // (03 §4), which no origin holds.
+    headers.push(ValuePredicate {
+        name: "origin".to_owned(),
+        value: ValueMatch::Regex("[^,]+".to_owned()),
+    });
+    headers.push(ValuePredicate {
+        name: "access-control-request-method".to_owned(),
+        value: ValueMatch::Exact(method.to_owned()),
+    });
+    Some(Match {
+        method: Some("OPTIONS".to_owned()),
+        headers,
+        ..written.clone()
+    })
+}
+
 /// What of a rule, beyond its matches, filters and settings, translation cannot take yet, if
 /// anything.
 fn unsupported(rule: &HTTPRouteRules) -> Option<String> {
@@ -976,11 +1018,12 @@ fn unsupported(rule: &HTTPRouteRules) -> Option<String> {
 }
 
 /// A rule's filters as the config has them: those done to a request or its answer, in the
-/// order written, and a redirect.
+/// order written, a redirect, and its CORS.
 #[derive(Debug)]
 pub(crate) struct Filtered {
     pub(crate) filters: Vec<Filter>,
     pub(crate) redirect: Option<Redirect>,
+    pub(crate) cors: Option<Cors>,
 }
 
 /// A filter of a route of either kind as translation reads it, before its mirror's backend
@@ -993,6 +1036,8 @@ pub(crate) enum Written<'a> {
     Mirror(Reference<'a>, Fraction),
     /// A redirect.
     Redirect(Redirect),
+    /// The rule's CORS.
+    Cors(Cors),
 }
 
 /// An HTTPRoute's filter as translation reads it, or why translation cannot take it.
@@ -1066,7 +1111,10 @@ fn written(filter: &HTTPRouteRulesFilters) -> Result<Written<'_>, String> {
             };
             Ok(Written::Mirror(reference, fraction))
         }
-        "CORS" => Err("not supported yet: CORS".to_owned()),
+        "CORS" => {
+            let written = filter.cors.as_ref().ok_or_else(missing)?;
+            Ok(Written::Cors(cors(written)))
+        }
         "ExtensionRef" => {
             let extension = filter.extension_ref.as_ref().ok_or_else(missing)?;
             Err(no_extension(
@@ -1076,6 +1124,46 @@ fn written(filter: &HTTPRouteRulesFilters) -> Result<Written<'_>, String> {
             ))
         }
         other => Err(not_read(other)),
+    }
+}
+
+/// A CORS filter as the config has it (03 §5): what it lists as written, credentials not
+/// allowed unless it says, and its origins in the config's one spelling. What the data plane
+/// would refuse of it (an origin that is none, a time of nothing) it refuses with the rule,
+/// which then answers 500 (04 §2).
+fn cors(written: &HTTPRouteRulesFiltersCors) -> Cors {
+    let listed = |list: &Option<Vec<String>>| list.clone().unwrap_or_default();
+    Cors {
+        allow_origins: written
+            .allow_origins
+            .iter()
+            .flatten()
+            .map(|origin| spelt(origin))
+            .collect(),
+        allow_methods: listed(&written.allow_methods),
+        allow_headers: listed(&written.allow_headers),
+        expose_headers: listed(&written.expose_headers),
+        allow_credentials: written.allow_credentials == Some(true),
+        // The schema's is at least 1; anything less is the data plane's to refuse.
+        max_age_s: u32::try_from(written.max_age).unwrap_or(0),
+    }
+}
+
+/// An origin in the config's one spelling, which is a browser's: in lower case, a scheme and
+/// a host meaning the same in any; and without its port where that is its scheme's own,
+/// which Gateway API has an origin that states none assume.
+fn spelt(origin: &str) -> String {
+    let origin = origin.to_ascii_lowercase();
+    let own = if origin.starts_with("https://") {
+        ":443"
+    } else if origin.starts_with("http://") {
+        ":80"
+    } else {
+        return origin;
+    };
+    match origin.strip_suffix(own) {
+        Some(without) => without.to_owned(),
+        None => origin,
     }
 }
 
@@ -1115,10 +1203,12 @@ pub(crate) fn filtered<'a>(
 ) -> Result<Filtered, String> {
     let mut filters = Vec::new();
     let mut redirect = None;
+    let mut cors = None;
     for written in written {
         match written? {
             Written::Done(filter) => filters.push(filter),
             Written::Redirect(written) => redirect = Some(written),
+            Written::Cors(written) => cors = Some(written),
             Written::Mirror(reference, fraction) => {
                 match backend(&reference, route, plane, cluster, policies, unprotected) {
                     Ok((name, upstream)) => {
@@ -1144,7 +1234,11 @@ pub(crate) fn filtered<'a>(
         }
         filters.retain(|filter| !matches!(filter, Filter::RequestHeaderModifier(_)));
     }
-    Ok(Filtered { filters, redirect })
+    Ok(Filtered {
+        filters,
+        redirect,
+        cors,
+    })
 }
 
 /// The share of requests a mirror copies: its percent, its fraction (numerator, denominator),
@@ -1624,8 +1718,10 @@ fn granted(
 
 #[cfg(test)]
 mod tests {
-    use super::{claim, intersection, milliseconds, taken, takes, within};
-    use edgerush_config::{Hostname, Route, Wildcard};
+    use super::{claim, intersection, milliseconds, spelt, taken, takes, with_preflights, within};
+    use edgerush_config::{
+        Hostname, Match, PathMatch, Route, ValueMatch, ValuePredicate, Wildcard,
+    };
 
     #[test]
     fn durations_are_read_as_gep_2257_has_them() {
@@ -1802,6 +1898,77 @@ mod tests {
                 on(redirect, &["port-80"], "shop.example.com"),
             ]),
             Vec::<String>::new()
+        );
+    }
+
+    /// An origin is written into the config as a browser writes one: lower case, and
+    /// without the port that is its scheme's own, each scheme's and no other's.
+    #[test]
+    fn an_origin_is_put_into_the_configs_one_spelling() {
+        for (written, expected) in [
+            ("https://app.example.com", "https://app.example.com"),
+            ("HTTPS://App.Example.com", "https://app.example.com"),
+            ("https://app.example.com:443", "https://app.example.com"),
+            ("http://localhost:80", "http://localhost"),
+            ("https://app.example.com:80", "https://app.example.com:80"),
+            ("http://app.example.com:443", "http://app.example.com:443"),
+            (
+                "https://app.example.com:1443",
+                "https://app.example.com:1443",
+            ),
+            ("https://*.example.com:8443", "https://*.example.com:8443"),
+            ("https://*:443", "https://*"),
+            ("*", "*"),
+        ] {
+            assert_eq!(spelt(written), expected, "{written}");
+        }
+    }
+
+    /// Only a match that names a method other than `OPTIONS` has a preflight's match beside
+    /// it, and only on a rule with CORS; what else the match asks, its preflight's asks too.
+    #[test]
+    fn a_match_that_names_a_method_has_its_preflights_match_beside_it() {
+        let matching = |method: Option<&str>| Match {
+            path: Some(PathMatch::Prefix("/items".to_owned())),
+            grpc: None,
+            method: method.map(str::to_owned),
+            headers: vec![ValuePredicate {
+                name: "x-version".to_owned(),
+                value: ValueMatch::Exact("2".to_owned()),
+            }],
+            query: vec![ValuePredicate {
+                name: "draft".to_owned(),
+                value: ValueMatch::Exact("1".to_owned()),
+            }],
+        };
+        let written = [
+            matching(Some("PUT")),
+            matching(None),
+            matching(Some("OPTIONS")),
+        ];
+        assert_eq!(with_preflights(&written, false), written);
+        let all = with_preflights(&written, true);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[..3], written);
+        let preflight = &all[3];
+        assert_eq!(preflight.method.as_deref(), Some("OPTIONS"));
+        assert_eq!(preflight.path, written[0].path);
+        assert_eq!(preflight.query, written[0].query);
+        let headers: Vec<(&str, &ValueMatch)> = preflight
+            .headers
+            .iter()
+            .map(|header| (header.name.as_str(), &header.value))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                ("x-version", &ValueMatch::Exact("2".to_owned())),
+                ("origin", &ValueMatch::Regex("[^,]+".to_owned())),
+                (
+                    "access-control-request-method",
+                    &ValueMatch::Exact("PUT".to_owned())
+                ),
+            ]
         );
     }
 }

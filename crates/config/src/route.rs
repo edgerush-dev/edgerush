@@ -292,8 +292,8 @@ pub enum PathChange {
         #[cfg_attr(feature = "schema", schemars(regex(pattern = "^/"), length(max = edgerush_filters::MOST_BYTES)))]
          String,
     ),
-    /// The rule's one match, a prefix, is replaced by this, by whole segments; it may be
-    /// empty.
+    /// The prefix the rule matches is replaced by this, by whole segments; it may be empty.
+    /// Every match of the rule is of that one prefix.
     ReplacePrefix(
         #[cfg_attr(feature = "schema", schemars(length(max = edgerush_filters::MOST_BYTES)))]
         String,
