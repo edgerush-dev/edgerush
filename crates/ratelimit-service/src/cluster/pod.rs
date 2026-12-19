@@ -18,7 +18,8 @@
 //!
 //! A pod told to drain hands its shards on and leaves the voting set, as its store does; once
 //! drained it stops, but first sends what it has queued — the last changes of the shards it
-//! handed on among them — for at most [`STREAMS_IDLE`] (T4d2).
+//! handed on among them — for at most [`STREAMS_IDLE`] (T4d2). Its drain has a deadline,
+//! which that wait ends by too: past it, not drained, it stops as a pod gone (#883).
 //!
 //! A peer whose wall clock its store finds off from the pod's past `skew_warning` is told of
 //! in the log, as it goes past and every [`SKEW_TOLD_AGAIN`] while it stays, and counted in
@@ -150,7 +151,7 @@ fn looked_up(seed: String) -> Resolving {
 
 /// How long a drained pod waits for its streams to send what they hold before it stops
 /// anyway (decided): what is left then, to a peer slow or cut off, is failed over as a crash's
-/// is. Well inside the 30 s Kubernetes grants a pod to stop by default, beside the drain itself.
+/// is. Never past its drain's deadline, which its grace period sets (#883).
 pub const STREAMS_IDLE: Duration = Duration::from_secs(5);
 
 /// How often a peer whose wall clock stays off past `skew_warning` is told of again in the
@@ -266,6 +267,8 @@ enum Turned {
     Stopped,
     /// Stop, drained, once its streams have sent what they hold.
     Drained,
+    /// Stop, as a pod gone, its drain past its deadline (#883).
+    Cut,
 }
 
 enum Command {
@@ -282,12 +285,31 @@ enum Command {
     Ask(NodeId, PodMessage),
     /// A client's check: answered as the task takes it, behind what was sent before it.
     Check(oneshot::Sender<()>),
-    /// Drain, and say so by sending once stopped: a sender dropped unsent, by a task gone
-    /// with a panic or stopped, says it did not drain.
-    Drain(oneshot::Sender<()>),
+    /// Drain by `by`, if by anything, and say how once stopped: drained, or cut short at
+    /// `by`; a sender dropped unsent, by a task gone with a panic or stopped, says it is gone.
+    Drain {
+        by: Option<Instant>,
+        stopped: oneshot::Sender<Drain>,
+    },
     /// A part of a whole copy its store handed out, built on its [`BUILDING`] thread.
     Built(Built<PodValue>),
     Stop,
+}
+
+/// How a pod told to drain stopped ([`StorePod::drain`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drain {
+    /// Drained: its shards handed on, and what its streams held sent, or let go of past
+    /// [`STREAMS_IDLE`] or its deadline.
+    Drained,
+    /// Not drained by its deadline: stopped as a pod gone, `shards` its table still had it
+    /// own not handed on (#883).
+    Cut {
+        /// The shards its table had it own.
+        shards: usize,
+    },
+    /// Its store's task ended first, gone with a panic or stopped (#878).
+    Gone,
 }
 
 /// What a store pod's scrape shows of it (`crate::scrape`), with what its mode counts.
@@ -520,6 +542,7 @@ impl StorePod {
             counts,
             commands: commands.downgrade(),
             drains: Vec::new(),
+            drain_by: None,
             skews: SkewWarnings::default(),
             lapses: LapseWarnings::default(),
             skewed,
@@ -694,17 +717,23 @@ impl StorePod {
         self.ready.clone()
     }
 
-    /// Drains it: its store hands its shards on and leaves the voting set, and once drained
-    /// the pod stops, its streams first sending what they hold, for at most
-    /// [`STREAMS_IDLE`]. Returns once it has stopped: whether drained, which it is not if
-    /// its store's task ended first, gone with a panic or stopped (#878).
+    /// Drains it by `by`, if by anything: its store hands its shards on and leaves the
+    /// voting set, and once drained the pod stops, its streams first sending what they hold,
+    /// for at most [`STREAMS_IDLE`] and never past `by`. Not drained by `by`, it stops as a
+    /// pod gone, its links dropped (#883). Returns once it has stopped, saying how: drained,
+    /// cut short, or gone, its store's task ended first with a panic or stopped (#878).
     #[must_use]
-    pub async fn drain(&self) -> bool {
+    pub async fn drain(&self, by: Option<Instant>) -> Drain {
         let (stopped, stopping) = oneshot::channel();
-        if self.commands.send(Command::Drain(stopped)).await.is_err() {
-            return false;
+        if self
+            .commands
+            .send(Command::Drain { by, stopped })
+            .await
+            .is_err()
+        {
+            return Drain::Gone;
         }
-        stopping.await.is_ok()
+        stopping.await.unwrap_or(Drain::Gone)
     }
 
     /// Stops it, as a pod gone: its store ticks and answers no more, and its links are
@@ -836,8 +865,10 @@ struct Running {
     counts: Arc<Counts>,
     /// For seeds' answers, which come back as hellos.
     commands: mpsc::WeakSender<Command>,
-    /// Those waiting for it to stop, drained.
-    drains: Vec<oneshot::Sender<()>>,
+    /// Those waiting for it to stop, drained or cut short.
+    drains: Vec<oneshot::Sender<Drain>>,
+    /// The earliest deadline it was given to drain by, if any (#883).
+    drain_by: Option<Instant>,
     skews: SkewWarnings,
     lapses: LapseWarnings,
     /// The peers skewed now, as [`StorePod::skewed`] says.
@@ -950,6 +981,7 @@ impl Running {
             match self.turn(taken, received.len()) {
                 Turned::On => {}
                 Turned::Stopped => return,
+                Turned::Cut => return self.stop_cut(),
                 Turned::Drained => break,
             }
         }
@@ -999,7 +1031,13 @@ impl Running {
             self.load.publish(self.busy);
             self.busy = Duration::ZERO;
         }
-        if drained { Turned::Drained } else { Turned::On }
+        if drained {
+            Turned::Drained
+        } else if self.drain_by.is_some_and(|by| Instant::now() >= by) {
+            Turned::Cut
+        } else {
+            Turned::On
+        }
     }
 
     /// Sends the parts of whole copies its store handed out in this turn to its [`BUILDING`]
@@ -1066,9 +1104,13 @@ impl Running {
                 self.hand_over();
                 let _gone = answered.send(());
             }
-            Command::Drain(stopped) => {
+            Command::Drain { by, stopped } => {
                 self.node.store_mut().drain();
                 self.drains.push(stopped);
+                self.drain_by = match (self.drain_by, by) {
+                    (Some(held), Some(by)) => Some(held.min(by)),
+                    (held, by) => held.or(by),
+                };
             }
             Command::Built(built) => {
                 let now = self.now(at);
@@ -1080,7 +1122,8 @@ impl Running {
     }
 
     /// Stops it, drained, once its links have sent what they hold, or after
-    /// [`STREAMS_IDLE`] whatever is left, and then tells those waiting that it drained.
+    /// [`STREAMS_IDLE`] or at its drain's deadline, whichever comes first, whatever is left,
+    /// and then tells those waiting that it drained.
     async fn stop_drained(mut self) {
         let mut closing: Vec<Tasks> = std::mem::take(&mut self.links)
             .into_values()
@@ -1091,12 +1134,30 @@ impl Running {
                 tasks.ended().await;
             }
         };
-        let _late = tokio::time::timeout(STREAMS_IDLE, idle).await;
+        let left = self.drain_by.map_or(STREAMS_IDLE, |by| {
+            by.saturating_duration_since(Instant::now())
+                .min(STREAMS_IDLE)
+        });
+        let _late = tokio::time::timeout(left, idle).await;
         drop(closing);
         let drains = std::mem::take(&mut self.drains);
         drop(self);
         for drained in drains {
-            let _gone = drained.send(());
+            let _gone = drained.send(Drain::Drained);
+        }
+    }
+
+    /// Stops it as a pod gone, its drain past its deadline: its links dropped with what they
+    /// hold, and those waiting told how many shards its table still has it own (#883).
+    fn stop_cut(mut self) {
+        let store = self.node.store();
+        let shards = store
+            .committed()
+            .map_or(0, |table| table.owned_by(store.id()).count());
+        let drains = std::mem::take(&mut self.drains);
+        drop(self);
+        for drained in drains {
+            let _gone = drained.send(Drain::Cut { shards });
         }
     }
 
@@ -2161,6 +2222,7 @@ mod tests {
             counts: Arc::default(),
             commands: commands.downgrade(),
             drains: Vec::new(),
+            drain_by: None,
             skews: SkewWarnings::default(),
             lapses: LapseWarnings::default(),
             skewed: Arc::default(),
@@ -3363,9 +3425,41 @@ mod tests {
         running.readiness.say(true);
         // Never a member, it is drained as soon as told to drain.
         let (stopped, _stopping) = oneshot::channel();
-        let drain = Taken::Command(Command::Drain(stopped));
+        let drain = Taken::Command(Command::Drain { by: None, stopped });
         assert_eq!(running.turn(drain, 0), Turned::Drained);
         assert!(!*followed.borrow());
+    }
+
+    /// A pod told to drain that cannot, its table having it own shards among others, goes on
+    /// until the earliest deadline it was given, and then stops as a pod gone, telling all
+    /// who wait how many shards it still owned (#883).
+    #[tokio::test]
+    async fn a_drain_past_its_deadline_is_cut_short_with_the_shards_it_still_owns() {
+        let mut running = running();
+        let shards = running.node.store().config().shards;
+        let members = (1..=3).map(|id| (id, format!("pod-{id}:7000"))).collect();
+        let table = edgerush_cluster::table::first(&members, shards, 2, 1);
+        let owned = table.owned_by(1).count();
+        assert!(owned > 0);
+        let told = PodMessage::Store(Message::TableReply { table });
+        running.turn(Taken::Command(Command::Receive(2, told)), 0);
+        let drain = |by| {
+            let (stopped, stopping) = oneshot::channel();
+            (Taken::Command(Command::Drain { by, stopped }), stopping)
+        };
+        let (later, later_said) = drain(Some(Instant::now() + Duration::from_secs(3_600)));
+        assert_eq!(running.turn(later, 0), Turned::On);
+        assert_eq!(running.turn(Taken::Tick, 0), Turned::On);
+        // Another, its deadline already past, is the earlier, and is kept.
+        let (sooner, sooner_said) = drain(Some(Instant::now()));
+        assert_eq!(running.turn(sooner, 0), Turned::Cut);
+        // One with none keeps the deadline it has.
+        let (unbounded, unbounded_said) = drain(None);
+        assert_eq!(running.turn(unbounded, 0), Turned::Cut);
+        running.stop_cut();
+        for said in [later_said, sooner_said, unbounded_said] {
+            assert_eq!(said.await, Ok(Drain::Cut { shards: owned }));
+        }
     }
 
     /// The pods its committed table names are said at each tick, none before a table: what

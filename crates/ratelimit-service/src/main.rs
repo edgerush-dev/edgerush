@@ -13,6 +13,7 @@
 //!   address: rl-0.rl:7000     # POD_IP with listen's port when left out
 //!   metrics: 0.0.0.0:9090     # nowhere when left out
 //!   health: 0.0.0.0:8081      # nowhere when left out
+//!   grace_seconds: 30         # its grace period, to stop in; 30 when left out
 //! store:
 //!   seeds: [rl-0:7000]        # needed, one at least: a lone pod names its own address
 //!   shards: 256               # each as the store's defaults when left out
@@ -45,7 +46,10 @@
 //! each mode counts at `pod.metrics`, says at `/ready` whether it is ready at `pod.health`, a
 //! listener of its own (`edgerush_control_service::health`) so that the metrics' few
 //! connections at once, held open by whoever reaches them, cannot keep its readiness probe
-//! out (#830), and, told to stop, hands its shards on before it does. Should its store's task end untold, or before it has drained, which only a panic does, the pod ends
+//! out (#830), and, told to stop, hands its shards on before it does, its whole stop ended 2 s
+//! inside `pod.grace_seconds`, its grace period: a drain not over by then is cut short, the pod
+//! stopping as one gone and ending failed, saying how many shards it had not handed on (#883).
+//! Should its store's task end untold, or before it has drained, which only a panic does, the pod ends
 //! too, failed, for Kubernetes to restart it. `keys.max_bytes` is what its keys of both modes may hold, past which those
 //! that may be forgotten soonest are evicted, whatever their mode: never more than half the
 //! memory limit its cgroup sets it, which it reads as it starts and says with the cap it runs
@@ -79,9 +83,10 @@ use edgerush_control_service::reread;
 use edgerush_control_service::stalls::{self, Stalls};
 use edgerush_control_service::stopping::Left;
 use edgerush_ratelimit_service::cluster::link::Dial;
-use edgerush_ratelimit_service::cluster::pod::{StorePod, StoreServer};
+use edgerush_ratelimit_service::cluster::pod::{Drain, StorePod, StoreServer};
 use edgerush_ratelimit_service::cluster::settings::member_id;
 use edgerush_ratelimit_service::connections;
+use edgerush_ratelimit_service::grpc::CALL_TIMEOUT;
 use edgerush_ratelimit_service::scrape;
 use edgerush_ratelimit_service::secure::{self, PodFiles, PodTls};
 use edgerush_ratelimit_service::service_file::{PodSettings, described, parsed};
@@ -91,7 +96,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tonic::server::NamedService;
@@ -333,6 +338,7 @@ async fn serve(
         }),
         metrics,
         health,
+        grace: args.grace,
     };
     let store = args.store;
     let address = store.address.clone();
@@ -392,13 +398,15 @@ struct Running {
     /// Where its readiness probe is answered, if anywhere: never where its metrics are,
     /// whose few connections at once anyone who reaches them can hold (#830).
     health: Option<TcpListener>,
+    /// How long it has to stop once told to, its grace period (#883).
+    grace: Duration,
 }
 
 impl Running {
     /// Serves `pod`, its metrics and its readiness too where either is said, until told to
-    /// stop: it then hands its shards on while it still serves, and stops once drained. A
-    /// store's task that ends untold, or before it has drained, ends it too, failed
-    /// ([`until_ended`]).
+    /// stop: it then hands its shards on while it still serves, and stops once drained, or
+    /// once its drain is cut short by its grace period, failed. A store's task that ends
+    /// untold, or before it has drained, ends it too, failed ([`until_ended`]).
     async fn run(self, pod: StorePod) -> Result<(), Box<dyn std::error::Error>> {
         // Its readiness probe's connections, shown with its metrics where it answers one.
         let probes = self.health.as_ref().map(|_| health::Connections::new());
@@ -435,7 +443,7 @@ impl Running {
         let (said, ended) = oneshot::channel();
         let ending = pod.clone();
         let stop = async move {
-            let _gone = said.send(until_ended(&ending, stopped()).await);
+            let _gone = said.send(until_ended(&ending, stopped(), self.grace).await);
         };
         let service = StoreServer::new(pod);
         let left = serve_on(
@@ -452,11 +460,18 @@ impl Running {
         if let Some(left) = left {
             eprintln!("edgerush-ratelimit-service: {left}");
         }
-        if ended.await == Ok(Ended::StoreGone) {
-            return Err("its store's task ended without draining".into());
+        match ended.await {
+            Ok(Ended::StoreGone) => Err("its store's task ended without draining".into()),
+            Ok(Ended::Cut { shards }) => Err(cut_short(shards).into()),
+            Ok(Ended::Drained) | Err(_) => Ok(()),
         }
-        Ok(())
     }
+}
+
+/// What a pod whose drain was cut short says as it ends, with `shards`, those its table still
+/// had it own (#883).
+fn cut_short(shards: usize) -> String {
+    format!("its drain was cut short by its grace period, {shards} shards not handed on")
 }
 
 /// How a pod's serving came to its end.
@@ -464,22 +479,38 @@ impl Running {
 enum Ended {
     /// Told to stop, and drained.
     Drained,
+    /// Told to stop, and not drained by its deadline: stopped as a pod gone, `shards` its
+    /// table still had it own not handed on (#883).
+    Cut { shards: usize },
     /// Its store's task ended untold, or before it had drained.
     StoreGone,
 }
 
-/// Waits until `pod` is to stop serving: told to stop, by `told`, and then drained; or its
-/// store's task ended untold, or before it had drained, which only a panic does, so that the
-/// process ends failed: for Kubernetes to restart it, rather than serve with no store, never
-/// ready again (#616), and, told to stop, rather than say it drained (#878).
-async fn until_ended(pod: &StorePod, told: impl Future<Output = ()>) -> Ended {
+/// How long before its grace period ends a pod's whole stop ends (#883): its drain, what its
+/// streams send then, and its connections' last call, so that it is never killed mid-way.
+const GRACE_LEFT: Duration = Duration::from_secs(2);
+
+/// The deadline of the drain of a pod told to stop at `told` with `grace` to stop in: its
+/// connections' last call after it, [`CALL_TIMEOUT`], and [`GRACE_LEFT`] inside the grace;
+/// none past what the clock can say (#883).
+fn drain_by(told: Instant, grace: Duration) -> Option<Instant> {
+    told.checked_add(grace.saturating_sub(GRACE_LEFT + CALL_TIMEOUT))
+}
+
+/// Waits until `pod` is to stop serving: told to stop, by `told`, and then drained, or its
+/// drain cut short as its grace period, `grace`, from then nears its end ([`drain_by`],
+/// #883); or its store's task ended untold, or before it had drained, which only a panic
+/// does, so that the process ends failed: for Kubernetes to restart it, rather than serve
+/// with no store, never ready again (#616), and, told to stop, rather than say it drained
+/// (#878).
+async fn until_ended(pod: &StorePod, told: impl Future<Output = ()>, grace: Duration) -> Ended {
     tokio::select! {
         () = told => {
             eprintln!("edgerush-ratelimit-service: draining");
-            if pod.drain().await {
-                Ended::Drained
-            } else {
-                Ended::StoreGone
+            match pod.drain(drain_by(Instant::now(), grace)).await {
+                Drain::Drained => Ended::Drained,
+                Drain::Cut { shards } => Ended::Cut { shards },
+                Drain::Gone => Ended::StoreGone,
             }
         }
         () = pod.ended() => Ended::StoreGone,
@@ -566,6 +597,7 @@ async fn stopped() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use edgerush_ratelimit_service::service_file::GRACE;
 
     /// A pod's file, on the store, with `more` after its sections.
     fn with(more: &str) -> String {
@@ -761,7 +793,7 @@ mod tests {
             assert_eq!(gone, None);
             let ended = tokio::time::timeout(
                 Duration::from_secs(5),
-                until_ended(&pod, std::future::pending()),
+                until_ended(&pod, std::future::pending(), GRACE),
             )
             .await;
             assert_eq!(ended, Ok(Ended::StoreGone), "apart: {apart}");
@@ -774,9 +806,125 @@ mod tests {
         for apart in [false, true] {
             let pod = lone(apart);
             let ended =
-                tokio::time::timeout(Duration::from_secs(5), until_ended(&pod, async {})).await;
+                tokio::time::timeout(Duration::from_secs(5), until_ended(&pod, async {}, GRACE))
+                    .await;
             assert_eq!(ended, Ok(Ended::Drained), "apart: {apart}");
             assert!(!pod.ready().await, "apart: {apart}: still serving");
+        }
+    }
+
+    /// A drain's deadline is the pod's grace less its connections' last call and 2 s, so that
+    /// its whole stop ends 2 s before the kubelet's kill; at once where the grace is too short
+    /// for any; and none past what the clock can say (#883).
+    #[test]
+    fn a_drain_ends_three_seconds_inside_its_grace() {
+        let told = Instant::now();
+        let after = |seconds| Some(told + Duration::from_secs(seconds));
+        assert_eq!(drain_by(told, GRACE), after(27));
+        assert_eq!(drain_by(told, Duration::from_secs(138)), after(135));
+        assert_eq!(drain_by(told, Duration::from_secs(3)), after(0));
+        assert_eq!(drain_by(told, Duration::from_secs(1)), after(0));
+        assert_eq!(drain_by(told, Duration::MAX), None);
+    }
+
+    /// The address of a listener that takes connections and never answers on them: a peer
+    /// whose streams never end.
+    async fn silent() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((connection, _)) = listener.accept().await {
+                held.push(connection);
+            }
+        });
+        address
+    }
+
+    /// Gives lone pod `pod`, pod 1, the table its leader would commit for it among two more,
+    /// reached at `peers`, or, `drained`, with those two alone after it has drained: the
+    /// shards it owns there.
+    async fn table_of_three(pod: &StorePod, peers: String, drained: bool) -> usize {
+        use edgerush_cluster::Message;
+        let ours = || (1, "127.0.0.1:7000".to_owned());
+        pod.with(move |node, now| {
+            let shards = node.config().shards;
+            let mut members: std::collections::BTreeMap<_, _> =
+                (2..=3).map(|id| (id, peers.clone())).collect();
+            if !drained {
+                members.insert(ours().0, ours().1);
+            }
+            let mut table = edgerush_cluster::table::first(&members, shards, 2, 1);
+            if drained {
+                // Draining, owning nothing, voting nowhere: a table later than the first.
+                table.members.insert(ours().0, ours().1);
+                table.draining.push(1);
+                table.version += 1;
+            }
+            let owned = table.owned_by(1).count();
+            let _sent = node.receive(2, Message::TableReply { table }, now);
+            owned
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Told to stop with no majority to drain with, a pod has its drain cut short 3 s inside
+    /// its grace, and ends failed, saying how many shards it had not handed on (#883).
+    #[tokio::test]
+    async fn a_pod_that_cannot_drain_is_cut_short_inside_its_grace() {
+        for apart in [false, true] {
+            let pod = lone(apart);
+            let owned = table_of_three(&pod, silent().await, false).await;
+            assert!(owned > 0);
+            let told = Instant::now();
+            let grace = Duration::from_secs(4);
+            let ended =
+                tokio::time::timeout(Duration::from_secs(10), until_ended(&pod, async {}, grace))
+                    .await;
+            let took = told.elapsed();
+            assert_eq!(ended, Ok(Ended::Cut { shards: owned }), "apart: {apart}");
+            assert!(
+                took >= Duration::from_secs(1) && took < Duration::from_secs(3),
+                "apart: {apart}: cut after {took:?}"
+            );
+        }
+        assert_eq!(
+            cut_short(5),
+            "its drain was cut short by its grace period, 5 shards not handed on"
+        );
+    }
+
+    /// A pod drained near its drain's deadline stops by it, whatever its streams still hold:
+    /// to peers that never read what it sent, it held its stop 5 s ([`STREAMS_IDLE`]) past
+    /// the drain, and so past its grace (#883).
+    ///
+    /// [`STREAMS_IDLE`]: edgerush_ratelimit_service::cluster::pod::STREAMS_IDLE
+    #[tokio::test]
+    async fn a_pod_drained_near_its_deadline_waits_for_its_streams_no_longer() {
+        for apart in [false, true] {
+            let pod = lone(apart);
+            let peers = silent().await;
+            let _owned = table_of_three(&pod, peers.clone(), false).await;
+            // Its links dialled, and holding what it sent its peers.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let told = Instant::now();
+            let grace = Duration::from_secs(4);
+            let drained = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                table_of_three(&pod, peers, true).await
+            };
+            let (ended, owned) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(10), until_ended(&pod, async {}, grace)),
+                drained,
+            );
+            let took = told.elapsed();
+            assert_eq!(owned, 0);
+            assert_eq!(ended, Ok(Ended::Drained), "apart: {apart}");
+            assert!(
+                took < Duration::from_millis(1_500),
+                "apart: {apart}: stopped after {took:?}"
+            );
         }
     }
 
@@ -796,7 +944,8 @@ mod tests {
                 })
                 .await;
             };
-            let ended = tokio::time::timeout(Duration::from_secs(5), until_ended(&pod, told)).await;
+            let ended =
+                tokio::time::timeout(Duration::from_secs(5), until_ended(&pod, told, GRACE)).await;
             assert_eq!(ended, Ok(Ended::StoreGone), "apart: {apart}");
         }
     }
@@ -813,6 +962,7 @@ mod tests {
             stalls: Stalls::new(stalls::WITHIN, |_| {}),
             metrics: None,
             health: None,
+            grace: GRACE,
         };
         let (ended, gone) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(5), running.run(pod.clone())),
@@ -864,6 +1014,7 @@ mod tests {
             serving: None,
             metrics: Some(metrics),
             health: Some(health),
+            grace: GRACE,
         };
         let asking = async {
             let mut held = Vec::new();

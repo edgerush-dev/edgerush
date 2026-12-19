@@ -239,6 +239,7 @@ data:
       listen: 0.0.0.0:7000
       metrics: 0.0.0.0:9090
       health: 0.0.0.0:8081
+      grace_seconds: 30
     store:
       seeds:
       - edgerush-ratelimit-payments-peers.payments-edge.svc:7000
@@ -304,7 +305,7 @@ spec:
   template:
     metadata:
       annotations:
-        gateway.edgerush.dev/config-digest: 061b0f43b4a1e8ee
+        gateway.edgerush.dev/config-digest: 837eadcace9b1b83
       labels:
         app.kubernetes.io/component: ratelimit
         app.kubernetes.io/managed-by: edgerush-operator
@@ -363,6 +364,7 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: edgerush-ratelimit-payments
+      terminationGracePeriodSeconds: 30
       tolerations:
       - effect: NoExecute
         key: node.kubernetes.io/not-ready
