@@ -318,7 +318,7 @@ pub struct HeaderExpected {
 /// The reasons the request core answers a request itself for, as the metrics name them;
 /// and a denial by a rule's external authorization service, as a test says the service
 /// answers.
-const ANSWERS: [&str; 39] = [
+const ANSWERS: [&str; 41] = [
     "bad_host",
     "bad_path",
     "bad_connection",
@@ -328,6 +328,8 @@ const ANSWERS: [&str; 39] = [
     "invalid_backend",
     "edits",
     "max_forwards",
+    "cors_preflight",
+    "cors_preflight_refused",
     "unknown_protocol",
     "misdirected",
     "auth_missing",
@@ -882,6 +884,7 @@ fn asked(request: &Request, snapshot: &Snapshot) -> Result<Asking, Problem> {
 mod tests {
     use super::*;
     use edgerush_jwt::Refusal;
+    use edgerush_proxy::cors::{Allowance, Preflight};
     use edgerush_proxy::{
         ApiKeyRefusal, BasicRefusal, CertificateRefusal, ConnectionError, HostError, Rejection,
     };
@@ -1100,6 +1103,22 @@ tls_routes:
             assert!(
                 file.prepare(&snapshot()).is_ok(),
                 "{rejection:?} answers as {reason}, which a test cannot expect"
+            );
+        }
+        // And a preflight's two answers, which are no rejections.
+        let allowed = Preflight::Allowed(Allowance {
+            origin: http::HeaderValue::from_static("*"),
+            methods: None,
+            headers: None,
+        });
+        for preflight in [allowed, Preflight::Refused] {
+            let reason = preflight.reason();
+            let expect = format!("{{ answer: {reason} }}");
+            let yaml = format!("tests:\n{}", test("a", REQUEST, &expect));
+            let file = read(yaml.as_bytes()).unwrap();
+            assert!(
+                file.prepare(&snapshot()).is_ok(),
+                "{preflight:?} answers as {reason}, which a test cannot expect"
             );
         }
     }

@@ -242,9 +242,11 @@ impl Worker {
             Ok(Directing::Redirect(redirect)) => {
                 return Asked::Answered(self.proxy.redirect(listener, redirect, call).into());
             }
-            // Nothing else comes of a request whose auth has passed.
+            // Nothing else comes of a request whose auth has passed: a preflight is
+            // answered before any is asked.
             Ok(
                 Directing::FinalRecipient { .. }
+                | Directing::Preflight { .. }
                 | Directing::Challenged { .. }
                 | Directing::Check(_),
             ) => Answer::AuthInvalid,

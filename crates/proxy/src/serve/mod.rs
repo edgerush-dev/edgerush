@@ -1001,6 +1001,11 @@ enum Directing {
     Upstream(Directed),
     /// It is answered with a redirect.
     Redirect(Redirect),
+    /// A browser's preflight, answered for its rule's CORS (03 §5).
+    Preflight {
+        rule: Arc<CompiledRule>,
+        preflight: crate::cors::Preflight,
+    },
     /// A TRACE or OPTIONS that may be forwarded no further, answered here (03 §11): an
     /// OPTIONS if `options`.
     FinalRecipient { options: bool },

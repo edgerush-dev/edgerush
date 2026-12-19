@@ -485,6 +485,12 @@ pub(crate) enum Answer {
     /// A TRACE or OPTIONS that may be forwarded no further, answered by the gateway as its
     /// final recipient ([03 §11](../../docs/03-data-plane.md)).
     MaxForwards,
+    /// A browser's preflight from an origin its rule's CORS allows, answered by the gateway
+    /// with what the rule allows it ([03 §5](../../docs/03-data-plane.md)).
+    CorsPreflight,
+    /// A preflight from an origin its rule's CORS does not allow, answered all the same and
+    /// with nothing of CORS: 200, as an allowed one, the reason alone telling them apart.
+    CorsPreflightRefused,
     /// For a host of another listener than the one its connection was made for, where
     /// listeners share the port ([03 §3](../../docs/03-data-plane.md)).
     Misdirected,
@@ -581,7 +587,7 @@ pub(crate) enum Answer {
 }
 
 impl Answer {
-    const ALL: [Self; 66] = [
+    const ALL: [Self; 68] = [
         Self::BadHost,
         Self::BadPath,
         Self::BadConnection,
@@ -610,6 +616,8 @@ impl Answer {
         Self::Redirected,
         Self::UnknownProtocol,
         Self::MaxForwards,
+        Self::CorsPreflight,
+        Self::CorsPreflightRefused,
         Self::Misdirected,
         Self::RateLimited,
         Self::RateLimitedBusy,
@@ -687,6 +695,7 @@ impl Answer {
             Self::Redirected => StatusCode::FOUND,
             // OPTIONS is answered 200 in its place.
             Self::MaxForwards => StatusCode::METHOD_NOT_ALLOWED,
+            Self::CorsPreflight | Self::CorsPreflightRefused => StatusCode::OK,
             Self::Misdirected => StatusCode::MISDIRECTED_REQUEST,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::RateLimitedBusy | Self::AuthUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -775,6 +784,8 @@ impl Answer {
             Self::Redirected => "redirected",
             Self::UnknownProtocol => "unknown_protocol",
             Self::MaxForwards => "max_forwards",
+            Self::CorsPreflight => "cors_preflight",
+            Self::CorsPreflightRefused => "cors_preflight_refused",
             Self::Misdirected => "misdirected",
             Self::RateLimited => "rate_limited",
             Self::RateLimitedBusy => "rate_limited_busy",
@@ -869,6 +880,10 @@ impl Answer {
             Self::UnknownProtocol => (Code::Unimplemented, "no protocol but WebSocket is carried"),
             // Not a gRPC call's method; said for completeness.
             Self::MaxForwards => (Code::Unimplemented, "answered here, as the final recipient"),
+            // Not a gRPC call either, and never answered as one; said for completeness.
+            Self::CorsPreflight | Self::CorsPreflightRefused => {
+                (Code::Unimplemented, "a preflight, answered here")
+            }
             // Another connection, made for the call's host, serves it.
             Self::Misdirected => (
                 Code::Unavailable,
@@ -959,6 +974,15 @@ impl Answer {
                 Code::ResourceExhausted,
                 "the call's messages are longer than its authorization service is sent",
             ),
+        }
+    }
+}
+
+impl From<&crate::cors::Preflight> for Answer {
+    fn from(preflight: &crate::cors::Preflight) -> Self {
+        match preflight {
+            crate::cors::Preflight::Allowed(_) => Self::CorsPreflight,
+            crate::cors::Preflight::Refused => Self::CorsPreflightRefused,
         }
     }
 }

@@ -73,14 +73,14 @@ fn scratch(test: &str) -> PathBuf {
 
 /// A worker serving `config`, whose listener `web` logs to a file of the test's own, swept
 /// every 50 ms so that what it logs is written within moments.
-struct Recording {
-    front: SocketAddr,
-    worker: Rc<Worker>,
+pub(super) struct Recording {
+    pub(super) front: SocketAddr,
+    pub(super) worker: Rc<Worker>,
     path: PathBuf,
     directory: PathBuf,
 }
 
-async fn recording(test: &str, mut config: Config) -> Recording {
+pub(super) async fn recording(test: &str, mut config: Config) -> Recording {
     let directory = scratch(test);
     let path = directory.join("access.log");
     config.listeners.get_mut("web").unwrap().access_log =
@@ -96,7 +96,7 @@ async fn recording(test: &str, mut config: Config) -> Recording {
 
 impl Recording {
     /// The records written so far, once there are `count` of them.
-    async fn records(&self, count: usize) -> Vec<serde_json::Value> {
+    pub(super) async fn records(&self, count: usize) -> Vec<serde_json::Value> {
         within(async {
             loop {
                 let written = std::fs::read_to_string(&self.path).unwrap_or_default();
@@ -684,7 +684,7 @@ async fn a_trusted_proxys_client_is_the_client() {
 
 /// A worker serving HTTP/3 for `config`, whose listener `web` logs to a file of the test's
 /// own, swept every 50 ms.
-async fn recording_h3(test: &str, mut config: Config) -> Recording {
+pub(super) async fn recording_h3(test: &str, mut config: Config) -> Recording {
     let directory = scratch(test);
     let path = directory.join("access.log");
     config.listeners.get_mut("web").unwrap().access_log =

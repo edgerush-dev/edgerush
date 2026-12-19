@@ -432,11 +432,45 @@ fn text(
             field(&mut lines, "paths", vec![said.to_owned()]);
         }
         if let Some(auth) = &rule.auth {
-            field(
-                &mut lines,
-                "auth",
-                auth_said(snapshot, listener, rule, auth, asked),
-            );
+            let mut said = auth_said(snapshot, listener, rule, auth, asked);
+            if matches!(outcome.decided, Ok(Decision::Preflight(_))) {
+                said.insert(
+                    0,
+                    "not asked: a preflight, which the rule's cors answers".to_owned(),
+                );
+            }
+            field(&mut lines, "auth", said);
+        }
+        if let Some(cors) = &rule.cors {
+            let origins = if cors.allow_origins.is_empty() {
+                "none".to_owned()
+            } else {
+                cors.allow_origins.join(", ")
+            };
+            let mut said = vec![format!("origins {origins}")];
+            // Whether this request's origin is one of them, as its answer will say.
+            if let Some(checked) = compiled.rule(id.rule).and_then(|rule| rule.cors.as_ref()) {
+                let fields: HeaderMap = asked.headers.iter().cloned().collect();
+                let origins: Vec<&HeaderValue> =
+                    fields.get_all(http::header::ORIGIN).iter().collect();
+                said.push(match origins.as_slice() {
+                    [] => "the request says no origin".to_owned(),
+                    [origin] => {
+                        let allowed = edgerush_proxy::cors::allow_origin(checked, &fields);
+                        format!(
+                            "origin {}: {}",
+                            String::from_utf8_lossy(origin.as_bytes()),
+                            if allowed.is_some() {
+                                "allowed"
+                            } else {
+                                "not allowed"
+                            }
+                        )
+                    }
+                    _ => "the request says more than one origin: not allowed".to_owned(),
+                });
+            }
+            field(&mut lines, "cors", said);
         }
         if let Some(forward) = &rule.forward {
             if let Some(timeouts) = &forward.timeouts {
@@ -592,6 +626,27 @@ fn text(
             let status = outcome.denied().map_or(0, |status| status.as_u16());
             let said = format!("{status} auth_external_denied, the service's own answer");
             field(&mut lines, "answer", vec![said]);
+        }
+        // A preflight's answer, with every header its rule's CORS gives it.
+        Ok(Decision::Preflight(preflighted)) => {
+            let mut answer = http::Response::new(());
+            if let Some(cors) = &preflighted.rule.cors {
+                // A map takes every field it is given: nothing fails.
+                let _made = edgerush_proxy::way_back::preflight_answer(
+                    &mut answer,
+                    cors,
+                    &preflighted.preflight,
+                );
+            }
+            let mut said = vec![format!(
+                "{} {}",
+                answer.status().as_u16(),
+                preflighted.preflight.reason()
+            )];
+            said.extend(answer.headers().iter().map(|(name, value)| {
+                format!("{name}: {}", String::from_utf8_lossy(value.as_bytes()))
+            }));
+            field(&mut lines, "answer", said);
         }
         Err(rejection) => {
             let said = format!("{} {}", rejection.status().as_u16(), rejection.reason());
@@ -2452,5 +2507,128 @@ upstreams:
             strict.explain(secure, &said),
             Err(Unexplained::Invalid(Invalid::ClientCertificateName(_)))
         ));
+    }
+
+    /// Two rules with CORS: `/items`, of the origins it lists, and `/orders`, the same under
+    /// a service's auth.
+    const CORSED: &str = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: api.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /items } }]
+        forward: { backends: [{ upstream: items, weight: 1 }] }
+        cors: { allow_origins: ["https://app.example", "https://*.corp.example"], allow_methods: [PUT], allow_credentials: false, max_age_s: 60 }
+      - matches: [{ path: { prefix: /orders } }]
+        auth: { external: { upstream: authz, protocol: http, http: { allowed_response_headers: [] } } }
+        forward: { backends: [{ upstream: items, weight: 1 }] }
+        cors: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
+upstreams:
+  items: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9000"] } }
+  authz: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9001"] } }
+"#;
+
+    fn corsed(method: &str, path: &str, headers: &[&str]) -> String {
+        let snapshot = Snapshot::new(serde_saphyr::from_str(CORSED).unwrap()).unwrap();
+        let web = snapshot.listener("web").unwrap();
+        let url = format!("http://api.example.com{path}");
+        snapshot
+            .explain(web, &asked("1.1", method, &url, headers))
+            .unwrap()
+            .text()
+    }
+
+    /// A rule's CORS says the origins it allows and what it makes of the request's; a
+    /// preflight's answer is told whole, every header of it.
+    #[test]
+    fn a_rule_s_cors_says_what_it_makes_of_the_request_s_origin() {
+        let asks = "Access-Control-Request-Method: PUT";
+        let preflight = corsed(
+            "OPTIONS",
+            "/items/7",
+            &["Origin: https://app.example", asks],
+        );
+        assert!(
+            preflight.ends_with(
+                "\n\nrule      api rule 0 match 0
+filters   none
+cors      origins https://app.example, https://*.corp.example
+          origin https://app.example: allowed
+answer    200 cors_preflight
+          access-control-allow-origin: https://app.example
+          access-control-allow-methods: PUT
+          access-control-max-age: 60
+          vary: Origin
+"
+            ),
+            "{preflight}"
+        );
+        let refused = corsed(
+            "OPTIONS",
+            "/items/7",
+            &["Origin: https://evil.example", asks],
+        );
+        assert!(
+            refused.ends_with(
+                "
+          origin https://evil.example: not allowed
+answer    200 cors_preflight_refused
+          vary: Origin
+"
+            ),
+            "{refused}"
+        );
+        // Any other request goes on, whatever CORS makes of its origin, and says which.
+        let get = corsed("GET", "/items/7", &["Origin: https://evil.example"]);
+        assert!(
+            get.contains(
+                "\n          origin https://evil.example: not allowed\nupstream  GET /items/7\n"
+            ),
+            "{get}"
+        );
+        let get = corsed("GET", "/items/7", &["Origin: https://a.b.corp.example"]);
+        assert!(
+            get.contains("\n          origin https://a.b.corp.example: allowed\n"),
+            "{get}"
+        );
+        let get = corsed("GET", "/items/7", &[]);
+        assert!(
+            get.contains("\n          the request says no origin\n"),
+            "{get}"
+        );
+        let twice = &["Origin: https://app.example", "Origin: https://app.example"];
+        let get = corsed("GET", "/items/7", twice);
+        assert!(
+            get.contains("\n          the request says more than one origin: not allowed\n"),
+            "{get}"
+        );
+    }
+
+    /// A preflight is answered before its rule's auth is asked, and its explanation says
+    /// so, needing none of what the service would answer.
+    #[test]
+    fn a_preflight_s_explanation_says_its_rule_s_auth_is_not_asked() {
+        let asks = "Access-Control-Request-Method: PUT";
+        let preflight = corsed("OPTIONS", "/orders", &["Origin: https://app.example", asks]);
+        assert!(
+            preflight
+                .contains("\nauth      not asked: a preflight, which the rule's cors answers\n"),
+            "{preflight}"
+        );
+        assert!(
+            preflight.ends_with(
+                "
+cors      origins *
+          origin https://app.example: allowed
+answer    200 cors_preflight
+          access-control-allow-origin: *
+          access-control-max-age: 5
+"
+            ),
+            "{preflight}"
+        );
     }
 }

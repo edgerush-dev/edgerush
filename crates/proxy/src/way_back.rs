@@ -10,6 +10,7 @@
 //!
 //! Nothing here does I/O: what each step needs is passed in.
 
+use crate::cors::Preflight;
 use crate::fields::OverlayFull;
 use crate::grpc::status::is_grpc;
 use crate::hop_by_hop;
@@ -17,10 +18,22 @@ use crate::metrics::Answer;
 use crate::request::Rejection;
 use crate::websocket::{self, Key, WEBSOCKET};
 use edgerush_config::CompiledListener;
+use edgerush_filters::cors::Cors;
 use edgerush_filters::{HeaderModifier, request_id};
 use edgerush_router::Fields;
-use http::header::{CONTENT_TYPE, LOCATION, SEC_WEBSOCKET_ACCEPT, UPGRADE, WWW_AUTHENTICATE};
+use http::header::{
+    ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
+    CONTENT_TYPE, LOCATION, SEC_WEBSOCKET_ACCEPT, UPGRADE, VARY, WWW_AUTHENTICATE,
+};
 use http::{HeaderName, HeaderValue, Method, Response, StatusCode, Version};
+
+/// What `Access-Control-Allow-Credentials` says, the one value it has: `true`, in lower
+/// case, which a browser compares byte for byte.
+const TRUE: HeaderValue = HeaderValue::from_static("true");
+
+/// What `Vary` says of an answer that depends on the origin asking.
+const ORIGIN_VARIES: HeaderValue = HeaderValue::from_static("Origin");
 
 /// An answer's head, as the way back edits it: its status and its fields.
 pub trait AnswerHead {
@@ -235,6 +248,44 @@ pub fn redirect_answer<A: AnswerHead + ?Sized>(
     Ok(())
 }
 
+/// Makes a preflight's answer of `answer` (03 §5): 200, and for an origin its rule's `cors`
+/// allows, what the rule allows it, with what a page may read of the answers after it and
+/// for how long the browser may keep this one. A preflight from any other origin is told
+/// nothing of CORS. Either says `Vary: Origin` where the rule's answers depend on who asks.
+///
+/// # Errors
+///
+/// As [`redirect_answer`]'s, which a map never gives.
+pub fn preflight_answer<A: AnswerHead + ?Sized>(
+    answer: &mut A,
+    cors: &Cors,
+    preflight: &Preflight,
+) -> Result<(), Failed> {
+    answer.set_status(StatusCode::OK);
+    if let Preflight::Allowed(allowed) = preflight {
+        answer.set_field(ACCESS_CONTROL_ALLOW_ORIGIN, allowed.origin.clone())?;
+        if cors.credentials() {
+            answer.set_field(ACCESS_CONTROL_ALLOW_CREDENTIALS, TRUE)?;
+        }
+        if let Some(methods) = &allowed.methods {
+            answer.set_field(ACCESS_CONTROL_ALLOW_METHODS, methods.clone())?;
+        }
+        if let Some(headers) = &allowed.headers {
+            answer.set_field(ACCESS_CONTROL_ALLOW_HEADERS, headers.clone())?;
+        }
+        // Read by a browser on the answers after this one alone; said here too, as the
+        // other implementations say it and Gateway API's conformance test looks for it.
+        if let Some(expose) = cors.expose() {
+            answer.set_field(ACCESS_CONTROL_EXPOSE_HEADERS, expose.clone())?;
+        }
+        answer.set_field(ACCESS_CONTROL_MAX_AGE, cors.max_age().clone())?;
+    }
+    if cors.varies() {
+        answer.set_field(VARY, ORIGIN_VARIES)?;
+    }
+    Ok(())
+}
+
 /// Makes `answer` the gateway's own as the final recipient of a TRACE or OPTIONS that may
 /// be forwarded no further (RFC 9110 §7.6.2): 200 to OPTIONS and 405 to TRACE, which it does
 /// not reflect, each with the `Allow` RFC 9110 §15.5.6 asks of a 405: what it answers
@@ -395,6 +446,86 @@ mod tests {
     /// What an answer says: its status, and every field by name, in order within a name
     /// (RFC 9110 §5.3).
     type Said = (u16, Vec<(String, String)>);
+
+    /// A preflight's answer under `cors`, as [`said`] tells one.
+    fn preflight_said(cors: &Cors, preflight: &Preflight) -> Said {
+        let mut answer = Response::new(());
+        *answer.status_mut() = StatusCode::IM_A_TEAPOT;
+        preflight_answer(&mut answer, cors, preflight).unwrap();
+        said(answer.status(), answer.headers())
+    }
+
+    fn fields(written: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut fields: Vec<(String, String)> = written
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        fields.sort();
+        fields
+    }
+
+    /// 03 §5's table: an allowed preflight is told all the rule allows it, what its answers
+    /// expose and how long to keep this; one not allowed, nothing of CORS; both that the
+    /// answer depends on who asked.
+    #[test]
+    fn a_preflight_is_answered_with_what_its_rule_allows_its_origin() {
+        let cors = Cors::new(
+            ["https://app.example"],
+            ["GET", "PUT"],
+            ["content-type"],
+            ["x-total"],
+            true,
+            600,
+        )
+        .unwrap();
+        let allowed = Preflight::Allowed(crate::cors::Allowance {
+            origin: HeaderValue::from_static("https://app.example"),
+            methods: Some(HeaderValue::from_static("GET, PUT")),
+            headers: Some(HeaderValue::from_static("content-type")),
+        });
+        assert_eq!(
+            preflight_said(&cors, &allowed),
+            (
+                200,
+                fields(&[
+                    ("access-control-allow-credentials", "true"),
+                    ("access-control-allow-headers", "content-type"),
+                    ("access-control-allow-methods", "GET, PUT"),
+                    ("access-control-allow-origin", "https://app.example"),
+                    ("access-control-expose-headers", "x-total"),
+                    ("access-control-max-age", "600"),
+                    ("vary", "Origin"),
+                ])
+            )
+        );
+        assert_eq!(
+            preflight_said(&cors, &Preflight::Refused),
+            (200, fields(&[("vary", "Origin")]))
+        );
+    }
+
+    /// A rule of every origin and no credentials answers every origin alike, and says so by
+    /// saying no `Vary`; what its rule does not state, its preflights are not told.
+    #[test]
+    fn a_preflight_is_told_only_what_its_rule_states() {
+        let cors = Cors::new(["*"], [], [], [], false, 5).unwrap();
+        let allowed = Preflight::Allowed(crate::cors::Allowance {
+            origin: HeaderValue::from_static("*"),
+            methods: None,
+            headers: None,
+        });
+        assert_eq!(
+            preflight_said(&cors, &allowed),
+            (
+                200,
+                fields(&[
+                    ("access-control-allow-origin", "*"),
+                    ("access-control-max-age", "5"),
+                ])
+            )
+        );
+        assert_eq!(preflight_said(&cors, &Preflight::Refused), (200, vec![]));
+    }
 
     /// An answer as both the lines our own client reads and the map the same bytes make.
     fn both(sent: &str) -> (RawAnswer, Response<()>) {

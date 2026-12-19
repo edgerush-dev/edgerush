@@ -191,6 +191,13 @@ fn request(
         (_, _, Some(answer), Ok(Decision::Check(_))) => {
             differ("answer", answer.clone(), DENIED.to_owned());
         }
+        (_, _, Some(answer), Ok(Decision::Preflight(preflighted))) => {
+            differ(
+                "answer",
+                answer.clone(),
+                preflighted.preflight.reason().to_owned(),
+            );
+        }
         (forward, redirect, answer, decided) => {
             let expected = if forward.is_some() {
                 "forward".to_owned()
@@ -207,6 +214,9 @@ fn request(
                     String::from_utf8_lossy(redirected.location.as_bytes())
                 ),
                 Ok(Decision::Check(_)) => format!("answer {DENIED}"),
+                Ok(Decision::Preflight(preflighted)) => {
+                    format!("answer {}", preflighted.preflight.reason())
+                }
                 Err(rejection) => format!("answer {}", rejection.reason()),
             };
             differ("outcome", expected, got);
@@ -288,6 +298,13 @@ fn answer(
             way_back::call_denied(&mut answer, denied?);
         }
         Ok(Decision::Check(_)) => *answer.status_mut() = denied?,
+        // Answered as HTTP whatever it says of itself: no gRPC call is an `OPTIONS`.
+        Ok(Decision::Preflight(preflighted)) => {
+            if let Some(cors) = &preflighted.rule.cors {
+                // A map takes every field it is given: nothing fails.
+                let _made = way_back::preflight_answer(&mut answer, cors, &preflighted.preflight);
+            }
+        }
         Err(rejection) if call => way_back::call_rejected(&mut answer, rejection),
         Err(Rejection::MaxForwards { options }) => {
             // A map takes every field it is given: nothing fails.
@@ -1079,6 +1096,60 @@ upstreams:
             [
                 "client_certificate: none said, and the request reaches a rule asking a client certificate, which decides by it"
             ]
+        );
+    }
+
+    /// A preflight's answer is expected by its reason, and its response is what its rule's
+    /// CORS makes of it.
+    #[test]
+    fn a_preflight_s_answer_is_told_as_its_rule_s_cors_makes_it() {
+        let snapshot = Snapshot::new(
+            serde_saphyr::from_str(
+                r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: api.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /items } }]
+        forward: { backends: [{ upstream: items, weight: 1 }] }
+        cors: { allow_origins: ["https://app.example"], allow_methods: [PUT], allow_credentials: false, max_age_s: 60 }
+upstreams:
+  items: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9000"] } }
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let preflight = |origin: &str| {
+            format!(
+                "{{ listener: web, client: 203.0.113.7, protocol: \"1.1\", method: OPTIONS, url: \"http://api.example.com/items/7\", headers: [{{ name: Origin, value: \"{origin}\" }}, {{ name: Access-Control-Request-Method, value: PUT }}] }}"
+            )
+        };
+        let allowed = format!(
+            "{{ route: api, rule: 0, answer: cors_preflight, response: {{ status: 200, headers: [{{ name: Access-Control-Allow-Origin, value: \"https://app.example\" }}, {{ name: Access-Control-Allow-Methods, value: PUT }}, {{ name: Access-Control-Max-Age, value: \"60\" }}, {{ name: Access-Control-Allow-Credentials, absent: true }}, {{ name: Vary, value: Origin }}, {ID}] }} }}"
+        );
+        assert_eq!(
+            ran(&snapshot, &preflight("https://app.example"), None, &allowed),
+            Vec::<String>::new()
+        );
+        let refused = "{ route: api, rule: 0, answer: cors_preflight_refused, response: { status: 200, headers: [{ name: Access-Control-Allow-Origin, absent: true }, { name: Access-Control-Max-Age, absent: true }, { name: Vary, value: Origin }] } }";
+        assert_eq!(
+            ran(&snapshot, &preflight("https://evil.example"), None, refused),
+            Vec::<String>::new()
+        );
+        // One expected as the other, or as anything else, says the difference.
+        let expect = "{ route: api, rule: 0, answer: cors_preflight }";
+        assert_eq!(
+            ran(&snapshot, &preflight("https://evil.example"), None, expect),
+            ["answer: expected cors_preflight, got cors_preflight_refused"]
+        );
+        let expect = "{ route: api, rule: 0, redirect: { status: 301, location: /x } }";
+        assert_eq!(
+            ran(&snapshot, &preflight("https://app.example"), None, expect),
+            ["outcome: expected redirect 301 to /x, got answer cors_preflight"]
         );
     }
 }

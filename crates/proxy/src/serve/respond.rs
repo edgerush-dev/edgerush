@@ -556,6 +556,9 @@ impl Worker {
                 Ok(Directing::Redirect(redirect)) => {
                     return self.proxy.redirect(listener, redirect, call).into();
                 }
+                Ok(Directing::Preflight { rule, preflight }) => {
+                    return self.proxy.preflight(listener, &rule, &preflight).into();
+                }
                 Ok(Directing::Challenged { answer, challenge }) => {
                     let mut response = self.proxy.answer_to(listener, answer, call);
                     if call.is_none()
@@ -1092,6 +1095,24 @@ impl Proxy {
         response
     }
 
+    /// A preflight's answer, made by its `rule`'s CORS: 200, with what the rule allows the
+    /// origin asking, or with nothing of CORS for an origin it does not allow (03 §5);
+    /// counted among the data plane's own by which of the two it is. Never answered as a
+    /// gRPC call: no call is an `OPTIONS`.
+    pub(super) fn preflight(
+        &self,
+        listener: usize,
+        rule: &CompiledRule,
+        preflight: &crate::cors::Preflight,
+    ) -> Response<Body> {
+        let mut response = self.answer(listener, Answer::from(preflight));
+        if let Some(cors) = &rule.cors {
+            // A map takes every field it is given: nothing here fails.
+            let _made = way_back::preflight_answer(&mut response, cors, preflight);
+        }
+        response
+    }
+
     /// Makes the head of a request that came in on a listener's socket the head of the
     /// request to send, target included, or says what to answer instead. All of it is done
     /// on `snapshot`, the one the request's ID was worked out on, which is let go of here,
@@ -1204,6 +1225,16 @@ impl Proxy {
                     status: redirected.status,
                     location: redirected.location,
                 }));
+            }
+            Decision::Preflight(preflighted) => {
+                if let Some(logging) = &logging {
+                    let route = snapshot.config.route_name(preflighted.id.route);
+                    logging.routed(route.unwrap_or_default(), preflighted.id.rule, None);
+                }
+                return Ok(Directing::Preflight {
+                    rule: Arc::clone(preflighted.rule),
+                    preflight: preflighted.preflight,
+                });
             }
             // Asked before it is directed, never after.
             Decision::Check(_) => return Err(Answer::AuthInvalid),

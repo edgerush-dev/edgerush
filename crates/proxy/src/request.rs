@@ -21,6 +21,7 @@
 use crate::api_key::{self, ApiKeyRefusal};
 use crate::basic::{self, BasicRefusal};
 use crate::client_name::{self, CertificateRefusal};
+use crate::cors::Preflight;
 use crate::forwarding::{Client, Requester, forward};
 use crate::head::{Head, Survey};
 use crate::hop_by_hop::ConnectionError;
@@ -56,6 +57,20 @@ pub enum Decision<'a> {
     /// [`resume`] decides the rest. Boxed: rare, and every decision would otherwise carry
     /// room for it.
     Check(Box<Checking>),
+    /// It is a browser's preflight, which its rule's CORS answers, and nothing goes
+    /// upstream ([03 §5](../../../docs/03-data-plane.md)).
+    Preflight(Preflighted<'a>),
+}
+
+/// A preflight its rule's CORS answers.
+#[derive(Debug, Clone)]
+pub struct Preflighted<'a> {
+    /// The rule the request belongs to, whose CORS says the rest of the answer.
+    pub rule: &'a Arc<CompiledRule>,
+    /// The rule's route and its position in it.
+    pub id: RuleId,
+    /// What the rule's CORS makes of it: allowed, with what its answer says, or not.
+    pub preflight: Preflight,
 }
 
 /// A request answered with a redirect.
@@ -635,6 +650,19 @@ fn decide_with<'a, H: Head>(
     // otherwise land on a catch-all.
     if encoded_slash && !rule.keeps_encoded_slash {
         return Err(NormaliseError::EncodedSlash.into());
+    }
+    // A rule with CORS answers a browser's preflight itself (03 §5), before who the request
+    // must be, which a preflight never says, and with nothing of it sent on or counted
+    // against a limit. A rule without costs this one branch.
+    if let Some(cors) = &rule.cors
+        && *head.method() == Method::OPTIONS
+        && let Some(preflight) = crate::cors::preflight(cors, &head.fields())
+    {
+        return Ok(Decision::Preflight(Preflighted {
+            rule,
+            id,
+            preflight,
+        }));
     }
     // Who the request must be, before anything the rule does to it or answers it with
     // (03 §5), and what that establishes: the client certificate its connection showed
@@ -1627,7 +1655,155 @@ upstreams:
             Decision::Forward(forward) => forward,
             Decision::Redirect(redirected) => panic!("redirected to {:?}", redirected.location),
             Decision::Check(checking) => panic!("stopped to ask a service for {:?}", checking.id),
+            Decision::Preflight(preflighted) => {
+                panic!("answered as a preflight: {:?}", preflighted.preflight)
+            }
         }
+    }
+
+    /// A config whose rules have CORS: `/api`, which lists its origin, under a service's
+    /// auth and with a mirror; `/old`, of every origin, which redirects; `/gone`, whose
+    /// backend is invalid; and `/plain`, under the same auth, which has none.
+    const CORSED: &str = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: shop
+    listeners: [web]
+    hostnames: [{ name: shop.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /api } }]
+        auth: { external: { upstream: authz, protocol: http, http: { path: /check, allowed_response_headers: [] } } }
+        filters:
+          - { type: request_mirror, upstream: copies, fraction: { numerator: 1, denominator: 1 } }
+        forward: { backends: [{ upstream: api, weight: 1 }] }
+        cors: { allow_origins: ["https://app.example"], allow_methods: [GET, PUT], allow_headers: [content-type], expose_headers: [x-total], allow_credentials: true, max_age_s: 600 }
+      - matches: [{ path: { prefix: /old } }]
+        redirect: { status: 308, scheme: https, query: keep }
+        cors: { allow_origins: ["*"], allow_methods: ["*"], allow_headers: ["*"], allow_credentials: false, max_age_s: 5 }
+      - matches: [{ path: { prefix: /gone } }]
+        forward: { backends: [{ invalid: Service shop/gone does not exist, weight: 1 }] }
+        cors: { allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 5 }
+      - matches: [{ path: { prefix: /plain } }]
+        auth: { external: { upstream: authz, protocol: http, http: { path: /check, allowed_response_headers: [] } } }
+        forward: { backends: [{ upstream: api, weight: 1 }] }
+upstreams:
+  api: { load_balancer: p2c, endpoints: { listed: [] } }
+  authz: { load_balancer: p2c, endpoints: { listed: [] } }
+  copies: { load_balancer: p2c, endpoints: { listed: [] } }
+"#;
+
+    /// An `OPTIONS` request to `shop.example.com`.
+    fn options(target: &str, fields: &[(&str, &str)]) -> Parts {
+        let mut head = head(target, fields);
+        head.method = Method::OPTIONS;
+        head.headers
+            .insert(HOST, HeaderValue::from_static("shop.example.com"));
+        head
+    }
+
+    /// What [`CORSED`] makes of a request: the rule it answers a preflight for and how, or
+    /// what else became of it, in a word.
+    fn corsed(mut head: Parts) -> Result<(usize, Preflight), String> {
+        let compiled = compile(&serde_saphyr::from_str::<Config>(CORSED).unwrap()).unwrap();
+        let web = &compiled.listeners()[0];
+        match decide(&compiled, web, &mut head, &peer(), &mut || 0, None) {
+            Ok(Decision::Preflight(preflighted)) => {
+                assert!(Arc::ptr_eq(
+                    preflighted.rule,
+                    compiled.rule(preflighted.id).unwrap()
+                ));
+                Ok((preflighted.id.rule, preflighted.preflight))
+            }
+            Ok(Decision::Check(_)) => Err("asks its service".to_owned()),
+            Ok(Decision::Forward(_)) => Err("forwarded".to_owned()),
+            Ok(Decision::Redirect(_)) => Err("redirected".to_owned()),
+            Err(rejection) => Err(rejection.reason().to_owned()),
+        }
+    }
+
+    const ASKS_PUT: (&str, &str) = ("access-control-request-method", "PUT");
+
+    /// A rule with CORS answers its preflights itself, before its auth is asked, whoever
+    /// asks: allowed, with what the rule allows; from another origin, with nothing (03 §5).
+    #[test]
+    fn a_rule_with_cors_answers_its_preflights_before_its_auth() {
+        let from = |origin| options("/api/items/7", &[("origin", origin), ASKS_PUT]);
+        let (rule, preflight) = corsed(from("https://app.example")).unwrap();
+        assert_eq!(rule, 0);
+        assert_eq!(
+            preflight,
+            Preflight::Allowed(crate::cors::Allowance {
+                origin: HeaderValue::from_static("https://app.example"),
+                methods: Some(HeaderValue::from_static("GET, PUT")),
+                headers: Some(HeaderValue::from_static("content-type")),
+            })
+        );
+        assert_eq!(
+            corsed(from("https://evil.example")),
+            Ok((0, Preflight::Refused))
+        );
+    }
+
+    /// Only a preflight is answered so: an `OPTIONS` that asks about no method, or says no
+    /// origin, is a request like any other and meets its rule's auth, as every other
+    /// method does whatever origin it says; and so does a preflight to a rule without CORS.
+    #[test]
+    fn nothing_but_a_preflight_of_a_rule_with_cors_is_answered_by_it() {
+        let origin = ("origin", "https://app.example");
+        let asks = Err("asks its service".to_owned());
+        assert_eq!(corsed(options("/api", &[origin])), asks);
+        assert_eq!(corsed(options("/api", &[ASKS_PUT])), asks);
+        assert_eq!(corsed(options("/api", &[])), asks);
+        let mut put = options("/api", &[origin, ASKS_PUT]);
+        put.method = Method::PUT;
+        assert_eq!(corsed(put), asks);
+        let mut get = options("/api", &[("origin", "https://evil.example")]);
+        get.method = Method::GET;
+        assert_eq!(corsed(get), asks);
+        assert_eq!(corsed(options("/plain", &[origin, ASKS_PUT])), asks);
+    }
+
+    /// A preflight's answer does not hang on what would become of the request it asks
+    /// about: a rule that redirects answers it, on plain HTTP too, and so does one whose
+    /// backend is invalid.
+    #[test]
+    fn a_preflight_is_answered_whatever_its_rule_leads_to() {
+        let asked = &[
+            ("origin", "https://anyone.example"),
+            ASKS_PUT,
+            ("access-control-request-headers", "authorization"),
+        ];
+        let (rule, preflight) = corsed(options("/old/page", asked)).unwrap();
+        assert_eq!(rule, 1);
+        assert_eq!(
+            preflight,
+            Preflight::Allowed(crate::cors::Allowance {
+                origin: HeaderValue::from_static("*"),
+                methods: Some(HeaderValue::from_static("PUT")),
+                headers: Some(HeaderValue::from_static("authorization")),
+            })
+        );
+        let gone = options("/gone", &[("origin", "https://app.example"), ASKS_PUT]);
+        let (rule, preflight) = corsed(gone).unwrap();
+        assert_eq!(rule, 2);
+        assert!(matches!(preflight, Preflight::Allowed(_)), "{preflight:?}");
+        // The request it asks about is answered as the rule answers any.
+        let mut put = options("/gone", &[("origin", "https://app.example")]);
+        put.method = Method::PUT;
+        assert_eq!(corsed(put), Err("invalid_backend".to_owned()));
+    }
+
+    /// What refuses a request before its rule does anything refuses a preflight too: one
+    /// that may be forwarded no further is answered as its final recipient before it is
+    /// routed (03 §11), and one with an encoded slash by the rule that does not keep it.
+    #[test]
+    fn a_preflight_is_refused_by_what_comes_before_its_rule() {
+        let origin = ("origin", "https://app.example");
+        let last = options("/api", &[origin, ASKS_PUT, ("max-forwards", "0")]);
+        assert_eq!(corsed(last), Err("max_forwards".to_owned()));
+        let slash = options("/api/a%2Fb", &[origin, ASKS_PUT]);
+        assert_eq!(corsed(slash), Err("bad_path".to_owned()));
     }
 
     /// A config whose rule `/orders` asks a service, `authz`, before it goes to `orders`,
@@ -1812,6 +1988,9 @@ upstreams:
                 format!("redirect {} {:?}", redirected.status, redirected.location)
             }
             Ok(Decision::Check(checking)) => format!("check {:?}", checking.id),
+            Ok(Decision::Preflight(preflighted)) => {
+                format!("preflight {:?}", preflighted.preflight)
+            }
             Err(rejection) => format!("refused {rejection:?}"),
         };
         format!("{outcome}\n{} {:?}", head.uri, head.headers)
@@ -2777,7 +2956,7 @@ upstreams:
                 redirected.status,
                 redirected.location.to_str().unwrap().to_owned(),
             )),
-            Decision::Forward(_) | Decision::Check(_) => None,
+            Decision::Forward(_) | Decision::Check(_) | Decision::Preflight(_) => None,
         }
     }
 
@@ -2889,6 +3068,7 @@ upstreams:
                 false,
             ),
             Decision::Check(_) => ("check".to_owned(), String::new(), false),
+            Decision::Preflight(_) => ("preflight".to_owned(), String::new(), false),
         })
     }
 
