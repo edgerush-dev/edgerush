@@ -72,6 +72,7 @@ async fn a_rule_with_cors_answers_its_preflights_itself() {
             let lower = answer.to_ascii_lowercase();
             assert!(!lower.contains("access-control-"), "{answer}");
             assert!(lower.contains("\r\nvary: origin\r\n"), "{answer}");
+            assert_eq!(lines_starting(&lower, "vary:"), 1, "{answer}");
             assert!(lower.contains("\r\ncontent-length: 0\r\n"), "{answer}");
 
             let mut send = h2_library_client(logged.front, &::h2::client::Builder::new()).await;
@@ -406,11 +407,206 @@ upstreams: {}
                 "{answer}"
             );
             assert!(lower.contains("\r\nvary: origin\r\n"), "{answer}");
+            assert_eq!(lines_starting(&lower, "vary:"), 1, "{answer}");
             let answer = h1_answer(front, &h1_get("/old/a", Some("https://evil.example"))).await;
             assert!(answer.starts_with("HTTP/1.1 302 "), "{answer}");
             let lower = answer.to_ascii_lowercase();
             assert_eq!(lines_starting(&lower, "access-control-"), 0, "{answer}");
             assert!(lower.contains("\r\nvary: origin\r\n"), "{answer}");
+        })
+        .await;
+}
+
+/// [`corsed`], each of its two rules asking an API key in `x-api-key`, `acme`'s being
+/// `acme-key-0123456789`; a third rule under CORS, `/gone`, whose backend is invalid; and
+/// a fourth, `/admin`, asking basic credentials.
+fn corsed_and_keyed(upstream: SocketAddr) -> Config {
+    let mut config = corsed(everything_config(upstream));
+    config.api_keys.insert(
+        "callers".to_owned(),
+        crate::api_key::line("acme", "acme-key-0123456789"),
+    );
+    let rules = &mut config.routes[0].rules;
+    let mut gone = rules[0].clone();
+    gone.matches[0].path = Some(PathMatch::Prefix("/gone".to_owned()));
+    gone.forward = Some(
+        serde_saphyr::from_str(
+            "{ backends: [{ invalid: Service shop/gone does not exist, weight: 1 }] }",
+        )
+        .unwrap(),
+    );
+    for rule in rules.iter_mut() {
+        rule.auth = Some(
+            serde_saphyr::from_str("{ api_key: { keys: callers, header: x-api-key } }").unwrap(),
+        );
+    }
+    let mut admin = rules[0].clone();
+    admin.matches[0].path = Some(PathMatch::Prefix("/admin".to_owned()));
+    admin.auth = Some(serde_saphyr::from_str("{ basic: { users: admins, realm: shop } }").unwrap());
+    rules.push(gone);
+    rules.push(admin);
+    config.users.insert(
+        "admins".to_owned(),
+        "bob:$5$rounds=1000$saltstring$z/y8l95GSjij6uHx2xAJer7YCODLtrhIxItWC13D4g5\n".to_owned(),
+    );
+    config
+}
+
+/// A `GET` of `path` with `fields`, each a whole field line, over HTTP/1.1.
+fn h1_get_with(path: &str, fields: &[&str]) -> Vec<u8> {
+    let fields: String = fields.iter().map(|field| format!("{field}\r\n")).collect();
+    format!("GET {path} HTTP/1.1\r\nhost: a.test\r\n{fields}connection: close\r\n\r\n").into_bytes()
+}
+
+/// What an answer to an origin [`corsed`]'s rule allows says of CORS, on an answer that is
+/// no preflight's.
+const SHARED: [&str; 4] = [
+    "access-control-allow-origin: https://app.example",
+    "access-control-allow-credentials: true",
+    "access-control-expose-headers: x-total",
+    "vary: origin",
+];
+
+/// The answers the gateway gives itself to a request that reached a rule with CORS say what
+/// the rule's CORS says, as its backend's would: a page of an origin it allows reads the
+/// 401, the 500 or the 502 it is. An origin it does not allow is told nothing of CORS, a
+/// rule without CORS says nothing of it, and a request refused before it reached any rule
+/// is answered as ever.
+#[tokio::test]
+async fn the_gateway_s_own_answers_say_what_the_rule_s_cors_says() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (_refusing, upstream) = refusing();
+            let config = corsed_and_keyed(upstream);
+            let (front, _worker) = serving_swept(compile(&config).unwrap()).await;
+            let app = "origin: https://app.example";
+            let key = "x-api-key: acme-key-0123456789";
+            let shared = |answer: &str| {
+                let lower = answer.to_ascii_lowercase();
+                for said in SHARED {
+                    assert!(
+                        lower.contains(&format!("\r\n{said}\r\n")),
+                        "{said} in {answer}"
+                    );
+                }
+                assert_eq!(lines_starting(&lower, "access-control-"), 3, "{answer}");
+            };
+
+            // No key: 401, and its challenge, read by the page.
+            let answer = h1_answer(front, &h1_get_with("/api", &[app])).await;
+            assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
+            assert!(
+                answer
+                    .to_ascii_lowercase()
+                    .contains("\r\nwww-authenticate: key\r\n"),
+                "{answer}"
+            );
+            shared(&answer);
+            // The same from an origin not allowed, or from none: nothing of CORS but `Vary`.
+            for origin in [&["origin: https://evil.example"][..], &[]] {
+                let answer = h1_answer(front, &h1_get_with("/api", origin)).await;
+                assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
+                let lower = answer.to_ascii_lowercase();
+                assert_eq!(lines_starting(&lower, "access-control-"), 0, "{answer}");
+                assert!(lower.contains("\r\nvary: origin\r\n"), "{answer}");
+            }
+            // No credentials where the rule asks basic ones: its challenge names the realm.
+            let answer = h1_answer(front, &h1_get_with("/admin", &[app])).await;
+            assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
+            assert!(
+                answer
+                    .to_ascii_lowercase()
+                    .contains("\r\nwww-authenticate: basic realm=\"shop\""),
+                "{answer}"
+            );
+            shared(&answer);
+            // A backend that cannot be reached, and one that is invalid.
+            let answer = h1_answer(front, &h1_get_with("/api", &[app, key])).await;
+            assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+            shared(&answer);
+            let answer = h1_answer(front, &h1_get_with("/gone", &[app, key])).await;
+            assert!(answer.starts_with("HTTP/1.1 500 "), "{answer}");
+            shared(&answer);
+            // Refused by its rule for its path: it reached the rule.
+            let answer = h1_answer(front, &h1_get_with("/api/a%2Fb", &[app, key])).await;
+            assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+            shared(&answer);
+
+            // Over HTTP/2 the same.
+            let mut send = h2_library_client(front, &::h2::client::Builder::new()).await;
+            let request = Request::get("http://a.test/api")
+                .version(Version::HTTP_2)
+                .header("origin", "https://app.example")
+                .body(())
+                .unwrap();
+            let (response, _) = send.send_request(request, true).unwrap();
+            let response = within(response).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response.headers()["access-control-allow-origin"],
+                "https://app.example"
+            );
+            assert_eq!(
+                response.headers()["access-control-allow-credentials"],
+                "true"
+            );
+            assert_eq!(response.headers()["vary"], "Origin");
+
+            // A rule without CORS says nothing of it, on its own answers either.
+            let answer = h1_answer(front, &h1_get_with("/plain", &[app])).await;
+            assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
+            let lower = answer.to_ascii_lowercase();
+            assert_eq!(lines_starting(&lower, "access-control-"), 0, "{answer}");
+            assert!(!lower.contains("\r\nvary:"), "{answer}");
+            // Nor does a request refused before it reached a rule.
+            let answer = h1_answer(front, &h1_get_with("/api/../../x", &[app, key])).await;
+            assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+            let lower = answer.to_ascii_lowercase();
+            assert_eq!(lines_starting(&lower, "access-control-"), 0, "{answer}");
+            assert!(!lower.contains("\r\nvary:"), "{answer}");
+        })
+        .await;
+}
+
+/// A request over its rule's rate limit is told so in an answer its page can read.
+#[tokio::test]
+async fn a_rate_limit_s_refusal_says_what_the_rule_s_cors_says() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (upstream, _asked) = counting_upstream().await;
+            let mut config = corsed(everything_config(upstream));
+            config.routes[0].rules[0].rate_limits = vec!["per-client".to_owned()];
+            config.limits = Some(
+                serde_saphyr::from_str(
+                    "limits:\n  - { name: per-client, key: client, model: { bucket: { rate: 1/h, burst: 1 } } }\n",
+                )
+                .unwrap(),
+            );
+            config.rate_limiting = Some(edgerush_config::RateLimiting {
+                mode: edgerush_config::RateLimitMode::Local,
+                max_key_bytes: None,
+                synchronous: None,
+                experimental_header_keys: None,
+                service: None,
+            });
+            let proxy = Arc::new(Proxy::new(compile(&config).unwrap(), NonZeroUsize::MIN).unwrap());
+            proxy.start_rate_limits(|| {}).unwrap();
+            let worker = Worker::made(Arc::clone(&proxy), H1Limits::default(), SHORT, 0, None);
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = socket.local_addr().unwrap();
+            let _serving = tokio::task::spawn_local(Rc::clone(&worker).serve(0, socket));
+
+            let get = h1_get("/api", Some("https://app.example"));
+            let answer = h1_answer(front, &get).await;
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+            let answer = h1_answer(front, &get).await;
+            assert!(answer.starts_with("HTTP/1.1 429 "), "{answer}");
+            let lower = answer.to_ascii_lowercase();
+            for said in SHARED {
+                assert!(lower.contains(&format!("\r\n{said}\r\n")), "{said} in {answer}");
+            }
+            assert!(lower.contains("\r\nretry-after: "), "{answer}");
         })
         .await;
 }

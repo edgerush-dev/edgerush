@@ -5,8 +5,8 @@ use super::external::Asked;
 use super::logged::{Logging, logged};
 use super::{
     Body, Called, Connection, Directed, Directing, Handshake, Looking, Mirrored, Others, Pending,
-    Proxy, Queued, Redirect, Snapshot, TUNNEL_IDLE, Timed, Timing, Toward, Worker, at_endpoint,
-    balance_of, external,
+    Proxy, Queued, Redirect, Shared, Snapshot, TUNNEL_IDLE, Timed, Timing, Toward, Worker,
+    at_endpoint, balance_of, external,
 };
 use crate::balance::Tried;
 use crate::connections::Kind;
@@ -137,6 +137,9 @@ impl Worker {
         // borrowed in this future as well and kept in it, and the future no longer made in
         // its slot (14 §3).
         let logging = Cell::new(None);
+        // What its rule's CORS has the gateway's own answers to it say, handed back as its
+        // record is, once it has reached a rule with CORS.
+        let sharing = Cell::new(None);
         let mut answered = self
             .respond_to(
                 snapshot,
@@ -147,8 +150,12 @@ impl Worker {
                 interim,
                 id.as_ref(),
                 &logging,
+                &sharing,
             )
             .await;
+        if let Some(shared) = sharing.take() {
+            share(&mut answered, &shared);
+        }
         self.proxy.say_last(listener, &mut answered, id);
         let took = u64::try_from(came_in.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let logging = logging.take();
@@ -499,6 +506,7 @@ impl Worker {
         interim: Option<Interim>,
         id: Option<&HeaderValue>,
         handed: &Cell<Option<Rc<Logging>>>,
+        sharing: &Cell<Option<Shared>>,
     ) -> Answered<Body> {
         // Its record, from its head as it came, and its body counted for it (21 §4).
         // Only ever moved from here on, never borrowed, so that this future keeps it no longer
@@ -551,6 +559,7 @@ impl Worker {
                 id,
                 &self.balancing,
                 logging,
+                sharing,
             ) {
                 Ok(Directing::Upstream(directed)) => (directed, None, &**client),
                 Ok(Directing::Redirect(redirect)) => {
@@ -594,6 +603,16 @@ impl Worker {
                 }
                 Err(answer) => return self.proxy.answer_to(listener, answer, call).into(),
             };
+            // Whatever the gateway answers it with from here on, a limit's refusal or its
+            // upstream's failing, says of CORS what its backend's answer would (03 §5).
+            if let Some(rule) = &directed.rule
+                && rule.cors.is_some()
+            {
+                sharing.set(Some(Shared {
+                    rule: Arc::clone(rule),
+                    origin: directed.origin.clone(),
+                }));
+            }
             // The rate limits it is under, if any: decided at once from the worker's copies, or,
             // for keys it holds no fresh copy of, by a service pod (06 §4).
             // Dry runs are decided apart, once the others admit it (06 §2).
@@ -989,6 +1008,47 @@ impl Worker {
     }
 }
 
+/// What the refusal of a request says of CORS, where it was refused once it had reached a
+/// rule, `routed`, with CORS: the rule, and what its CORS makes of the request's origin,
+/// read from its `head`, which a refusal leaves as it came in what CORS reads of it.
+fn refused_sharing<H: Forwarded>(
+    snapshot: &Snapshot,
+    routed: Option<edgerush_config::RuleId>,
+    head: &H,
+) -> Option<Shared> {
+    let rule = snapshot.config.rule(routed?)?;
+    let cors = rule.cors.as_ref()?;
+    Some(Shared {
+        rule: Arc::clone(rule),
+        origin: crate::cors::origin_of(cors, head),
+    })
+}
+
+/// Has an answer of the gateway's own say what its request's rule's CORS says (03 §5), so
+/// that a page of an origin the rule allows reads the 401, the 429 or the 502 it is, where
+/// its browser would otherwise tell it of nothing but a failure. A backend's answer said it
+/// as it was edited for the client, and is left as it is; so is a redirect's, which said it
+/// as it was made, and comes here only where its rule's service was asked first.
+fn share(answered: &mut Answered<Body>, shared: &Shared) {
+    let Answered::Map(response) = answered else {
+        return;
+    };
+    let Some(h1::Local(reason)) = response.extensions().get::<h1::Local>().copied() else {
+        return;
+    };
+    if reason == Answer::Redirected {
+        return;
+    }
+    if let Some(cors) = &shared.rule.cors {
+        let sharing = way_back::Sharing {
+            cors,
+            origin: shared.origin.as_ref(),
+        };
+        // A map takes every field it is given: nothing here fails.
+        let _said = way_back::cors_answer(response, &sharing);
+    }
+}
+
 /// What a request called in its backend's queue took: the endpoint, where it is, its
 /// count, and the worker's state for the upstream it was picked of; after a reload, where
 /// else it may go as well, for a request that may be sent again.
@@ -1138,6 +1198,7 @@ impl Proxy {
         id: Option<&HeaderValue>,
         balancing: &RefCell<Balancing>,
         logging: Option<Rc<Logging>>,
+        sharing: &Cell<Option<Shared>>,
     ) -> Result<Directing, Answer> {
         let came_on = listener;
         let listener = snapshot
@@ -1166,6 +1227,7 @@ impl Proxy {
             // Its rule's realm goes with the answer (RFC 7617), which the reason alone does
             // not say.
             Err(rejection @ Rejection::Basic(_)) => {
+                sharing.set(refused_sharing(&snapshot, routed.get(), &*head));
                 let challenge = routed
                     .get()
                     .and_then(|rule| snapshot.config.rule(rule))
@@ -1175,17 +1237,33 @@ impl Proxy {
                     challenge,
                 });
             }
-            decided => decided?,
+            // Refused once it reached a rule, its refusal says of CORS what the rule says.
+            Err(rejection) => {
+                sharing.set(refused_sharing(&snapshot, routed.get(), &*head));
+                return Err(rejection.into());
+            }
+            Ok(decided) => decided,
         };
         match decided {
             // Asked once the snapshot is let go of, as anything waited for is: kept whole for
             // the rest of deciding, which must be on the config the request was routed on.
-            Decision::Check(checking) => Ok(Directing::Check(Box::new(external::Asking {
-                snapshot: Guard::into_inner(snapshot),
-                listener: came_on,
-                checking: *checking,
-                logging,
-            }))),
+            Decision::Check(checking) => {
+                // And so does its service's denial, or its failing to decide.
+                if let Some((rule, _)) = checking.rule(&snapshot.config)
+                    && rule.cors.is_some()
+                {
+                    sharing.set(Some(Shared {
+                        rule: Arc::clone(rule),
+                        origin: checking.origin().cloned(),
+                    }));
+                }
+                Ok(Directing::Check(Box::new(external::Asking {
+                    snapshot: Guard::into_inner(snapshot),
+                    listener: came_on,
+                    checking: *checking,
+                    logging,
+                })))
+            }
             decided => self.directed(
                 &snapshot, came_on, client, head, decided, balancing, logging,
             ),

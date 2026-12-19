@@ -1000,6 +1000,13 @@ impl Checking {
         self.paused.websocket.as_ref()
     }
 
+    /// What CORS has its answer say of its origin ([`Forward::origin`]), whoever answers
+    /// it: its backend, or the gateway for its service's denial.
+    #[must_use]
+    pub fn origin(&self) -> Option<&HeaderValue> {
+        self.paused.origin.as_ref()
+    }
+
     /// The rule the request was routed to, and what it asks of the service, in `snapshot`,
     /// the config it was decided on.
     #[must_use]

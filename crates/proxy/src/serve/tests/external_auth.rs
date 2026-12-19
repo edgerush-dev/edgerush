@@ -307,6 +307,84 @@ async fn a_denial_is_passed_on_as_the_service_gave_it() {
         .await;
 }
 
+/// Under a rule with CORS a denial says of CORS what the rule says, whatever the service
+/// said of it: a page of an origin the rule allows reads the denial, its body and all, and
+/// one of another origin is told nothing of CORS (03 §5).
+#[tokio::test]
+async fn a_denial_under_cors_says_what_the_rule_s_cors_says() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, heads) = recording_upstream("200 OK");
+            let (service, _asked) = auth_service(answering(
+                "HTTP/1.1 403 Forbidden\r\naccess-control-allow-origin: *\r\nx-reason: suspended\r\ncontent-length: 9\r\nconnection: close\r\n\r\nsuspended",
+            ));
+            let mut config = asking(upstream, service, "", "");
+            config.routes[0].rules[0].cors = Some(
+                serde_saphyr::from_str(
+                    r#"{ allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 5 }"#,
+                )
+                .unwrap(),
+            );
+            let (front, _worker) = serving_config(&config).await;
+
+            let denied = h1_answer(front, &get("/x", "origin: https://app.example\r\n")).await;
+            assert!(denied.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{denied}");
+            assert!(denied.ends_with("\r\n\r\nsuspended"), "{denied}");
+            assert!(denied.contains("\r\nx-reason: suspended\r\n"), "{denied}");
+            let lower = denied.to_ascii_lowercase();
+            assert!(
+                lower.contains("\r\naccess-control-allow-origin: https://app.example\r\n"),
+                "{denied}"
+            );
+            assert_eq!(lower.matches("access-control-").count(), 1, "{denied}");
+            assert!(lower.contains("\r\nvary: origin\r\n"), "{denied}");
+
+            let denied = h1_answer(front, &get("/x", "origin: https://evil.example\r\n")).await;
+            assert!(denied.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{denied}");
+            let lower = denied.to_ascii_lowercase();
+            assert_eq!(lower.matches("access-control-").count(), 0, "{denied}");
+            assert!(lower.contains("\r\nvary: origin\r\n"), "{denied}");
+            assert!(heads.borrow().is_empty(), "sent upstream");
+        })
+        .await;
+}
+
+/// A rule with CORS that redirects, its service allowing the request first: the redirect
+/// says what the rule's CORS says once, as it is made, and not again on its way out.
+#[tokio::test]
+async fn a_redirect_after_an_allow_says_its_rule_s_cors_once() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _heads) = recording_upstream("200 OK");
+            let (service, asked) = auth_service(answering(ALLOWS));
+            let mut config = asking(upstream, service, "", "");
+            let rule = &mut config.routes[0].rules[0];
+            rule.forward = None;
+            rule.redirect = Some(serde_saphyr::from_str("{ status: 302, query: keep }").unwrap());
+            rule.cors = Some(
+                serde_saphyr::from_str(
+                    r#"{ allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 5 }"#,
+                )
+                .unwrap(),
+            );
+            let (front, _worker) = serving_config(&config).await;
+            let sent = h1_answer(front, &get("/x", "origin: https://app.example\r\n")).await;
+            assert!(sent.starts_with("HTTP/1.1 302 Found\r\n"), "{sent}");
+            assert_eq!(asked.borrow().len(), 1, "not asked");
+            let lower = sent.to_ascii_lowercase();
+            assert!(
+                lower.contains("\r\naccess-control-allow-origin: https://app.example\r\n"),
+                "{sent}"
+            );
+            // Counted by lines: two together share the line end between them.
+            let varies = lower.split("\r\n").filter(|line| *line == "vary: origin");
+            assert_eq!(varies.count(), 1, "{sent}");
+        })
+        .await;
+}
+
 /// A service that cannot decide refuses the request 503, by why: one that fails (a 5xx),
 /// one that answers neither an allow nor a denial, one whose denial is longer than is read,
 /// one that is not there, and one out of time. Nothing goes upstream.

@@ -1020,6 +1020,14 @@ enum Directing {
     Check(Box<external::Asking>),
 }
 
+/// What the gateway's own answers to a request say of CORS, once the request has reached a
+/// rule with CORS (03 §5): the rule, and what its CORS makes of the request's origin.
+struct Shared {
+    rule: Arc<CompiledRule>,
+    /// [`crate::request::Forward::origin`].
+    origin: Option<http::HeaderValue>,
+}
+
 /// What a redirected request keeps of the snapshot it was decided on.
 struct Redirect {
     /// The rule, only if it changes the answer's headers or has CORS.
