@@ -2604,13 +2604,7 @@ async fn the_webhook_says_each_connection_it_gives_up() {
         while silent.len() < taken {
             silent.push(tokio::net::TcpStream::connect(address).await.unwrap());
         }
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while connections.open() != taken {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{} open, not {taken}", connections.open()));
+        until_open(&connections, taken).await;
     }
     let newer = tokio::net::TcpStream::connect(address).await.unwrap();
     let from = newer.local_addr().unwrap();
@@ -2632,9 +2626,22 @@ async fn the_webhook_says_each_connection_it_gives_up() {
         )
     );
     assert_eq!(connections.given_up(webhook::Why::Connections), 1);
-    assert_eq!(connections.open(), webhook::MOST);
+    // Said with the oldest gone, on the webhook's own thread, before the newer one is
+    // counted: one fewer than the most open for a moment.
+    until_open(&connections, webhook::MOST).await;
     let _ = stopping.send(());
     ended.await.unwrap();
+}
+
+/// Waits until `open` connections are open on the webhook that counts them in `connections`.
+async fn until_open(connections: &webhook::Connections, open: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while connections.open() != open {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} open, not {open}", connections.open()));
 }
 
 /// The status line `/ready` at `address` is answered with, if it is answered.
