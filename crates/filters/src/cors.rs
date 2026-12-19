@@ -35,7 +35,14 @@ const PREFIX: &str = "access-control-";
 /// header changes'.
 #[must_use]
 pub fn owns(name: &HeaderName) -> bool {
-    name.as_str().starts_with(PREFIX)
+    owns_name(name.as_str().as_bytes())
+}
+
+/// [`owns`], for a field's name as it came over the wire, in whatever case.
+#[must_use]
+pub fn owns_name(name: &[u8]) -> bool {
+    name.get(..PREFIX.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(PREFIX.as_bytes()))
 }
 
 /// A rule's CORS, checked.
@@ -845,6 +852,13 @@ mod tests {
         ] {
             assert!(owns(&name), "{name}");
         }
+        // As a field's name comes over the wire, in any case, and no shorter.
+        assert!(owns_name(b"Access-Control-Allow-Origin"));
+        assert!(owns_name(b"ACCESS-CONTROL-MAX-AGE"));
+        assert!(owns_name(b"access-control-"));
+        assert!(!owns_name(b"access-control"));
+        assert!(!owns_name(b"x-access-control-allow-origin"));
+        assert!(!owns_name(b""));
         for name in [
             header::VARY,
             header::ORIGIN,

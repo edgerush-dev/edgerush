@@ -276,6 +276,47 @@ fn asking() -> Compiled {
     compile(&config).expect("valid config")
 }
 
+/// The shop with a rule `/items` under CORS for 16 origins: the origin every head here says,
+/// `https://app.example.com`, the last of them where `allows`, and none of them where not,
+/// so that either way every one is compared.
+fn corsed(allows: bool) -> Compiled {
+    let last = if allows {
+        "https://app.example.com"
+    } else {
+        "https://other.example.com"
+    };
+    let origins: String = (0..15)
+        .map(|n| format!("\"https://tenant-{n}.example.com\", "))
+        .collect();
+    let rule = format!(
+        "    rules:
+      - matches:
+          - path: {{ prefix: /items }}
+        forward:
+          backends:
+            - {{ upstream: pages, weight: 1 }}
+        cors: {{ allow_origins: [{origins}\"{last}\"], allow_methods: [GET, PUT], allow_headers: [content-type], expose_headers: [x-total], allow_credentials: true, max_age_s: 600 }}
+"
+    );
+    let yaml = SHOP.replacen("    rules:\n", &rule, 1);
+    let config: Config = serde_saphyr::from_str(&yaml).expect("valid YAML");
+    compile(&config).expect("valid config")
+}
+
+/// A browser's preflight for a `PUT` of `/items/7` with a JSON body.
+fn preflight() -> Parts {
+    let mut head = head_with(
+        "/items/7",
+        Some("shop.example.com"),
+        &[
+            ("access-control-request-method", "PUT"),
+            ("access-control-request-headers", "content-type"),
+        ],
+    );
+    head.method = http::Method::OPTIONS;
+    head
+}
+
 /// A client whose certificate verified at its handshake, giving it `name`.
 fn verified(name: &str) -> Client {
     let client = peer();
@@ -425,6 +466,23 @@ fn clock() -> u64 {
     verified("spiffe://partners.example/other/billing"),
     mapped(head("/partner/invoices", Some("shop.example.com")))
 )]
+#[bench::cors_shop_without_cors(
+    corsed(true),
+    peer(),
+    mapped(head("/pages/about?lang=en", Some("shop.example.com")))
+)]
+#[bench::cors_origin_allowed_last_of_16(
+    corsed(true),
+    peer(),
+    mapped(head("/items/7", Some("shop.example.com")))
+)]
+#[bench::cors_origin_not_allowed_of_16(
+    corsed(false),
+    peer(),
+    mapped(head("/items/7", Some("shop.example.com")))
+)]
+#[bench::cors_preflight_allowed(corsed(true), peer(), mapped(preflight()))]
+#[bench::cors_preflight_refused(corsed(false), peer(), mapped(preflight()))]
 #[bench::tls_usual_form(
     alone(),
     peer(),

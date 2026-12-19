@@ -355,12 +355,12 @@ impl Head for MapHead {
         self.push(name, value)
     }
 
-    fn host_value(&self) -> Option<HeaderValue> {
+    fn value_of(&self, name: &HeaderName) -> Option<HeaderValue> {
         // The first, as the fields read: the map's before any added.
-        self.parts.headers.get(HOST).cloned().or_else(|| {
+        self.parts.headers.get(name).cloned().or_else(|| {
             self.added
                 .iter()
-                .find(|(name, _)| *name == HOST)
+                .find(|(added, _)| added == name)
                 .map(|(_, value)| value.clone())
         })
     }

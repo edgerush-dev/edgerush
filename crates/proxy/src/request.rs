@@ -89,6 +89,8 @@ pub struct Redirected<'a> {
     /// Who it passed as, its API key's caller or its user, by their place in its rule's set,
     /// under a rule that asks for one: for its record.
     pub caller: Option<Caller>,
+    /// What `Access-Control-Allow-Origin` says on its answer, as [`Forward::origin`].
+    pub origin: Option<HeaderValue>,
 }
 
 /// Where a request goes.
@@ -129,6 +131,12 @@ pub struct Forward<'a> {
     /// under a rule that asks for one: what its limits' keys and its record read as
     /// `auth.api_key` or `auth.user`, a name, once the credential has gone from its head.
     pub caller: Option<Caller>,
+    /// What `Access-Control-Allow-Origin` says on its answer, under a rule with CORS that
+    /// allows the origin its one `Origin` field says: that origin, or `*`
+    /// ([03 §5](../../../docs/03-data-plane.md)). Read from the head as it came, before
+    /// anything is done to it, and shared with it. None under a rule without CORS, and for
+    /// an origin not allowed, whose answer says nothing of CORS.
+    pub origin: Option<HeaderValue>,
 }
 
 /// What a limit's match reads of a request while it is routed (07 §2): no headers, which a
@@ -664,6 +672,13 @@ fn decide_with<'a, H: Head>(
             preflight,
         }));
     }
+    // What CORS has every answer to it say of its origin, read now, from the head as it
+    // came: before its rule or its service's allow changes it, and before what its own
+    // `Connection` names comes off.
+    let origin = match &rule.cors {
+        Some(cors) => crate::cors::origin_of(cors, &*head),
+        None => None,
+    };
     // Who the request must be, before anything the rule does to it or answers it with
     // (03 §5), and what that establishes: the client certificate its connection showed
     // first, then a method's credential. A rule that asks nothing costs this one branch.
@@ -723,6 +738,7 @@ fn decide_with<'a, H: Head>(
                     peer: client.peer().map(|peer| peer.ip()),
                 },
                 marking,
+                origin,
             };
             return Ok(Decision::Check(checking(id, verified, caller, paused)));
         }
@@ -750,6 +766,7 @@ fn decide_with<'a, H: Head>(
                 location,
                 verified,
                 caller,
+                origin,
             }));
         }
     };
@@ -911,6 +928,7 @@ fn decide_with<'a, H: Head>(
         client: address,
         verified,
         caller,
+        origin,
     }))
 }
 
@@ -969,6 +987,9 @@ struct Paused {
     requester: Requester,
     /// Which of the rule's limits to mark.
     marking: Marking,
+    /// What CORS has its answer say of its origin ([`Forward::origin`]), read before its
+    /// service's allow could change the head.
+    origin: Option<HeaderValue>,
 }
 
 impl Checking {
@@ -1114,6 +1135,7 @@ pub fn resume<'a, H: Head>(
                 location,
                 verified,
                 caller,
+                origin: paused.origin,
             }));
         }
         Chosen::Forward {
@@ -1144,6 +1166,7 @@ pub fn resume<'a, H: Head>(
         client: paused.requester.address,
         verified,
         caller,
+        origin: paused.origin,
     }))
 }
 
@@ -1687,11 +1710,82 @@ routes:
       - matches: [{ path: { prefix: /plain } }]
         auth: { external: { upstream: authz, protocol: http, http: { path: /check, allowed_response_headers: [] } } }
         forward: { backends: [{ upstream: api, weight: 1 }] }
+      - matches: [{ path: { prefix: /open } }]
+        filters:
+          - { type: request_header_modifier, remove: [origin] }
+        forward: { backends: [{ upstream: api, weight: 1 }] }
+        cors: { allow_origins: ["https://app.example", "https://*.corp.example"], allow_credentials: false, max_age_s: 5 }
+      - matches: [{ path: { prefix: /any } }]
+        forward: { backends: [{ upstream: api, weight: 1 }] }
+        cors: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
+      - matches: [{ path: { prefix: /bare } }]
+        forward: { backends: [{ upstream: api, weight: 1 }] }
 upstreams:
   api: { load_balancer: p2c, endpoints: { listed: [] } }
   authz: { load_balancer: p2c, endpoints: { listed: [] } }
   copies: { load_balancer: p2c, endpoints: { listed: [] } }
 "#;
+
+    /// What a request [`CORSED`] forwards or redirects has its answer say of its origin.
+    fn answered_origin<H: Head>(head: &mut H) -> Option<HeaderValue> {
+        let compiled = compile(&serde_saphyr::from_str::<Config>(CORSED).unwrap()).unwrap();
+        let web = &compiled.listeners()[0];
+        match decide(&compiled, web, head, &peer(), &mut || 0, None).unwrap() {
+            Decision::Forward(forward) => forward.origin,
+            Decision::Redirect(redirected) => redirected.origin,
+            other => panic!("neither forwarded nor redirected: {other:?}"),
+        }
+    }
+
+    /// A request under a rule with CORS carries to its answer what the rule makes of its
+    /// one origin: that origin where the rule allows it, `*` under a rule of every origin
+    /// and no credentials, nothing otherwise; and a rule without CORS, nothing ever.
+    #[test]
+    fn a_request_s_origin_is_judged_for_its_answer() {
+        let from = |path: &str, origins: &[&str]| {
+            let mut fields = vec![("host", "shop.example.com")];
+            fields.extend(origins.iter().map(|origin| ("origin", *origin)));
+            answered_origin(&mut head(path, &fields))
+        };
+        assert_eq!(
+            from("/open", &["https://app.example"]).unwrap(),
+            "https://app.example"
+        );
+        assert_eq!(
+            from("/open", &["https://a.b.corp.example:443"]).unwrap(),
+            "https://a.b.corp.example:443"
+        );
+        assert_eq!(from("/open", &["https://evil.example"]), None);
+        assert_eq!(from("/open", &[]), None);
+        assert_eq!(
+            from("/open", &["https://app.example", "https://app.example"]),
+            None
+        );
+        assert_eq!(from("/any", &["https://anyone.example"]).unwrap(), "*");
+        assert_eq!(from("/any", &["null"]).unwrap(), "*");
+        assert_eq!(from("/any", &[]), None);
+        // A redirect's answer says it as any other does.
+        assert_eq!(from("/old/x", &["https://anyone.example"]).unwrap(), "*");
+        assert_eq!(from("/bare", &["https://app.example"]), None);
+    }
+
+    /// The origin is read from the head as it came: before the rule's own changes take it
+    /// off the request it sends on, and before what the request's `Connection` names comes
+    /// off; whichever way the head is held.
+    #[test]
+    fn a_request_s_origin_is_read_before_anything_is_done_to_its_head() {
+        let sent = b"GET /open/x HTTP/1.1\r\nHost: shop.example.com\r\n\
+                     Origin: https://app.example\r\nConnection: origin\r\n\r\n";
+        let (mut map, mut raw) = both_heads(sent).unwrap();
+        assert_eq!(answered_origin(&mut map).unwrap(), "https://app.example");
+        assert!(!map.headers.contains_key("origin"), "sent on");
+        assert_eq!(answered_origin(&mut raw).unwrap(), "https://app.example");
+        assert_eq!(
+            raw.fields().values(&http::header::ORIGIN).count(),
+            0,
+            "sent on"
+        );
+    }
 
     /// An `OPTIONS` request to `shop.example.com`.
     fn options(target: &str, fields: &[(&str, &str)]) -> Parts {
@@ -1966,7 +2060,7 @@ upstreams:
     ) -> String {
         let outcome = match decided {
             Ok(Decision::Forward(forward)) => format!(
-                "forward {} limited {} mirrors {:?} websocket {:?} client {} caller {:?}",
+                "forward {} limited {} mirrors {:?} websocket {:?} client {} caller {:?} origin {:?}",
                 compiled.upstream(forward.upstream).unwrap().name,
                 forward.limited,
                 forward
@@ -1983,9 +2077,13 @@ upstreams:
                 forward.websocket,
                 forward.client,
                 forward.caller,
+                forward.origin,
             ),
             Ok(Decision::Redirect(redirected)) => {
-                format!("redirect {} {:?}", redirected.status, redirected.location)
+                format!(
+                    "redirect {} {:?} origin {:?}",
+                    redirected.status, redirected.location, redirected.origin
+                )
             }
             Ok(Decision::Check(checking)) => format!("check {:?}", checking.id),
             Ok(Decision::Preflight(preflighted)) => {
@@ -1998,7 +2096,7 @@ upstreams:
 
     /// The rules of the differential test below: [`ASKING`]'s, copying nothing of an allow,
     /// under a limit, beside a redirect that asks too and a rule that asks beside an API key,
-    /// on two listeners, `java` ignoring path parameters. [`going_on`] takes the asking off
+    /// the first two with CORS, on two listeners, `java` ignoring path parameters. [`going_on`] takes the asking off
     /// for the config that asks nothing.
     const GOING_ON: &str = r#"
 listeners:
@@ -2018,9 +2116,11 @@ routes:
           - { type: url_rewrite, path: { replace_prefix: /v2 } }
         forward: { backends: [{ upstream: orders, weight: 1 }] }
         rate_limits: [orders]
+        cors: { allow_origins: ["https://app.example"], allow_credentials: true, max_age_s: 5 }
       - matches: [{ path: { prefix: /old } }]
         auth: { external: { upstream: authz, protocol: http } }
         redirect: { status: 301, path: { replace_prefix: /new }, query: keep }
+        cors: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
       - matches: [{ path: { prefix: /keyed } }]
         auth: { api_key: { keys: shop, header: x-api-key }, external: { upstream: authz, protocol: http } }
         filters:
@@ -2110,8 +2210,12 @@ upstreams:
             websocket in any::<bool>(),
             fields in prop::collection::vec(
                 (
-                    prop::sample::select(vec!["x-account", "x-rule", "cookie", "authorization", "trailer", "x-api-key", "x-debug"]),
-                    prop_oneof![3 => "[a-z0-9]{1,4}", 1 => Just("acme-key-0123456789".to_owned())],
+                    prop::sample::select(vec!["x-account", "x-rule", "cookie", "authorization", "trailer", "x-api-key", "x-debug", "origin"]),
+                    prop_oneof![
+                        3 => "[a-z0-9]{1,4}",
+                        1 => Just("acme-key-0123456789".to_owned()),
+                        2 => Just("https://app.example".to_owned()),
+                    ],
                 ),
                 0..4,
             ),

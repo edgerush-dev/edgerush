@@ -151,7 +151,13 @@ pub trait Head {
 
     /// The first `Host` field's value, as a value of its own: without a copy where the head
     /// can share what holds it.
-    fn host_value(&self) -> Option<HeaderValue>;
+    fn host_value(&self) -> Option<HeaderValue> {
+        self.value_of(&HOST)
+    }
+
+    /// The value of the first field called `name`, as a value of its own: without a copy
+    /// where the head can share what holds it.
+    fn value_of(&self, name: &HeaderName) -> Option<HeaderValue>;
 
     /// The version it came in.
     fn version(&self) -> Version;
@@ -275,8 +281,8 @@ impl Head for Parts {
         Ok(())
     }
 
-    fn host_value(&self) -> Option<HeaderValue> {
-        self.headers.get(HOST).cloned()
+    fn value_of(&self, name: &HeaderName) -> Option<HeaderValue> {
+        self.headers.get(name).cloned()
     }
 
     fn version(&self) -> Version {

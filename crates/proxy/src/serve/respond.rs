@@ -1085,13 +1085,20 @@ impl Proxy {
             return self.answer_to(listener, Answer::Redirected, call);
         }
         let mut response = self.answer(listener, Answer::Redirected);
-        let changes = redirect
-            .rule
-            .as_ref()
-            .and_then(|rule| rule.response_headers.as_ref());
+        let rule = redirect.rule.as_deref();
+        let changes = rule.and_then(|rule| rule.response_headers.as_ref());
+        let cors = way_back::Sharing::of(
+            rule.and_then(|rule| rule.cors.as_ref()),
+            redirect.origin.as_ref(),
+        );
         // A map takes every field it is given: nothing here fails.
-        let _made =
-            way_back::redirect_answer(&mut response, redirect.status, redirect.location, changes);
+        let _made = way_back::redirect_answer(
+            &mut response,
+            redirect.status,
+            redirect.location,
+            changes,
+            cors.as_ref(),
+        );
         response
     }
 
@@ -1216,14 +1223,13 @@ impl Proxy {
                     ));
                     logging.certified(certified(redirected.rule, client));
                 }
+                let kept =
+                    redirected.rule.response_headers.is_some() || redirected.rule.cors.is_some();
                 return Ok(Directing::Redirect(Redirect {
-                    rule: redirected
-                        .rule
-                        .response_headers
-                        .is_some()
-                        .then(|| Arc::clone(redirected.rule)),
+                    rule: kept.then(|| Arc::clone(redirected.rule)),
                     status: redirected.status,
                     location: redirected.location,
+                    origin: redirected.origin,
                 }));
             }
             Decision::Preflight(preflighted) => {
@@ -1424,6 +1430,7 @@ impl Proxy {
             });
         }
         let kept = forward.rule.response_headers.is_some()
+            || forward.rule.cors.is_some()
             || forward.rule.retry().is_some()
             || forward.rule.timeouts().is_some()
             || forward.limited != 0;
@@ -1438,6 +1445,7 @@ impl Proxy {
         });
         Ok(Directing::Upstream(Directed {
             rule: kept.then(|| Arc::clone(forward.rule)),
+            origin: forward.origin,
             limited: forward.limited,
             client: (forward.limited != 0).then_some(forward.client),
             verified: forward.verified.filter(|_| forward.limited != 0),

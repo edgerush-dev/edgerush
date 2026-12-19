@@ -402,6 +402,7 @@ fn way(changes: Option<&HeaderModifier>) -> Way<'_> {
         changes,
         upgradable: true,
         websocket: None,
+        cors: None,
     }
 }
 

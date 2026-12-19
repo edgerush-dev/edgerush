@@ -7,3 +7,5 @@
 cc f4f04a2b03e1b47e6ede84b79c8dfbe94bf5ea16bd896a18cdf2b460e94dd498 # shrinks to target = "/v1/./users?page=2", host = Some("shop.example.com"), fields = [], listener = "web", random = 0
 cc d26962dc30b2af4a18644637934dd7b7060cc1b140684619f98aee7e51fb394f # shrinks to target = /%761/
 cc acb2119f16f22fe7c34b5b6fd0890a9298808708914be68b55da416053181e7e # shrinks to target = /%2F
+cc bd4aec2ff669f24db54e9146c148146a0c7ef1b920d3b3800fcd939b7cd4737d # shrinks to path = "/old/x", query = None, in_the_target = false, hop_by_hop = false, websocket = false, fields = [("origin", "0")], method = GET, listener = "web", explained = false
+cc 5c522249bf703fd4ba25875aa521825abf5eaf50dd66a4703294ad54ca186df4 # shrinks to path = "/orders/7", query = None, in_the_target = false, hop_by_hop = false, websocket = false, fields = [("origin", "https://app.example")], method = GET, listener = "web", explained = false

@@ -326,8 +326,8 @@ impl Head for RawHead {
             .map_err(|_| Rejection::Edits)
     }
 
-    fn host_value(&self) -> Option<HeaderValue> {
-        let value = self.fields().values_of(&HOST).next()?;
+    fn value_of(&self, name: &HeaderName) -> Option<HeaderValue> {
+        let value = self.fields().values_of(name).next()?;
         // A line of the head is shared with it; a value the core put in its place is not
         // in the head's bytes, and is copied.
         let within = self.head.as_ptr_range();
@@ -529,6 +529,15 @@ impl AnswerHead for RawAnswer {
         let view = self.lines.view(&self.head);
         self.overlay.remove(&view, name);
     }
+
+    fn remove_where(&mut self, unwanted: fn(&[u8]) -> bool) {
+        let view = self.lines.view(&self.head);
+        self.overlay.remove_where(&view, unwanted);
+    }
+
+    fn append_field(&mut self, name: HeaderName, value: HeaderValue) -> Result<(), OverlayFull> {
+        self.overlay.append(name, value)
+    }
 }
 
 /// What the client's head writer writes itself, and so leaves out of what it copies.
@@ -653,6 +662,38 @@ impl Edit for Editing<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A field's value is handed over without a copy where it is a line of the head, and
+    /// copied where the core put it there; the first of several, and none for none.
+    #[test]
+    fn a_field_s_value_is_shared_with_the_head_it_came_in() {
+        let sent = b"GET / HTTP/1.1\r\nhost: a\r\nOrigin: https://app.example\r\norigin: https://b.example\r\n\r\n";
+        let mut room = [httparse::EMPTY_HEADER; 4];
+        let mut request = httparse::Request::new(&mut room);
+        assert!(request.parse(sent).unwrap().is_complete());
+        let lines = FieldLines::new(sent, request.headers).unwrap();
+        let bytes = Bytes::from_static(sent);
+        let mut head = RawHead::new(
+            Method::GET,
+            Uri::from_static("/"),
+            Version::HTTP_11,
+            bytes.clone(),
+            lines,
+        );
+        let origin = HeaderName::from_static("origin");
+        let value = head.value_of(&origin).unwrap();
+        assert_eq!(value, "https://app.example");
+        let within = bytes.as_ptr_range();
+        assert!(within.contains(&value.as_bytes().as_ptr()), "copied");
+        assert_eq!(head.host_value().unwrap(), "a");
+        assert_eq!(head.value_of(&HeaderName::from_static("x-none")), None);
+        // One the core set is not in the head's bytes.
+        head.set_field(origin.clone(), HeaderValue::from_static("null"))
+            .unwrap();
+        let value = head.value_of(&origin).unwrap();
+        assert_eq!(value, "null");
+        assert!(!within.contains(&value.as_bytes().as_ptr()), "not copied");
+    }
 
     /// Our own server's heads make their edits in room the worker's blocks lend, and give
     /// it back, emptied, when they are done: the next head has it without making it again.

@@ -77,6 +77,17 @@ pub trait AnswerHead {
 
     /// Takes out every field called `name`.
     fn remove_field(&mut self, name: &HeaderName);
+
+    /// Takes out every field whose name `unwanted` picks, as it came, in whatever case, or
+    /// was added.
+    fn remove_where(&mut self, unwanted: fn(&[u8]) -> bool);
+
+    /// Adds a value to `name`, after every one it has.
+    ///
+    /// # Errors
+    ///
+    /// [`OverlayFull`] if the field cannot be added.
+    fn append_field(&mut self, name: HeaderName, value: HeaderValue) -> Result<(), OverlayFull>;
 }
 
 /// An answer held as a map: an HTTP/2 upstream's, and the gateway's own. A map takes every
@@ -118,6 +129,25 @@ impl<B> AnswerHead for Response<B> {
     fn remove_field(&mut self, name: &HeaderName) {
         self.headers_mut().remove(name);
     }
+
+    fn remove_where(&mut self, unwanted: fn(&[u8]) -> bool) {
+        // A map has no way to drop entries as it is walked; the names are gathered first,
+        // which allocates only when there is one.
+        let gone: Vec<HeaderName> = self
+            .headers()
+            .keys()
+            .filter(|name| unwanted(name.as_str().as_bytes()))
+            .cloned()
+            .collect();
+        for name in gone {
+            self.headers_mut().remove(name);
+        }
+    }
+
+    fn append_field(&mut self, name: HeaderName, value: HeaderValue) -> Result<(), OverlayFull> {
+        self.headers_mut().append(name, value);
+        Ok(())
+    }
 }
 
 /// What an upstream's answer is edited by: its rule, and what its request asked.
@@ -130,6 +160,30 @@ pub struct Way<'a> {
     pub upgradable: bool,
     /// For a WebSocket handshake, how its switch is told.
     pub websocket: Option<WebSocket<'a>>,
+    /// What its rule's CORS has the answer say, under a rule that has one.
+    pub cors: Option<Sharing<'a>>,
+}
+
+/// What a rule's CORS has an answer to one of its requests say (03 §5).
+#[derive(Debug, Clone, Copy)]
+pub struct Sharing<'a> {
+    /// The rule's CORS.
+    pub cors: &'a Cors,
+    /// What `Access-Control-Allow-Origin` says, for a request whose origin the rule
+    /// allows; none for any other, whose answer says nothing of CORS.
+    pub origin: Option<&'a HeaderValue>,
+}
+
+impl<'a> Sharing<'a> {
+    /// For an answer to a request of a rule with `cors`, if it has one, whose decision read
+    /// `origin` as what to say of its origin.
+    #[must_use]
+    pub fn of(cors: Option<&'a Cors>, origin: Option<&'a HeaderValue>) -> Option<Self> {
+        Some(Self {
+            cors: cors?,
+            origin,
+        })
+    }
 }
 
 /// A WebSocket handshake, as its answer tells of the switch (19 §2 to §4).
@@ -185,6 +239,9 @@ pub fn upstream_answer<A: AnswerHead + ?Sized>(
     if let Some(changes) = way.changes {
         answer.apply(changes)?;
     }
+    if let Some(sharing) = &way.cors {
+        cors_answer(answer, sharing)?;
+    }
     match &way.websocket {
         Some(handshake) => switch(answer, handshake, offers),
         None if offers => answer.set_field(UPGRADE, WEBSOCKET).map_err(Failed::from),
@@ -228,8 +285,40 @@ fn switch<A: AnswerHead + ?Sized>(
     Ok(())
 }
 
+/// Has an answer to a request of a rule with CORS say what the rule's CORS says, and
+/// nothing else of CORS (03 §5): every `Access-Control-…` field it came with is taken off,
+/// its backend's own; for a request whose origin the rule allows, that origin is said, that
+/// credentials may come if they may, and what of the answer a page may read; and `Vary:
+/// Origin` is added to whatever `Vary` it has, unless the rule answers every origin alike.
+/// What a preflight alone is told (methods, headers, how long to keep it) is not said.
+///
+/// # Errors
+///
+/// [`OverlayFull`] if a field cannot be added, which a map never fails at.
+pub fn cors_answer<A: AnswerHead + ?Sized>(
+    answer: &mut A,
+    sharing: &Sharing<'_>,
+) -> Result<(), OverlayFull> {
+    let cors = sharing.cors;
+    answer.remove_where(edgerush_filters::cors::owns_name);
+    if let Some(origin) = sharing.origin {
+        answer.set_field(ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone())?;
+        if cors.credentials() {
+            answer.set_field(ACCESS_CONTROL_ALLOW_CREDENTIALS, TRUE)?;
+        }
+        if let Some(expose) = cors.expose() {
+            answer.set_field(ACCESS_CONTROL_EXPOSE_HEADERS, expose.clone())?;
+        }
+    }
+    if cors.varies() {
+        answer.append_field(VARY, ORIGIN_VARIES)?;
+    }
+    Ok(())
+}
+
 /// Makes a redirect's answer of `answer`: its `status` and `location`, with its rule's
-/// `changes` to an answer's fields.
+/// `changes` to an answer's fields, and what its rule's CORS has it say, `cors`, under a
+/// rule that has one: a page that follows the redirect reads it by that.
 ///
 /// # Errors
 ///
@@ -239,11 +328,15 @@ pub fn redirect_answer<A: AnswerHead + ?Sized>(
     status: StatusCode,
     location: HeaderValue,
     changes: Option<&HeaderModifier>,
+    cors: Option<&Sharing<'_>>,
 ) -> Result<(), Failed> {
     answer.set_status(status);
     answer.set_field(LOCATION, location)?;
     if let Some(changes) = changes {
         answer.apply(changes)?;
+    }
+    if let Some(sharing) = cors {
+        cors_answer(answer, sharing)?;
     }
     Ok(())
 }
@@ -602,6 +695,7 @@ mod tests {
             changes: None,
             upgradable: client.is_some(),
             websocket: Some(WebSocket { client, connected }),
+            cors: None,
         }
     }
 
@@ -786,14 +880,201 @@ mod tests {
         assert_eq!(upstream_answer(&mut raw, &way), Err(Failed::Edits));
     }
 
+    /// A rule's CORS as [`Way`] carries it, for a request whose origin it makes `origin` of.
+    fn sharing<'a>(cors: &'a Cors, origin: Option<&'a HeaderValue>) -> Way<'a> {
+        Way {
+            cors: Some(Sharing { cors, origin }),
+            ..Way::default()
+        }
+    }
+
+    /// An answer that says of CORS what a backend of its own mind says, in whatever case.
+    const BACKEND_S_OWN: &str = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\n\
+        ACCESS-CONTROL-ALLOW-CREDENTIALS: true\r\naccess-control-allow-origin: https://other.example\r\n\
+        Access-Control-Allow-Private-Network: true\r\nAccess-Control-Max-Age: 1\r\n\
+        Vary: Accept-Encoding\r\nx-total: 3\r\n\r\n";
+
+    /// 03 §5: on a rule with CORS, what an answer says of CORS is the rule's, whatever its
+    /// backend said. An allowed origin is told itself, that credentials may come and what
+    /// it may read; any other, nothing; and neither what only a preflight is told.
+    #[test]
+    fn a_rule_s_cors_is_all_its_answers_say_of_cors() {
+        let cors = Cors::new(
+            ["https://app.example"],
+            ["GET", "PUT"],
+            ["content-type"],
+            ["x-total"],
+            true,
+            600,
+        )
+        .unwrap();
+        let origin = HeaderValue::from_static("https://app.example");
+        assert_eq!(
+            edited(BACKEND_S_OWN, &sharing(&cors, Some(&origin))),
+            expected(
+                200,
+                &[
+                    ("access-control-allow-credentials", "true"),
+                    ("access-control-allow-origin", "https://app.example"),
+                    ("access-control-expose-headers", "x-total"),
+                    ("vary", "Accept-Encoding"),
+                    ("vary", "Origin"),
+                    ("x-total", "3"),
+                ]
+            )
+        );
+        assert_eq!(
+            edited(BACKEND_S_OWN, &sharing(&cors, None)),
+            expected(
+                200,
+                &[
+                    ("vary", "Accept-Encoding"),
+                    ("vary", "Origin"),
+                    ("x-total", "3")
+                ]
+            )
+        );
+        // An answer that said nothing of it is told the same.
+        assert_eq!(
+            edited(
+                "HTTP/1.1 404 Not Found\r\n\r\n",
+                &sharing(&cors, Some(&origin))
+            ),
+            expected(
+                404,
+                &[
+                    ("access-control-allow-credentials", "true"),
+                    ("access-control-allow-origin", "https://app.example"),
+                    ("access-control-expose-headers", "x-total"),
+                    ("vary", "Origin"),
+                ]
+            )
+        );
+        // A rule without CORS leaves what its backend said.
+        assert_eq!(
+            edited(
+                "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+                &Way::default()
+            ),
+            expected(200, &[("access-control-allow-origin", "*")])
+        );
+    }
+
+    /// A rule of every origin and no credentials answers all alike: `*`, and no `Vary` of
+    /// its own; one that states nothing to expose says nothing of it.
+    #[test]
+    fn a_rule_of_every_origin_answers_all_alike() {
+        let cors = Cors::new(["*"], [], [], [], false, 5).unwrap();
+        let any = HeaderValue::from_static("*");
+        assert_eq!(
+            edited(BACKEND_S_OWN, &sharing(&cors, Some(&any))),
+            expected(
+                200,
+                &[
+                    ("access-control-allow-origin", "*"),
+                    ("vary", "Accept-Encoding"),
+                    ("x-total", "3"),
+                ]
+            )
+        );
+        assert_eq!(
+            edited(BACKEND_S_OWN, &sharing(&cors, None)),
+            expected(200, &[("vary", "Accept-Encoding"), ("x-total", "3")])
+        );
+    }
+
+    /// The rule's own changes come first, and CORS adds its `Origin` to whatever `Vary`
+    /// they leave.
+    #[test]
+    fn cors_is_said_after_the_rule_s_changes() {
+        let cors = Cors::new(["https://app.example"], [], [], [], false, 5).unwrap();
+        let origin = HeaderValue::from_static("https://app.example");
+        let changes = modifier(
+            &[("vary", "Accept-Language")],
+            &[("x-served-by", "edgerush")],
+            &[],
+        );
+        let way = Way {
+            changes: Some(&changes),
+            ..sharing(&cors, Some(&origin))
+        };
+        assert_eq!(
+            edited(BACKEND_S_OWN, &way),
+            expected(
+                200,
+                &[
+                    ("access-control-allow-origin", "https://app.example"),
+                    ("vary", "Accept-Language"),
+                    ("vary", "Origin"),
+                    ("x-served-by", "edgerush"),
+                    ("x-total", "3"),
+                ]
+            )
+        );
+    }
+
+    /// A redirect's answer says what its rule's CORS says, after its rule's changes: a page
+    /// that follows it reads it by that.
+    #[test]
+    fn a_redirect_says_what_its_rule_s_cors_says() {
+        let cors = Cors::new(["https://app.example"], [], [], ["x-total"], true, 5).unwrap();
+        let origin = HeaderValue::from_static("https://app.example");
+        let location = HeaderValue::from_static("/open");
+        let changes = modifier(&[("cache-control", "no-store")], &[], &[]);
+        let check = |origin: Option<&HeaderValue>, fields: &[(&str, &str)]| {
+            let (mut raw, mut map) = both("HTTP/1.1 200 OK\r\n\r\n");
+            let status = StatusCode::FOUND;
+            let sharing = Sharing {
+                cors: &cors,
+                origin,
+            };
+            let by_raw = redirect_answer(
+                &mut raw,
+                status,
+                location.clone(),
+                Some(&changes),
+                Some(&sharing),
+            );
+            let by_map = redirect_answer(
+                &mut map,
+                status,
+                location.clone(),
+                Some(&changes),
+                Some(&sharing),
+            );
+            assert_eq!((by_raw, by_map), (Ok(()), Ok(())));
+            assert_eq!(of_raw(raw), of_map(&map));
+            assert_eq!(Ok(of_map(&map)), expected(302, fields));
+        };
+        check(
+            Some(&origin),
+            &[
+                ("access-control-allow-credentials", "true"),
+                ("access-control-allow-origin", "https://app.example"),
+                ("access-control-expose-headers", "x-total"),
+                ("cache-control", "no-store"),
+                ("location", "/open"),
+                ("vary", "Origin"),
+            ],
+        );
+        check(
+            None,
+            &[
+                ("cache-control", "no-store"),
+                ("location", "/open"),
+                ("vary", "Origin"),
+            ],
+        );
+    }
+
     #[test]
     fn a_redirect_is_its_status_and_location_then_its_rules_changes() {
         let location = HeaderValue::from_static("https://shop.example.com/open");
         let check = |changes: Option<&HeaderModifier>, fields: &[(&str, &str)]| {
             let (mut raw, mut map) = both("HTTP/1.1 200 OK\r\n\r\n");
             let status = StatusCode::MOVED_PERMANENTLY;
-            let by_raw = redirect_answer(&mut raw, status, location.clone(), changes);
-            let by_map = redirect_answer(&mut map, status, location.clone(), changes);
+            let by_raw = redirect_answer(&mut raw, status, location.clone(), changes, None);
+            let by_map = redirect_answer(&mut map, status, location.clone(), changes, None);
             assert_eq!((by_raw, by_map), (Ok(()), Ok(())));
             assert_eq!(of_raw(raw), of_map(&map));
             assert_eq!(Ok(of_map(&map)), expected(301, fields));
@@ -959,6 +1240,7 @@ mod tests {
                     client: client.then_some(&key),
                     connected,
                 }),
+                cors: None,
             };
             let _same = edited(&sent, &way);
         }

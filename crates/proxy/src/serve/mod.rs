@@ -67,7 +67,7 @@ use crate::upstream::h2::client::{Client as H2Client, Settings as H2Settings};
 use crate::upstream::h2::exchange as h2_exchange;
 use crate::upstream::h2::pool::Limits as H2Limits;
 use crate::upstream::secure::{Secure, Socket as UpstreamSocket};
-use crate::way_back::{Way, WebSocket};
+use crate::way_back::{Sharing, Way, WebSocket};
 use crate::websocket::Key;
 use arc_swap::ArcSwap;
 use boring::ssl::{NameType, SslConnector};
@@ -1022,15 +1022,22 @@ enum Directing {
 
 /// What a redirected request keeps of the snapshot it was decided on.
 struct Redirect {
-    /// The rule, only if it changes the answer's headers.
+    /// The rule, only if it changes the answer's headers or has CORS.
     rule: Option<Arc<CompiledRule>>,
     status: StatusCode,
     location: http::HeaderValue,
+    /// What its rule's CORS has the answer say of its origin
+    /// ([`crate::request::Forward::origin`]).
+    origin: Option<http::HeaderValue>,
 }
 
 /// What a request keeps of the snapshot it was directed on.
 struct Directed {
     rule: Option<Arc<CompiledRule>>,
+    /// What its rule's CORS has its answer say of its origin
+    /// ([`crate::request::Forward::origin`]): under a rule without CORS, none, and nothing
+    /// more held than its room.
+    origin: Option<http::HeaderValue>,
     /// Which of its rule's rate limits it is under ([`crate::request::Forward::limited`]).
     limited: u64,
     /// The slots of the config's rate limits, by position, for a request under any.
@@ -1084,6 +1091,7 @@ impl Directed {
     fn to(upstream: Rc<balancing::Upstream>, endpoint: Arc<ReuseIdentity>, alone: bool) -> Self {
         Self {
             rule: None,
+            origin: None,
             limited: 0,
             limit_slots: None,
             client: None,
@@ -1128,16 +1136,18 @@ impl Directed {
     /// client asked; `connected` if a WebSocket handshake went to the backend as an extended
     /// CONNECT.
     fn way(&self, connected: bool) -> Way<'_> {
+        let rule = self.rule.as_deref();
         Way {
-            changes: self
-                .rule
-                .as_ref()
-                .and_then(|rule| rule.response_headers.as_ref()),
+            changes: rule.and_then(|rule| rule.response_headers.as_ref()),
             upgradable: self.upgradable,
             websocket: self.websocket.as_deref().map(|handshake| WebSocket {
                 client: handshake.client.as_ref(),
                 connected,
             }),
+            cors: Sharing::of(
+                rule.and_then(|rule| rule.cors.as_ref()),
+                self.origin.as_ref(),
+            ),
         }
     }
 }

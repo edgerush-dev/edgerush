@@ -240,3 +240,177 @@ async fn a_preflight_is_charged_to_no_rate_limit() {
         })
         .await;
 }
+
+/// A backend of its own mind about CORS: it answers every request, one to a connection,
+/// allowing every origin with credentials, and says what it was sent, each head in lower
+/// case.
+fn opinionated_upstream() -> (SocketAddr, Rc<RefCell<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let address = socket.local_addr().unwrap();
+    let socket = TcpListener::from_std(socket).unwrap();
+    let heads = Rc::new(RefCell::new(Vec::<String>::new()));
+    let seen = Rc::clone(&heads);
+    let _accepting = tokio::task::spawn_local(async move {
+        while let Ok((mut stream, _)) = socket.accept().await {
+            let mut read = Vec::new();
+            let mut chunk = [0; 4096];
+            while !read.windows(4).any(|four| four == b"\r\n\r\n") {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => read.extend_from_slice(&chunk[..n]),
+                }
+            }
+            seen.borrow_mut()
+                .push(String::from_utf8_lossy(&read).to_lowercase());
+            let answer = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\n\
+                ACCESS-CONTROL-ALLOW-CREDENTIALS: true\r\nAccess-Control-Max-Age: 1\r\n\
+                Vary: Accept-Encoding\r\nx-total: 3\r\ncontent-length: 2\r\n\
+                connection: close\r\n\r\nok";
+            let _ = stream.write_all(answer).await;
+        }
+    });
+    (address, heads)
+}
+
+/// A `GET` of `path` from `origin`, if it says one, over HTTP/1.1.
+fn h1_get(path: &str, origin: Option<&str>) -> Vec<u8> {
+    let origin = origin.map_or_else(String::new, |origin| format!("origin: {origin}\r\n"));
+    format!("GET {path} HTTP/1.1\r\nhost: a.test\r\n{origin}connection: close\r\n\r\n").into_bytes()
+}
+
+/// How many field lines of `answer`, an HTTP/1.1 answer in lower case, start with `start`.
+fn lines_starting(answer: &str, start: &str) -> usize {
+    answer
+        .split("\r\n")
+        .filter(|line| line.starts_with(start))
+        .count()
+}
+
+/// On a rule with CORS, what an answer says of CORS is the rule's and never its backend's:
+/// an origin the rule lists is told itself, any other nothing, though its request goes to
+/// the backend all the same, and each that the answer depends on who asked. The request is
+/// sent on as it came. A rule without CORS leaves what its backend says.
+#[tokio::test]
+async fn a_rule_s_cors_is_all_its_answers_say_of_cors() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, heads) = opinionated_upstream();
+            let config = corsed(everything_config(upstream));
+            let (front, _worker) = serving_swept(compile(&config).unwrap()).await;
+
+            let answer = h1_answer(front, &h1_get("/api/items", Some("https://app.example"))).await;
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+            assert!(answer.ends_with("\r\n\r\nok"), "{answer}");
+            let lower = answer.to_ascii_lowercase();
+            for said in [
+                "access-control-allow-origin: https://app.example",
+                "access-control-allow-credentials: true",
+                "access-control-expose-headers: x-total",
+                "vary: accept-encoding",
+                "vary: origin",
+                "x-total: 3",
+            ] {
+                assert!(
+                    lower.contains(&format!("\r\n{said}\r\n")),
+                    "{said} in {answer}"
+                );
+            }
+            // Those three and no more: the backend's own are gone, and what only a preflight
+            // is told is not said.
+            assert_eq!(lines_starting(&lower, "access-control-"), 3, "{answer}");
+            assert!(heads.borrow()[0].contains("\r\norigin: https://app.example\r\n"));
+
+            // Another origin's request is served, and its answer says nothing of CORS.
+            let answer =
+                h1_answer(front, &h1_get("/api/items", Some("https://evil.example"))).await;
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+            assert!(answer.ends_with("\r\n\r\nok"), "{answer}");
+            let lower = answer.to_ascii_lowercase();
+            assert_eq!(lines_starting(&lower, "access-control-"), 0, "{answer}");
+            assert!(lower.contains("\r\nvary: origin\r\n"), "{answer}");
+            assert_eq!(heads.borrow().len(), 2, "not sent upstream");
+
+            // And so does that of a request that says no origin.
+            let answer = h1_answer(front, &h1_get("/api/items", None)).await;
+            let lower = answer.to_ascii_lowercase();
+            assert_eq!(lines_starting(&lower, "access-control-"), 0, "{answer}");
+            assert!(lower.contains("\r\nvary: origin\r\n"), "{answer}");
+
+            // Over HTTP/2 the same.
+            let mut send = h2_library_client(front, &::h2::client::Builder::new()).await;
+            let request = Request::get("http://a.test/api/items")
+                .version(Version::HTTP_2)
+                .header("origin", "https://app.example")
+                .body(())
+                .unwrap();
+            let (response, _) = send.send_request(request, true).unwrap();
+            let response = within(response).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let all = |name: &str| -> Vec<String> {
+                response
+                    .headers()
+                    .get_all(name)
+                    .iter()
+                    .map(|value| value.to_str().unwrap().to_owned())
+                    .collect()
+            };
+            assert_eq!(all("access-control-allow-origin"), ["https://app.example"]);
+            assert_eq!(all("access-control-allow-credentials"), ["true"]);
+            assert_eq!(all("access-control-expose-headers"), ["x-total"]);
+            assert_eq!(all("access-control-max-age"), [""; 0]);
+            assert_eq!(all("vary"), ["Accept-Encoding", "Origin"]);
+
+            // A rule that says nothing of CORS leaves its backend's word.
+            let answer = h1_answer(front, &h1_get("/plain", Some("https://evil.example"))).await;
+            let lower = answer.to_ascii_lowercase();
+            assert!(
+                lower.contains("\r\naccess-control-allow-origin: *\r\n"),
+                "{answer}"
+            );
+            assert_eq!(lines_starting(&lower, "access-control-"), 3, "{answer}");
+            assert!(!lower.contains("\r\nvary: origin\r\n"), "{answer}");
+        })
+        .await;
+}
+
+/// A rule that redirects says of CORS what its CORS says, on the redirect itself.
+#[tokio::test]
+async fn a_redirect_says_what_its_rule_s_cors_says() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let yaml = r#"
+listeners:
+  web: { address: "127.0.0.1:0", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: moved
+    listeners: [web]
+    hostnames: [{ name: "*", falls_through: true }]
+    rules:
+      - matches: [{ path: { prefix: /old } }]
+        redirect: { status: 302, path: { replace_prefix: /new }, query: keep }
+        cors: { allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 5 }
+upstreams: {}
+"#;
+            let config: Config = serde_saphyr::from_str(yaml).unwrap();
+            let (front, _worker) = serving_swept(compile(&config).unwrap()).await;
+            let answer = h1_answer(front, &h1_get("/old/a", Some("https://app.example"))).await;
+            assert!(answer.starts_with("HTTP/1.1 302 "), "{answer}");
+            let lower = answer.to_ascii_lowercase();
+            assert!(lower.contains("\r\nlocation: /new/a\r\n"), "{answer}");
+            assert!(
+                lower.contains("\r\naccess-control-allow-origin: https://app.example\r\n"),
+                "{answer}"
+            );
+            assert!(lower.contains("\r\nvary: origin\r\n"), "{answer}");
+            let answer = h1_answer(front, &h1_get("/old/a", Some("https://evil.example"))).await;
+            assert!(answer.starts_with("HTTP/1.1 302 "), "{answer}");
+            let lower = answer.to_ascii_lowercase();
+            assert_eq!(lines_starting(&lower, "access-control-"), 0, "{answer}");
+            assert!(lower.contains("\r\nvary: origin\r\n"), "{answer}");
+        })
+        .await;
+}

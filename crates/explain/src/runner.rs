@@ -8,7 +8,7 @@ use crate::test_file::{
     Asking, Backend, Expect, Fraction, HeaderExpected, Mirror, Prepared, UpstreamAnswer,
 };
 use edgerush_config::{CompiledListener, Filter, RequestId, Rule};
-use edgerush_proxy::way_back::{self, Way};
+use edgerush_proxy::way_back::{self, Sharing, Way};
 use edgerush_proxy::{Decision, Rejection};
 use http::header::HeaderMap;
 use http::{StatusCode, Version};
@@ -278,6 +278,7 @@ fn answer(
                 changes: forward.rule.response_headers.as_ref(),
                 upgradable: asked.protocol == Version::HTTP_11,
                 websocket: None,
+                cors: Sharing::of(forward.rule.cors.as_ref(), forward.origin.as_ref()),
             };
             // A map takes every field it is given, and no WebSocket's answer is told here:
             // nothing fails.
@@ -291,6 +292,7 @@ fn answer(
                 redirected.status,
                 redirected.location.clone(),
                 redirected.rule.response_headers.as_ref(),
+                Sharing::of(redirected.rule.cors.as_ref(), redirected.origin.as_ref()).as_ref(),
             );
         }
         // Its service's denial, whose headers and body a test does not state.
@@ -1116,6 +1118,9 @@ routes:
       - matches: [{ path: { prefix: /items } }]
         forward: { backends: [{ upstream: items, weight: 1 }] }
         cors: { allow_origins: ["https://app.example"], allow_methods: [PUT], allow_credentials: false, max_age_s: 60 }
+      - matches: [{ path: { prefix: /moved } }]
+        redirect: { status: 302, query: keep }
+        cors: { allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 60 }
 upstreams:
   items: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9000"] } }
 "#,
@@ -1140,6 +1145,33 @@ upstreams:
             ran(&snapshot, &preflight("https://evil.example"), None, refused),
             Vec::<String>::new()
         );
+        // A request that is no preflight goes to its backend, and its answer says of CORS
+        // what the rule says, whatever the backend said.
+        let get = |origin: &str| {
+            format!(
+                "{{ listener: web, client: 203.0.113.7, protocol: \"1.1\", method: GET, url: \"http://api.example.com/items/7\", headers: [{{ name: Origin, value: \"{origin}\" }}] }}"
+            )
+        };
+        let said = "{ status: 200, headers: [{ name: Access-Control-Allow-Origin, value: \"*\" }, { name: Access-Control-Allow-Credentials, value: \"true\" }, { name: Vary, value: Accept-Encoding }] }";
+        let forward = "forward: { backends: [{ upstream: items, weight: 1 }] }";
+        let expect = format!(
+            "{{ route: api, rule: 0, {forward}, response: {{ status: 200, headers: [{{ name: Access-Control-Allow-Origin, value: \"https://app.example\" }}, {{ name: Access-Control-Allow-Credentials, absent: true }}, {{ name: Vary, values: [Accept-Encoding, Origin] }}] }} }}"
+        );
+        assert_eq!(
+            ran(&snapshot, &get("https://app.example"), Some(said), &expect),
+            Vec::<String>::new()
+        );
+        let expect = format!(
+            "{{ route: api, rule: 0, {forward}, response: {{ status: 200, headers: [{{ name: Access-Control-Allow-Origin, absent: true }}, {{ name: Access-Control-Allow-Credentials, absent: true }}, {{ name: Vary, values: [Accept-Encoding, Origin] }}] }} }}"
+        );
+        assert_eq!(
+            ran(&snapshot, &get("https://evil.example"), Some(said), &expect),
+            Vec::<String>::new()
+        );
+        // And so does a redirect's.
+        let moved = get("https://app.example").replace("/items/7", "/moved/x");
+        let expect = "{ route: api, rule: 1, redirect: { status: 302, location: /moved/x }, response: { status: 302, headers: [{ name: Access-Control-Allow-Origin, value: \"https://app.example\" }, { name: Vary, value: Origin }] } }";
+        assert_eq!(ran(&snapshot, &moved, None, expect), Vec::<String>::new());
         // One expected as the other, or as anything else, says the difference.
         let expect = "{ route: api, rule: 0, answer: cors_preflight }";
         assert_eq!(

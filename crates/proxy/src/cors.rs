@@ -5,6 +5,7 @@
 //! request's fields against it. Nothing here refuses a request: a preflight is answered,
 //! allowed or not, and everything else goes on.
 
+use crate::head::Head;
 use edgerush_filters::cors::{AllowedOrigin, Cors, Granted};
 use edgerush_router::Fields;
 use http::HeaderValue;
@@ -55,13 +56,25 @@ fn only<'a>(mut values: impl Iterator<Item = &'a [u8]>) -> Option<&'a [u8]> {
 
 /// What `Access-Control-Allow-Origin` says to a request with these `fields` under `cors`:
 /// nothing unless it has one `Origin` field and the rule allows that origin. The request's
-/// own origin is copied, the one allocation CORS costs a request.
+/// own origin is copied: for a preflight's answer and an explanation, not for every
+/// request, whose own is shared with its head.
 pub fn allow_origin<F: Fields + ?Sized>(cors: &Cors, fields: &F) -> Option<HeaderValue> {
     let origin = only(fields.values(&ORIGIN))?;
     match cors.origin(origin)? {
         AllowedOrigin::Any => Some(ANY),
         // A field's value is one already.
         AllowedOrigin::Same => HeaderValue::from_bytes(origin).ok(),
+    }
+}
+
+/// What `Access-Control-Allow-Origin` says on the answers to the request `head` is, under
+/// `cors`, as [`allow_origin`] has it; the request's own origin shared with the head where
+/// the head can share it, so that a request under CORS allocates nothing for it.
+pub(crate) fn origin_of<H: Head>(cors: &Cors, head: &H) -> Option<HeaderValue> {
+    let fields = head.fields();
+    match cors.origin(only(fields.values(&ORIGIN))?)? {
+        AllowedOrigin::Any => Some(ANY),
+        AllowedOrigin::Same => head.value_of(&ORIGIN),
     }
 }
 
