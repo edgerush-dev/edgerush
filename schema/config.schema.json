@@ -351,6 +351,63 @@
         }
       ]
     },
+    "Cors": {
+      "description": "Which origins' pages may read a rule's answers (Gateway API's `CORS` filter). The rule\nanswers a browser's preflight itself — an `OPTIONS` with an `Origin` and an\n`Access-Control-Request-Method` — before its `auth`, and sends none to its backends. It\nrefuses no other request: one from an origin not allowed goes on as it would without\nthis, and its answer carries no `Access-Control-…` header, so that the browser keeps it\nfrom the page. Every `Access-Control-…` header of the rule's answers is made from what\nis said here: its backends' own are taken off, and a `response_header_modifier` beside\nit may not name one.",
+      "type": "object",
+      "properties": {
+        "allow_credentials": {
+          "description": "Whether a request may come with credentials (cookies, a client certificate):\n`Access-Control-Allow-Credentials: true` to an allowed origin when it may, and no\nsuch header when it may not.",
+          "type": "boolean"
+        },
+        "allow_headers": {
+          "description": "The request headers a preflight is told are allowed, or `*` alone for whichever it\nasks about; case does not matter.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64
+        },
+        "allow_methods": {
+          "description": "The methods a preflight is told are allowed, in upper case, or `*` alone for\nwhichever it asks about. The browser holds the request to them, not the gateway;\n`GET`, `HEAD` and `POST` it always allows.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 9
+        },
+        "allow_origins": {
+          "description": "The origins allowed: `*` alone for every origin, or each as a browser writes one,\n`http://` or `https://`, a host in lower case and a port unless it is the scheme's\nown (`https://app.example.com`, `http://localhost:3000`). The host may be `*` for\nevery host, or start with `*.` for every host under a name, however many labels\ndeep: `https://*.example.com` allows `https://a.b.example.com` and not\n`https://example.com`. An allowed origin is answered with itself, and `Vary:\nOrigin`; under `*` without `allow_credentials`, with `*`. None allows no origin.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64
+        },
+        "expose_headers": {
+          "description": "The headers of an answer a page may read beyond those a browser always shows it;\ncase does not matter. `*` is every header, and is left out with `allow_credentials`,\nwhere a browser does not take it.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64
+        },
+        "max_age_s": {
+          "description": "How many seconds a browser may keep a preflight's answer before it asks again;\nbrowsers keep it no longer than their own bound, two hours in Chromium.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "allow_credentials",
+        "max_age_s"
+      ]
+    },
     "DataPlane": {
       "description": "The whole data plane's own settings:\nbounds rather than behaviour, each with its value when left out. The control plane fills\nthem from the `DataPlane` resource; they reload with the rest of the config.",
       "type": "object",
@@ -2018,6 +2075,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/RuleAuth"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cors": {
+          "description": "Which origins' pages may read its answers (CORS; 03 §5); left out, the rule says\nnothing of it, and a browser's preflight is a request like any other.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Cors"
             },
             {
               "type": "null"

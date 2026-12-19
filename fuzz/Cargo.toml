@@ -212,6 +212,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "cors_origin"
+path = "fuzz_targets/cors_origin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "websocket_frames"
 path = "fuzz_targets/websocket_frames.rs"
 test = false

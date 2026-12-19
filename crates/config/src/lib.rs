@@ -72,9 +72,10 @@ pub use limits::{
     Bucket, CompiledLimit, CompiledModel, Global, Limit, LimitMatch, Limits, Model, Rolling, Window,
 };
 pub use route::{
-    Backend, EncodedSlash, Filter, Forward, Fraction, GrpcMethod, Header, HeaderChanges, Hostname,
-    Match, Mirror, PathChange, PathMatch, Query, Redirect, Retry, Route, Rule, RulePaths, Scheme,
-    TcpRoute, Timeouts, TlsRoute, UdpRoute, UrlRewrite, ValueMatch, ValuePredicate, Wildcard,
+    Backend, Cors, EncodedSlash, Filter, Forward, Fraction, GrpcMethod, Header, HeaderChanges,
+    Hostname, Match, Mirror, PathChange, PathMatch, Query, Redirect, Retry, Route, Rule, RulePaths,
+    Scheme, TcpRoute, Timeouts, TlsRoute, UdpRoute, UrlRewrite, ValueMatch, ValuePredicate,
+    Wildcard,
 };
 pub use service_file::{
     STORE_MOST_MS, ServiceFile, ServiceKeys, ServicePod, ServicePodTls, ServiceStore,

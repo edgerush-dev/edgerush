@@ -3523,6 +3523,7 @@ fn https_redirect(route: &Route, listeners: Vec<String>, port: Option<u16>, max_
             paths: rule.paths.clone(),
             rate_limits: Vec::new(),
             auth: None,
+            cors: None,
         })
         .collect();
     Route {
@@ -3554,6 +3555,7 @@ fn forward(path: PathMatch, backend: Backend) -> Rule {
         paths: None,
         rate_limits: Vec::new(),
         auth: None,
+        cors: None,
     }
 }
 

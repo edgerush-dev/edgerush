@@ -180,6 +180,15 @@ impl HeaderModifier {
             || (self.cookie.is_some() && name == header::COOKIE)
     }
 
+    /// Whether any of the three names a header that `is` says is one of some kind.
+    #[must_use]
+    pub fn names_any(&self, is: impl Fn(&HeaderName) -> bool) -> bool {
+        self.remove.iter().any(&is)
+            || self.set.iter().any(|(named, _)| is(named))
+            || self.add.iter().any(|(named, _)| is(named))
+            || (self.cookie.is_some() && is(&header::COOKIE))
+    }
+
     /// Carries out the changes. Allocates only as what is edited does to hold what is
     /// added; names and values are shared with the modifier, not copied.
     pub fn apply<E: Edit + ?Sized>(&self, headers: &mut E) {

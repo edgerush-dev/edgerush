@@ -6,8 +6,9 @@
 //!
 //! So far: header modification ([`HeaderModifier`]), changes to a path ([`PathModifier`]),
 //! redirects ([`Redirect`]), rewrites ([`UrlRewrite`]), what an upstream is told of the
-//! client ([`forwarding`]), and a request's ID ([`request_id`]).
+//! client ([`forwarding`]), a request's ID ([`request_id`]), and CORS ([`cors`]).
 
+pub mod cors;
 pub mod forwarding;
 mod header_modifier;
 mod path_modifier;

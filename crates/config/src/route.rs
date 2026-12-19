@@ -144,6 +144,59 @@ pub struct Rule {
     /// anyone. A plain-HTTP request the rule redirects to `https` is not asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<crate::RuleAuth>,
+    /// Which origins' pages may read its answers (CORS; 03 §5); left out, the rule says
+    /// nothing of it, and a browser's preflight is a request like any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cors: Option<Cors>,
+}
+
+/// Which origins' pages may read a rule's answers (Gateway API's `CORS` filter). The rule
+/// answers a browser's preflight itself — an `OPTIONS` with an `Origin` and an
+/// `Access-Control-Request-Method` — before its `auth`, and sends none to its backends. It
+/// refuses no other request: one from an origin not allowed goes on as it would without
+/// this, and its answer carries no `Access-Control-…` header, so that the browser keeps it
+/// from the page. Every `Access-Control-…` header of the rule's answers is made from what
+/// is said here: its backends' own are taken off, and a `response_header_modifier` beside
+/// it may not name one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Cors {
+    /// The origins allowed: `*` alone for every origin, or each as a browser writes one,
+    /// `http://` or `https://`, a host in lower case and a port unless it is the scheme's
+    /// own (`https://app.example.com`, `http://localhost:3000`). The host may be `*` for
+    /// every host, or start with `*.` for every host under a name, however many labels
+    /// deep: `https://*.example.com` allows `https://a.b.example.com` and not
+    /// `https://example.com`. An allowed origin is answered with itself, and `Vary:
+    /// Origin`; under `*` without `allow_credentials`, with `*`. None allows no origin.
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(length(max = edgerush_filters::cors::MOST_ORIGINS)))]
+    pub allow_origins: Vec<String>,
+    /// The methods a preflight is told are allowed, in upper case, or `*` alone for
+    /// whichever it asks about. The browser holds the request to them, not the gateway;
+    /// `GET`, `HEAD` and `POST` it always allows.
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(length(max = edgerush_filters::cors::MOST_METHODS)))]
+    pub allow_methods: Vec<String>,
+    /// The request headers a preflight is told are allowed, or `*` alone for whichever it
+    /// asks about; case does not matter.
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(length(max = edgerush_filters::cors::MOST_HEADERS)))]
+    pub allow_headers: Vec<String>,
+    /// The headers of an answer a page may read beyond those a browser always shows it;
+    /// case does not matter. `*` is every header, and is left out with `allow_credentials`,
+    /// where a browser does not take it.
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(length(max = edgerush_filters::cors::MOST_HEADERS)))]
+    pub expose_headers: Vec<String>,
+    /// Whether a request may come with credentials (cookies, a client certificate):
+    /// `Access-Control-Allow-Credentials: true` to an allowed origin when it may, and no
+    /// such header when it may not.
+    pub allow_credentials: bool,
+    /// How many seconds a browser may keep a preflight's answer before it asks again;
+    /// browsers keep it no longer than their own bound, two hours in Chromium.
+    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
+    pub max_age_s: u32,
 }
 
 /// How a rule takes request paths.
