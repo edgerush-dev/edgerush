@@ -56,6 +56,14 @@ pub struct ServicePod {
     /// the probe out; nowhere when left out.
     #[serde(default)]
     pub health: Option<SocketAddr>,
+    /// Seconds the pod has to stop once told to (SIGTERM), as Kubernetes gives it in its
+    /// `terminationGracePeriodSeconds`: it drains, handing its shards on, and ends its whole
+    /// stop 2 s inside this, what its streams and connections still send among it. A drain
+    /// not over by then is cut short: the pod stops as one gone, says how many shards it had
+    /// not handed on, and ends failed. 30 when left out, as Kubernetes' default.
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
+    pub grace_seconds: Option<u64>,
 }
 
 /// The most milliseconds any of the store's timings may be: an hour, far past any use, and
@@ -180,6 +188,7 @@ pod:
   address: rl-1:7000
   metrics: 0.0.0.0:9090
   health: 0.0.0.0:8081
+  grace_seconds: 138
 store:
   seeds: [rl-0:7000, rl-2:7000]
   shards: 64
@@ -207,6 +216,7 @@ tls:
                     address: Some("rl-1:7000".to_owned()),
                     metrics: Some("0.0.0.0:9090".parse().unwrap()),
                     health: Some("0.0.0.0:8081".parse().unwrap()),
+                    grace_seconds: Some(138),
                 },
                 store: Some(ServiceStore {
                     seeds: vec!["rl-0:7000".to_owned(), "rl-2:7000".to_owned()],
@@ -237,6 +247,7 @@ tls:
     fn what_is_left_out_is_left_to_the_service() {
         let file = read(LEAST).unwrap();
         assert_eq!((file.pod.metrics, file.pod.health), (None, None));
+        assert_eq!(file.pod.grace_seconds, None);
         // Where it is reached and the store too: that a pod needs them the service says.
         assert_eq!((file.pod.address, file.store), (None, None));
         assert_eq!(file.keys, ServiceKeys::default());

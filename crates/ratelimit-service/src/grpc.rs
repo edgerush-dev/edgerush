@@ -17,7 +17,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Status};
 
 /// How long a call may take before it is given up: the protocol sends again what matters.
-pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(1);
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How often a client pings its connection, idle or not, and how long it waits for the
 /// answer before letting the connection go (#127): a call that times out leaves its

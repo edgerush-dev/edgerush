@@ -69,6 +69,16 @@
           ],
           "default": null
         },
+        "grace_seconds": {
+          "description": "Seconds the pod has to stop once told to (SIGTERM), as Kubernetes gives it in its\n`terminationGracePeriodSeconds`: it drains, handing its shards on, and ends its whole\nstop 2 s inside this, what its streams and connections still send among it. A drain\nnot over by then is cut short: the pod stops as one gone, says how many shards it had\nnot handed on, and ends failed. 30 when left out, as Kubernetes' default.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 1
+        },
         "health": {
           "description": "Where `/ready` says whether the pod is ready, for a readiness probe: a listener of\nits own, apart from the metrics', so that connections held open there cannot keep\nthe probe out; nowhere when left out.",
           "type": [

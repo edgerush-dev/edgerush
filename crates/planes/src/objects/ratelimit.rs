@@ -65,6 +65,20 @@ pub const CONFIG_DIGEST_ANNOTATION: &str = "gateway.edgerush.dev/config-digest";
 /// gone, and formed again, in a minute or two (06 §4).
 const NODE_GONE_SECONDS: i64 = 30;
 
+/// The bytes a second a service pod sends the shards it hands on in, where they are copied
+/// whole: the store's pace (`edgerush_cluster::Config::pace_bytes`), which a pod's keys
+/// count against at no more than they count toward its cap.
+pub const STORE_PACE_BYTES: u64 = 24 << 20;
+
+/// The grace its pods are given to stop where their keys need no copying, Kubernetes'
+/// default: each hands its shards to replicas already holding them, in seconds (06 §4).
+const GRACE_SECONDS: i64 = 30;
+
+/// What a pod's grace adds, at `copies: 0`, to copying its keys at the pace: for the 2 s
+/// its stop ends inside the grace, what its streams and connections still send, and the
+/// pace kept short of (#883).
+const GRACE_PAST_COPYING_SECONDS: i64 = 10;
+
 /// The name of ControlPlane `control_plane`'s rate-limiting service: its ServiceAccount,
 /// ConfigMap, Deployment, PodDisruptionBudget and the ClusterIP Service data planes first
 /// ask (05 §2).
@@ -111,6 +125,7 @@ struct FilePod {
     listen: String,
     metrics: String,
     health: String,
+    grace_seconds: i64,
 }
 
 #[derive(Serialize)]
@@ -163,12 +178,31 @@ fn max_key_bytes(service: &ControlPlaneRateLimitingService) -> Result<Option<i64
     Ok(Some(i64::try_from(bytes / 2).unwrap_or(i64::MAX).max(1)))
 }
 
+/// The grace its pods are given to stop, `terminationGracePeriodSeconds`, which each reads
+/// from its file too and ends its stop inside, a drain not over by then cut short (06 §4):
+/// at `copies: 0`, a pod's shards are copied whole to their new owners, so as long as a pod
+/// at `cap` takes to send its keys at the pace, a key sending no more than it counts toward
+/// the cap, and [`GRACE_PAST_COPYING_SECONDS`]; else, and where no cap is known here, a pod
+/// working out its own, [`GRACE_SECONDS`], as it is at least (#883).
+fn grace_seconds(service: &ControlPlaneRateLimitingService, cap: Option<i64>) -> i64 {
+    let Some(cap) = cap.filter(|_| service.copies == 0) else {
+        return GRACE_SECONDS;
+    };
+    let copying = u64::try_from(cap).unwrap_or(0).div_ceil(STORE_PACE_BYTES);
+    i64::try_from(copying)
+        .unwrap_or(i64::MAX)
+        .saturating_add(GRACE_PAST_COPYING_SECONDS)
+        .max(GRACE_SECONDS)
+}
+
 /// The config file of `control_plane`'s service, `service` as it declares it, in
-/// `namespace`.
+/// `namespace`: its keys' cap `cap`, if it has one, and its pods' grace `grace`.
 fn file(
     control_plane: &str,
     namespace: &str,
     service: &ControlPlaneRateLimitingService,
+    cap: Option<i64>,
+    grace: i64,
     install: &Install,
 ) -> Result<String, Error> {
     let file = File {
@@ -177,6 +211,8 @@ fn file(
             metrics: format!("0.0.0.0:{METRICS_PORT}"),
             // Its readiness, which its probe asks (06 §4).
             health: format!("0.0.0.0:{HEALTH_PORT}"),
+            // As the kubelet gives it, for it to end its stop inside (#883).
+            grace_seconds: grace,
         },
         store: FileStore {
             seeds: vec![format!(
@@ -187,7 +223,7 @@ fn file(
             replicas: service.copies,
             forwarder_decides: service.forwarder_decides,
         },
-        keys: max_key_bytes(service)?.map(|max_bytes| FileKeys { max_bytes }),
+        keys: cap.map(|max_bytes| FileKeys { max_bytes }),
         tls: FileTls {
             certificate: format!("{IDENTITY_MOUNT}/tls.crt"),
             key: format!("{IDENTITY_MOUNT}/tls.key"),
@@ -259,7 +295,9 @@ pub(super) fn objects(
     let labels = rate_limiting_labels(cp.namespace, cp.name);
     let name = ratelimit_name(cp.name);
     let meta = |name: String| metadata(name, Some(cp.namespace), &labels, Some(owner));
-    let file = file(cp.name, cp.namespace, service, install)?;
+    let cap = max_key_bytes(service)?;
+    let grace = grace_seconds(service, cap);
+    let file = file(cp.name, cp.namespace, service, cap, grace, install)?;
     let config_digest = format!("{:016x}", digest(file.as_bytes()));
 
     let mut objects = vec![
@@ -358,6 +396,9 @@ pub(super) fn objects(
                         node_gone("node.kubernetes.io/unreachable"),
                     ]),
                     containers: vec![container],
+                    // Long enough to hand its shards on, which it ends its stop inside, its
+                    // file saying the same (#883).
+                    termination_grace_period_seconds: Some(grace),
                     volumes: Some(vec![
                         Volume {
                             name: "config".to_owned(),

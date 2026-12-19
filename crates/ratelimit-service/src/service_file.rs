@@ -12,9 +12,13 @@ use edgerush_config::ServiceFile;
 use edgerush_control_service::memory_limit::Memory;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::time::Duration;
 
 /// What `keys.max_bytes` is when left out with no memory limit to work from: 256 MiB.
 pub const MAX_KEY_BYTES: u64 = 256 << 20;
+
+/// What `pod.grace_seconds` is when left out: 30 s, Kubernetes' default grace period.
+pub const GRACE: Duration = Duration::from_secs(30);
 
 /// What a pod runs as: both modes, on its store.
 #[derive(Debug, PartialEq, Eq)]
@@ -25,6 +29,8 @@ pub struct PodSettings {
     pub metrics: Option<SocketAddr>,
     /// Where it answers its readiness probe, if anywhere: apart from its metrics.
     pub health: Option<SocketAddr>,
+    /// How long it has to stop once told to, which it ends its stop inside (#883).
+    pub grace: Duration,
     /// Its credentials, or none to be served plain.
     pub tls: Option<PodFiles>,
     /// Its keys' cap, which the store runs at, and where it came from.
@@ -96,6 +102,9 @@ pub enum FileError {
     /// Keys that may hold nothing.
     #[error("`keys.max_bytes`: a number of bytes, at least 1")]
     KeyBytes,
+    /// No time to stop in.
+    #[error("`pod.grace_seconds`: a number of seconds, at least 1")]
+    GraceSeconds,
     /// No store to run the modes on.
     #[error("a pod runs on the store: it needs `store`, and `pod.address` or `POD_IP`")]
     NoStore,
@@ -136,6 +145,10 @@ fn checked(
     if file.keys.max_bytes == Some(0) {
         return Err(FileError::KeyBytes);
     }
+    if file.pod.grace_seconds == Some(0) {
+        return Err(FileError::GraceSeconds);
+    }
+    let grace = file.pod.grace_seconds.map_or(GRACE, Duration::from_secs);
     let keys = keys(file.keys.max_bytes, limit);
     let store = settings(&file, keys.bytes, own)?.ok_or(FileError::NoStore)?;
     let tls = file.tls.map(|tls| PodFiles {
@@ -148,6 +161,7 @@ fn checked(
         listen: file.pod.listen,
         metrics: file.pod.metrics,
         health: file.pod.health,
+        grace,
         tls,
         keys,
         store,
@@ -240,6 +254,24 @@ store: { seeds: [rl-1.rl:7000] }
             let said = parsed_from(&gone).unwrap_err();
             assert!(said.contains("unknown field"), "{said}");
         }
+    }
+
+    /// A pod has the grace its file says to stop in, else Kubernetes' default, and none it
+    /// could not stop in at all (#883).
+    #[test]
+    fn a_pods_grace_is_said_or_left_out() {
+        assert_eq!(parsed_from(&with("")).unwrap().grace, GRACE);
+        assert_eq!(GRACE, Duration::from_secs(30));
+        assert_eq!(
+            parsed_from(&sections(", grace_seconds: 138", STORE))
+                .unwrap()
+                .grace,
+            Duration::from_secs(138)
+        );
+        assert_eq!(
+            parsed_from(&sections(", grace_seconds: 0", STORE)).err(),
+            Some("`pod.grace_seconds`: a number of seconds, at least 1".to_owned())
+        );
     }
 
     #[test]
@@ -482,6 +514,7 @@ spec:
         assert_eq!(settings.store.config.replicas, 1);
         assert_eq!(settings.store.config.max_key_bytes, Some(1 << 20));
         assert!(settings.store.forwarder_decides);
+        assert_eq!(settings.grace, Duration::from_secs(30));
         assert_eq!(
             settings.tls,
             Some(PodFiles {
@@ -499,6 +532,21 @@ spec:
             !the_operators("{ forwarderDecides: false }")
                 .store
                 .forwarder_decides
+        );
+        // Its keys copied whole as it stops: 3 GiB at the pace, 128 s, and 10 (#883).
+        assert_eq!(
+            the_operators("{ copies: 0, maxKeyBytes: 3221225472 }").grace,
+            Duration::from_secs(138)
+        );
+    }
+
+    /// The pace the operator gives a pod as long to stop by as its keys take copied at is
+    /// the store's (#883).
+    #[test]
+    fn the_operator_sizes_a_pods_grace_by_the_stores_pace() {
+        assert_eq!(
+            edgerush_planes::objects::ratelimit::STORE_PACE_BYTES,
+            edgerush_cluster::Config::defaults().pace_bytes
         );
     }
 }

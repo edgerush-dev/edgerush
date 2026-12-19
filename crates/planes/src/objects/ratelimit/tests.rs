@@ -218,6 +218,7 @@ fn its_file_is_what_the_control_plane_declares_with_no_pod_address() {
                 "listen": "0.0.0.0:7000",
                 "metrics": "0.0.0.0:9090",
                 "health": "0.0.0.0:8081",
+                "grace_seconds": 30,
             },
             "store": {
                 "seeds": ["edgerush-ratelimit-payments-peers.edge.svc:7000"],
@@ -286,6 +287,50 @@ fn with_no_cap_and_no_memory_limit_the_files_own_is_kept() {
         let file = file(&made);
         assert_eq!(file.get("keys"), None, "{file}");
     }
+}
+
+/// Its pods' grace, `terminationGracePeriodSeconds`, and the same in their file, which each
+/// ends its stop inside: 30 s where a pod hands its shards to replicas already holding them,
+/// or where no cap is known here; at `copies: 0`, as long as its key cap takes copied whole
+/// at the pace, 24 MiB a second, and 10 s, never under 30 (#883).
+#[test]
+fn its_pods_are_given_as_long_to_stop_as_copying_their_keys_takes() {
+    let grace_of = |service: serde_json::Value| {
+        let made = objects(&declaring(service));
+        let in_file = file(&made)["pod"]["grace_seconds"].as_i64().unwrap();
+        let in_pod = pod(&made).termination_grace_period_seconds.unwrap();
+        assert_eq!(in_file, in_pod, "the file's grace and the pod's");
+        in_pod
+    };
+    // Handed to replicas holding them, copied nowhere: the default copies, 2, and 1.
+    assert_eq!(grace_of(serde_json::json!({})), 30);
+    assert_eq!(
+        grace_of(serde_json::json!({ "copies": 1, "maxKeyBytes": 3_221_225_472_i64 })),
+        30
+    );
+    // Copied whole: 3 GiB at 24 MiB a second, 128 s, and 10.
+    assert_eq!(
+        grace_of(serde_json::json!({ "copies": 0, "maxKeyBytes": 3_221_225_472_i64 })),
+        138
+    );
+    // A cap from the memory limit, half of 16 GiB: 341⅓ s, rounded up, and 10.
+    assert_eq!(
+        grace_of(serde_json::json!({
+            "copies": 0, "resources": { "limits": { "memory": "16Gi" } },
+        })),
+        352
+    );
+    // Never under 30: 480 MiB takes 20 s, and a byte more 21.
+    assert_eq!(
+        grace_of(serde_json::json!({ "copies": 0, "maxKeyBytes": 503_316_480 })),
+        30
+    );
+    assert_eq!(
+        grace_of(serde_json::json!({ "copies": 0, "maxKeyBytes": 503_316_481 })),
+        31
+    );
+    // No cap known here: the pod's own, 256 MiB with no memory limit, copied in 11 s.
+    assert_eq!(grace_of(serde_json::json!({ "copies": 0 })), 30);
 }
 
 #[test]
