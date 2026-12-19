@@ -278,6 +278,10 @@ pub struct Node<V> {
     /// first of them came: a leader fails over a pod it hears that does not hear it only once
     /// that is `silence` old.
     leaseless: BTreeMap<NodeId, Time>,
+    /// As leader, its term and the first of its tables committed with the voting set it has
+    /// now: a table changing the set goes out only once a majority of the set has said it
+    /// applied that one or a later (#888).
+    voting_since: Option<(u64, Stamp)>,
     /// How far each peer's wall clock is off from its own, ahead if positive, as its latest
     /// heartbeat with a round trip short enough to tell says.
     skews: BTreeMap<NodeId, i64>,
@@ -457,6 +461,7 @@ impl<V: Held> Node<V> {
             leader: None,
             heard: BTreeMap::new(),
             leaseless: BTreeMap::new(),
+            voting_since: None,
             skews: BTreeMap::new(),
             accepted: None,
             committed: None,
@@ -649,6 +654,12 @@ impl<V: Held> Node<V> {
     #[must_use]
     pub fn accepted(&self) -> Stamp {
         self.accepted_stamp()
+    }
+
+    /// The latest table it has accepted, committed or not.
+    #[must_use]
+    pub fn accepted_table(&self) -> Option<&Table> {
+        self.accepted.as_deref()
     }
 
     /// The pods it knows how to reach.
@@ -1517,7 +1528,10 @@ impl<V: Held> Node<V> {
                 let changed = next.get_or_insert_with(|| Table::clone(&table));
                 changed.draining.push(*member);
                 changed.draining.sort_unstable();
-                changed.voting = table::voting_set(changed, &heard);
+                // The set worked towards judged from the committed set, as the repair judges
+                // it, whatever step the repair took; the step is one member from that set.
+                changed.voting.clone_from(&table.voting);
+                changed.voting = table::voting_step(&table.voting, changed, &heard);
             }
         }
         for (shard, (to, from)) in std::mem::take(&mut self.handed) {
@@ -1539,6 +1553,14 @@ impl<V: Held> Node<V> {
         ) {
             next = Some(moves);
         }
+        // A voting step waits for the last to have spread; the rest of the table goes out
+        // meanwhile (#888).
+        if let Some(next) = next.as_mut()
+            && next.voting != table.voting
+            && !self.voting_spread(&table)
+        {
+            next.voting.clone_from(&table.voting);
+        }
         // A leader leaving hands the lead on once the table it publishes no longer has it vote.
         let Some(mut next) = next.filter(|next| !next.same_content(&table)) else {
             // Not with moves outstanding: they would wait out an election for their last step.
@@ -1550,6 +1572,26 @@ impl<V: Held> Node<V> {
         next.term = self.term;
         next.version = table.version + 1;
         self.publish(next, now, out);
+    }
+
+    /// Whether a majority of `table`'s voting set, the committed one, has said in its latest
+    /// heartbeat that it applied the first of this leader's tables with that set, or a later
+    /// one: only then may a table change the set. Every majority of the set before shares a
+    /// member with that majority, so a pod still on a table before the last change hears of a
+    /// table after it through a pod that backs its lease, and is never two changes behind
+    /// (#888).
+    fn voting_spread(&self, table: &Table) -> bool {
+        let Some((term, since)) = self.voting_since else {
+            return false;
+        };
+        term == self.term
+            && is_quorum(&table.voting, |member| {
+                member == self.id
+                    || self
+                        .heard
+                        .get(&member)
+                        .is_some_and(|heard| heard.committed >= since)
+            })
     }
 
     /// As leader, its work now rather than at its next tick.
@@ -1735,6 +1777,15 @@ impl<V: Held> Node<V> {
     /// replicas of its shards, and what it holds for shards no longer its own dropped.
     fn apply(&mut self, table: Arc<Table>, now: Time, out: &mut Outbox<V>) {
         let before = self.committed.take();
+        // As leader, the first of its tables with this voting set: a voting step waits for a
+        // majority of the set to have applied it (#888).
+        let same_set = before
+            .as_ref()
+            .is_some_and(|before| before.voting == table.voting);
+        let set_known = self.voting_since.is_some_and(|(term, _)| term == self.term);
+        if self.is_leader() && !(same_set && set_known) {
+            self.voting_since = Some((self.term, table.stamp()));
+        }
         self.swap(before.as_deref(), &table, now, out);
         // Reports on moves the table no longer asks for: done, or dropped.
         self.handed
@@ -9527,6 +9578,175 @@ mod tests {
         }
         assert!(node.is_leader());
         node.committed().unwrap().clone()
+    }
+
+    /// Pod 1 leading five, pods 4 and 5 never heard: the voting set comes down one member a
+    /// table, and a step goes out only once a majority of the set has said it applied a table
+    /// with it, other changes going out meanwhile. Pods 2 and 3 say they hold the table before
+    /// the leader's until 2 s, then the leader's own (#888).
+    #[test]
+    fn a_leader_steps_the_voting_set_once_a_majority_has_applied_a_table_with_it() {
+        let behind_until = ms(2_000);
+        let committed = led_down_from_five(behind_until, ms(3_000));
+        for pair in committed.windows(2) {
+            let (before, after) = (&pair[0].1, &pair[1].1);
+            let before_set: BTreeSet<NodeId> = before.voting.iter().copied().collect();
+            let after_set: BTreeSet<NodeId> = after.voting.iter().copied().collect();
+            assert!(
+                before_set.symmetric_difference(&after_set).count() <= 1,
+                "{:?} to {:?}",
+                before.voting,
+                after.voting
+            );
+        }
+        // The gone pods' shards went to others while the set waited, in a table that kept it.
+        let failed_over = committed
+            .iter()
+            .map(|(_, table)| table)
+            .find(|table| !table.has_member(4) && !table.has_member(5))
+            .unwrap();
+        assert_eq!(failed_over.voting, [1, 2, 3, 4, 5]);
+        // One step while pods 2 and 3 were a table behind, the second only once they were not.
+        let at = |voting: &[NodeId]| {
+            committed
+                .iter()
+                .find(|(_, table)| table.voting == voting)
+                .map(|(at, _)| *at)
+        };
+        assert!(at(&[1, 2, 3, 4]).unwrap() < behind_until);
+        assert!(
+            at(&[1, 2, 3]).unwrap() > behind_until,
+            "{:?}",
+            at(&[1, 2, 3])
+        );
+    }
+
+    /// The tables pod 1 commits leading five, pods 4 and 5 never heard, until `until`, each
+    /// with when; pods 2 and 3 grant and accept whatever it asks, hear it, and say they hold
+    /// the table before its own until `behind_until`, then its own.
+    fn led_down_from_five(behind_until: Time, until: Time) -> Vec<(Time, Table)> {
+        let (mut node, mut committed) = five_without_4_and_5();
+        drive_with_2_and_3(&mut node, ms(1), until, behind_until, &mut committed);
+        assert!(node.is_leader());
+        committed
+    }
+
+    /// Pod 1 of five, given the first table, and the tables it has committed, with when.
+    fn five_without_4_and_5() -> (Node, Vec<(Time, Table)>) {
+        let mut node = Node::new(1, address(1), config(), [2, 3, 4, 5]);
+        let first = table::first(&named(&[1, 2, 3, 4, 5]), 5, 2, 1);
+        let _ = node.receive_built(2, Message::TableReply { table: first }, ms(1));
+        let committed = vec![(ms(1), node.committed().unwrap().clone())];
+        (node, committed)
+    }
+
+    /// Runs `node` from `from` to `until`, pods 4 and 5 never heard: pods 2 and 3 grant and
+    /// accept whatever it asks, hear it, and say they hold the table before its own until
+    /// `behind_until`, then its own. Each table it commits goes on `committed`, with when.
+    fn drive_with_2_and_3(
+        node: &mut Node,
+        from: Time,
+        until: Time,
+        behind_until: Time,
+        committed: &mut Vec<(Time, Table)>,
+    ) {
+        let mut now = from;
+        while now < until {
+            now += ms(10);
+            let mut queue = node.tick(now);
+            let said = if now < behind_until && committed.len() > 1 {
+                committed[committed.len() - 2].1.stamp()
+            } else {
+                node.committed_stamp()
+            };
+            for peer in [2, 3] {
+                let beat = Message::Heartbeat {
+                    term: node.term(),
+                    leader: node.is_leader().then_some(1),
+                    committed: said,
+                    fresh: false,
+                    sent: now,
+                    wall: 0,
+                    hears: vec![(1, now), (2, now), (3, now)],
+                    leased: true,
+                    lacking: Vec::new(),
+                };
+                queue.extend(node.receive_built(peer, beat, now));
+            }
+            while let Some((to, message)) = queue.pop() {
+                let answer = match message {
+                    Message::PreVote { term, .. } => Message::PreVoteReply {
+                        term,
+                        granted: true,
+                    },
+                    Message::StartJoin { term, .. } => Message::Join { term },
+                    Message::Publish { table } => Message::PublishAck {
+                        stamp: table.stamp(),
+                    },
+                    Message::PublishChanges { changes, .. } => Message::PublishAck {
+                        stamp: (changes.term, changes.version),
+                    },
+                    _ => continue,
+                };
+                if to == 2 || to == 3 {
+                    queue.extend(node.receive_built(to, answer, now));
+                }
+            }
+            if let Some(table) = node.committed()
+                && committed
+                    .last()
+                    .is_none_or(|(_, last)| last.stamp() != table.stamp())
+            {
+                committed.push((now, table.clone()));
+            }
+        }
+    }
+
+    /// Pod 1, its set stepped to four while pods 2 and 3 stay a table behind, loses the lead
+    /// to pod 2, which commits a table of its own, and wins it back in a later term. Where its
+    /// set holds from is the first of its tables in the new term: the stamp it kept from its
+    /// first lead is older than pod 2's table, which pods 2 and 3 say they hold, and would let
+    /// a step through that none of them has seen spread; once they hold its table, the step
+    /// goes out (#888).
+    #[test]
+    fn a_leader_again_takes_its_set_as_holding_from_its_first_table_in_the_new_term() {
+        let (mut node, mut committed) = five_without_4_and_5();
+        drive_with_2_and_3(&mut node, ms(1), ms(1_500), Time::MAX, &mut committed);
+        assert!(node.is_leader());
+        assert_eq!(node.committed().unwrap().voting, [1, 2, 3, 4]);
+        // Pod 2 leads a later term and commits a table of its own, the same set.
+        let now = ms(1_510);
+        let term = node.term() + 1;
+        let beat = Message::Heartbeat {
+            term,
+            leader: Some(2),
+            committed: node.committed_stamp(),
+            fresh: false,
+            sent: now,
+            wall: 0,
+            hears: vec![(1, now), (2, now), (3, now)],
+            leased: true,
+            lacking: Vec::new(),
+        };
+        let _ = node.receive_built(2, beat, now);
+        assert!(!node.is_leader());
+        let mut theirs = node.committed().unwrap().clone();
+        theirs.term = term;
+        theirs.version += 1;
+        let _ = node.receive_built(2, Message::TableReply { table: theirs }, now);
+        committed.push((now, node.committed().unwrap().clone()));
+        // Pod 2 says it leads no more; pod 1 stands and wins, pods 2 and 3 a table behind.
+        drive_with_2_and_3(&mut node, now, ms(4_000), Time::MAX, &mut committed);
+        assert!(node.is_leader());
+        assert!(node.term() > term);
+        assert_eq!(
+            node.committed().unwrap().voting,
+            [1, 2, 3, 4],
+            "a step went out before the leader's first table of its term spread"
+        );
+        // Pods 2 and 3 caught up: the step goes out.
+        drive_with_2_and_3(&mut node, ms(4_000), ms(4_500), 0, &mut committed);
+        assert_eq!(node.committed().unwrap().voting, [1, 2, 3]);
     }
 
     /// A replica that hears its owner but whose answers never come, under churning keys the

@@ -2,6 +2,7 @@
 //! which shard, and who keeps its replicas.
 
 use crate::{Key, NodeId, ShardId};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One shard: its owner, its replicas, and its term, raised whenever its owner changes, so that
@@ -216,12 +217,13 @@ pub const fn round_down_to_odd(n: usize) -> usize {
     if n == 0 { 0 } else { n - (1 - n % 2) }
 }
 
-/// The voting set the leader works towards, as Elasticsearch's reconfigurator chooses: the
-/// live members that are not draining, rounded down to an odd number, but at least three once
-/// the set has held three — a member gone is then kept, counted absent, rather than leave
-/// fewer, though one draining is not, and the set is then odd all the same. Live members
-/// already voting come first, then the others by identity. A set the live members are no
-/// majority of is not worked towards: the present one is kept.
+/// The voting set the leader works towards, a member a table ([`voting_step`]), as
+/// Elasticsearch's reconfigurator chooses it: the live members that are not draining, rounded
+/// down to an odd number, but at least three once the set has held three — a member gone is
+/// then kept, counted absent, rather than leave fewer, though one draining is not, and the set
+/// is then odd all the same. Live members already voting come first, then the others by
+/// identity. A set the live members are no majority of is not worked towards: the present one
+/// is kept.
 #[must_use]
 pub fn voting_set(table: &Table, live: &BTreeSet<NodeId>) -> Vec<NodeId> {
     let eligible: Vec<NodeId> = table
@@ -262,6 +264,42 @@ pub fn voting_set(table: &Table, live: &BTreeSet<NodeId>) -> Vec<NodeId> {
         return table.voting.clone();
     }
     chosen
+}
+
+/// The voting set `table`, the next table, takes, from `from`, the committed table's: one member
+/// nearer the set worked towards ([`voting_set`]), a member added first, else one taken out —
+/// one not live first, then one draining, then the highest identity — or `from` itself where
+/// that would leave a set the live members are no majority of. Owners serve on leases from a
+/// majority of their own table's set, so consecutive sets must share a member in any two
+/// majorities, which one member a table gives: a pod still on the table before hears of the
+/// table after through that member. Changed by more at once, a majority of the old set and one
+/// of the new could share none, and a commit reaching one side of a cut would leave both sides
+/// serving the same shards for as long as it lasted (#888).
+#[must_use]
+pub fn voting_step(from: &[NodeId], table: &Table, live: &BTreeSet<NodeId>) -> Vec<NodeId> {
+    let target = voting_set(table, live);
+    let mut next = from.to_vec();
+    if let Some(added) = target.iter().find(|member| !from.contains(member)) {
+        next.push(*added);
+    } else if let Some(out) = from
+        .iter()
+        .copied()
+        .filter(|member| !target.contains(member))
+        .min_by_key(|member| {
+            (
+                live.contains(member),
+                !table.is_draining(*member),
+                Reverse(*member),
+            )
+        })
+    {
+        next.retain(|member| *member != out);
+    }
+    next.sort_unstable();
+    if !is_quorum(&next, |member| live.contains(&member)) {
+        return from.to_vec();
+    }
+    next
 }
 
 /// The first table of a cluster formed by `members`, with their addresses: the lowest of them
@@ -397,7 +435,7 @@ pub fn repair(
         }
     }
     fill_replicas(&mut next, replicas, &waits);
-    next.voting = voting_set(&next, live);
+    next.voting = voting_step(&table.voting, &next, live);
     (!next.same_content(table)).then_some(next)
 }
 
@@ -917,6 +955,119 @@ mod tests {
         assert_eq!(voting_set(&two_left, &set(&[1, 2, 3])), [2]);
     }
 
+    /// Each table moves the voting set one member towards the set worked towards, so that any
+    /// majority of one shares a member with any majority of the next (#888).
+    #[test]
+    fn the_voting_set_moves_one_member_a_table() {
+        // Five voting, two gone: four, then three, the higher gone one out first.
+        let mut five = first(&named(&[1, 2, 3, 4, 5]), 5, 2, 1);
+        five.members = named(&[1, 2, 3]);
+        assert_eq!(
+            voting_steps(&five, &set(&[1, 2, 3])),
+            [vec![1, 2, 3, 4], vec![1, 2, 3]]
+        );
+        // A gone voter replaced by a pod joining: the new one in first, then the gone one out.
+        let mut replaced = first(&named(&[1, 2, 3]), 3, 2, 1);
+        replaced.members = named(&[1, 2, 4]);
+        assert_eq!(
+            voting_steps(&replaced, &set(&[1, 2, 4])),
+            [vec![1, 2, 3, 4], vec![1, 2, 4]]
+        );
+        // One of three draining: it goes first, then the set comes down to one.
+        let mut draining = first(&named(&[1, 2, 3]), 3, 2, 1);
+        draining.draining = vec![3];
+        assert_eq!(
+            voting_steps(&draining, &set(&[1, 2, 3])),
+            [vec![1, 2], vec![1]]
+        );
+        // One grown to three: one more a table.
+        let mut grown = first(&named(&[1]), 3, 2, 1);
+        grown.members = named(&[1, 2, 3]);
+        assert_eq!(
+            voting_steps(&grown, &set(&[1, 2, 3])),
+            [vec![1, 2], vec![1, 2, 3]]
+        );
+    }
+
+    /// Of a gone voter and a draining one, the gone one goes first: the draining one out first
+    /// would leave a set the live members are no majority of, under which no table commits.
+    #[test]
+    fn a_gone_voter_leaves_the_set_before_a_draining_one() {
+        let mut table = first(&named(&[1, 2, 3]), 3, 2, 1);
+        table.members = named(&[1, 2]);
+        table.draining = vec![1];
+        assert_eq!(voting_steps(&table, &set(&[1, 2])), [vec![1, 2], vec![2]]);
+    }
+
+    /// A step to a set the live members are no majority of is not taken: no table could be
+    /// committed under it. One voter, gone, and one live member that is not: adding the live
+    /// one first would make a set of two only one of which is live.
+    #[test]
+    fn a_step_the_live_members_are_no_majority_of_is_not_taken() {
+        let mut table = first(&named(&[1]), 3, 2, 1);
+        table.members = named(&[3]);
+        assert_eq!(voting_step(&table.voting, &table, &set(&[3])), [1]);
+    }
+
+    /// The sets [`voting_step`] takes from `table`, one a table, until it takes no other.
+    fn voting_steps(table: &Table, live: &BTreeSet<NodeId>) -> Vec<Vec<NodeId>> {
+        let mut table = table.clone();
+        let mut taken = Vec::new();
+        for _ in 0..16 {
+            let next = voting_step(&table.voting, &table, live);
+            if next == table.voting {
+                return taken;
+            }
+            table.voting.clone_from(&next);
+            taken.push(next);
+        }
+        panic!("the voting set never came to rest: {taken:?}");
+    }
+
+    /// Whatever the members, voters, live and draining, each voting step changes one member
+    /// at most, so that any majority of the set before shares a member with any majority of
+    /// the set after, and the steps come to rest (#888).
+    mod voting_steps {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn every_voting_step_changes_one_member(
+                members in proptest::collection::btree_set(1..=7_u64, 1..=7),
+                voting in proptest::collection::btree_set(1..=9_u64, 1..=7),
+                live in proptest::collection::btree_set(1..=7_u64, 0..=7),
+                draining in proptest::collection::btree_set(1..=7_u64, 0..=3),
+            ) {
+                let ids: Vec<NodeId> = members.iter().copied().collect();
+                let mut table = first(&named(&ids), 3, 2, 1);
+                table.voting = voting.into_iter().collect();
+                table.draining = draining.intersection(&members).copied().collect();
+                let mut rested = false;
+                for _ in 0..24 {
+                    let next = voting_step(&table.voting, &table, &live);
+                    let before: BTreeSet<NodeId> = table.voting.iter().copied().collect();
+                    let after: BTreeSet<NodeId> = next.iter().copied().collect();
+                    prop_assert!(
+                        before.symmetric_difference(&after).count() <= 1,
+                        "{before:?} to {after:?}"
+                    );
+                    let majority = |set: &BTreeSet<NodeId>| set.len() / 2 + 1;
+                    prop_assert!(
+                        majority(&before) + majority(&after) > before.union(&after).count(),
+                        "{before:?} to {after:?}"
+                    );
+                    if next == table.voting {
+                        rested = true;
+                        break;
+                    }
+                    table.voting = next;
+                }
+                prop_assert!(rested, "never came to rest: {:?}", table.voting);
+            }
+        }
+    }
+
     #[test]
     fn a_set_the_live_members_are_no_majority_of_is_not_taken() {
         let table = first(&named(&[1, 2, 3]), 3, 2, 1);
@@ -1123,19 +1274,22 @@ mod tests {
             copies(&joined).values().copied().collect::<Vec<_>>(),
             [6, 6, 6, 6, 6]
         );
-        // Still waiting, nothing joins: nothing changes.
-        assert_eq!(
-            repair(
-                &crashed,
-                &live,
-                &live,
-                &BTreeMap::new(),
-                2,
-                &BTreeMap::new(),
-                &short(&crashed),
-            ),
-            None
-        );
+        // Still waiting, nothing joins: nothing changes but the voting set's second step, from
+        // the four it took first to three, one member a table (#888).
+        assert_eq!(crashed.voting, [1, 2, 3, 4]);
+        let waited = repair(
+            &crashed,
+            &live,
+            &live,
+            &BTreeMap::new(),
+            2,
+            &BTreeMap::new(),
+            &short(&crashed),
+        )
+        .unwrap();
+        assert_eq!(waited.voting, [1, 2, 3]);
+        assert_eq!(waited.shards, crashed.shards);
+        assert_eq!(waited.members, crashed.members);
         // The wait over: the pods left take them.
         let over = repair(
             &crashed,
@@ -1243,10 +1397,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids(&joined), [2, 3, 4]);
-        assert_eq!(joined.voting, [2, 3, 4]);
         for shard in &joined.shards {
             assert_eq!(shard.replicas.len(), 2, "{shard:?}");
         }
+        // The vote is taken in two tables, one member a table (#888): the new member in, then
+        // the gone one out.
+        assert_eq!(joined.voting, [1, 2, 3, 4]);
+        let voted = repair(
+            &joined,
+            &set(&[2, 3, 4]),
+            &set(&[2, 3, 4]),
+            &BTreeMap::new(),
+            2,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(voted.voting, [2, 3, 4]);
+        assert_eq!(voted.shards, joined.shards);
     }
 
     #[test]
