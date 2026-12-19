@@ -384,23 +384,27 @@ fn a_part_unanswered_is_kept_for_a_while_its_pod_forgotten_or_not() {
         node.parts_kept()
     );
     // Pod 2 cut off: heard no more, and the table leaves it out, a new pod having taken its
-    // vote, so that it is forgotten; its answer, only late, comes 2 s on.
+    // vote, so that it is forgotten; its answer, only late, comes 2 s on. The vote is taken in
+    // two tables, one member a table (#888): the new pod in, then pod 2 out.
     let start = ms(10_600);
     let part = gather(&mut node, 2, start);
     let _ = node.tick(start + ms(20));
     assert_eq!(node.parts_kept(), 1);
     let survivors = [1, 3, 4].into_iter().collect();
     let joining = [(4, "pod-4:7000".to_owned())].into();
-    let mut without = table::repair(
-        &first,
-        &survivors,
-        &survivors,
-        &joining,
-        2,
-        &Default::default(),
-        &Default::default(),
-    )
-    .unwrap_or_else(|| first.clone());
+    let repaired = |from: &table::Table| {
+        table::repair(
+            from,
+            &survivors,
+            &survivors,
+            &joining,
+            2,
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap_or_else(|| from.clone())
+    };
+    let mut without = repaired(&repaired(&first));
     assert!(!without.votes(2) && !without.has_member(2), "{without:?}");
     without.version = first.version + 1;
     let _ = node.receive(
