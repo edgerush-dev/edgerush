@@ -1025,7 +1025,7 @@ enum Directing {
 struct Shared {
     rule: Arc<CompiledRule>,
     /// [`crate::request::Forward::origin`].
-    origin: Option<http::HeaderValue>,
+    origin: Option<Box<http::HeaderValue>>,
 }
 
 /// What a redirected request keeps of the snapshot it was decided on.
@@ -1036,7 +1036,7 @@ struct Redirect {
     location: http::HeaderValue,
     /// What its rule's CORS has the answer say of its origin
     /// ([`crate::request::Forward::origin`]).
-    origin: Option<http::HeaderValue>,
+    origin: Option<Box<http::HeaderValue>>,
 }
 
 /// What a request keeps of the snapshot it was directed on.
@@ -1045,7 +1045,7 @@ struct Directed {
     /// What its rule's CORS has its answer say of its origin
     /// ([`crate::request::Forward::origin`]): under a rule without CORS, none, and nothing
     /// more held than its room.
-    origin: Option<http::HeaderValue>,
+    origin: Option<Box<http::HeaderValue>>,
     /// Which of its rule's rate limits it is under ([`crate::request::Forward::limited`]).
     limited: u64,
     /// The slots of the config's rate limits, by position, for a request under any.
@@ -1154,7 +1154,7 @@ impl Directed {
             }),
             cors: Sharing::of(
                 rule.and_then(|rule| rule.cors.as_ref()),
-                self.origin.as_ref(),
+                self.origin.as_deref(),
             ),
         }
     }

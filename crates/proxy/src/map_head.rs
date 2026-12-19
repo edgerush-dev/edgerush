@@ -355,6 +355,16 @@ impl Head for MapHead {
         self.push(name, value)
     }
 
+    fn host_value(&self) -> Option<HeaderValue> {
+        // The first, as the fields read: the map's before any added.
+        self.parts.headers.get(HOST).cloned().or_else(|| {
+            self.added
+                .iter()
+                .find(|(name, _)| *name == HOST)
+                .map(|(_, value)| value.clone())
+        })
+    }
+
     fn value_of(&self, name: &HeaderName) -> Option<HeaderValue> {
         // The first, as the fields read: the map's before any added.
         self.parts.headers.get(name).cloned().or_else(|| {
@@ -488,6 +498,12 @@ mod tests {
         assert!(values(&head, "x-new").is_empty());
         assert_eq!(head.host_field(), Ok("b"));
         assert_eq!(head.host_value().unwrap(), "b");
+        // And any other name's first value, the map's before one added.
+        let value_of = |name| head.value_of(&HeaderName::from_static(name));
+        assert_eq!(value_of("host").unwrap(), "b");
+        assert_eq!(value_of("x-one").unwrap(), "1");
+        assert_eq!(value_of("x-two").unwrap(), "2b");
+        assert_eq!(value_of("x-new"), None);
         assert_eq!(head.parts.headers.capacity(), capacity, "the map was grown");
 
         let mut map = parts(&[("host", "a"), ("x-one", "1"), ("x-two", "2")]).headers;

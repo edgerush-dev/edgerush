@@ -278,7 +278,7 @@ fn answer(
                 changes: forward.rule.response_headers.as_ref(),
                 upgradable: asked.protocol == Version::HTTP_11,
                 websocket: None,
-                cors: Sharing::of(forward.rule.cors.as_ref(), forward.origin.as_ref()),
+                cors: Sharing::of(forward.rule.cors.as_ref(), forward.origin.as_deref()),
             };
             // A map takes every field it is given, and no WebSocket's answer is told here:
             // nothing fails.
@@ -292,7 +292,7 @@ fn answer(
                 redirected.status,
                 redirected.location.clone(),
                 redirected.rule.response_headers.as_ref(),
-                Sharing::of(redirected.rule.cors.as_ref(), redirected.origin.as_ref()).as_ref(),
+                Sharing::of(redirected.rule.cors.as_ref(), redirected.origin.as_deref()).as_ref(),
             );
         }
         // Its service's denial, whose headers and body a test does not state.

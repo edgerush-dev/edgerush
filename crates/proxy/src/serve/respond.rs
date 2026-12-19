@@ -1042,7 +1042,7 @@ fn share(answered: &mut Answered<Body>, shared: &Shared) {
     if let Some(cors) = &shared.rule.cors {
         let sharing = way_back::Sharing {
             cors,
-            origin: shared.origin.as_ref(),
+            origin: shared.origin.as_deref(),
         };
         // A map takes every field it is given: nothing here fails.
         let _said = way_back::cors_answer(response, &sharing);
@@ -1149,7 +1149,7 @@ impl Proxy {
         let changes = rule.and_then(|rule| rule.response_headers.as_ref());
         let cors = way_back::Sharing::of(
             rule.and_then(|rule| rule.cors.as_ref()),
-            redirect.origin.as_ref(),
+            redirect.origin.as_deref(),
         );
         // A map takes every field it is given: nothing here fails.
         let _made = way_back::redirect_answer(
@@ -1254,7 +1254,7 @@ impl Proxy {
                 {
                     sharing.set(Some(Shared {
                         rule: Arc::clone(rule),
-                        origin: checking.origin().cloned(),
+                        origin: checking.origin().cloned().map(Box::new),
                     }));
                 }
                 Ok(Directing::Check(Box::new(external::Asking {

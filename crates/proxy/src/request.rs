@@ -90,7 +90,7 @@ pub struct Redirected<'a> {
     /// under a rule that asks for one: for its record.
     pub caller: Option<Caller>,
     /// What `Access-Control-Allow-Origin` says on its answer, as [`Forward::origin`].
-    pub origin: Option<HeaderValue>,
+    pub origin: Option<Box<HeaderValue>>,
 }
 
 /// Where a request goes.
@@ -134,9 +134,10 @@ pub struct Forward<'a> {
     /// What `Access-Control-Allow-Origin` says on its answer, under a rule with CORS that
     /// allows the origin its one `Origin` field says: that origin, or `*`
     /// ([03 §5](../../../docs/03-data-plane.md)). Read from the head as it came, before
-    /// anything is done to it, and shared with it. None under a rule without CORS, and for
-    /// an origin not allowed, whose answer says nothing of CORS.
-    pub origin: Option<HeaderValue>,
+    /// anything is done to it, its bytes shared with the head's; boxed, so that a request
+    /// with none holds a pointer's room for it. None under a rule without CORS, and for an
+    /// origin not allowed, whose answer says nothing of CORS.
+    pub origin: Option<Box<HeaderValue>>,
 }
 
 /// What a limit's match reads of a request while it is routed (07 §2): no headers, which a
@@ -662,21 +663,26 @@ fn decide_with<'a, H: Head>(
     // A rule with CORS answers a browser's preflight itself (03 §5), before who the request
     // must be, which a preflight never says, and with nothing of it sent on or counted
     // against a limit. A rule without costs this one branch.
-    if let Some(cors) = &rule.cors
-        && *head.method() == Method::OPTIONS
-        && let Some(preflight) = crate::cors::preflight(cors, &head.fields())
-    {
-        return Ok(Decision::Preflight(Preflighted {
-            rule,
-            id,
-            preflight,
-        }));
-    }
-    // What CORS has every answer to it say of its origin, read now, from the head as it
-    // came: before its rule or its service's allow changes it, and before what its own
-    // `Connection` names comes off.
+    // A rule with CORS answers a browser's preflight itself (03 §5), before who the request
+    // must be, which a preflight never says, and with nothing of it sent on or counted
+    // against a limit; and has every other answer to its requests say of CORS what it
+    // says. A rule without costs this one branch.
     let origin = match &rule.cors {
-        Some(cors) => crate::cors::origin_of(cors, &*head),
+        Some(cors) => {
+            if *head.method() == Method::OPTIONS
+                && let Some(preflight) = crate::cors::preflight(cors, &head.fields())
+            {
+                return Ok(Decision::Preflight(Preflighted {
+                    rule,
+                    id,
+                    preflight,
+                }));
+            }
+            // What CORS has every answer to it say of its origin, read now, from the head
+            // as it came: before its rule or its service's allow changes it, and before
+            // what its own `Connection` names comes off.
+            crate::cors::origin_of(cors, &*head)
+        }
         None => None,
     };
     // Who the request must be, before anything the rule does to it or answers it with
@@ -989,7 +995,7 @@ struct Paused {
     marking: Marking,
     /// What CORS has its answer say of its origin ([`Forward::origin`]), read before its
     /// service's allow could change the head.
-    origin: Option<HeaderValue>,
+    origin: Option<Box<HeaderValue>>,
 }
 
 impl Checking {
@@ -1004,7 +1010,7 @@ impl Checking {
     /// it: its backend, or the gateway for its service's denial.
     #[must_use]
     pub fn origin(&self) -> Option<&HeaderValue> {
-        self.paused.origin.as_ref()
+        self.paused.origin.as_deref()
     }
 
     /// The rule the request was routed to, and what it asks of the service, in `snapshot`,
@@ -1735,11 +1741,12 @@ upstreams:
 
     /// What a request [`CORSED`] forwards or redirects has its answer say of its origin.
     fn answered_origin<H: Head>(head: &mut H) -> Option<HeaderValue> {
+        let unboxed = |origin: Option<Box<HeaderValue>>| origin.map(|origin| *origin);
         let compiled = compile(&serde_saphyr::from_str::<Config>(CORSED).unwrap()).unwrap();
         let web = &compiled.listeners()[0];
         match decide(&compiled, web, head, &peer(), &mut || 0, None).unwrap() {
-            Decision::Forward(forward) => forward.origin,
-            Decision::Redirect(redirected) => redirected.origin,
+            Decision::Forward(forward) => unboxed(forward.origin),
+            Decision::Redirect(redirected) => unboxed(redirected.origin),
             other => panic!("neither forwarded nor redirected: {other:?}"),
         }
     }

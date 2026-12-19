@@ -61,8 +61,12 @@ pub struct Cors {
 enum Origins {
     /// Every origin: `*`.
     Any,
-    /// These.
-    Listed(Box<[Listed]>),
+    /// These: every one in its parts, and those that are one origin each as they are
+    /// written too, which is how a browser writes them.
+    Listed {
+        spelt: Box<[Box<[u8]>]>,
+        parts: Box<[Listed]>,
+    },
 }
 
 /// One origin a rule lists, or the origins one wildcard stands for.
@@ -149,12 +153,17 @@ impl Cors {
             Origins::Any
         } else {
             bounded("allow_origins", origins.len(), MOST_ORIGINS)?;
-            Origins::Listed(
-                origins
-                    .into_iter()
-                    .map(|origin| listed(origin).ok_or_else(|| CorsError::Origin(origin.into())))
-                    .collect::<Result<_, _>>()?,
-            )
+            let parts: Box<[Listed]> = origins
+                .iter()
+                .map(|origin| listed(origin).ok_or_else(|| CorsError::Origin((*origin).into())))
+                .collect::<Result<_, _>>()?;
+            let spelt = origins
+                .iter()
+                .zip(&parts)
+                .filter(|(_, listed)| matches!(listed.host, Host::Exact(_)))
+                .map(|(origin, _)| origin.as_bytes().into())
+                .collect();
+            Origins::Listed { spelt, parts }
         };
 
         let methods: Vec<&str> = methods.into_iter().collect();
@@ -215,16 +224,22 @@ impl Cors {
     }
 
     /// Whether a request's origin, its one `Origin` field's value, is one the rule allows,
-    /// and what `Access-Control-Allow-Origin` then says. At most one comparison for each
-    /// origin the rule lists; nothing is allocated.
+    /// and what `Access-Control-Allow-Origin` then says. At most two comparisons for each
+    /// origin the rule lists, the first of its bytes as written; nothing is allocated.
     #[must_use]
     pub fn origin(&self, origin: &[u8]) -> Option<AllowedOrigin> {
         match &self.origins {
             Origins::Any if self.credentials => Some(AllowedOrigin::Same),
             Origins::Any => Some(AllowedOrigin::Any),
-            Origins::Listed(listed) => {
+            Origins::Listed { spelt, parts } => {
+                // A browser writes an origin as a rule does, so most that a rule lists are
+                // found as they are written, without being read: a comparison of bytes
+                // each, where reading one costs some 400 instructions.
+                if spelt.iter().any(|spelt| **spelt == *origin) {
+                    return Some(AllowedOrigin::Same);
+                }
                 let asked = read(origin)?;
-                listed
+                parts
                     .iter()
                     .any(|listed| listed.takes(&asked))
                     .then_some(AllowedOrigin::Same)
@@ -604,6 +619,9 @@ mod tests {
             "https://www.bar.com:8443",
             "http://x.dev.example",
             "http://x.dev.example:8081",
+            // As the rule writes it, a wildcard is no origin a request has.
+            "https://*.bar.com",
+            "http://*.dev.example:8080",
         ] {
             assert!(!allowed(&cors, other), "{other}");
         }
@@ -618,6 +636,7 @@ mod tests {
         assert!(!allowed(&cors, "http://anything.example"));
         assert!(!allowed(&cors, "https://anything.example:8443"));
         assert!(!allowed(&cors, "https://[2001:db8::1]"));
+        assert!(!allowed(&cors, "https://*"));
         assert!(!allowed(&cors, "null"));
     }
 

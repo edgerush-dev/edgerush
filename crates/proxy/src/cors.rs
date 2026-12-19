@@ -69,12 +69,16 @@ pub fn allow_origin<F: Fields + ?Sized>(cors: &Cors, fields: &F) -> Option<Heade
 
 /// What `Access-Control-Allow-Origin` says on the answers to the request `head` is, under
 /// `cors`, as [`allow_origin`] has it; the request's own origin shared with the head where
-/// the head can share it, so that a request under CORS allocates nothing for it.
-pub(crate) fn origin_of<H: Head>(cors: &Cors, head: &H) -> Option<HeaderValue> {
+/// the head can share it, its bytes not copied. Boxed, as a token's claims are: every
+/// request's decision has room for it, and a request under no rule with CORS, or of no
+/// origin a rule allows, carries a pointer's worth of nothing, where the value itself took
+/// 16 instructions more of each (the request core's benchmark). The box is the one
+/// allocation CORS costs a request.
+pub(crate) fn origin_of<H: Head>(cors: &Cors, head: &H) -> Option<Box<HeaderValue>> {
     let fields = head.fields();
     match cors.origin(only(fields.values(&ORIGIN))?)? {
-        AllowedOrigin::Any => Some(ANY),
-        AllowedOrigin::Same => head.value_of(&ORIGIN),
+        AllowedOrigin::Any => Some(Box::new(ANY)),
+        AllowedOrigin::Same => head.value_of(&ORIGIN).map(Box::new),
     }
 }
 

@@ -159,6 +159,25 @@ impl OutgoingFields for RawHead {
     }
 }
 
+impl RawHead {
+    /// The value of the first field called `name`, shared with the head where it is one of
+    /// its lines. Inlined into each of its two callers, so that `Host`'s is found as it was
+    /// when it alone was asked for.
+    #[inline(always)]
+    fn shared_value(&self, name: &HeaderName) -> Option<HeaderValue> {
+        let value = self.fields().values_of(name).next()?;
+        // A line of the head is shared with it; a value the core put in its place is not
+        // in the head's bytes, and is copied.
+        let within = self.head.as_ptr_range();
+        let at = value.as_ptr_range();
+        if !value.is_empty() && within.start <= at.start && at.end <= within.end {
+            HeaderValue::from_maybe_shared(self.head.slice_ref(value)).ok()
+        } else {
+            HeaderValue::from_bytes(value).ok()
+        }
+    }
+}
+
 impl Head for RawHead {
     type Fields<'a> = Edited<'a>;
 
@@ -326,17 +345,12 @@ impl Head for RawHead {
             .map_err(|_| Rejection::Edits)
     }
 
+    fn host_value(&self) -> Option<HeaderValue> {
+        self.shared_value(&HOST)
+    }
+
     fn value_of(&self, name: &HeaderName) -> Option<HeaderValue> {
-        let value = self.fields().values_of(name).next()?;
-        // A line of the head is shared with it; a value the core put in its place is not
-        // in the head's bytes, and is copied.
-        let within = self.head.as_ptr_range();
-        let at = value.as_ptr_range();
-        if !value.is_empty() && within.start <= at.start && at.end <= within.end {
-            HeaderValue::from_maybe_shared(self.head.slice_ref(value)).ok()
-        } else {
-            HeaderValue::from_bytes(value).ok()
-        }
+        self.shared_value(name)
     }
 
     fn to_map(&self) -> HeaderMap {
