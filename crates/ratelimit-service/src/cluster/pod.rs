@@ -27,7 +27,9 @@
 //!
 //! Whether it is ready its task says at each tick ([`StorePod::readiness`]), for the pod's
 //! readiness probe to be answered from without asking the task: not ready from the moment
-//! the task ends, however it ends.
+//! the task ends, however it ends. That a task stuck within a turn keeps the answer it last
+//! gave is for the pod's watchdog to see ([`StorePod::watch`], [`watchdog`], #885), to which
+//! the task records each turn it begins.
 //!
 //! Clients ask it through a [`StoreClient`], in-process, as data planes will through a stream
 //! for them (T5c): a request reaching a pod not its key's owner is forwarded one hop to the
@@ -47,6 +49,7 @@ use super::link::{
 };
 use super::mode::{BothCounted, EXCHANGE, Served, Stream, asks_as, counted, plane};
 use super::refusals::{Reader, Refusals, Refused};
+use super::watchdog::{self, Taking, Took, Turn, Turns};
 use super::wire::both::Both;
 use super::wire::{
     self, Asking, Empty, Hello, Invalid, Joining, Piece, Telling, ToCopy, ToPeer, Value,
@@ -258,6 +261,31 @@ enum Taken {
     Command(Command),
 }
 
+/// What `taken` takes, as the pod's watchdog names a turn it is stuck in (#885).
+fn took(taken: &Taken) -> Took {
+    let Taken::Command(command) = taken else {
+        return Took::Tick;
+    };
+    match command {
+        Command::Receive(from, message) => Took::Received {
+            kind: watchdog::Kind::of(message),
+            from: *from,
+        },
+        Command::Greeted(hello) => Took::Greeted(hello.from),
+        Command::Control(message, _) => Took::Control(watchdog::Kind::of_store(message)),
+        Command::With(_) => Took::Run,
+        Command::Client(..) => Took::Client,
+        Command::Ask(client, message) => Took::Asked {
+            kind: watchdog::Kind::of(message),
+            client: *client,
+        },
+        Command::Check(_) => Took::Check,
+        Command::Drain { .. } => Took::Drain,
+        Command::Built(_) => Took::Built,
+        Command::Stop => Took::Stop,
+    }
+}
+
 /// What a turn of the pod's task leaves it to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Turned {
@@ -371,6 +399,8 @@ pub struct StorePod {
     streams: Arc<streams::Refused>,
     /// The bytes its streams hold for their callers, counted against their most (#858).
     holds: Arc<Holds>,
+    /// The turns its task takes, for its watchdog (#885).
+    turns: Arc<Turns>,
 }
 
 impl Clone for StorePod {
@@ -387,6 +417,7 @@ impl Clone for StorePod {
             ready: self.ready.clone(),
             streams: Arc::clone(&self.streams),
             holds: Arc::clone(&self.holds),
+            turns: Arc::clone(&self.turns),
         }
     }
 }
@@ -515,6 +546,7 @@ impl StorePod {
         let skewed = Arc::new(AtomicUsize::new(0));
         let pods = Arc::new(AtomicUsize::new(0));
         let load = Arc::new(Load::default());
+        let turns = Arc::new(Turns::default());
         let (readiness, ready) = watch::channel(false);
         let pod = Self {
             commands: commands.clone(),
@@ -528,6 +560,7 @@ impl StorePod {
             ready,
             streams: streams::Refused::new(),
             holds: Holds::new(crate::connections::held_bytes(None), say_ended),
+            turns: Arc::clone(&turns),
         };
         let running = Running {
             node,
@@ -558,6 +591,7 @@ impl StorePod {
             wire,
             freeing: freeing()?,
             building: building(commands.downgrade())?,
+            turns,
         };
         Ok((pod, running, received))
     }
@@ -715,6 +749,24 @@ impl StorePod {
     #[must_use]
     pub fn readiness(&self) -> watch::Receiver<bool> {
         self.ready.clone()
+    }
+
+    /// Watches its store's task from a thread of its own, named [`watchdog::WATCHDOG`]
+    /// (#885): once the task, taking turns, has begun none for `after`, checked every tenth of
+    /// it, ten checks in a row, calls `stuck` there with the turn the task is stuck in, none
+    /// before its first, and ends. Its task's readiness, said at its ticks, would say nothing
+    /// of it. Never once the task has left its loop to stop, drained or not, as what it does
+    /// then takes no turns. Ends too once the pod is gone, its task and every handle on it.
+    ///
+    /// # Errors
+    ///
+    /// When its thread cannot be made.
+    pub fn watch(
+        &self,
+        after: Duration,
+        stuck: impl FnOnce(Option<Turn>) + Send + 'static,
+    ) -> std::io::Result<()> {
+        watchdog::watch(Arc::downgrade(&self.turns), after, stuck)
     }
 
     /// Drains it by `by`, if by anything: its store hands its shards on and leaves the
@@ -899,6 +951,8 @@ struct Running {
     /// Where the whole copies its store hands out to be built apart are sent, to be built on
     /// its [`BUILDING`] thread (#701).
     building: std::sync::mpsc::Sender<Work<PodValue>>,
+    /// The turns it takes, for its watchdog (#885).
+    turns: Arc<Turns>,
 }
 
 /// When each peer whose wall clock is off past `skew_warning` was last told of in the log.
@@ -968,6 +1022,22 @@ impl Running {
     }
 
     async fn run(mut self, mut received: mpsc::Receiver<Command>) {
+        match self.take_turns(&mut received).await {
+            Turned::Drained => {
+                // Its store stopped, nothing more reaches it; what it sent still goes.
+                drop(received);
+                self.stop_drained().await;
+            }
+            Turned::Cut => self.stop_cut(),
+            Turned::On | Turned::Stopped => {}
+        }
+    }
+
+    /// Takes turns, ticks and commands, until one leaves it to stop, or nothing can send it
+    /// more: what it is left to do. Its watchdog sees it taking them meanwhile, and only
+    /// meanwhile (#885).
+    async fn take_turns(&mut self, received: &mut mpsc::Receiver<Command>) -> Turned {
+        let _taking = Taking::new(&self.turns);
         let mut ticks = tokio::time::interval(TICK);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -975,24 +1045,20 @@ impl Running {
                 _ = ticks.tick() => Taken::Tick,
                 command = received.recv() => match command {
                     Some(command) => Taken::Command(command),
-                    None => return,
+                    None => return Turned::Stopped,
                 },
             };
             match self.turn(taken, received.len()) {
                 Turned::On => {}
-                Turned::Stopped => return,
-                Turned::Cut => return self.stop_cut(),
-                Turned::Drained => break,
+                left => return left,
             }
         }
-        // Its store stopped, nothing more reaches it; what it sent still goes.
-        drop(received);
-        self.stop_drained().await;
     }
 
     /// Takes `taken`, `waiting` more commands behind it, and hands over what it has made once
     /// none wait, after a tick, or after [`HAND_OVER_AFTER`] commands: what to do next.
     fn turn(&mut self, taken: Taken, waiting: usize) -> Turned {
+        self.turns.turned(took(&taken));
         let began = Instant::now();
         let ticked = matches!(taken, Taken::Tick);
         match taken {
@@ -2238,6 +2304,7 @@ mod tests {
             wire: Handle::current(),
             freeing,
             building: building(commands.downgrade()).unwrap(),
+            turns: Arc::default(),
         }
     }
 
@@ -3282,6 +3349,95 @@ mod tests {
         let node = Pod::new(1, "pod-1:7000".to_owned(), Config::defaults(), []);
         let started = StorePod::start_apart(node, "pod-1:7000".to_owned(), Dial::Plain, Vec::new());
         assert!(started.is_err());
+    }
+
+    /// A pod's watchdog leaves it be while its task takes turns, its ticks among them, and once
+    /// the task has taken none for the time it was given, held within one as a task stuck is,
+    /// calls the pod stuck, on the watchdog's own thread, naming the turn, and no sooner (#885).
+    #[tokio::test]
+    async fn a_pod_whose_task_stops_taking_turns_is_called_stuck_by_its_watchdog() {
+        let after = Duration::from_secs(1);
+        let node = Pod::new(1, "pod-1:7000".to_owned(), Config::defaults(), []);
+        let pod =
+            StorePod::start_apart(node, "pod-1:7000".to_owned(), Dial::Plain, Vec::new()).unwrap();
+        let (said, mut stuck) = oneshot::channel();
+        pod.watch(after, move |turn: Option<Turn>| {
+            let on = std::thread::current().name().map(str::to_owned);
+            let _gone = said.send((Instant::now(), on, turn.map(|turn| turn.to_string())));
+        })
+        .unwrap();
+        let turning = tokio::time::timeout(3 * after, &mut stuck).await;
+        assert!(turning.is_err(), "called stuck taking turns: {turning:?}");
+        let held = Instant::now();
+        let holding = pod.clone();
+        tokio::spawn(async move {
+            holding
+                .with(|_, _| std::thread::sleep(Duration::from_secs(8)))
+                .await
+        });
+        let (at, on, turn) = tokio::time::timeout(Duration::from_secs(6), stuck)
+            .await
+            .expect("never called stuck")
+            .unwrap();
+        let waited = at.duration_since(held);
+        assert!(waited >= after, "called stuck after {waited:?}");
+        assert_eq!(on.as_deref(), Some(watchdog::WATCHDOG));
+        assert_eq!(turn.as_deref(), Some("running something on its store"));
+    }
+
+    /// A pod's watchdog never calls stuck a pod whose task has left its loop to stop: drained,
+    /// as its streams then send what they hold, which takes no turns, or stopped (#885).
+    #[tokio::test]
+    async fn a_pod_drained_or_stopped_is_never_called_stuck() {
+        let after = Duration::from_millis(300);
+        // A peer that never answers, its connections left in its listener's backlog: the
+        // drained pod's link to it waits to send until the drain's deadline.
+        let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = Pod::new(1, "pod-1:7000".to_owned(), Config::defaults(), []);
+        let (drained, mut running, received) = StorePod::new(
+            node,
+            "pod-1:7000".to_owned(),
+            Dial::Plain,
+            Vec::new(),
+            Handle::current(),
+        )
+        .unwrap();
+        running.learn(2, &peer.local_addr().unwrap().to_string(), false);
+        let beat = Message::Heartbeat {
+            term: 0,
+            leader: None,
+            committed: (0, 0),
+            fresh: true,
+            sent: 0,
+            wall: 0,
+            hears: Vec::new(),
+            leased: false,
+            lacking: Vec::new(),
+        };
+        running.send(2, PodMessage::Store(beat));
+        assert!(running.links.contains_key(&2));
+        tokio::spawn(running.run(received));
+        let node = Pod::new(1, "pod-1:7000".to_owned(), Config::defaults(), []);
+        let stopped =
+            StorePod::start_apart(node, "pod-1:7000".to_owned(), Dial::Plain, Vec::new()).unwrap();
+        let (said, mut stuck) = mpsc::unbounded_channel();
+        for pod in [&drained, &stopped] {
+            let said = said.clone();
+            pod.watch(after, move |_| {
+                let _gone = said.send(());
+            })
+            .unwrap();
+        }
+        // Never a member, it is drained as soon as told to drain, and then waits on its link.
+        let by = Duration::from_secs(2);
+        let told = Instant::now();
+        assert_eq!(drained.drain(Some(told + by)).await, Drain::Drained);
+        let waited = told.elapsed();
+        assert!(waited >= by / 2, "its link was not waited on: {waited:?}");
+        stopped.stop().await;
+        stopped.ended().await;
+        let called = tokio::time::timeout(5 * after, stuck.recv()).await;
+        assert!(called.is_err(), "called stuck: {called:?}");
     }
 
     /// Started apart, it still asks its seeds who answers there: the ask, and the connection

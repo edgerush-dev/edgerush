@@ -50,7 +50,9 @@
 //! inside `pod.grace_seconds`, its grace period: a drain not over by then is cut short, the pod
 //! stopping as one gone and ending failed, saying how many shards it had not handed on (#883).
 //! Should its store's task end untold, or before it has drained, which only a panic does, the pod ends
-//! too, failed, for Kubernetes to restart it. `keys.max_bytes` is what its keys of both modes may hold, past which those
+//! too, failed, for Kubernetes to restart it; and so it does, saying which turn, should the
+//! task, stuck within one, begin none for 10 s, never less than twice `store.silence_ms`: its
+//! readiness, answered as the task last said, would not show it (#885). `keys.max_bytes` is what its keys of both modes may hold, past which those
 //! that may be forgotten soonest are evicted, whatever their mode: never more than half the
 //! memory limit its cgroup sets it, which it reads as it starts and says with the cap it runs
 //! at (`edgerush_ratelimit_service::service_file::keys`).
@@ -85,6 +87,7 @@ use edgerush_control_service::stopping::Left;
 use edgerush_ratelimit_service::cluster::link::Dial;
 use edgerush_ratelimit_service::cluster::pod::{Drain, StorePod, StoreServer};
 use edgerush_ratelimit_service::cluster::settings::member_id;
+use edgerush_ratelimit_service::cluster::watchdog::{Turn, stuck_after};
 use edgerush_ratelimit_service::connections;
 use edgerush_ratelimit_service::grpc::CALL_TIMEOUT;
 use edgerush_ratelimit_service::scrape;
@@ -341,6 +344,7 @@ async fn serve(
         grace: args.grace,
     };
     let store = args.store;
+    let stuck = stuck_after(&store.config);
     let address = store.address.clone();
     let mut node = Pod::new(id, address.clone(), store.config, []);
     // A pod is a member in one life only: its id, new each start, serves as its life, never
@@ -362,6 +366,24 @@ async fn serve(
             "its store's thread and one for its streams".to_owned(),
         ),
     };
+    // Its store's task stuck within a turn ends the process, failed, for Kubernetes to restart
+    // it: nothing else would, its readiness kept as the task last said. Named, the turn shows
+    // where it hung; exited, not aborted, which writes nothing more, and whose core, where a
+    // node keeps one, is gigabytes to write before the restart (#885).
+    pod.watch(stuck, move |turn: Option<Turn>| {
+        let after = stuck.as_millis();
+        match turn {
+            Some(turn) => eprintln!(
+                "edgerush-ratelimit-service: its store's task has begun no turn for {after} ms, \
+                 stuck {turn}"
+            ),
+            None => eprintln!(
+                "edgerush-ratelimit-service: its store's task has begun no turn for {after} ms, \
+                 stuck before its first"
+            ),
+        }
+        std::process::exit(1);
+    })?;
     eprintln!(
         "edgerush-ratelimit-service: pod, member {id}, on {}, reached at {address}, on {threads} ({cpus})",
         args.listen
