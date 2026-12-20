@@ -39,7 +39,8 @@ change takes over without dropping a request.
 - **TLS** on BoringSSL: certificates chosen by SNI and rotated by replacing their files;
   mTLS towards clients and towards backends.
 - **Routing** with Gateway API's matches and precedence (host, path, method, headers,
-  query); header changes, redirects, rewrites and mirrors; weighted backends.
+  query); header changes, redirects, rewrites and mirrors; CORS, a browser's preflights
+  answered by the gateway; weighted backends.
 - **Upstreams:** pooled connections; power-of-two-choices or round-robin, with slow start;
   HTTP, gRPC and TCP health checks; endpoints that cannot be connected to set aside;
   timeouts for the request and for each try; retries on HTTP and gRPC statuses, within a
@@ -119,7 +120,7 @@ change takes over without dropping a request.
   through the rate-limiting service (`kind/ratelimit.sh`).
 
 **Not yet:** published images; `RateLimitPolicy` (being built); GATEWAY-UDP's
-conformance; ingress-nginx's annotations; authentication; CORS.
+conformance; ingress-nginx's annotations; authentication.
 
 ## Trying it
 
