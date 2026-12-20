@@ -12,6 +12,8 @@ publish.workspace = true
 reference = []
 
 [dependencies]
+# The grpc-web bridge's text form.
+base64.workspace = true
 edgerush-router.workspace = true
 http.workspace = true
 thiserror.workspace = true
@@ -42,6 +44,10 @@ harness = false
 
 [[bench]]
 name = "cors"
+harness = false
+
+[[bench]]
+name = "grpc_web"
 harness = false
 
 [lints]

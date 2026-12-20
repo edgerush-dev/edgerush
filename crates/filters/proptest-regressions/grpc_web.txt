@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2ceaa4d5b323ed86b39aaaa3eb5cad8d9afff547879abc0d1cc9b790d71d427e # shrinks to messages = [[0, 0, 0, 0, 0, 0, 0, 0], []], cuts = []
+cc 59ba83ed9b28a3ff00f2ea7fc38818b468e7c5442c7187b1bfc9116f443ff7db # shrinks to flushes = [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], cuts = []
+cc 40612a5f38e25fb63c2a0c0431f811d7c6e482a3c3ff6167bda150695e138189 # shrinks to text = [65], cuts = []
+cc 9f611befb570bff035170e319b4facc927a9250039584065bf82bae680e3f4f5 # shrinks to body = [0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], cuts = [8751083989448503968]
+cc cf7d59a85a5ab1deec0f9c97e147536fe9e4e59c4f3ff77a0c29354389f587e7 # shrinks to body = [0, 0, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], cuts = [7755602667189958034, 7095606711345791691]

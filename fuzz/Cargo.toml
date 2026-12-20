@@ -333,3 +333,17 @@ path = "fuzz_targets/ext_authz_answer.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "grpc_web_text"
+path = "fuzz_targets/grpc_web_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grpc_web_frames"
+path = "fuzz_targets/grpc_web_frames.rs"
+test = false
+doc = false
+bench = false
