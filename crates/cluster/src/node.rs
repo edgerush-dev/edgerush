@@ -390,7 +390,7 @@ pub struct Node<V> {
     /// held every one up to: where it took it up.
     taken_from: BTreeMap<ShardId, (NodeId, u64, u64)>,
     /// As a taker: a move's word of the other replicas, from its last changes, come before the
-    /// table naming it the owner.
+    /// table naming it the owner; kept as long as those last changes are.
     handed_behind: BTreeMap<ShardId, (NodeId, Vec<Behind>)>,
     /// As replica: the shards it took keys of from a copy that did not follow what it holds,
     /// with that copy's number where it came from the owner it holds the shard from, none
@@ -2845,6 +2845,10 @@ impl<V: Held> Node<V> {
                     .get(usize::from(*shard))
                     .is_some_and(|entry| *term > entry.term)
         });
+        // A move's word of the other replicas goes with its last changes: the move dropped, a
+        // failover to this pod later is none, and goes on from no replica by that word.
+        self.handed_behind
+            .retain(|shard, _| self.handed_in.contains_key(shard));
     }
 
     /// A message from `from`, at `now`.
@@ -8024,6 +8028,132 @@ mod tests {
             !node.handed_in.contains_key(&shard),
             "kept, the shard handed to another"
         );
+    }
+
+    /// A move's word of its other replicas, come with its last changes before the table naming
+    /// the taker the owner, goes with them once the tables hand the shard to another: the move
+    /// dropped, a later failover to the pod is no move. It goes on from a replica only at the
+    /// copy it holds itself, as at any failover, and copies whole one a copy behind, not going
+    /// on from where the old owner said that replica held the shard before the move.
+    #[test]
+    fn a_moves_word_of_its_replicas_goes_once_the_shard_is_handed_to_another() {
+        for (said, expected) in [(4, (vec![None], Vec::new())), (5, (Vec::new(), vec![5]))] {
+            let (mut node, shard, key) = holding_from_1(3);
+            let table = node.committed().cloned().unwrap();
+            let mut moving = table.clone();
+            moving.version = 2;
+            moving.moves = vec![handing(shard, 2, moving.stamp())];
+            let _ = node.receive_built(
+                1,
+                Message::TableReply {
+                    table: moving.clone(),
+                },
+                ms(3),
+            );
+            let Some(mut moved) = table::moved(&moving, shard, 2) else {
+                panic!("not moved");
+            };
+            moved.version = 3;
+            let other = key_in_also(shard, key);
+            let last = Message::Handoff {
+                shard,
+                term: moved.shards[usize::from(shard)].term,
+                entries: vec![(other, Kept::new(Counts::of(5)))],
+                dropped: Vec::new(),
+                part: 0,
+                more: false,
+                behind: vec![(3, 2, vec![other])],
+            };
+            let _ = node.receive_built(1, last, ms(4));
+            // Cut off before it applied the table naming it the owner, the shard failed back
+            // over to pod 1, this pod catches up straight to that table, a replica still, and
+            // is copied to under it.
+            let back = failed_over(&moved, shard, 1, &[2, 3]);
+            let term = back.shards[usize::from(shard)].term;
+            let _ = node.receive_built(
+                1,
+                Message::TableReply {
+                    table: back.clone(),
+                },
+                ms(5),
+            );
+            let whole = Message::Replicate {
+                shard,
+                term,
+                assignment: 1,
+                after: None,
+                version: 5,
+                under: node.committed_stamp(),
+                entries: vec![
+                    (key, Kept::new(Counts::of(1))),
+                    (other, Kept::new(Counts::of(5))),
+                ],
+                dropped: Vec::new(),
+                part: 0,
+                more: false,
+            };
+            let _ = node.receive_built(1, whole, ms(6));
+            // Pod 1 gone: the shard fails over to this pod.
+            let over = failed_over(&back, shard, 2, &[3]);
+            let over_term = over.shards[usize::from(shard)].term;
+            let out = node.receive_built(3, Message::TableReply { table: over }, ms(7));
+            let out = agreed(&mut node, out, ms(7));
+            assert_eq!(told(&out, 3, shard), (Vec::new(), Vec::new()), "at once");
+            let word = Message::Lacking {
+                lacked: vec![(shard, over_term, Some((1, term, said)))],
+            };
+            let out = node.receive_built(3, word, ms(8));
+            let out = agreed(&mut node, out, ms(8));
+            assert_eq!(told(&out, 3, shard), expected, "said copy {said}");
+        }
+    }
+
+    /// A move's word of its other replicas, come with its last changes before the table naming
+    /// the taker the owner, is kept through the tables before it that name the pod the taker:
+    /// once named the owner, it goes on from where the old owner said a replica held the shard
+    /// (#616).
+    #[test]
+    fn a_moves_word_of_its_replicas_come_first_is_kept_until_the_table_naming_the_owner() {
+        let (mut node, shard, key) = holding_from_1(3);
+        let table = node.committed().cloned().unwrap();
+        let mut moving = table.clone();
+        moving.version = 2;
+        moving.moves = vec![handing(shard, 2, moving.stamp())];
+        let _ = node.receive_built(
+            1,
+            Message::TableReply {
+                table: moving.clone(),
+            },
+            ms(3),
+        );
+        let Some(mut moved) = table::moved(&moving, shard, 2) else {
+            panic!("not moved");
+        };
+        moved.version = 4;
+        let term = moved.shards[usize::from(shard)].term;
+        let other = key_in_also(shard, key);
+        let last = Message::Handoff {
+            shard,
+            term,
+            entries: vec![(other, Kept::new(Counts::of(5)))],
+            dropped: Vec::new(),
+            part: 0,
+            more: false,
+            behind: vec![(3, 2, vec![other])],
+        };
+        let _ = node.receive_built(1, last, ms(4));
+        let mut between = moving;
+        between.version = 3;
+        let _ = node.receive_built(1, Message::TableReply { table: between }, ms(5));
+        let _ = node.tick(ms(6));
+        let out = node.receive_built(1, Message::TableReply { table: moved }, ms(7));
+        let out = agreed(&mut node, out, ms(7));
+        assert_eq!(told(&out, 3, shard), (Vec::new(), Vec::new()), "at once");
+        let word = Message::Lacking {
+            lacked: vec![(shard, term, Some((1, 1, 3)))],
+        };
+        let out = node.receive_built(3, word, ms(8));
+        assert_eq!(told(&out, 3, shard), (Vec::new(), vec![3]), "the word lost");
     }
 
     /// A taker a round trip away, every copy answered 120 ms after it went — twelve cycles,
