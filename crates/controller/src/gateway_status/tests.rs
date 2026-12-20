@@ -263,6 +263,7 @@ fn the_table_claims_the_gateway_http_extended_features_that_pass() {
         "HTTPRouteBackendProtocolH2C",
         "HTTPRouteBackendProtocolWebSocket",
         "HTTPRouteBackendTimeout",
+        "HTTPRouteCORS",
         "HTTPRouteDestinationPortMatching",
         "HTTPRouteHostRewrite",
         "HTTPRouteMethodMatching",
