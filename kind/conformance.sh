@@ -13,9 +13,10 @@
 #
 # EdgeRush is installed through the operator: a ControlPlane `edgerush` watching every
 # namespace, whose class, `edgerush`, is the suite's, its Gateways' data planes on ClusterIP
-# Services through the class's PlatformDefaults entry. The suite runs as a Pod in the
-# cluster, as only Pods reach a cluster IP; its image (conformance/Dockerfile) holds the Go
-# toolchain that builds it, so this host needs Docker and kind alone. What the suite says is
+# Services, with no drain delay, through the class's PlatformDefaults entry. The suite runs
+# as a Pod in the cluster, as only Pods reach a cluster IP; its image (conformance/Dockerfile)
+# holds the Go toolchain that builds it, so this host needs Docker and kind alone. What the
+# suite says is
 # in target/kind/conformance-<version>.log, its report in
 # target/kind/conformance-<version>-report.yaml; the exit status is the suite's. Nothing here
 # reads or writes the user's own kubeconfig: every kubectl is given the cluster's.
@@ -95,6 +96,9 @@ k -n edgerush-system rollout status deploy/edgerush-operator --timeout=120s >/de
     fail "the operator never ran"
 
 echo "== the ControlPlane, watching every namespace"
+# Its data planes drain as soon as they are told to stop: no load balancer stands in front
+# of a ClusterIP Service to be waited for (05 §5), and the suite gives the namespace it
+# deletes at its end 30 s to be gone, which pods waiting out the default 30 s never are.
 k apply -f - >/dev/null <<'EOF'
 apiVersion: gateway.edgerush.dev/v1alpha1
 kind: PlatformDefaults
@@ -102,7 +106,7 @@ metadata: { name: default }
 spec:
   gatewayClasses:
     - name: edgerush
-      dataPlane: { service: { type: ClusterIP } }
+      dataPlane: { service: { type: ClusterIP }, drainDelaySeconds: 0 }
   watchScopes:
     - controlPlanes: { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: edgerush } } }
       namespaces: { from: All }
