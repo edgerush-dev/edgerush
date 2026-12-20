@@ -354,6 +354,18 @@ pub struct Report {
     /// Its voting set.
     #[prost(uint64, repeated, tag = "4")]
     pub voting: Vec<u64>,
+    /// The latest table accepted.
+    #[prost(message, optional, tag = "5")]
+    pub accepted: Option<Stamp>,
+    /// Its voting set.
+    #[prost(uint64, repeated, tag = "6")]
+    pub accepted_voting: Vec<u64>,
+    /// Whether the pod leads.
+    #[prost(bool, tag = "7")]
+    pub leads: bool,
+    /// Whether it may stand for election.
+    #[prost(bool, tag = "8")]
+    pub may_stand: bool,
 }
 
 /// A new member asking in.
@@ -1157,11 +1169,19 @@ pub fn wire<V: Value>(from: NodeId, message: Message<V>) -> Outgoing<V::Wire> {
             round,
             committed,
             voting,
+            accepted,
+            accepted_voting,
+            leads,
+            may_stand,
         } => coordinate(Control::Report(Report {
             life,
             round,
             committed: Some(stamp(committed)),
             voting,
+            accepted: Some(stamp(accepted)),
+            accepted_voting,
+            leads,
+            may_stand,
         })),
         Message::Form {
             generation,
@@ -1368,6 +1388,10 @@ pub fn from_peer<V: Value>(sent: ToPeer<V::Wire>) -> Result<(NodeId, Message<V>)
             round: report.round,
             committed: stamp_from(report.committed)?,
             voting: report.voting,
+            accepted: stamp_from(report.accepted)?,
+            accepted_voting: report.accepted_voting,
+            leads: report.leads,
+            may_stand: report.may_stand,
         },
         Control::Form(form) => Message::Form {
             generation: form.generation,
@@ -2332,14 +2356,29 @@ mod tests {
             stamps().prop_map(|stamp| Message::Commit { stamp }),
             any::<String>().prop_map(|address| Message::JoinCluster { address }),
             any::<(u64, u64)>().prop_map(|(life, round)| Message::Probe { life, round }),
-            (any::<(u64, u64)>(), stamps(), nodes()).prop_map(
-                |((life, round), committed, voting)| Message::Report {
-                    life,
-                    round,
-                    committed,
-                    voting,
-                }
-            ),
+            (
+                any::<(u64, u64)>(),
+                (stamps(), nodes()),
+                (stamps(), nodes()),
+                any::<(bool, bool)>()
+            )
+                .prop_map(
+                    |(
+                        (life, round),
+                        (committed, voting),
+                        (accepted, accepted_voting),
+                        (leads, may_stand),
+                    )| Message::Report {
+                        life,
+                        round,
+                        committed,
+                        voting,
+                        accepted,
+                        accepted_voting,
+                        leads,
+                        may_stand,
+                    }
+                ),
             (any::<u64>(), members(), stamps()).prop_map(|(generation, voters, latest)| {
                 Message::Form {
                     generation,

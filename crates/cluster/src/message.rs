@@ -119,16 +119,25 @@ pub enum Message<V> {
         /// The question's number in that life.
         round: u64,
     },
-    /// The answer to a [`Message::Probe`]: the table the pod has applied.
+    /// The answer to a [`Message::Probe`]: the tables the pod holds, and whether it could lead,
+    /// all an election would weigh of it.
     Report {
         /// The life and round of the question answered.
         life: u64,
         /// See `life`.
         round: u64,
-        /// The table's number, `(0, 0)` for none.
+        /// The number of the table it has applied, `(0, 0)` for none.
         committed: Stamp,
         /// Its voting set.
         voting: Vec<NodeId>,
+        /// The number of the latest table it has accepted, `(0, 0)` for none.
+        accepted: Stamp,
+        /// Its voting set: the applied table's when it has accepted none later.
+        accepted_voting: Vec<NodeId>,
+        /// Whether it leads.
+        leads: bool,
+        /// Whether it may stand for election, its leader gone.
+        may_stand: bool,
     },
     /// From the control plane: the pods named are to form `generation` of the cluster, a
     /// majority of them together, led by one holding the latest table any of them had.

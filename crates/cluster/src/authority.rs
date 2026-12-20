@@ -1,7 +1,6 @@
 //! The control plane's part in the cluster: the one place that may say a cluster is to be
-//! formed, and by whom — at first, and again once no pod running has applied a table a
-//! majority of whose voting set runs, as after the whole service restarted
-//! (`membership-design.md`, Q1 and Q2).
+//! formed, and by whom — at first, and again once no pod running could win an election, as
+//! after the whole service restarted (`membership-design.md`, Q1 and Q2).
 //!
 //! It keeps where it outlives the control plane the generation last named and the pods named
 //! to form it (in the custom resource's status, written before anyone is told: a naming sent
@@ -29,6 +28,10 @@ struct Reported {
     round: u64,
     committed: Stamp,
     voting: Vec<NodeId>,
+    accepted: Stamp,
+    accepted_voting: Vec<NodeId>,
+    leads: bool,
+    may_stand: bool,
 }
 
 /// The control plane's last naming, kept across its restarts: the generation, 0 for none, the
@@ -156,6 +159,10 @@ impl Authority {
             round,
             committed,
             voting,
+            accepted,
+            accepted_voting,
+            leads,
+            may_stand,
         } = message
         else {
             return;
@@ -171,6 +178,10 @@ impl Authority {
                     round,
                     committed,
                     voting,
+                    accepted,
+                    accepted_voting,
+                    leads,
+                    may_stand,
                 },
             );
         }
@@ -250,9 +261,7 @@ impl Authority {
     /// Whether a cluster is to be formed, every pod running having answered: none ever was;
     /// or, the generation named not yet formed, a majority of those named are gone, or every
     /// one of them holding the latest table any had, which alone may stand; or no pod running
-    /// has applied a table a majority of whose voting set runs. (An election needs a
-    /// majority of the applied table's voting set too, so a cluster none of whose pods has one
-    /// can never change its table again.)
+    /// could win an election, and the cluster can never change its table again.
     fn needed(&self, running: &BTreeMap<NodeId, String>) -> bool {
         if running.is_empty() || !running.keys().all(|pod| self.reports.contains_key(pod)) {
             return false;
@@ -274,7 +283,30 @@ impl Authority {
             let named: Vec<NodeId> = self.named.keys().copied().collect();
             return gone(&named) || !holder;
         }
-        reports().all(|report| gone(&report.voting))
+        !reports().any(|report| self.could_win(report, running))
+    }
+
+    /// Whether the pod that answered `candidate` could win an election, as far as its answers
+    /// and those of the others running say: it leads; or it may stand, and in each of its
+    /// voting sets, the applied one and the accepted one, a majority are pods running that
+    /// would vote for it, each with a table applied and none later accepted than it has. That
+    /// is the election's own test, judged on answers: a voter votes for no candidate behind the
+    /// table it has accepted, and a pod draining never stands, so pods left holding different
+    /// tables may be a majority of every set and elect no one (#890). One that leads counts
+    /// without it: the answers are given at different moments, and a leader that published
+    /// between its own and the others' would look behind them; a leader that cannot commit
+    /// steps down within `silence`, and is judged then as any other.
+    fn could_win(&self, candidate: &Reported, running: &BTreeMap<NodeId, String>) -> bool {
+        let votes_for = |voter: NodeId| {
+            running.contains_key(&voter)
+                && self.reports.get(&voter).is_some_and(|report| {
+                    report.committed > (0, 0) && report.accepted <= candidate.accepted
+                })
+        };
+        candidate.leads
+            || (candidate.may_stand
+                && is_quorum(&candidate.voting, votes_for)
+                && is_quorum(&candidate.accepted_voting, votes_for))
     }
 
     /// Whether the generation named has gone `form_wait` without forming though it required
@@ -304,6 +336,57 @@ mod tests {
 
     type Outbox = crate::node::Outbox<Counts>;
 
+    /// What a pod answers of itself: the tables it holds, and whether it leads and may stand.
+    #[derive(Clone, Copy, Debug)]
+    struct Says<'a> {
+        committed: Stamp,
+        voting: &'a [NodeId],
+        accepted: Stamp,
+        accepted_voting: &'a [NodeId],
+        leads: bool,
+        may_stand: bool,
+    }
+
+    impl<'a> Says<'a> {
+        /// Holding the table `committed`, its voting set `voting`, and no later one; following,
+        /// and standing if it holds a table.
+        fn holding(committed: Stamp, voting: &'a [NodeId]) -> Self {
+            Self {
+                committed,
+                voting,
+                accepted: committed,
+                accepted_voting: voting,
+                leads: false,
+                may_stand: committed > (0, 0),
+            }
+        }
+
+        /// The same, having accepted the table `accepted` too, its voting set `voting`.
+        const fn and_accepted(self, accepted: Stamp, voting: &'a [NodeId]) -> Self {
+            Self {
+                accepted,
+                accepted_voting: voting,
+                ..self
+            }
+        }
+
+        /// The same, draining: it never stands.
+        const fn draining(self) -> Self {
+            Self {
+                may_stand: false,
+                ..self
+            }
+        }
+
+        /// The same, leading.
+        const fn leading(self) -> Self {
+            Self {
+                leads: true,
+                ..self
+            }
+        }
+    }
+
     /// Pods in `pods` answering the questions in `out` put to them, with `committed` and
     /// `voting`.
     fn answer(
@@ -313,6 +396,11 @@ mod tests {
         committed: Stamp,
         voting: &[NodeId],
     ) {
+        say(authority, out, pods, Says::holding(committed, voting));
+    }
+
+    /// Pods in `pods` answering the questions in `out` put to them as `says` has it.
+    fn say(authority: &mut Authority, out: &Outbox, pods: &[NodeId], says: Says) {
         for (to, message) in out {
             if let Message::Probe { life, round } = message
                 && pods.contains(to)
@@ -322,8 +410,12 @@ mod tests {
                     Message::Report {
                         life: *life,
                         round: *round,
-                        committed,
-                        voting: voting.to_vec(),
+                        committed: says.committed,
+                        voting: says.voting.to_vec(),
+                        accepted: says.accepted,
+                        accepted_voting: says.accepted_voting.to_vec(),
+                        leads: says.leads,
+                        may_stand: says.may_stand,
                     },
                 );
             }
@@ -360,11 +452,26 @@ mod tests {
         pods: &[NodeId],
         answers: Answers,
     ) -> Outbox {
+        let says: Vec<(&[NodeId], Says)> = answers
+            .iter()
+            .map(|(who, committed, voting)| (*who, Says::holding(*committed, voting)))
+            .collect();
+        run_saying(authority, from, to, pods, &says)
+    }
+
+    /// The same, each group of pods answering as it says.
+    fn run_saying(
+        authority: &mut Authority,
+        from: u64,
+        to: u64,
+        pods: &[NodeId],
+        answers: &[(&[NodeId], Says)],
+    ) -> Outbox {
         let mut all = Outbox::new();
         for beat in from..to {
             let out = authority.tick(ms(100 * beat), &running(pods));
-            for (who, committed, voting) in answers {
-                answer(authority, &out, who, *committed, voting);
+            for (who, says) in answers {
+                say(authority, &out, who, *says);
             }
             all.extend(out);
         }
@@ -437,6 +544,157 @@ mod tests {
                 .iter()
                 .any(|(_, generation, voters)| *generation == 2 && *voters == vec![3, 4, 5])
         );
+    }
+
+    /// Pods 1 to 3 named to form generation 1, which they formed, each answering it applied a
+    /// table whose voting set is all three, until heartbeat 6: pod 1 led, and pod 3 drains.
+    /// That table, and the step that takes pod 3 out.
+    fn three_one_draining() -> (Authority, Stamp, Stamp) {
+        let mut authority = Authority::new(&Config::defaults());
+        let _ = run(
+            &mut authority,
+            1,
+            4,
+            &[1, 2, 3],
+            &[(&[1, 2, 3], (0, 0), &[])],
+        );
+        assert_eq!(authority.generation(), 1);
+        let applied = (first_term(1), 5);
+        let _ = run(
+            &mut authority,
+            4,
+            6,
+            &[1, 2, 3],
+            &[(&[1, 2, 3], applied, ALL)],
+        );
+        assert_eq!(authority.generation(), 1);
+        (authority, applied, (first_term(1), 6))
+    }
+
+    const ALL: &[NodeId] = &[1, 2, 3];
+    const STEP: &[NodeId] = &[1, 2];
+
+    /// Pod 1, the leader, gone with the step from three voters to two in flight: pods 2 and 3
+    /// are most of the voting set applied, but an election needs a majority of the step's too,
+    /// or a pod that would win without it. Pod 3 drains and never stands; pod 2 has its vote
+    /// only if pod 3 has accepted no later table than pod 2. So wherever the step reached, the
+    /// cluster can elect no one and is formed again; where it reached neither, pod 2 wins with
+    /// pod 3's vote, and it waits (#890).
+    #[test]
+    fn it_forms_again_once_no_pod_could_win_though_most_of_the_set_applied_runs() {
+        let states = [
+            ("both hold the step", true, true, 2),
+            ("only the pod that stays holds it", true, false, 2),
+            ("only the draining pod holds it", false, true, 2),
+            ("neither holds it", false, false, 1),
+        ];
+        for (state, stays_holds, drains_holds, generation) in states {
+            let (mut authority, applied, step) = three_one_draining();
+            let holding = |holds: bool| {
+                let says = Says::holding(applied, ALL);
+                if holds {
+                    says.and_accepted(step, STEP)
+                } else {
+                    says
+                }
+            };
+            let answers = [
+                (&[2][..], holding(stays_holds)),
+                (&[3][..], holding(drains_holds).draining()),
+            ];
+            let out = run_saying(&mut authority, 6, 30, &[2, 3], &answers);
+            assert_eq!(authority.generation(), generation, "{state}");
+            if generation == 2 {
+                assert!(
+                    named(&out)
+                        .iter()
+                        .any(|(_, generation, voters)| *generation == 2 && *voters == [2, 3]),
+                    "{state}"
+                );
+            }
+        }
+    }
+
+    /// Pod 1 gone; pod 3, draining, alone holds a later table than pod 2, the voting set
+    /// unchanged: pod 3 never stands and pod 2 never has its vote, so no election can pass,
+    /// though the two are most of every voting set either holds.
+    #[test]
+    fn it_forms_again_once_only_a_draining_pod_holds_the_latest_table() {
+        let (mut authority, applied, later) = three_one_draining();
+        let answers = [
+            (&[2][..], Says::holding(applied, ALL)),
+            (
+                &[3][..],
+                Says::holding(applied, ALL)
+                    .and_accepted(later, ALL)
+                    .draining(),
+            ),
+        ];
+        let _ = run_saying(&mut authority, 6, 30, &[2, 3], &answers);
+        assert_eq!(authority.generation(), 2);
+    }
+
+    /// Pod 2 gone with the step from three to two in flight, pod 1 leading it: it can commit
+    /// nothing, as the step needs pod 2, but the control plane forms nothing beside a pod that
+    /// leads. Once it has stepped down, as a leader that cannot commit does within `silence`,
+    /// no election can pass, and the cluster is formed again.
+    #[test]
+    fn it_forms_again_once_a_leader_whose_step_lost_its_other_voter_stops_leading() {
+        let (mut authority, applied, step) = three_one_draining();
+        let pending = Says::holding(applied, ALL).and_accepted(step, STEP);
+        let drains = (&[3][..], pending.draining());
+        let _ = run_saying(
+            &mut authority,
+            6,
+            30,
+            &[1, 3],
+            &[(&[1][..], pending.leading()), drains],
+        );
+        assert_eq!(authority.generation(), 1, "formed beside a pod that leads");
+        let _ = run_saying(
+            &mut authority,
+            30,
+            60,
+            &[1, 3],
+            &[(&[1][..], pending), drains],
+        );
+        assert_eq!(authority.generation(), 2);
+    }
+
+    /// Pod 2 gone, one voter of three, and pod 1 leading; it published between its own answer
+    /// and pod 3's, so pod 3 has accepted a later table than pod 1 says it has. Judged as a
+    /// candidate, pod 1 would lack pod 3's vote, and pod 3 drains; but it leads, and nothing
+    /// is formed beside it.
+    #[test]
+    fn it_forms_nothing_beside_a_leader_whose_answer_is_behind_the_others() {
+        let (mut authority, applied, later) = three_one_draining();
+        let answers = [
+            (&[1][..], Says::holding(applied, ALL).leading()),
+            (
+                &[3][..],
+                Says::holding(applied, ALL)
+                    .and_accepted(later, ALL)
+                    .draining(),
+            ),
+        ];
+        let _ = run_saying(&mut authority, 6, 40, &[1, 3], &answers);
+        assert_eq!(authority.generation(), 1);
+    }
+
+    /// Pod 1 gone; pod 3 has accepted the table pod 2 applied but applied none itself: a voter
+    /// with no table applied grants no pre-vote, so pod 2 cannot win, and pod 3 cannot stand.
+    #[test]
+    fn a_voter_with_no_table_applied_votes_for_no_one() {
+        let (mut authority, applied, _) = three_one_draining();
+        let answers = [
+            (&[2][..], Says::holding(applied, ALL)),
+            (
+                &[3][..],
+                Says::holding((0, 0), &[]).and_accepted(applied, ALL),
+            ),
+        ];
+        let _ = run_saying(&mut authority, 6, 30, &[2, 3], &answers);
+        assert_eq!(authority.generation(), 2);
     }
 
     /// The latest table any pod named had, in each naming of `generation`.
@@ -584,6 +842,10 @@ mod tests {
                             round: 40,
                             committed: old,
                             voting: vec![1, 2, 3],
+                            accepted: old,
+                            accepted_voting: vec![1, 2, 3],
+                            leads: false,
+                            may_stand: true,
                         },
                     );
                 }
@@ -624,8 +886,7 @@ mod tests {
     }
 
     /// Restarted, it keeps the generation; answers to its last life's questions count for
-    /// nothing, and it forms again only once no pod running has a table whose voting set mostly
-    /// runs.
+    /// nothing, and it forms again only once no pod running could win an election.
     #[test]
     fn restarted_it_keeps_the_generation_and_forms_again_only_from_nothing() {
         let mut authority = Authority::new(&Config::defaults());
@@ -679,7 +940,7 @@ mod tests {
 
     /// Resumed in a process of its own from what the last one kept, it does as one restarted
     /// does: waits on the formation it named, never names that generation again, and names the
-    /// next above it once no pod running has a table whose voting set mostly runs.
+    /// next above it once no pod running could win an election.
     #[test]
     fn resumed_from_its_naming_it_waits_on_it_and_names_only_above_it() {
         let mut first = Authority::new(&Config::defaults());
@@ -750,6 +1011,10 @@ mod tests {
                                 round: 1_000 + beat,
                                 committed: gone,
                                 voting: vec![1, 2, 3],
+                                accepted: gone,
+                                accepted_voting: vec![1, 2, 3],
+                                leads: false,
+                                may_stand: true,
                             },
                         );
                     }

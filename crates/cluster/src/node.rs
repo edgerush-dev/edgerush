@@ -1293,16 +1293,7 @@ impl<V: Held> Node<V> {
             self.stand_to_form(now, out);
             return;
         }
-        if (self.committed.is_none() && self.accepted.is_none()) || self.outdated() {
-            return;
-        }
-        // A voter stands too, member or not: one the table took out while it was cut off may
-        // be, with others like it, all that is left of a majority of the voting set.
-        let may_stand = self.committed.as_ref().is_some_and(|table| {
-            (table.has_member(self.id) || self.voters().contains(&self.id))
-                && !table.is_draining(self.id)
-        });
-        if !may_stand {
+        if !self.may_stand() {
             return;
         }
         let jitter = self.jitter(self.seen_term.max(self.term));
@@ -1346,6 +1337,19 @@ impl<V: Held> Node<V> {
         self.grant
             .as_ref()
             .is_some_and(|(generation, _, _)| *generation > generation_of(self.committed_stamp().0))
+    }
+
+    /// Whether it may stand for election, its leader gone: with a table applied, of no
+    /// generation older than one it has heard of, a member of it or a voter, and not draining.
+    /// The control plane is told, as it judges whether an election can still pass (#890).
+    fn may_stand(&self) -> bool {
+        // A voter stands too, member or not: one the table took out while it was cut off may
+        // be, with others like it, all that is left of a majority of the voting set.
+        !self.outdated()
+            && self.committed.as_ref().is_some_and(|table| {
+                (table.has_member(self.id) || self.voters().contains(&self.id))
+                    && !table.is_draining(self.id)
+            })
     }
 
     /// Whether it has heard of a generation later than its latest table's: its voting set is
@@ -2985,19 +2989,30 @@ impl<V: Held> Node<V> {
                     self.granted_at = now;
                 }
             }
-            Message::Probe { life, round } => out.push((
-                from,
-                Message::Report {
-                    life,
-                    round,
-                    committed: self.committed_stamp(),
-                    voting: self
-                        .committed
-                        .as_ref()
-                        .map(|table| table.voting.clone())
-                        .unwrap_or_default(),
-                },
-            )),
+            Message::Probe { life, round } => {
+                let voting = self
+                    .committed
+                    .as_ref()
+                    .map(|table| table.voting.clone())
+                    .unwrap_or_default();
+                let accepted_voting = self
+                    .accepted
+                    .as_ref()
+                    .map_or_else(|| voting.clone(), |table| table.voting.clone());
+                out.push((
+                    from,
+                    Message::Report {
+                        life,
+                        round,
+                        committed: self.committed_stamp(),
+                        voting,
+                        accepted: self.accepted_stamp(),
+                        accepted_voting,
+                        leads: self.is_leader(),
+                        may_stand: self.may_stand(),
+                    },
+                ));
+            }
             Message::Report { .. } => {}
             Message::JoinCluster { address } => {
                 if self.is_leader() {
@@ -9578,6 +9593,119 @@ mod tests {
         }
         assert!(node.is_leader());
         node.committed().unwrap().clone()
+    }
+
+    /// What `node` answers the control plane's question at `now`: the tables it has applied and
+    /// accepted, each with its voting set, and whether it leads and may stand.
+    fn answers(node: &mut Node, now: Time) -> (Stamp, Vec<NodeId>, Stamp, Vec<NodeId>, bool, bool) {
+        let control = 1_000;
+        let out = node.receive_built(control, Message::Probe { life: 1, round: 7 }, now);
+        let reports: Vec<_> = out
+            .into_iter()
+            .filter_map(|(to, message)| match message {
+                Message::Report {
+                    life: 1,
+                    round: 7,
+                    committed,
+                    voting,
+                    accepted,
+                    accepted_voting,
+                    leads,
+                    may_stand,
+                } if to == control => Some((
+                    committed,
+                    voting,
+                    accepted,
+                    accepted_voting,
+                    leads,
+                    may_stand,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        reports.into_iter().next().unwrap()
+    }
+
+    /// A follower tells the control plane the table it has accepted beside the one it has
+    /// applied, each with its voting set: an election needs a majority of both (#890).
+    #[test]
+    fn a_follower_reports_the_table_it_has_accepted_beside_the_one_applied() {
+        let mut node = Node::new(2, address(2), config(), [1, 3]);
+        let first = table::first(&named(&[1, 2, 3]), 3, 2, 1);
+        let _ = node.receive_built(
+            1,
+            Message::TableReply {
+                table: first.clone(),
+            },
+            ms(1),
+        );
+        assert_eq!(
+            answers(&mut node, ms(2)),
+            (
+                first.stamp(),
+                vec![1, 2, 3],
+                first.stamp(),
+                vec![1, 2, 3],
+                false,
+                true
+            )
+        );
+        let mut step = first.clone();
+        step.version += 1;
+        step.voting = vec![1, 2];
+        let _ = node.receive_built(
+            1,
+            Message::Publish {
+                table: step.clone(),
+            },
+            ms(3),
+        );
+        assert_eq!(node.accepted(), step.stamp());
+        assert_eq!(
+            answers(&mut node, ms(4)),
+            (
+                first.stamp(),
+                vec![1, 2, 3],
+                step.stamp(),
+                vec![1, 2],
+                false,
+                true
+            )
+        );
+    }
+
+    /// A pod draining tells the control plane it may not stand, as it never does; one not
+    /// draining, a voter of the same table, that it may.
+    #[test]
+    fn a_draining_pod_reports_it_may_not_stand() {
+        let mut table = table::first(&named(&[1, 2, 3]), 3, 2, 1);
+        table.draining = vec![3];
+        for (id, may_stand) in [(3, false), (2, true)] {
+            let peers = [1, 2, 3].into_iter().filter(|peer| *peer != id);
+            let mut node = Node::new(id, address(id), config(), peers);
+            let _ = node.receive_built(
+                1,
+                Message::TableReply {
+                    table: table.clone(),
+                },
+                ms(1),
+            );
+            let (.., leads, says) = answers(&mut node, ms(2));
+            assert!(!leads);
+            assert_eq!(says, may_stand, "pod {id}");
+        }
+    }
+
+    /// A leader tells the control plane it leads.
+    #[test]
+    fn a_leader_reports_it_leads() {
+        let (mut node, mut committed) = five_without_4_and_5();
+        drive_with_2_and_3(&mut node, ms(1), ms(1_500), Time::MAX, &mut committed);
+        assert!(node.is_leader());
+        let (.., leads, may_stand) = answers(&mut node, ms(1_510));
+        assert!(leads);
+        assert!(may_stand);
     }
 
     /// Pod 1 leading five, pods 4 and 5 never heard: the voting set comes down one member a
