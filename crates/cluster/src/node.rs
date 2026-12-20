@@ -2895,6 +2895,15 @@ impl<V: Held> Node<V> {
             }
             Message::TableReply { table } => {
                 if table.stamp() > self.committed_stamp() {
+                    // Committed in a later term than its own, the table says that term was won,
+                    // whichever pod tells it: it takes the term, following nobody until the
+                    // winner beats. A leader in an older term leading on would publish tables
+                    // numbered below the one it applies.
+                    if table.term > self.term {
+                        self.term = table.term;
+                        self.step_down();
+                        self.leader = None;
+                    }
                     self.apply(Arc::new(table), now, &mut out);
                 }
             }
@@ -9043,9 +9052,26 @@ mod tests {
     fn behind_a_whole_copy_all_of_it_gone_every_key_changed_is_kept_for_its_repair() {
         let (mut owner, _, sent, _) = paced_owner_of(&[1, 2], 4, 6, 40);
         let _ = agreed(&mut owner, sent, ms(1));
-        // Its two parts gone at the pace, neither answered.
+        // Its two parts gone at the pace, neither answered; pod 2 heard all the while, as a
+        // replica answering no copy still beats: else the owner, the one voter, elects itself
+        // and takes out the pod it does not hear.
         for at in 2..100 {
-            let _ = owner.tick(ms(at));
+            let now = ms(at);
+            let _ = owner.tick(now);
+            if at % 10 == 0 {
+                let beat = Message::Heartbeat {
+                    term: 1,
+                    leader: None,
+                    committed: (1, 1),
+                    fresh: false,
+                    sent: now,
+                    wall: 0,
+                    hears: vec![(1, now)],
+                    leased: true,
+                    lacking: Vec::new(),
+                };
+                let _ = owner.receive_built(2, beat, now);
+            }
         }
         let Some(shard) = owned_by_1(&owner).into_iter().find(|shard| {
             owner
@@ -10502,6 +10528,120 @@ mod tests {
             "term {}",
             node.term()
         );
+    }
+
+    /// A leader given a table committed in a later term — the voters elected another while
+    /// their heartbeats to it were lost, and a pod that does not vote tells it first — takes
+    /// that term and stands down. Leading on in its own, it would publish tables numbered
+    /// below the one it has applied, which no pod in the later term takes.
+    #[test]
+    fn a_leader_given_a_table_of_a_later_term_stands_down() {
+        let mut node = Node::new(1, address(1), config(), [2, 3, 4]);
+        let first = table::first(&named(&[1, 2, 3, 4]), 4, 2, 1);
+        assert_eq!(first.voting, [1, 2, 3]);
+        let _ = node.receive_built(2, Message::TableReply { table: first }, ms(1));
+        // Pods 2, 3 and 4 grant and accept whatever it asks, and hear it, until it leads with
+        // a table of its own committed.
+        let mut now = ms(1);
+        while now < ms(3_000) && !(node.is_leader() && node.committed_stamp().0 == node.term()) {
+            now += ms(10);
+            let mut queue = node.tick(now);
+            for peer in [2, 3, 4] {
+                let beat = Message::Heartbeat {
+                    term: node.term(),
+                    leader: node.is_leader().then_some(1),
+                    committed: node.committed_stamp(),
+                    fresh: false,
+                    sent: now,
+                    wall: 0,
+                    hears: vec![(1, now), (2, now), (3, now), (4, now)],
+                    leased: true,
+                    lacking: Vec::new(),
+                };
+                queue.extend(node.receive_built(peer, beat, now));
+            }
+            while let Some((to, message)) = queue.pop() {
+                let answer = match message {
+                    Message::PreVote { term, .. } => Message::PreVoteReply {
+                        term,
+                        granted: true,
+                    },
+                    Message::StartJoin { term, .. } => Message::Join { term },
+                    Message::Publish { table } => Message::PublishAck {
+                        stamp: table.stamp(),
+                    },
+                    Message::PublishChanges { changes, .. } => Message::PublishAck {
+                        stamp: (changes.term, changes.version),
+                    },
+                    _ => continue,
+                };
+                queue.extend(node.receive_built(to, answer, now));
+            }
+        }
+        let led = node.term();
+        assert!(
+            node.is_leader() && node.committed_stamp().0 == led,
+            "it never led"
+        );
+        // The voters' last heartbeats still hold its lease; pod 4 gives it a table committed in
+        // the next term, one taking in pod 5, which it does not hear.
+        let mut later = node.committed().cloned().expect("it leads with a table");
+        later.term = led + 1;
+        later.version += 2;
+        later.members.insert(5, address(5));
+        let applied = later.stamp();
+        let mut sent = node.receive_built(4, Message::TableReply { table: later }, now + ms(1));
+        for at in 1..=10 {
+            sent.extend(node.tick(now + ms(at * 5)));
+        }
+        assert_eq!(node.committed_stamp(), applied);
+        assert!(!node.is_leader(), "it led on in term {led}");
+        assert!(node.term() >= applied.0, "term {}", node.term());
+        let below: Vec<Stamp> = sent
+            .iter()
+            .filter_map(|(_, message)| match message {
+                Message::Publish { table } => Some(table.stamp()),
+                Message::PublishChanges { changes, .. } => Some((changes.term, changes.version)),
+                _ => None,
+            })
+            .filter(|stamp| *stamp < applied)
+            .collect();
+        assert!(below.is_empty(), "published {below:?} below {applied:?}");
+        assert!(
+            node.accepted_table()
+                .is_some_and(|table| table.stamp() >= applied),
+            "accepted {:?}",
+            node.accepted_table().map(Table::stamp)
+        );
+    }
+
+    /// A follower given a table committed in a later term takes the term and follows nobody
+    /// until the winner's heartbeat: the leader of its old term leads nothing in the new one,
+    /// and heard on, would have it refuse pre-votes while that pod leads on unaware.
+    #[test]
+    fn a_follower_given_a_table_of_a_later_term_follows_nobody_until_the_winner_is_heard() {
+        let mut node = member();
+        let beat = |term: u64, leader: NodeId, now: Time| Message::Heartbeat {
+            term,
+            leader: Some(leader),
+            committed: (term, 1),
+            fresh: false,
+            sent: now,
+            wall: 0,
+            hears: vec![(1, now), (2, now), (3, now)],
+            leased: true,
+            lacking: Vec::new(),
+        };
+        let _ = node.receive_built(1, beat(1, 1, ms(2)), ms(2));
+        assert_eq!((node.term(), node.leader), (1, Some(1)));
+        let mut later = node.committed().cloned().expect("it holds a table");
+        later.term = 2;
+        later.version = 3;
+        let _ = node.receive_built(3, Message::TableReply { table: later }, ms(3));
+        assert_eq!((node.term(), node.leader), (2, None));
+        assert!(!node.hears_leader(ms(4)));
+        let _ = node.receive_built(3, beat(2, 3, ms(5)), ms(5));
+        assert_eq!((node.term(), node.leader), (2, Some(3)));
     }
 
     /// A pod can accept a table that leaves it out, one that was never committed, and then win
