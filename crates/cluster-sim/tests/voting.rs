@@ -1,7 +1,8 @@
 //! Changing the voting set: one member a table, each step once the last has spread, so that a
 //! pod still on an older table always hears of the newer one through a pod that backs its
 //! lease, and two owners serve no longer than after any other change (#888,
-//! `membership-design.md`).
+//! `membership-design.md`); and a crash mid-step that leaves no election able to pass has the
+//! control plane form the cluster again at once (#890).
 
 #![allow(
     clippy::unwrap_used,
@@ -19,6 +20,12 @@ const SEEDS: std::ops::RangeInclusive<u64> = 1..=5;
 
 /// How long the cut lasts: two owners for as long as it would be a split without end.
 const CUT: Time = ms(10_000);
+
+/// How long forming again may take once no election can pass: the control plane's question
+/// answered by every pod, a naming, an election, and the leases after, about a second; or, a
+/// leader left unable to commit, `silence` more for it to step down. Before, the control plane
+/// waited for the draining pod's grace, 30 s (#890).
+const FORMED: Time = ms(5_000);
 
 fn shape(pods: usize) -> Shape {
     Shape {
@@ -130,6 +137,104 @@ fn commit_without(world: &mut World, leader: NodeId, side: &[NodeId], bridge: No
         "seed {seed}: the change never committed"
     );
     cut_apart(world, side, &[bridge]);
+}
+
+/// A cluster of three, every link from the leader slow enough that a table it publishes is
+/// caught in flight: the leader, the pod that is to stay and the one that is to drain.
+fn three(seed: u64) -> (World, NodeId, NodeId, NodeId) {
+    let (mut world, pods) = scenario::cluster(seed, shape(3));
+    let leader = world.leader().unwrap();
+    let others: Vec<NodeId> = pods.iter().copied().filter(|pod| *pod != leader).collect();
+    for other in &others {
+        world.set_link(leader, *other, slow());
+    }
+    (world, leader, others[0], others[1])
+}
+
+/// Has `drains` drain, and runs until `leader` has the step from three voters to two in
+/// flight.
+fn until_step_to_two(world: &mut World, leader: NodeId, drains: NodeId, seed: u64) {
+    world.drain(drains);
+    let step = until_voting_change_in_flight(world, leader, ms(5_000))
+        .unwrap_or_else(|| panic!("seed {seed}: no voting change"));
+    assert_eq!(step.len(), 2, "seed {seed}: {step:?}");
+}
+
+/// Every shard served again within [`FORMED`], the cluster formed again around those left.
+fn formed_again(world: &mut World, seed: u64) {
+    // Settled is a table the pods hold; served, a round trip on, their leases formed.
+    assert!(
+        world
+            .run_while_not(FORMED, |world| {
+                world.settled() && world.unserved_now().is_empty()
+            })
+            .is_some(),
+        "seed {seed}: not served again within {} ms",
+        FORMED / 1_000_000
+    );
+    assert_eq!(world.generation(), 2, "seed {seed}");
+    clean(world);
+    assert!(
+        world.stats.overlap_longest <= spread(world),
+        "seed {seed}: two owners for {} ms",
+        world.stats.overlap_longest / 1_000_000
+    );
+}
+
+/// Three voters, one draining: the leader crashes with the step from three voters to two in
+/// flight, which reaches the other two. They are most of the voting set applied, but the
+/// step's needs the leader, and the draining pod never stands: no election can pass, and the
+/// control plane forms the cluster again at once.
+#[test]
+fn a_crash_of_the_leader_mid_step_to_two_forms_again_at_once() {
+    for seed in SEEDS {
+        let (mut world, leader, _, drains) = three(seed);
+        until_step_to_two(&mut world, leader, drains, seed);
+        world.crash(leader);
+        formed_again(&mut world, seed);
+    }
+}
+
+/// The same, the step reaching only one of the two: nothing from the leader reaches the other
+/// from before the step, which learns the tables before it from the one that stays. Whichever
+/// holds the step, the other has no table later than the one applied: the draining pod never
+/// stands, and the pod that stays never has its vote, or needs the leader's.
+#[test]
+fn a_crash_of_the_leader_mid_step_to_two_reaching_one_of_the_others_forms_again_at_once() {
+    for seed in SEEDS {
+        for drains_missed in [true, false] {
+            let (mut world, leader, stays, drains) = three(seed);
+            let (missed, holds) = if drains_missed {
+                (drains, stays)
+            } else {
+                (stays, drains)
+            };
+            world.cut_one_way(leader, missed);
+            until_step_to_two(&mut world, leader, drains, seed);
+            let step = world.node(leader).unwrap().accepted();
+            world.crash(leader);
+            world.run_for(ms(100));
+            assert_eq!(world.node(holds).unwrap().accepted(), step, "seed {seed}");
+            assert!(
+                world.node(missed).unwrap().accepted() < step,
+                "seed {seed}: the step reached {missed}"
+            );
+            formed_again(&mut world, seed);
+        }
+    }
+}
+
+/// Three voters, one draining: the pod that stays crashes with the step from three voters to
+/// two in flight. The leader can commit nothing, the step needing the pod gone, and steps down
+/// within `silence`; then no election can pass, and the control plane forms the cluster again.
+#[test]
+fn a_crash_of_the_other_voter_mid_step_to_two_forms_again_once_the_leader_steps_down() {
+    for seed in SEEDS {
+        let (mut world, leader, stays, drains) = three(seed);
+        until_step_to_two(&mut world, leader, drains, seed);
+        world.crash(stays);
+        formed_again(&mut world, seed);
+    }
 }
 
 /// Five voters, two of them cut off from the leader and one more pod, the bridge between the

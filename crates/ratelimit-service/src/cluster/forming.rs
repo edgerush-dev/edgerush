@@ -557,6 +557,10 @@ mod tests {
                     round: *round,
                     committed,
                     voting: voting.to_vec(),
+                    accepted: committed,
+                    accepted_voting: voting.to_vec(),
+                    leads: false,
+                    may_stand: committed > (0, 0),
                 }),
                 _ => None,
             };
