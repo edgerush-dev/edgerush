@@ -83,9 +83,9 @@ pub struct ServiceStore {
     #[cfg_attr(feature = "schema", schemars(length(min = 1)))]
     pub seeds: Vec<String>,
     /// The number of shards keys are split into, fixed for the cluster's life: a pod of
-    /// another number does not join. 256 when left out.
+    /// another number does not join. 256 when left out, 4096 at most.
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 4096)))]
     pub shards: Option<u16>,
     /// Replicas each shard keeps beside its owner, as far as there are pods for them. 2 when
     /// left out.

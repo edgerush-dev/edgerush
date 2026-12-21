@@ -190,7 +190,7 @@ struct Sent {
     to: Option<Key>,
     /// Whether more parts follow it, as it said when first sent.
     more: bool,
-    /// What it carried when first sent, by the store's count.
+    /// What it carried when last sent, by the store's count.
     bytes: u64,
 }
 
@@ -2429,18 +2429,26 @@ impl<V: Held> Node<V> {
             let keys = sending.keys.as_ref();
             if !sending.sent.is_empty() && now.saturating_sub(sending.at) >= again {
                 sending.at = now;
-                for sent in &sending.sent {
+                for index in 0..sending.sent.len() {
+                    let Some(sent) = sending.sent.get(index).copied() else {
+                        break;
+                    };
                     // A part that covered no key covers none again.
                     let (entries, dropped, _) = match sent.to {
                         Some(to) => cut_range(held, keys, sent.after, Some(to), None),
                         None => (Vec::new(), Vec::new(), None),
                     };
+                    // Its keys as they are by now, so counted again.
+                    let bytes = part_bytes(&entries, &dropped);
                     let part = (sent.part, sent.more);
                     out.push((*replica, sending.part(*shard, part, entries, dropped)));
-                    self.paced_sent = self.paced_sent.saturating_add(sent.bytes);
-                    paced(&mut self.paced_until, now, sent.bytes, (rate, 1), slack);
+                    if let Some(sent) = sending.sent.get_mut(index) {
+                        sent.bytes = bytes;
+                    }
+                    self.paced_sent = self.paced_sent.saturating_add(bytes);
+                    paced(&mut self.paced_until, now, bytes, (rate, 1), slack);
                     let to = self.paced_to.entry(*replica).or_insert(0);
-                    paced(to, now, sent.bytes, (rate, share), slack);
+                    paced(to, now, bytes, (rate, share), slack);
                 }
             }
             let going = unanswered.entry(*replica).or_default();
@@ -2806,6 +2814,8 @@ impl<V: Held> Node<V> {
         let Some(before) = before else {
             return;
         };
+        // What the handoffs to each taker carry between them, by the store's count.
+        let mut handing: BTreeMap<NodeId, u64> = BTreeMap::new();
         for (index, entry) in table.shards.iter().enumerate() {
             let Ok(shard) = ShardId::try_from(index) else {
                 continue;
@@ -2829,7 +2839,13 @@ impl<V: Held> Node<V> {
                 let (entries, dropped) = self.split(shard, keys.into_iter());
                 // Each other replica as far as it said it holds the shard, with what changed
                 // since, so that the taker may go on from there; this pod, a replica from now,
-                // holds all it had, its copies last numbered so (#616).
+                // holds all it had, its copies last numbered so (#616). One whose keys would take
+                // the handoffs to the taker past a part between them is left out, and the taker
+                // copies it whole: they go at once, each in one message, on the stream heartbeats
+                // and tables go on, and one too long, or past what waits there, would be dropped
+                // with the last changes in it.
+                let handing = handing.entry(to).or_insert(0);
+                *handing = handing.saturating_add(part_bytes(&entries, &dropped));
                 let numbered = self.versions.get(&shard).copied().unwrap_or(1);
                 let dirty: Vec<Key> = self
                     .dirty
@@ -2848,17 +2864,24 @@ impl<V: Held> Node<V> {
                             return Some((replica, numbered, Vec::new()));
                         }
                         let acked = self.acked.get(&(shard, replica)).copied().unwrap_or(0);
-                        (acked > 0).then(|| {
-                            let mut keys: BTreeSet<Key> = self
-                                .unacked
-                                .get(&(shard, replica))
-                                .into_iter()
-                                .flat_map(Unacked::all)
-                                .copied()
-                                .collect();
-                            keys.extend(dirty.iter().copied());
-                            (replica, acked, keys.into_iter().collect())
-                        })
+                        if acked == 0 {
+                            return None;
+                        }
+                        let unacked = self.unacked.get(&(shard, replica));
+                        // At most: a key changed again since is counted twice.
+                        let most = unacked.map_or(0, Unacked::keys) + dirty.len();
+                        let with = handing.saturating_add(KEY_BYTES * most as u64);
+                        if most > 0 && with > self.config.part_bytes {
+                            return None;
+                        }
+                        let mut keys: BTreeSet<Key> = unacked
+                            .into_iter()
+                            .flat_map(Unacked::all)
+                            .copied()
+                            .collect();
+                        keys.extend(dirty.iter().copied());
+                        *handing = handing.saturating_add(KEY_BYTES * keys.len() as u64);
+                        Some((replica, acked, keys.into_iter().collect()))
                     })
                     .collect();
                 if let Some(old) = before.shards.get(usize::from(shard)) {
@@ -4125,7 +4148,7 @@ fn part_number(index: usize) -> u32 {
 type Parts<V> = Vec<(Vec<(Key, Kept<V>)>, Vec<Key>)>;
 
 /// The parts of a copy: its `entries` in order, then the keys `dropped`, each part at most
-/// `most` bytes by the store's count — a key dropped counting as the 8 bytes of its number —
+/// `most` bytes by the store's count — a key dropped counting as the bytes of its number —
 /// or one key if that one alone passes it; one part, empty, for none, as an empty copy still
 /// says how far the replica holds the shard.
 fn cut<V: Held>(entries: Vec<(Key, Kept<V>)>, dropped: Vec<Key>, most: u64) -> Parts<V> {
@@ -4145,7 +4168,7 @@ fn cut<V: Held>(entries: Vec<(Key, Kept<V>)>, dropped: Vec<Key>, most: u64) -> P
         }
     }
     for key in dropped {
-        room(8, &mut parts);
+        room(KEY_BYTES, &mut parts);
         if let Some((_, dropped)) = parts.last_mut() {
             dropped.push(key);
         }
@@ -6102,6 +6125,135 @@ mod tests {
             lacking.count(keys[2]),
             Some(4),
             "a part not taken as it came"
+        );
+    }
+
+    /// Keys dropped are cut by the bytes each takes, as every other count of them has it.
+    #[test]
+    fn keys_dropped_are_cut_at_their_own_size() {
+        let last = Message::<Counts>::Handoff {
+            shard: 0,
+            term: 1,
+            entries: Vec::new(),
+            dropped: (0..10).collect(),
+            part: 0,
+            more: false,
+            behind: Vec::new(),
+        };
+        let mut parts = Vec::new();
+        send_in_parts(&mut parts, 2, last, 4 * KEY_BYTES);
+        let cut: Vec<usize> = parts
+            .iter()
+            .map(|(_, part)| match part {
+                Message::Handoff { dropped, .. } => dropped.len(),
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(cut, [4, 4, 2]);
+    }
+
+    /// A part sent again carries its keys as they are by then, and is paced, and held against
+    /// the window, by what it carries then, not by what it carried first.
+    #[test]
+    fn a_part_sent_again_counts_what_it_carries_then() {
+        let (mut owner, _, sent) = owner_of_many_parts(9);
+        let carried = |out: &Outbox| -> u64 {
+            out.iter()
+                .map(|(_, message)| match message {
+                    Message::Replicate {
+                        entries, dropped, ..
+                    } => part_bytes(entries, dropped),
+                    _ => 0,
+                })
+                .sum()
+        };
+        assert_eq!(owner.paced_sent, carried(&sent));
+        let grown = Counts([(0, 1), (1, 1)].into_iter().collect());
+        for (_, message) in &sent {
+            if let Message::Replicate { entries, .. } = message {
+                for (key, _) in entries {
+                    owner.load(*key, grown.clone());
+                }
+            }
+        }
+        let before = owner.paced_sent;
+        let again = owner.tick(ms(2) + owner.config.cycle * PART_AGAIN);
+        assert!(carried(&again) > before, "not sent again, grown");
+        assert_eq!(owner.paced_sent - before, carried(&again));
+        assert_eq!(owner.unanswered().values().sum::<u64>(), carried(&again));
+    }
+
+    /// The handoffs one table has an owner send one taker name, of the other replicas' keys,
+    /// what fits a part beside the last changes, together: a replica whose keys do not fit is
+    /// left out, for the taker to copy whole, and one lacking nothing never is. All of them
+    /// wait in one queue to the taker, with heartbeats, and each goes in one message, which a
+    /// longer one would be dropped from whole.
+    #[test]
+    fn handoffs_name_no_more_of_other_replicas_keys_than_a_part_holds() {
+        let mut config = config();
+        config.shards = 16;
+        config.part_bytes = 10 * KEY_BYTES;
+        let first = table::first(&named(&[1, 2, 3]), 16, 2, 1);
+        let mut node = Node::new(2, address(2), config, [1, 3]);
+        let _ = node.receive_built(
+            1,
+            Message::TableReply {
+                table: first.clone(),
+            },
+            ms(1),
+        );
+        let shards: Vec<ShardId> = first.owned_by(2).take(3).collect();
+        assert_eq!(shards.len(), 3);
+        let mut moving = first;
+        moving.version = 2;
+        moving.moves = shards
+            .iter()
+            .map(|shard| handing(*shard, 3, moving.stamp()))
+            .collect();
+        let _ = node.receive_built(
+            1,
+            Message::TableReply {
+                table: moving.clone(),
+            },
+            ms(2),
+        );
+        // Of the third shard pod 1 lacks 4 keys, which fit beside the first's 6; of the
+        // second 6, which do not.
+        for (shard, lacks) in shards.iter().zip([6_u32, 6, 4]) {
+            let keys = (0..).filter(|key| shard_of(*key, 16) == *shard);
+            let keys: BTreeSet<Key> = keys.take(lacks as usize).collect();
+            let copy = (*shard, 1);
+            node.acked.insert(copy, 1);
+            node.unacked.remove(&copy);
+            node.unacked.entry(copy).or_default().add(2, ms(2), &keys);
+        }
+        let mut moved = moving;
+        for shard in &shards {
+            moved = table::moved(&moved, *shard, 3).unwrap();
+        }
+        moved.version = 3;
+        let out = node.receive_built(1, Message::TableReply { table: moved }, ms(3));
+        let named: Vec<(ShardId, Vec<(NodeId, usize)>)> = out
+            .iter()
+            .filter_map(|(to, message)| match message {
+                Message::Handoff { shard, behind, .. } if *to == 3 => {
+                    let mut named: Vec<_> = behind
+                        .iter()
+                        .map(|(replica, _, keys)| (*replica, keys.len()))
+                        .collect();
+                    named.sort_unstable();
+                    Some((*shard, named))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (shards[0], vec![(1, 6), (2, 0)]),
+                (shards[1], vec![(2, 0)]),
+                (shards[2], vec![(1, 4), (2, 0)]),
+            ]
         );
     }
 

@@ -265,7 +265,8 @@ pub enum Message<V> {
         /// On the last part, each other replica of the shard the old owner had heard from:
         /// the copy it said it holds every one up to, and the keys changed since that it has
         /// not said it holds, so that the taker, once the owner, may go on from where each
-        /// holds the shard rather than copy it whole (#616).
+        /// holds the shard rather than copy it whole (#616). One with more keys than there is
+        /// room for in a part is left out, and copied whole.
         behind: Vec<(NodeId, u64, Vec<Key>)>,
     },
     /// From an owner that took `shard` to a replica that holds it from the owner before as

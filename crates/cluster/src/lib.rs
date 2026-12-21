@@ -53,7 +53,7 @@ pub mod table;
 
 pub use authority::{Authority, Naming};
 pub use build::{Builder, Built, Work};
-pub use config::{Config, ConfigError};
+pub use config::{Config, ConfigError, SHARDS_MOST};
 pub use kept::{Held, Kept};
 pub use key::{KIND_BIT, Kind};
 pub use keys::DroppedShard;

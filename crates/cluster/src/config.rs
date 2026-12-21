@@ -66,6 +66,11 @@ pub struct Config {
     pub skew_warning: Time,
 }
 
+/// The most shards keys may be split into: a table names every one of them, and goes to a pod
+/// in one message, which the longest a pod takes must hold with room to spare, whatever the
+/// members and moves it names besides.
+pub const SHARDS_MOST: u16 = 4096;
+
 /// Why a config cannot be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
@@ -73,7 +78,7 @@ pub enum ConfigError {
     Heartbeat,
     /// `stop_serving` not more than a heartbeat, or not two heartbeats less than `silence`.
     StopServing,
-    /// No shards.
+    /// No shards, or more than [`SHARDS_MOST`].
     Shards,
     /// A cycle of nothing.
     Cycle,
@@ -127,7 +132,7 @@ impl Config {
         {
             return Err(ConfigError::StopServing);
         }
-        if self.shards == 0 {
+        if self.shards == 0 || self.shards > SHARDS_MOST {
             return Err(ConfigError::Shards);
         }
         if self.cycle == 0 {
@@ -158,7 +163,10 @@ mod tests {
         config.stop_serving = ms(400);
         config.shards = 0;
         assert_eq!(config.check(), Err(ConfigError::Shards));
-        config.shards = 256;
+        config.shards = SHARDS_MOST + 1;
+        assert_eq!(config.check(), Err(ConfigError::Shards));
+        config.shards = SHARDS_MOST;
+        assert_eq!(config.check(), Ok(()));
         config.part_bytes = 0;
         assert_eq!(config.check(), Err(ConfigError::PartBytes));
         config.part_bytes = 1;

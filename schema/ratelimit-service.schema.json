@@ -198,14 +198,14 @@
           "minItems": 1
         },
         "shards": {
-          "description": "The number of shards keys are split into, fixed for the cluster's life: a pod of\nanother number does not join. 256 when left out.",
+          "description": "The number of shards keys are split into, fixed for the cluster's life: a pod of\nanother number does not join. 256 when left out, 4096 at most.",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint16",
           "default": null,
-          "maximum": 65535,
+          "maximum": 4096,
           "minimum": 1
         },
         "silence_ms": {

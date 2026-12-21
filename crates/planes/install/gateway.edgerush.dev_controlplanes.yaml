@@ -172,7 +172,7 @@ spec:
                           Shards is how many shards the keys are split into, fixed while the
                           service is declared: a pod of another number would not join the others.
                         format: int32
-                        maximum: 65535
+                        maximum: 4096
                         minimum: 1
                         type: integer
                         x-kubernetes-validations:

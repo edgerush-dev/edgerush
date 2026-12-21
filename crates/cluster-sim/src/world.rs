@@ -970,9 +970,10 @@ impl World {
             },
         ) = both::as_store(&message)
         {
+            let named = both::as_store(&message).map_or(0, named_behind);
             let bytes = entries.iter().map(|(_, kept)| kept.bytes()).sum::<u64>()
-                + KEY_BYTES * dropped.len() as u64;
-            if bytes > self.config.part_bytes && entries.len() + dropped.len() > 1 {
+                + KEY_BYTES * (dropped.len() + named) as u64;
+            if bytes > self.config.part_bytes && entries.len() + dropped.len() + named > 1 {
                 self.stats.parts_over += 1;
             }
             if *more {
@@ -1533,7 +1534,15 @@ fn store_size<V: Held>(message: &StoreMessage<V>) -> u64 {
             entries: list,
             dropped,
             ..
-        } => entries(list, dropped),
+        } => entries(list, dropped) + KEY_BYTES * named_behind(message) as u64,
+        _ => 0,
+    }
+}
+
+/// The other replicas' keys a handoff names; none for any other message.
+fn named_behind<V>(message: &StoreMessage<V>) -> usize {
+    match message {
+        StoreMessage::Handoff { behind, .. } => behind.iter().map(|(_, _, keys)| keys.len()).sum(),
         _ => 0,
     }
 }

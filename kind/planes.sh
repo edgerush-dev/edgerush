@@ -258,7 +258,7 @@ pass "a rate-limiting service left to its defaults has three pods, 256 shards an
 admitted "a rate-limiting service of every field" "$(serving '{ replicas: 5, resources: { requests: { cpu: "2" }, limits: { memory: 16Gi } }, shards: 1024, copies: 1, forwarderDecides: false, maxKeyBytes: 8589934592 }')"
 refused "a rate-limiting service of no pods" "spec.rateLimiting.service.replicas" "$(serving '{ replicas: 0 }')"
 refused "a rate-limiting service of no shards" "spec.rateLimiting.service.shards" "$(serving '{ shards: 0 }')"
-refused "a rate-limiting service of more shards than a pod takes" "spec.rateLimiting.service.shards" "$(serving '{ shards: 65536 }')"
+refused "a rate-limiting service of more shards than a pod takes" "spec.rateLimiting.service.shards" "$(serving '{ shards: 4097 }')"
 refused "a rate-limiting service of fewer than no copies" "spec.rateLimiting.service.copies" "$(serving '{ copies: -1 }')"
 refused "a rate-limiting service whose keys may take nothing" "spec.rateLimiting.service.maxKeyBytes" "$(serving '{ maxKeyBytes: 0 }')"
 # `service_capped <memory> <maxKeyBytes>`: a rate-limiting service of that memory limit and
