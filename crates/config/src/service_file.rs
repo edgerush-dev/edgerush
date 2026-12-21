@@ -127,7 +127,9 @@ pub struct ServiceStore {
     /// for `stop_serving_ms` decides the key itself, from its copy, rather than forward the ask
     /// to an owner it cannot reach: so that an owner gone has its keys held to their limits
     /// while a replica takes over, the charges lost if another replica takes them. A replica
-    /// only, holding its own lease. True when left out.
+    /// only, holding its own lease, and for at most `silence_ms` and `election_jitter_ms` from
+    /// the first it so decides, by when a failover has named another owner. True when left
+    /// out.
     #[serde(default)]
     pub forwarder_decides: Option<bool>,
 }

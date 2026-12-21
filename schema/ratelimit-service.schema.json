@@ -161,7 +161,7 @@
           "minimum": 0
         },
         "forwarder_decides": {
-          "description": "Whether a pod a synchronous data plane asks about a key whose owner it has not heard\nfor `stop_serving_ms` decides the key itself, from its copy, rather than forward the ask\nto an owner it cannot reach: so that an owner gone has its keys held to their limits\nwhile a replica takes over, the charges lost if another replica takes them. A replica\nonly, holding its own lease. True when left out.",
+          "description": "Whether a pod a synchronous data plane asks about a key whose owner it has not heard\nfor `stop_serving_ms` decides the key itself, from its copy, rather than forward the ask\nto an owner it cannot reach: so that an owner gone has its keys held to their limits\nwhile a replica takes over, the charges lost if another replica takes them. A replica\nonly, holding its own lease, and for at most `silence_ms` and `election_jitter_ms` from\nthe first it so decides, by when a failover has named another owner. True when left\nout.",
           "type": [
             "boolean",
             "null"
