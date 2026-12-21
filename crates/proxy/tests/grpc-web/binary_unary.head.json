@@ -1,0 +1,9 @@
+{
+ "method": "POST",
+ "path": "/test.Echo/Unary",
+ "headers": {
+  "content-type": "application/grpc-web+proto",
+  "x-user-agent": "grpc-web-javascript/0.1",
+  "x-grpc-web": "1"
+ }
+}

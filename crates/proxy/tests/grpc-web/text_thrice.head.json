@@ -1,0 +1,10 @@
+{
+ "method": "POST",
+ "path": "/test.Echo/Thrice",
+ "headers": {
+  "content-type": "application/grpc-web-text",
+  "accept": "application/grpc-web-text",
+  "x-user-agent": "grpc-web-javascript/0.1",
+  "x-grpc-web": "1"
+ }
+}

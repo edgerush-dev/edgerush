@@ -155,6 +155,21 @@ impl tonic::server::ServerStreamingService<Bytes> for Scatter {
     }
 }
 
+/// Server streaming: the message back three times.
+struct Thrice;
+impl tonic::server::ServerStreamingService<Bytes> for Thrice {
+    type Response = Bytes;
+    type ResponseStream = Messages;
+    type Future = Boxed<Result<Response<Messages>, Status>>;
+    fn call(&mut self, request: Request<Bytes>) -> Self::Future {
+        Box::pin(async move {
+            let message = request.into_inner();
+            let messages: Messages = Box::pin(tokio_stream::iter(vec![Ok(message); 3]));
+            Ok(Response::new(messages))
+        })
+    }
+}
+
 /// Bidirectional: each message back as it comes.
 struct Mirror;
 impl tonic::server::StreamingService<Bytes> for Mirror {
@@ -189,6 +204,7 @@ impl tower_service::Service<http::Request<hyper::body::Incoming>> for Echo {
                 "/test.Echo/Slow" => grpc.unary(Slow, request).await,
                 "/test.Echo/Gather" => grpc.client_streaming(Gather, request).await,
                 "/test.Echo/Scatter" => grpc.server_streaming(Scatter, request).await,
+                "/test.Echo/Thrice" => grpc.server_streaming(Thrice, request).await,
                 "/test.Echo/Mirror" => grpc.streaming(Mirror, request).await,
                 _ => Status::unimplemented("no such method").into_http(),
             })
@@ -588,6 +604,11 @@ async fn the_gateways_own_answers_to_a_bridged_call_are_grpc_webs() {
                     Some("application/grpc-web-text")
                 );
                 assert_eq!(malformed.says("grpc-status"), Some("13"), "{version:?}");
+                // The gateway's own, not a backend's reading of a body cut short.
+                assert_eq!(
+                    malformed.says("grpc-message"),
+                    Some("the call's grpc-web text is not base64")
+                );
                 assert!(malformed.body.is_empty());
 
                 let mut late = BINARY.to_vec();
@@ -637,6 +658,188 @@ async fn only_a_rule_that_says_so_bridges_and_native_calls_are_untouched() {
             .await
             .unwrap();
             assert_eq!(unary.into_inner(), "native");
+        })
+        .await;
+}
+
+/// A request a real grpc-web client sent, recorded from it with its network stubbed out
+/// (`tests/grpc-web/`): grpc-web's own JavaScript client, text and binary, and
+/// connect-web's grpc-web transport. Each says `BytesValue { value: "hello" }`.
+struct Recorded {
+    path: String,
+    fields: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn recorded(name: &'static str) -> Recorded {
+    let at = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/grpc-web/");
+    let head: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(format!("{at}{name}.head.json")).unwrap()).unwrap();
+    Recorded {
+        path: head["path"].as_str().unwrap().to_owned(),
+        fields: head["headers"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, value)| (name.clone(), value.as_str().unwrap().to_owned()))
+            .collect(),
+        body: std::fs::read(format!("{at}{name}.body")).unwrap(),
+    }
+}
+
+/// What real grpc-web clients send is bridged to the server and answered in the form each
+/// asked for: its messages, as many as the method sends, and a status of OK in the
+/// trailers' frame. With `EDGERUSH_WRITE_GRPC_WEB_ANSWERS` naming a directory, each answer
+/// is written there, head and body, for the clients to read back.
+#[tokio::test]
+async fn real_grpc_web_clients_calls_are_bridged() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let front = proxy_with(upstream().await, ", grpc_web: true").await;
+            let message = [0x0a, 5, b'h', b'e', b'l', b'l', b'o'];
+            let write = std::env::var_os("EDGERUSH_WRITE_GRPC_WEB_ANSWERS");
+            for name in [
+                "binary_unary",
+                "text_unary",
+                "text_thrice",
+                "connect_unary",
+                "connect_thrice",
+            ] {
+                let call = recorded(name);
+                let fields: Vec<(&str, &str)> = call
+                    .fields
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect();
+                // The same call to a method that fails, for its status.
+                let failing = call.path.replace("Unary", "Fail").replace("Thrice", "Fail");
+                for (path, suffix) in [(call.path.as_str(), ""), (failing.as_str(), "_fail")] {
+                    let answer = web_call(
+                        front,
+                        http::Version::HTTP_11,
+                        path,
+                        &fields,
+                        call.body.clone(),
+                    )
+                    .await;
+                    assert_eq!(answer.status, 200, "{name}{suffix}");
+                    let text = name.starts_with("text");
+                    let content_type = answer.says("content-type").unwrap();
+                    assert_eq!(
+                        content_type.ends_with("-text"),
+                        text,
+                        "{name}: {content_type}"
+                    );
+                    if let Some(directory) = &write {
+                        let directory = std::path::Path::new(directory);
+                        let head: serde_json::Map<String, serde_json::Value> = answer
+                            .head
+                            .iter()
+                            .map(|(name, value)| (name.to_string(), value.to_str().unwrap().into()))
+                            .collect();
+                        std::fs::write(
+                            directory.join(format!("{name}{suffix}.head.json")),
+                            serde_json::to_vec(&head).unwrap(),
+                        )
+                        .unwrap();
+                        std::fs::write(
+                            directory.join(format!("{name}{suffix}.body")),
+                            &answer.body,
+                        )
+                        .unwrap();
+                    }
+                    if !suffix.is_empty() {
+                        assert_eq!(answer.says("grpc-status"), Some("5"), "{name}{suffix}");
+                        continue;
+                    }
+                    let body = if text {
+                        unbase64(&answer.body)
+                    } else {
+                        answer.body.to_vec()
+                    };
+                    let read = frames(&body);
+                    let messages: Vec<&[u8]> = read
+                        .iter()
+                        .filter(|(flag, _)| *flag == 0)
+                        .map(|(_, message)| &message[..])
+                        .collect();
+                    let times = if call.path.ends_with("Thrice") { 3 } else { 1 };
+                    assert_eq!(messages, vec![&message[..]; times], "{name}");
+                    let (flag, trailers) = read.last().unwrap();
+                    assert_eq!(*flag, 0x80, "{name}");
+                    assert!(
+                        String::from_utf8_lossy(trailers).contains("grpc-status:0\r\n"),
+                        "{name}"
+                    );
+                }
+            }
+        })
+        .await;
+}
+
+/// A text body found not to be base64 once its answer has begun ends the call `INTERNAL`
+/// in the trailers' frame, the only place left to say it, as the gateway ends any call
+/// whose upstream failed part way.
+#[tokio::test]
+async fn a_text_body_found_malformed_after_the_answer_began_ends_the_call_internal() {
+    use http_body_util::{BodyExt, StreamBody};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let front = proxy_with(upstream().await, ", grpc_web: true").await;
+            let stream = tokio::net::TcpStream::connect(front).await.unwrap();
+            let (mut sender, connection) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                    .await
+                    .unwrap();
+            tokio::spawn(connection);
+            let (pieces, piece) =
+                tokio::sync::mpsc::channel::<Result<http_body::Frame<Bytes>, Infallible>>(4);
+            let body = StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(piece));
+            let request = http::Request::post(format!("http://{front}/test.Echo/Mirror"))
+                .header("content-type", "application/grpc-web-text")
+                .header("accept", "application/grpc-web-text")
+                .body(body)
+                .unwrap();
+            pieces
+                .send(Ok(http_body::Frame::data(Bytes::from(base64(&frame(
+                    b"one",
+                ))))))
+                .await
+                .unwrap();
+            let response = within(sender.send_request(request)).await.unwrap();
+            assert_eq!(response.status(), 200);
+            let mut answer = response.into_body();
+            // The first message's echo: the answer has begun.
+            let first = within(answer.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap();
+            assert_eq!(frames(&unbase64(&first)), [(0, b"one".to_vec())]);
+            pieces
+                .send(Ok(http_body::Frame::data(Bytes::from_static(b"@@@@"))))
+                .await
+                .unwrap();
+            let mut rest = Vec::new();
+            while let Some(frame) = within(answer.frame()).await {
+                match frame {
+                    Ok(frame) => {
+                        if let Ok(data) = frame.into_data() {
+                            rest.extend_from_slice(&data);
+                        }
+                    }
+                    Err(error) => panic!("the answer was cut, not ended: {error}"),
+                }
+            }
+            let read = frames(&unbase64(&rest));
+            let (flag, trailers) = read.last().expect("a trailers' frame");
+            assert_eq!(*flag, 0x80);
+            let trailers = String::from_utf8_lossy(trailers);
+            assert!(trailers.contains("grpc-status:13\r\n"), "{trailers}");
         })
         .await;
 }

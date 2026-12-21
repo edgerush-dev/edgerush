@@ -4,3 +4,4 @@
 # Test corpora are wire bytes: a CRLF in one is the case under test, not a line ending.
 crates/proxy/tests/corpus/** -text
 fuzz/seeds/** -text
+crates/proxy/tests/grpc-web/** -text
