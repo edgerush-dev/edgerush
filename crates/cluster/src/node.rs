@@ -403,6 +403,10 @@ pub struct Node<V> {
     /// replaces them: changes copied to nobody, which a replica it goes on from, should it take
     /// the shard, lacks, and is sent as a repair.
     decided: BTreeMap<ShardId, BTreeSet<Key>>,
+    /// As replica: for each owner it decided keys of from its copy, when it last heard that
+    /// owner, as of then, and when it first so decided since: it decides them for at most a
+    /// failover's length from that first ([`update_copy`](Self::update_copy)).
+    deciding: BTreeMap<NodeId, (Option<Time>, Time)>,
     /// As taker: each owner's last changes of a shard coming in parts, by the shard and that
     /// owner: their shard term and the number of the part that comes next in turn.
     handing_in: BTreeMap<(ShardId, NodeId), (u64, u32)>,
@@ -518,6 +522,7 @@ impl<V: Held> Node<V> {
             handed_behind: BTreeMap::new(),
             beyond: BTreeMap::new(),
             decided: BTreeMap::new(),
+            deciding: BTreeMap::new(),
             handing_in: BTreeMap::new(),
             announced: BTreeMap::new(),
             awaiting: BTreeMap::new(),
@@ -753,10 +758,11 @@ impl<V: Held> Node<V> {
     /// Updates its copy of `key` as [`update`](Self::update) updates an owner's, if its table
     /// names it a replica of the key's shard, it holds its lease, and it has not heard the
     /// shard's owner within `stop_serving` — by when an owner dead, or cut off from the
-    /// majority, has stopped serving: for a mode that decides a key from a copy while its owner
-    /// is failed over. What `change` changes is copied to nobody, and lost if another replica
-    /// takes the shard; should this one, it sends it to the replicas it goes on from. `None`,
-    /// and nothing called, otherwise.
+    /// majority, has stopped serving — for at most `silence` and `election_jitter` from the
+    /// first it so decided since it last heard that owner: for a mode that decides a key from a
+    /// copy while its owner is failed over. What `change` changes is copied to nobody, and lost
+    /// if another replica takes the shard; should this one, it sends it to the replicas it goes
+    /// on from. `None`, and nothing called, otherwise.
     pub fn update_copy<R>(
         &mut self,
         key: Key,
@@ -773,6 +779,24 @@ impl<V: Held> Node<V> {
         {
             return None;
         }
+        // For at most a failover's length from the first it decided since it last heard the
+        // owner: as long as a pod waits for a leader gone before it stands, by when a
+        // failover has named another owner. One still named is mostly an owner the leader hears
+        // and this replica does not, serving its keys meanwhile: decided here too, they would
+        // be admitted twice for as long as that lasted.
+        let last = self.heard.get(&owner).map(|heard| heard.at);
+        let since = match self.deciding.get(&owner) {
+            Some((heard, since)) if *heard == last => *since,
+            _ => now,
+        };
+        let failover = self
+            .config
+            .silence
+            .saturating_add(self.config.election_jitter);
+        if now.saturating_sub(since) > failover {
+            return None;
+        }
+        self.deciding.insert(owner, (last, since));
         let wall = self.wall(now);
         let held = self.data.len();
         let (result, _) = self.data.change(shard, key, |kept| change(kept, wall));
@@ -1040,6 +1064,7 @@ impl<V: Held> Node<V> {
             self.leaseless.remove(&peer);
             self.skews.remove(&peer);
             self.accepted_by.remove(&peer);
+            self.deciding.remove(&peer);
         }
     }
 
@@ -8070,6 +8095,99 @@ mod tests {
         // Cut off: no lease.
         assert_eq!(node.update_copy(key, ms(900), add), None, "cut off");
         assert_eq!(node.count(key), Some(1));
+    }
+
+    /// A replica decides from its copy for at most `silence` and `election_jitter` from the
+    /// first it decides, its owner unheard, by when a failover has named another owner: one
+    /// still named is heard by the others, and serves its keys. Heard again, then unheard past
+    /// `stop_serving`, the owner's keys are decided afresh, for as long again.
+    #[test]
+    fn a_replica_decides_from_its_copy_for_at_most_a_failovers_length() {
+        let mut node = member();
+        let table = node.committed().cloned().unwrap();
+        let shard = (0..4).find(|shard| table.owner(*shard) == Some(1)).unwrap();
+        assert!(table.shards[usize::from(shard)].replicas.contains(&2));
+        let key = key_in(shard);
+        // Pod 3 heard every 300 ms, holding this pod's lease throughout.
+        let beat = |node: &mut Node, from: NodeId, at: Time| {
+            let beat = Message::Heartbeat {
+                term: 1,
+                leader: Some(1),
+                committed: node.committed_stamp(),
+                fresh: false,
+                sent: at,
+                wall: 0,
+                hears: vec![(1, at), (2, at), (3, at)],
+                leased: true,
+                lacking: Vec::new(),
+            };
+            let _ = node.receive_built(from, beat, at);
+        };
+        beat(&mut node, 1, ms(5));
+        beat(&mut node, 3, ms(5));
+        beat(&mut node, 3, ms(300));
+        assert_eq!(
+            node.update_copy(key, ms(420), decide),
+            Some(()),
+            "the first"
+        );
+        beat(&mut node, 3, ms(600));
+        beat(&mut node, 3, ms(900));
+        beat(&mut node, 3, ms(1_200));
+        assert_eq!(
+            node.update_copy(key, ms(1_220), decide),
+            Some(()),
+            "800 ms on"
+        );
+        assert_eq!(
+            node.update_copy(key, ms(1_221), decide),
+            None,
+            "past `silence` and `election_jitter` from the first"
+        );
+        assert_eq!(node.count(key), Some(2));
+        beat(&mut node, 1, ms(1_300));
+        beat(&mut node, 3, ms(1_300));
+        assert_eq!(node.update_copy(key, ms(1_310), decide), None, "heard");
+        beat(&mut node, 3, ms(1_600));
+        assert_eq!(node.update_copy(key, ms(1_705), decide), Some(()), "afresh");
+        beat(&mut node, 3, ms(1_900));
+        beat(&mut node, 3, ms(2_200));
+        beat(&mut node, 3, ms(2_500));
+        assert_eq!(node.update_copy(key, ms(2_505), decide), Some(()));
+        assert_eq!(node.update_copy(key, ms(2_506), decide), None);
+        assert_eq!(node.count(key), Some(4));
+    }
+
+    /// When a replica first decided an owner's keys from its copy goes with that owner, once
+    /// no table names it and it has gone unheard for two silences.
+    #[test]
+    fn when_a_replica_first_decided_an_owners_keys_goes_with_that_owner() {
+        let mut node = member();
+        owner_1_unheard(&mut node);
+        let table = node.committed().cloned().unwrap();
+        let shard = (0..4).find(|shard| table.owner(*shard) == Some(1)).unwrap();
+        assert_eq!(node.update_copy(key_in(shard), ms(420), decide), Some(()));
+        assert!(node.deciding.contains_key(&1), "not kept");
+        // Pod 1 taken out, its shards failed over.
+        let mut out = table.clone();
+        out.members.remove(&1);
+        out.voting.retain(|member| *member != 1);
+        for entry in &mut out.shards {
+            if entry.owner == Some(1) {
+                entry.owner = Some(3);
+                entry.term += 1;
+            }
+            entry
+                .replicas
+                .retain(|replica| *replica != 1 && Some(*replica) != entry.owner);
+        }
+        out.version += 1;
+        let _ = node.receive_built(3, Message::TableReply { table: out }, ms(421));
+        let _ = (5..=25).flat_map(|at| node.tick(ms(at * 100))).count();
+        assert!(
+            !node.deciding.contains_key(&1),
+            "kept for an owner forgotten"
+        );
     }
 
     /// A taker the table names the owner of a shard moved to it by plan serves it only once it

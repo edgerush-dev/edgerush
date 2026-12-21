@@ -86,8 +86,9 @@ impl Decider {
 
     /// Whether a request from a data plane it would forward it decides itself from its copy,
     /// as the owner would, when its table names it a replica of the key's shard, it holds its
-    /// lease and it has not heard the owner for `stop_serving` (`Node::update_copy`): so
-    /// that an owner gone has its keys held to their limits while it is failed over.
+    /// lease and it has not heard the owner for `stop_serving`, for at most `silence` and
+    /// `election_jitter` from the first it so decides (`Node::update_copy`): so that an owner
+    /// gone has its keys held to their limits while it is failed over.
     pub const fn set_forwarder_decides(&mut self, decides: bool) {
         self.forwarder_decides = decides;
     }

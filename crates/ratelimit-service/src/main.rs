@@ -61,7 +61,8 @@
 //! planes' cycle the batch says, forwards the entries of keys another pod owns to it and
 //! relays its answers back. The synchronous mode forwards a request for a key not its own to
 //! the key's owner, which a replica holding its lease decides itself, from its copy, while the
-//! owner is unheard, unless `store.forwarder_decides` says not.
+//! owner is unheard, for as long as a failover takes at most, unless `store.forwarder_decides`
+//! says not.
 //!
 //! `tls`'s files, relative to the config file's directory unless absolute, are read again
 //! every second, and serve the service with mutual TLS (`edgerush_ratelimit_service::secure`):
