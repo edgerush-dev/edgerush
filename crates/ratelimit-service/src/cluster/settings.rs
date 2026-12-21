@@ -11,7 +11,7 @@
 //! parts go unanswered, and how fast whole copies go, are the service's to fix, not the file's.
 
 use super::pod::CLIENTS;
-use edgerush_cluster::{Config, ConfigError, NodeId, Time, ms};
+use edgerush_cluster::{Config, ConfigError, NodeId, SHARDS_MOST, Time, ms};
 use edgerush_config::{STORE_MOST_MS, ServiceFile};
 use std::net::{IpAddr, SocketAddr};
 
@@ -66,8 +66,8 @@ pub enum SettingsError {
         /// `store.silence_ms`.
         silence: u64,
     },
-    /// No shards.
-    #[error("`store.shards`: a number of shards, at least 1")]
+    /// No shards, or more than a table names in one message.
+    #[error("`store.shards`: a number of shards, from 1 to {SHARDS_MOST}")]
     Shards,
     /// Copies sent without end.
     #[error("`store.cycle_ms`: a number of milliseconds, at least 1")]
@@ -284,6 +284,7 @@ mod tests {
             ("heartbeat_ms: 0", SettingsError::Heartbeat),
             ("cycle_ms: 0", SettingsError::Cycle),
             ("shards: 0", SettingsError::Shards),
+            ("shards: 4097", SettingsError::Shards),
             // A buffer short of two heartbeats, and a stop no longer than a heartbeat.
             (
                 "stop_serving_ms: 401",
@@ -320,6 +321,7 @@ mod tests {
         let edge = |store: &str| file(ADDRESS, Some(&format!("{SEEDED}, {store}")));
         assert!(settings(&edge("skew_warning_ms: 3600000"), 1, None).is_ok());
         assert!(settings(&edge("stop_serving_ms: 400"), 1, None).is_ok());
+        assert!(settings(&edge("shards: 4096"), 1, None).is_ok());
     }
 
     #[test]

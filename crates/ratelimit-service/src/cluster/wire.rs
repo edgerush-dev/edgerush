@@ -3151,6 +3151,76 @@ mod tests {
         assert!(encoded <= crate::grpc::MAX_MESSAGE, "{encoded} bytes");
     }
 
+    /// A handoff's last part naming as many of another replica's keys as the store lets it
+    /// is one message a receiver takes, and comes through whole.
+    #[test]
+    fn a_handoff_naming_the_most_keys_fits_what_a_receiver_takes() {
+        let most = edgerush_cluster::Config::defaults().part_bytes;
+        let keys = (0..most / edgerush_cluster::KEY_BYTES)
+            .map(|key| Key::MAX - Key::from(key))
+            .collect();
+        let handoff: Message<SyncValue> = Message::Handoff {
+            shard: u16::MAX,
+            term: u64::MAX,
+            entries: Vec::new(),
+            dropped: Vec::new(),
+            part: u32::MAX,
+            more: false,
+            behind: vec![(u64::MAX, u64::MAX, keys)],
+        };
+        let Outgoing::Coordinate(sent) = wire(2, handoff.clone()) else {
+            panic!("a handoff goes on the coordination stream");
+        };
+        let encoded = Bytes::from(sent.encode_to_vec());
+        assert!(encoded.len() <= crate::grpc::MAX_MESSAGE);
+        let mut joining = Joining::new(crate::grpc::MAX_MESSAGE);
+        let whole = pieces(encoded, PIECE)
+            .iter()
+            .find_map(|piece| joining.take(piece).unwrap())
+            .unwrap();
+        let decoded = ToPeer::decode(whole.as_slice()).unwrap();
+        assert_eq!(from_peer(decoded), Ok((2, handoff)));
+    }
+
+    /// A table of the most shards a store takes, eight copies of each, every shard moving and
+    /// every number at its longest, is one message a receiver takes: a longer one would never
+    /// reach a pod, however often it was sent.
+    #[test]
+    fn a_table_of_the_most_shards_fits_what_a_receiver_takes() {
+        let shards = edgerush_cluster::SHARDS_MOST;
+        let id = u64::MAX;
+        let table = edgerush_cluster::table::Table {
+            term: id,
+            version: id,
+            members: (0..100)
+                .map(|member| (id - member, "a".repeat(253)))
+                .collect(),
+            voting: vec![id; 100],
+            draining: vec![id; 100],
+            shards: (0..shards)
+                .map(|_| edgerush_cluster::table::Shard {
+                    owner: Some(id),
+                    replicas: vec![id; 8],
+                    term: id,
+                })
+                .collect(),
+            moves: (0..shards)
+                .map(|shard| edgerush_cluster::table::Move {
+                    shard,
+                    to: id,
+                    replacing: Some(id),
+                    from: (id, id),
+                })
+                .collect(),
+        };
+        let Outgoing::Coordinate(sent) = wire(id, Message::<SyncValue>::TableReply { table })
+        else {
+            panic!("a table goes on the coordination stream");
+        };
+        let encoded = sent.encoded_len();
+        assert!(encoded <= crate::grpc::MAX_MESSAGE, "{encoded} bytes");
+    }
+
     /// A list of keys goes two words a key, so one of an odd number of words is refused:
     /// a key would be cut in half.
     #[test]
