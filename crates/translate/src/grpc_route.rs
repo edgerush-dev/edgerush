@@ -100,6 +100,10 @@ pub(crate) fn translated(
                     ),
                     timeouts: None,
                     retry: None,
+                    // Never by a GRPCRoute alone: a rule asks for the bridge through a
+                    // `Filter` (04 §4), so that a service exposed as gRPC is not also
+                    // exposed as grpc-web unasked.
+                    grpc_web: false,
                 }),
                 redirect: None,
                 paths: None,

@@ -462,6 +462,9 @@ pub(crate) enum Answer {
     /// The request's body could not be read: the client's fault, found once the request
     /// had gone upstream, and not the upstream failing.
     BadBody,
+    /// A bridged grpc-web call's body, in the text form, was not base64
+    /// ([03 §5](../../docs/03-data-plane.md)): the client's fault, as [`Self::BadBody`].
+    GrpcWebMalformed,
     /// The request's body stopped arriving for longer than its idle bound, while it was
     /// being waited on ([14 §8](../../docs/14-downstream-server.md)).
     BodyTimedOut,
@@ -587,7 +590,7 @@ pub(crate) enum Answer {
 }
 
 impl Answer {
-    const ALL: [Self; 68] = [
+    const ALL: [Self; 69] = [
         Self::BadHost,
         Self::BadPath,
         Self::BadConnection,
@@ -608,6 +611,7 @@ impl Answer {
         Self::NoRoom,
         Self::Edits,
         Self::BadBody,
+        Self::GrpcWebMalformed,
         Self::BodyTimedOut,
         Self::QueueFull,
         Self::QueueTimedOut,
@@ -665,7 +669,8 @@ impl Answer {
             | Self::BadPath
             | Self::BadConnection
             | Self::BadTarget
-            | Self::BadBody => StatusCode::BAD_REQUEST,
+            | Self::BadBody
+            | Self::GrpcWebMalformed => StatusCode::BAD_REQUEST,
             Self::NoRoute => StatusCode::NOT_FOUND,
             Self::NoBackend | Self::InvalidBackend | Self::Edits => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -776,6 +781,7 @@ impl Answer {
             Self::NoRoom => "no_room",
             Self::Edits => "edits",
             Self::BadBody => "bad_body",
+            Self::GrpcWebMalformed => "grpc_web_malformed",
             Self::BodyTimedOut => "body_timed_out",
             Self::QueueFull => "upstream_queue_full",
             Self::QueueTimedOut => "upstream_queue_timeout",
@@ -841,6 +847,7 @@ impl Answer {
             Self::BadTarget => (Code::Internal, "the call's target cannot be sent on"),
             Self::Edits => (Code::Internal, "the call's head could not take its changes"),
             Self::BadBody => (Code::Internal, "the call's messages could not be read"),
+            Self::GrpcWebMalformed => (Code::Internal, "the call's grpc-web text is not base64"),
             Self::NoRoute => (Code::Unimplemented, "no route serves this method"),
             Self::ConnectionAuth => (
                 Code::Unimplemented,

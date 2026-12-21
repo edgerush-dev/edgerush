@@ -3550,6 +3550,7 @@ fn forward(path: PathMatch, backend: Backend) -> Rule {
             backends: vec![backend],
             timeouts: None,
             retry: None,
+            grpc_web: false,
         }),
         redirect: None,
         paths: None,

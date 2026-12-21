@@ -154,6 +154,8 @@ enum Body {
     H2(Box<h2_exchange::Answer>, Admitted, Watch),
     /// A gRPC call's answer, ended by one status whatever becomes of it (15 §6).
     Grpc(Box<GrpcAnswered<Body, Called>>),
+    /// A bridged grpc-web call's, made grpc-web's for its client (03 §5).
+    Web(Box<crate::grpc::web::Answering<Body>>),
     /// An answer held to its request's deadline (03 §6).
     Timed(Box<Timed>),
     /// An answer whose request is logged, counted as it goes
@@ -327,7 +329,7 @@ impl HeldBack for Body {
             Self::Logged(logged) => Pin::new(&mut logged.body).held_back(),
             // A gRPC call's answer is wrapped only where it is a map: an HTTP/2 upstream's,
             // or the gateway's own.
-            Self::H2(..) | Self::Grpc(_) | Self::Empty | Self::Given(_) => Ok(()),
+            Self::H2(..) | Self::Grpc(_) | Self::Web(_) | Self::Empty | Self::Given(_) => Ok(()),
         }
     }
 
@@ -373,6 +375,7 @@ impl HttpBody for Body {
                 })
             }
             Self::Grpc(answered) => Pin::new(&mut **answered).poll_frame(context),
+            Self::Web(answering) => Pin::new(&mut **answering).poll_frame(context),
             Self::Timed(timed) => {
                 // Looked at first, whatever the body has ready: an answer that keeps coming
                 // must not keep its deadline from being seen.
@@ -399,6 +402,7 @@ impl HttpBody for Body {
             Self::Ours(ours, ..) => ours.is_end_stream(),
             Self::H2(answer, ..) => answer.is_end_stream(),
             Self::Grpc(answered) => answered.is_end_stream(),
+            Self::Web(answering) => answering.is_end_stream(),
             Self::Timed(timed) => timed.body.is_end_stream(),
             Self::Logged(logged) => logged.body.is_end_stream(),
             Self::Empty => true,
@@ -411,6 +415,7 @@ impl HttpBody for Body {
             Self::Ours(ours, ..) => ours.size_hint(),
             Self::H2(answer, ..) => answer.size_hint(),
             Self::Grpc(answered) => answered.size_hint(),
+            Self::Web(answering) => answering.size_hint(),
             Self::Timed(timed) => timed.body.size_hint(),
             Self::Logged(logged) => logged.body.size_hint(),
             Self::Empty => SizeHint::with_exact(0),

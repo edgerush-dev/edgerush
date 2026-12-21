@@ -295,6 +295,7 @@ impl Worker {
             {
                 let frame = frame.map_err(|error| match error {
                     RequestBodyError::TimedOut => Answer::BodyTimedOut,
+                    RequestBodyError::GrpcWeb(_) => Answer::GrpcWebMalformed,
                     _ => Answer::BadBody,
                 })?;
                 if let Some(data) = frame.data_ref() {
@@ -455,6 +456,9 @@ impl Worker {
         let mut response = self.proxy.answer(listener, Answer::AuthExternalDenied);
         if call.is_some() {
             let code = way_back::call_denied(&mut response, status);
+            if let Some(web) = call.and_then(|call| call.web()) {
+                way_back::web_answer(&mut response, web);
+            }
             if let Some(counters) = self.proxy.metrics.listener(listener) {
                 counters.called(code as usize);
             }

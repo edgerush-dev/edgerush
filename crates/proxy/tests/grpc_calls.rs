@@ -4,6 +4,10 @@
 //! tonic on both sides, its client calling through the proxy to its server over HTTP/2
 //! without TLS: all four call shapes, a status of the upstream's own, and a deadline the
 //! gateway enforces. Messages are opaque bytes to all three, as they are to the gateway.
+//!
+//! And a browser's grpc-web calls, bridged by a rule that says so
+//! ([03 §5](../../../docs/03-data-plane.md)), to the same server: written as a browser's
+//! client writes them, over HTTP/1.1 and HTTP/2, binary and text.
 
 #![allow(
     clippy::unwrap_used,
@@ -215,6 +219,11 @@ async fn upstream() -> SocketAddr {
 /// A data plane of one worker whose every request goes to `upstream`, spoken to in
 /// HTTP/2, and where it listens.
 async fn proxy_to(upstream: SocketAddr) -> SocketAddr {
+    proxy_with(upstream, "").await
+}
+
+/// The same, its rule's `forward` saying `forward` besides its backends.
+async fn proxy_with(upstream: SocketAddr, forward: &str) -> SocketAddr {
     let yaml = format!(
         r#"
 listeners:
@@ -225,7 +234,7 @@ routes:
     hostnames: [{{ name: "*", falls_through: true }}]
     rules:
       - matches: [{{ grpc: {{ service: test.Echo }} }}]
-        forward: {{ backends: [{{ upstream: echo, weight: 1 }}] }}
+        forward: {{ backends: [{{ upstream: echo, weight: 1 }}]{forward} }}
 upstreams:
   echo: {{ load_balancer: p2c, endpoints: {{ listed: ["{upstream}"] }}, protocol: http2 }}
 "#
@@ -374,6 +383,260 @@ async fn the_upstreams_status_and_the_gateways_deadline_reach_the_client() {
                     .await
                     .unwrap_err();
             assert_eq!(unrouted.code(), Code::Unimplemented);
+        })
+        .await;
+}
+
+/// A message's frame, as gRPC and grpc-web write one: flag 0, its length, itself.
+fn frame(message: &[u8]) -> Vec<u8> {
+    let mut out = vec![0];
+    out.extend_from_slice(&u32::try_from(message.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(message);
+    out
+}
+
+/// A grpc-web body's frames: each one's flag byte and what it holds.
+fn frames(mut body: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    while !body.is_empty() {
+        let length = u32::from_be_bytes(body[1..5].try_into().unwrap()) as usize;
+        out.push((body[0], body[5..5 + length].to_vec()));
+        body = &body[5 + length..];
+    }
+    out
+}
+
+fn base64(bytes: &[u8]) -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .encode(bytes)
+        .into_bytes()
+}
+
+/// A text body as a browser's client reads it: each group of four on its own.
+fn unbase64(text: &[u8]) -> Vec<u8> {
+    use base64::Engine;
+    text.chunks(4)
+        .flat_map(|group| {
+            base64::engine::general_purpose::STANDARD
+                .decode(group)
+                .unwrap()
+        })
+        .collect()
+}
+
+/// What came back to a call: its status, its head and its whole body.
+struct Answer {
+    status: http::StatusCode,
+    head: http::HeaderMap,
+    body: Bytes,
+}
+
+impl Answer {
+    fn says(&self, name: &str) -> Option<&str> {
+        self.head.get(name).map(|value| value.to_str().unwrap())
+    }
+}
+
+/// Sends `body` to `path` on `front` as a browser's client would, over `version`, with
+/// `fields`.
+async fn web_call(
+    front: SocketAddr,
+    version: http::Version,
+    path: &str,
+    fields: &[(&str, &str)],
+    body: Vec<u8>,
+) -> Answer {
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    let stream = tokio::net::TcpStream::connect(front).await.unwrap();
+    let io = TokioIo::new(stream);
+    let mut request = http::Request::post(match version {
+        http::Version::HTTP_11 => path.to_owned(),
+        _ => format!("http://{front}{path}"),
+    })
+    .header("x-grpc-web", "1");
+    if version == http::Version::HTTP_11 {
+        request = request.header("host", front.to_string());
+    }
+    for (name, value) in fields {
+        request = request.header(*name, *value);
+    }
+    let request = request.body(Full::new(Bytes::from(body))).unwrap();
+    let response = if version == http::Version::HTTP_11 {
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await.unwrap();
+        tokio::spawn(connection);
+        within(sender.send_request(request)).await.unwrap()
+    } else {
+        let (mut sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        within(sender.send_request(request)).await.unwrap()
+    };
+    let (parts, body) = response.into_parts();
+    let body = within(body.collect()).await.unwrap().to_bytes();
+    Answer {
+        status: parts.status,
+        head: parts.headers,
+        body,
+    }
+}
+
+const BINARY: &[(&str, &str)] = &[
+    ("content-type", "application/grpc-web+proto"),
+    ("accept", "application/grpc-web"),
+];
+const TEXT: &[(&str, &str)] = &[
+    ("content-type", "application/grpc-web-text"),
+    ("accept", "application/grpc-web-text"),
+];
+
+/// A browser's grpc-web calls reach a gRPC server through a rule that bridges them, over
+/// HTTP/1.1 and HTTP/2, binary and text: the messages as they were, the answer's trailers
+/// as its last frame, a text answer padded at each message's end.
+#[tokio::test]
+async fn a_browsers_grpc_web_calls_reach_a_grpc_server() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let front = proxy_with(upstream().await, ", grpc_web: true").await;
+            for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
+                let binary =
+                    web_call(front, version, "/test.Echo/Unary", BINARY, frame(b"hello")).await;
+                assert_eq!(binary.status, 200, "{version:?}");
+                // The upstream's own type made grpc-web's: `application/grpc`, no suffix.
+                assert_eq!(binary.says("content-type"), Some("application/grpc-web"));
+                let read = frames(&binary.body);
+                assert_eq!(read[0], (0, b"hello".to_vec()), "{version:?}");
+                assert_eq!(read[1].0, 0x80);
+                assert!(
+                    String::from_utf8_lossy(&read[1].1).contains("grpc-status:0\r\n"),
+                    "{:?}",
+                    String::from_utf8_lossy(&read[1].1)
+                );
+                assert_eq!(read.len(), 2);
+
+                // Streamed back a message at a time, in base64, each padded alone.
+                let text = web_call(
+                    front,
+                    version,
+                    "/test.Echo/Scatter",
+                    TEXT,
+                    base64(&frame(b"xyz")),
+                )
+                .await;
+                assert_eq!(text.status, 200);
+                assert_eq!(text.says("content-type"), Some("application/grpc-web-text"));
+                let body = unbase64(&text.body);
+                let read = frames(&body);
+                let messages: Vec<&[u8]> = read
+                    .iter()
+                    .filter(|(flag, _)| *flag == 0)
+                    .map(|(_, message)| &message[..])
+                    .collect();
+                assert_eq!(messages, [b"x", b"y", b"z"]);
+                assert_eq!(read.last().unwrap().0, 0x80);
+                let padded: Vec<u8> = read
+                    .iter()
+                    .flat_map(|(flag, message)| {
+                        let mut whole = frame(message);
+                        whole[0] = *flag;
+                        base64(&whole)
+                    })
+                    .collect();
+                assert_eq!(&text.body[..], &padded[..], "each frame padded alone");
+
+                // The upstream's own status: a failure before any message is tonic's
+                // trailers-only answer, its status in the head, passed on as it is.
+                let failed = web_call(front, version, "/test.Echo/Fail", BINARY, frame(b"")).await;
+                assert_eq!(failed.says("content-type"), Some("application/grpc-web"));
+                assert_eq!(failed.says("grpc-status"), Some("5"), "{version:?}");
+                // Percent-encoded, as gRPC says it on the wire.
+                assert_eq!(
+                    failed.says("grpc-message"),
+                    Some("nobody%20by%20that%20name")
+                );
+                assert!(failed.body.is_empty());
+            }
+        })
+        .await;
+}
+
+/// The gateway's own answers to a bridged call are gRPC's, trailers-only, in the content
+/// type its client reads: a text body that is not base64 `INTERNAL`, a deadline already
+/// past `DEADLINE_EXCEEDED`.
+#[tokio::test]
+async fn the_gateways_own_answers_to_a_bridged_call_are_grpc_webs() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let front = proxy_with(upstream().await, ", grpc_web: true").await;
+            for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
+                let malformed = web_call(
+                    front,
+                    version,
+                    "/test.Echo/Unary",
+                    TEXT,
+                    b"AAAA@AAA".to_vec(),
+                )
+                .await;
+                assert_eq!(malformed.status, 200, "{version:?}");
+                assert_eq!(
+                    malformed.says("content-type"),
+                    Some("application/grpc-web-text")
+                );
+                assert_eq!(malformed.says("grpc-status"), Some("13"), "{version:?}");
+                assert!(malformed.body.is_empty());
+
+                let mut late = BINARY.to_vec();
+                late.push(("grpc-timeout", "0n"));
+                let late = web_call(front, version, "/test.Echo/Unary", &late, frame(b"x")).await;
+                assert_eq!(late.says("content-type"), Some("application/grpc-web"));
+                assert_eq!(late.says("grpc-status"), Some("4"), "{version:?}");
+            }
+        })
+        .await;
+}
+
+/// A rule that does not say so bridges nothing: the grpc-web call reaches the server as it
+/// came, and its answer comes back as the server sent it, native gRPC's, its status in
+/// HTTP trailers no browser can read. (tonic's server takes a binary grpc-web call as its
+/// own, since its content type starts as gRPC's.) Native gRPC on a rule that bridges goes
+/// through as ever.
+#[tokio::test]
+async fn only_a_rule_that_says_so_bridges_and_native_calls_are_untouched() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let upstream = upstream().await;
+            let plain = proxy_to(upstream).await;
+            let unbridged = web_call(
+                plain,
+                http::Version::HTTP_2,
+                "/test.Echo/Unary",
+                BINARY,
+                frame(b"hello"),
+            )
+            .await;
+            assert_eq!(unbridged.says("content-type"), Some("application/grpc"));
+            assert!(
+                frames(&unbridged.body).iter().all(|(flag, _)| *flag == 0),
+                "no trailers' frame in the body"
+            );
+
+            let bridging = proxy_with(upstream, ", grpc_web: true").await;
+            let mut grpc = client(bridging).await;
+            within(grpc.ready()).await.unwrap();
+            let unary = within(grpc.unary(
+                Request::new(Bytes::from_static(b"native")),
+                method("/test.Echo/Unary"),
+                Raw,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(unary.into_inner(), "native");
         })
         .await;
 }

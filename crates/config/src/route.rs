@@ -314,6 +314,13 @@ pub struct Forward {
     /// Sending a request again when its answer says to; none is never.
     #[serde(default)]
     pub retry: Option<Retry>,
+    /// Whether browsers' grpc-web calls are bridged: turned into native gRPC for the
+    /// backends, and their answers back into grpc-web (gRPC's PROTOCOL-WEB). Off unless
+    /// said, so that a service exposed as gRPC is not also exposed as grpc-web, over
+    /// HTTP/1.1, to clients nobody meant it for. Every backend that names an upstream must
+    /// speak to it in `http2`. A browser on another origin needs the rule's `cors` too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grpc_web: bool,
 }
 
 /// How long a rule's requests may take (Gateway API's HTTPRoute `timeouts`). A timeout

@@ -184,6 +184,7 @@ mod tests {
                         RequestBodyError::Invalid(_) => "invalid",
                         RequestBodyError::Other(_) => "other",
                         RequestBodyError::TimedOut => "timed out",
+                        RequestBodyError::GrpcWeb(_) => "grpc-web",
                     }));
                     break;
                 }

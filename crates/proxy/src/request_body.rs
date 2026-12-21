@@ -16,6 +16,7 @@ use crate::retry::replay::{Replayed, Tee};
 use crate::storage::Exhausted;
 use crate::unread::HeldBack;
 use bytes::Bytes;
+use edgerush_filters::grpc_web::TextDecoder;
 use http_body::{Body, Frame, SizeHint};
 use std::error::Error as StdError;
 use std::pin::Pin;
@@ -49,6 +50,9 @@ pub(crate) enum RequestBody {
     /// Any of those, its bytes counted as they come: only for a request whose listener
     /// logs ([21 §4](../../docs/21-access-logs.md)).
     Counted(Box<Counted>),
+    /// A bridged grpc-web call's body in the text form, decoded from base64 as it comes
+    /// ([03 §5](../../docs/03-data-plane.md)): only for such a call.
+    WebText(Box<WebText>),
     /// None at all, whatever the client's stream goes on to carry: an extended CONNECT's,
     /// whose stream is a WebSocket's once it is answered
     /// ([19 §3](../../../docs/19-websocket.md)).
@@ -76,6 +80,9 @@ pub(crate) enum RequestBodyError {
     /// waited on.
     #[error("the client stopped sending the request body")]
     TimedOut,
+    /// A bridged grpc-web call's body in the text form was not base64.
+    #[error("the grpc-web call's body is not base64")]
+    GrpcWeb(#[source] edgerush_filters::grpc_web::Malformed),
 }
 
 impl RequestBodyError {
@@ -105,6 +112,7 @@ impl RequestBody {
             | Self::Copy(_)
             | Self::None => {}
             Self::Counted(counted) => counted.body.drop_trailers(),
+            Self::WebText(text) => text.body.drop_trailers(),
         }
     }
 
@@ -124,6 +132,8 @@ impl RequestBody {
             Self::Recorded(body) => body.unpaid(data),
             Self::Mirrored(body) => body.unpaid(data),
             Self::Counted(counted) => counted.body.unpaid(data),
+            // Decoded into memory of its own, which nothing else pays for.
+            Self::WebText(_) => data.len(),
         }
     }
 
@@ -134,6 +144,64 @@ impl RequestBody {
             return body;
         }
         Self::Counted(Box::new(Counted { body, counts }))
+    }
+
+    /// `body`, a bridged grpc-web call's in the text form, decoded as it comes; one with
+    /// nothing to come, as it is.
+    pub(crate) fn web_text(body: Self) -> Self {
+        if body.is_end_stream() {
+            return body;
+        }
+        Self::WebText(Box::new(WebText {
+            body,
+            decoder: TextDecoder::new(),
+        }))
+    }
+}
+
+/// A grpc-web call's body in the text form, decoded from base64 as it comes: what ends part
+/// way through a group of four is held, at most three bytes, for the next frame.
+#[derive(Debug)]
+pub(crate) struct WebText {
+    body: RequestBody,
+    decoder: TextDecoder,
+}
+
+impl WebText {
+    fn poll_frame(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, RequestBodyError>>> {
+        loop {
+            match Pin::new(&mut self.body).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    let Some(text) = frame.data_ref() else {
+                        return Poll::Ready(Some(Ok(frame)));
+                    };
+                    let mut decoded = Vec::with_capacity(text.len() / 4 * 3 + 3);
+                    if let Err(malformed) = self.decoder.decode(text, &mut decoded) {
+                        return Poll::Ready(Some(Err(RequestBodyError::GrpcWeb(malformed))));
+                    }
+                    // A frame of fewer than four characters may decode to nothing yet.
+                    if !decoded.is_empty() {
+                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(decoded)))));
+                    }
+                }
+                Poll::Ready(None) => {
+                    return Poll::Ready(
+                        self.decoder
+                            .finish()
+                            .err()
+                            .map(|malformed| Err(RequestBodyError::GrpcWeb(malformed))),
+                    );
+                }
+                polled => return polled,
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream() && self.decoder.finish().is_ok()
     }
 }
 
@@ -178,6 +246,7 @@ impl HeldBack for RequestBody {
             Self::Recorded(body) => body.held_back(),
             Self::Mirrored(body) => body.held_back(),
             Self::Counted(counted) => Pin::new(&mut counted.body).held_back(),
+            Self::WebText(text) => Pin::new(&mut text.body).held_back(),
             Self::H2(_) | Self::H3(_) | Self::Replayed(_) | Self::Copy(_) | Self::None => Ok(()),
         }
     }
@@ -208,6 +277,7 @@ impl Body for RequestBody {
                 }
                 polled
             }
+            Self::WebText(text) => text.poll_frame(cx),
             Self::None => Poll::Ready(None),
         }
     }
@@ -222,6 +292,7 @@ impl Body for RequestBody {
             Self::Mirrored(body) => body.is_end_stream(),
             Self::Copy(body) => body.is_end_stream(),
             Self::Counted(counted) => counted.body.is_end_stream(),
+            Self::WebText(text) => text.is_end_stream(),
             Self::None => true,
         }
     }
@@ -236,6 +307,8 @@ impl Body for RequestBody {
             Self::Mirrored(body) => body.size_hint(),
             Self::Copy(body) => body.size_hint(),
             Self::Counted(counted) => counted.body.size_hint(),
+            // Its decoded length is known only at its end.
+            Self::WebText(_) => SizeHint::default(),
             Self::None => SizeHint::with_exact(0),
         }
     }

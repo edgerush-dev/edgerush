@@ -650,6 +650,9 @@ pub enum Outcome {
         timeouts: Option<CompiledTimeouts>,
         /// When a request is sent again, if ever.
         retry: Option<CompiledRetry>,
+        /// Whether browsers' grpc-web calls are bridged to native gRPC
+        /// ([03 §5](../../../docs/03-data-plane.md)).
+        grpc_web: bool,
     },
     /// They are answered with a redirect, and nothing goes upstream.
     Redirect(edgerush_filters::Redirect),
@@ -2272,8 +2275,9 @@ fn senders_of(senders: &[String]) -> Result<TrustedProxies, ForwardingError> {
 /// spoken to over UDP, which takes
 /// datagrams (24 §2), and one that sends a PROXY header: its backends expect a header first
 /// on every connection, and a connection to an HTTP upstream carries many clients'
-/// requests, on which the spec forbids one (20 §2). A service asked over gRPC must also be
-/// spoken to in HTTP/2, which gRPC is carried over.
+/// requests, on which the spec forbids one (20 §2). A service asked over gRPC, and a
+/// backend of a rule bridging grpc-web, must also be spoken to in HTTP/2, which gRPC is
+/// carried over.
 fn http_route_upstreams(config: &Config, errors: &mut Vec<ConfigError>) {
     let refused = |name: &str| {
         let upstream = config.upstreams.get(name)?;
@@ -2291,9 +2295,20 @@ fn http_route_upstreams(config: &Config, errors: &mut Vec<ConfigError>) {
                 rule: Some(rule_at),
                 ..Place::route(&route.name)
             };
+            let bridged = rule
+                .forward
+                .as_ref()
+                .is_some_and(|forward| forward.grpc_web);
             let backends = rule.forward.iter().flat_map(|forward| &forward.backends);
             for (at, backend) in backends.enumerate() {
-                if let Some(problem) = backend.upstream.as_deref().and_then(refused) {
+                let problem = backend.upstream.as_deref().and_then(|name| {
+                    refused(name).or_else(|| {
+                        let upstream = config.upstreams.get(name)?;
+                        (bridged && upstream.protocol != UpstreamProtocol::Http2)
+                            .then(|| Problem::GrpcWebNeedsHttp2(name.to_owned()))
+                    })
+                });
+                if let Some(problem) = problem {
                     let place = Place {
                         backend: Some(at),
                         ..place.clone()
@@ -3138,12 +3153,14 @@ fn outcome(
         backends: WeightedBackends::new(std::iter::empty()),
         timeouts: None,
         retry: None,
+        grpc_web: false,
     };
     match (&rule.forward, &rule.redirect) {
         (Some(forward), None) => Outcome::Forward {
             backends: backends(forward, upstream_ids, place, errors),
             timeouts: timeouts(forward, place, errors),
             retry: retry(forward, place, errors),
+            grpc_web: forward.grpc_web,
         },
         (None, Some(redirect)) => {
             redirect_of(rule, redirect, place, errors).map_or_else(nowhere, Outcome::Redirect)
@@ -4029,6 +4046,11 @@ pub enum Problem {
         "`auth.external.upstream`: a service asked over gRPC is spoken to in HTTP/2, and `{0}` is not"
     )]
     AuthExternalGrpcNeedsHttp2(String),
+    /// A rule bridging grpc-web has a backend not spoken to in HTTP/2.
+    #[error(
+        "`forward.grpc_web`: a bridged rule's backends are spoken to in HTTP/2, and `{0}` is not"
+    )]
+    GrpcWebNeedsHttp2(String),
     /// A rule's external check names more headers in a list than it may.
     #[error("`auth.external.{list}` names {count} headers, at most {most}", most = crate::auth::MOST_EXTERNAL_HEADERS)]
     AuthExternalHeadersTooMany {
@@ -5168,6 +5190,78 @@ upstreams:
         assert!(parse("{ allow_credentials: false }").is_err());
         assert!(parse("{ allow_credentials: false, max_age_s: 5, allow_origin: [] }").is_err());
         assert!(parse("{ allow_credentials: false, max_age_s: -1 }").is_err());
+    }
+
+    /// A rule bridges grpc-web only where its `forward` says so, and then only to backends
+    /// spoken to in HTTP/2; a backend that is invalid names no upstream to hold to it.
+    #[test]
+    fn grpc_web_is_off_unless_said_and_bridges_only_to_http2() {
+        let with = |forward: &str| {
+            config(&format!(
+                r#"
+listeners:
+  web: {{ address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: a
+    listeners: [web]
+    hostnames: [{{ name: "*", falls_through: true }}]
+    rules:
+      - matches: [{{ path: {{ prefix: / }} }}]
+        forward: {forward}
+upstreams:
+  h1: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }}
+  h2: {{ load_balancer: p2c, endpoints: {{ listed: [] }}, protocol: http2 }}
+"#
+            ))
+        };
+        let bridged = |forward: &str| {
+            let compiled = compile(&with(forward)).unwrap();
+            let Outcome::Forward { grpc_web, .. } = compiled.rules_of(0)[0].outcome else {
+                panic!("a forwarding rule");
+            };
+            grpc_web
+        };
+        assert!(!bridged("{ backends: [{ upstream: h2, weight: 1 }] }"));
+        assert!(!bridged(
+            "{ backends: [{ upstream: h2, weight: 1 }], grpc_web: false }"
+        ));
+        assert!(bridged(
+            "{ backends: [{ upstream: h2, weight: 1 }], grpc_web: true }"
+        ));
+        assert!(bridged(
+            "{ backends: [{ upstream: h2, weight: 1 }, { invalid: gone, weight: 1 }], grpc_web: true }"
+        ));
+        let problems = |forward: &str| {
+            compile(&with(forward))
+                .err()
+                .map_or_else(Vec::new, |errors| {
+                    errors.iter().map(ToString::to_string).collect()
+                })
+        };
+        assert_eq!(
+            problems(
+                "{ backends: [{ upstream: h2, weight: 1 }, { upstream: h1, weight: 1 }], grpc_web: true }"
+            ),
+            [
+                "route `a`, rules[0], forward.backends[1]: `forward.grpc_web`: a bridged rule's \
+              backends are \
+              spoken to in HTTP/2, and `h1` is not"
+            ]
+        );
+        // Unbridged, an HTTP/1.1 backend is as it always was.
+        assert_eq!(
+            problems("{ backends: [{ upstream: h1, weight: 1 }] }"),
+            [] as [&str; 0]
+        );
+        // Written only when said, so that a config without it reads as it did.
+        let written = |forward: &str| {
+            serde_saphyr::to_string(&with(forward).routes[0].rules[0].forward).unwrap()
+        };
+        assert!(!written("{ backends: [{ upstream: h2, weight: 1 }] }").contains("grpc_web"));
+        assert!(
+            written("{ backends: [{ upstream: h2, weight: 1 }], grpc_web: true }")
+                .contains("grpc_web: true")
+        );
     }
 
     #[test]

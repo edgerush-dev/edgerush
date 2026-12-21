@@ -2,6 +2,7 @@
 
 use super::status::is_grpc;
 use super::timeout;
+use super::web::Bridged;
 use edgerush_router::Fields;
 use http::header::CONTENT_TYPE;
 use http::{Method, Version};
@@ -11,6 +12,16 @@ use tokio::time::Instant;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Call {
     deadline: Option<Instant>,
+    /// For a grpc-web call the bridge made native, the form its client reads answers in.
+    web: Option<Web>,
+}
+
+/// The form a bridged grpc-web call's client reads answers in
+/// ([03 §5](../../../docs/03-data-plane.md)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Web {
+    /// The text form, base64, where its `Accept` asks for it; binary otherwise.
+    pub(crate) text: bool,
 }
 
 impl Call {
@@ -41,7 +52,26 @@ impl Call {
             (Some(value), None) => timeout::parse(value).map(|left| now() + left),
             _ => None,
         };
-        Some(Self { deadline })
+        Some(Self {
+            deadline,
+            web: None,
+        })
+    }
+
+    /// The call a grpc-web request becomes once its rule bridges it: its deadline what its
+    /// `grpc-timeout` said, counted from `now`, as a native call's.
+    pub(crate) fn bridged(bridged: Bridged, now: impl FnOnce() -> Instant) -> Self {
+        Self {
+            deadline: bridged.timeout.map(|left| now() + left),
+            web: Some(Web {
+                text: bridged.text_answer,
+            }),
+        }
+    }
+
+    /// For a bridged grpc-web call, the form its answers are to be in.
+    pub(crate) fn web(&self) -> Option<Web> {
+        self.web
     }
 
     /// When the call must be over by, if it said.

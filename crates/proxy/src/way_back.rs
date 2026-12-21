@@ -507,6 +507,19 @@ pub fn call_redirected<A: AnswerHead + ?Sized>(answer: &mut A) {
     call_answer(answer, Answer::Redirected);
 }
 
+/// Makes `answer`, the data plane's own answer to a gRPC call, one to a bridged grpc-web
+/// call: the same trailers-only answer, said in the content type its client reads
+/// ([03 §5](../../docs/03-data-plane.md)).
+pub(crate) fn web_answer<A: AnswerHead + ?Sized>(answer: &mut A, web: crate::grpc::call::Web) {
+    let content_type = if web.text {
+        "application/grpc-web-text"
+    } else {
+        "application/grpc-web"
+    };
+    // An answer of the gateway's own holds this and more: nothing here fails.
+    let _told = answer.set_field(CONTENT_TYPE, HeaderValue::from_static(content_type));
+}
+
 /// Makes `answer` the data plane's own answer to a gRPC call, for `reason`.
 pub(crate) fn call_answer<A: AnswerHead + ?Sized>(answer: &mut A, reason: Answer) {
     let (code, why) = reason.grpc();

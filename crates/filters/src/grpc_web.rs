@@ -40,6 +40,107 @@ pub const TRAILERS_FLAG: u8 = 0x80;
 /// The length of a frame's prefix: its flag byte and its length, four bytes big-endian.
 const PREFIX: usize = 5;
 
+const GRPC: &[u8] = b"application/grpc";
+const WEB: &[u8] = b"-web";
+const TEXT: &[u8] = b"-text";
+
+/// What a grpc-web content type says: whether the body is in the text form, and the
+/// message encoding its `+` suffix names, if it names one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Form<'a> {
+    /// The body is base64 (`application/grpc-web-text…`).
+    pub text: bool,
+    /// What follows the `+`, as written: `proto` of `application/grpc-web+proto`.
+    pub suffix: Option<&'a [u8]>,
+}
+
+/// The suffix of a gRPC content type whose type ends at `rest`'s start, read as gRPC's own
+/// rule reads one: nothing, a `+` suffix, or parameters, after `application/grpc`. `None`
+/// where something else follows; `Some(None)` where nothing names an encoding.
+fn suffix_of(rest: &[u8]) -> Option<Option<&[u8]>> {
+    match rest.first() {
+        None | Some(b';' | b' ' | b'\t') => Some(None),
+        Some(b'+') => {
+            let suffix = rest.get(1..).unwrap_or_default();
+            let end = suffix
+                .iter()
+                .position(|byte| matches!(byte, b';' | b' ' | b'\t'))
+                .unwrap_or(suffix.len());
+            let suffix = suffix.get(..end).unwrap_or_default();
+            Some((!suffix.is_empty()).then_some(suffix))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Strips `prefix` from the front of `bytes`, compared without regard to case.
+fn strip<'a>(bytes: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let (front, rest) = bytes.split_at_checked(prefix.len())?;
+    front.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
+/// What a request's `content-type` says of grpc-web, if it is grpc-web's:
+/// `application/grpc-web` or `application/grpc-web-text`, without regard to case, alone,
+/// with a `+` suffix naming the message encoding, or with parameters — the shape gRPC's
+/// own content type is read in.
+#[must_use]
+pub fn form(content_type: &[u8]) -> Option<Form<'_>> {
+    let rest = strip(strip(content_type, GRPC)?, WEB)?;
+    let (text, rest) = match strip(rest, TEXT) {
+        Some(rest) => (true, rest),
+        None => (false, rest),
+    };
+    Some(Form {
+        text,
+        suffix: suffix_of(rest)?,
+    })
+}
+
+/// The native content type a grpc-web request of `form` is sent on with:
+/// `application/grpc`, with the same suffix; parameters are not carried.
+#[must_use]
+pub fn native_type(form: Form<'_>) -> Vec<u8> {
+    let mut out = GRPC.to_vec();
+    if let Some(suffix) = form.suffix {
+        out.push(b'+');
+        out.extend_from_slice(suffix);
+    }
+    out
+}
+
+/// Whether a request's `Accept` values ask for an answer in the text form: one of their
+/// media types, its parameters aside, is grpc-web's text form. Anything else, none
+/// included, is answered in binary.
+#[must_use]
+pub fn wants_text<'a>(accept: impl IntoIterator<Item = &'a [u8]>) -> bool {
+    accept.into_iter().any(|value| {
+        value.split(|&byte| byte == b',').any(|range| {
+            let start = range
+                .iter()
+                .position(|byte| !byte.is_ascii_whitespace())
+                .unwrap_or(range.len());
+            form(range.get(start..).unwrap_or_default()).is_some_and(|form| form.text)
+        })
+    })
+}
+
+/// The content type of an answer to a bridged call: the upstream's gRPC content type,
+/// `upstream`, made grpc-web's — the text form's where `text` — with its suffix kept.
+#[must_use]
+pub fn answer_type(upstream: &[u8], text: bool) -> Vec<u8> {
+    let suffix = strip(upstream, GRPC).and_then(suffix_of).flatten();
+    let mut out = GRPC.to_vec();
+    out.extend_from_slice(WEB);
+    if text {
+        out.extend_from_slice(TEXT);
+    }
+    if let Some(suffix) = suffix {
+        out.push(b'+');
+        out.extend_from_slice(suffix);
+    }
+    out
+}
+
 /// Reads a request body of the text form, piece by piece, as it streams.
 #[derive(Debug, Clone, Default)]
 pub struct TextDecoder {
@@ -207,6 +308,12 @@ impl TextEncoder {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether it holds bytes not yet written, which [`Self::finish`] writes.
+    #[must_use]
+    pub fn holds(&self) -> bool {
+        self.carried > 0
     }
 
     /// Encodes the next piece of the body onto `out`.
@@ -514,6 +621,93 @@ mod tests {
         encoder.encode(&frame(b"x")[..4], &mut text);
         encoder.trailers(&trailers, &mut text).unwrap();
         assert_eq!(text, [b64(&frame(b"x")[..4]), b64(&expected)].concat());
+    }
+
+    #[test]
+    fn grpc_web_is_read_as_grpcs_own_content_type_is() {
+        let read = |content_type: &str| {
+            form(content_type.as_bytes()).map(|form| {
+                (
+                    form.text,
+                    form.suffix
+                        .map(|suffix| String::from_utf8_lossy(suffix).into_owned()),
+                )
+            })
+        };
+        assert_eq!(read("application/grpc-web"), Some((false, None)));
+        assert_eq!(read("application/grpc-web-text"), Some((true, None)));
+        assert_eq!(
+            read("Application/GRPC-Web-Text+Proto"),
+            Some((true, Some("Proto".into())))
+        );
+        assert_eq!(
+            read("application/grpc-web+json; charset=utf-8"),
+            Some((false, Some("json".into())))
+        );
+        assert_eq!(
+            read("application/grpc-web;charset=utf-8"),
+            Some((false, None))
+        );
+        assert_eq!(read("application/grpc-web+"), Some((false, None)));
+        for not in [
+            "application/grpc",
+            "application/grpc+proto",
+            "application/grpc-webby",
+            "application/grpc-web-texts",
+            "application/grpc-web-text-proto",
+            "application/json",
+            "",
+        ] {
+            assert_eq!(read(not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn the_backend_is_sent_grpcs_type_with_the_suffix() {
+        let native = |content_type: &str| {
+            String::from_utf8(native_type(form(content_type.as_bytes()).unwrap())).unwrap()
+        };
+        assert_eq!(native("application/grpc-web"), "application/grpc");
+        assert_eq!(
+            native("application/grpc-web-text+proto"),
+            "application/grpc+proto"
+        );
+        assert_eq!(
+            native("application/grpc-web+json; charset=utf-8"),
+            "application/grpc+json"
+        );
+    }
+
+    #[test]
+    fn the_answer_is_text_only_where_accept_asks() {
+        let wants = |values: &[&str]| wants_text(values.iter().map(|value| value.as_bytes()));
+        assert!(wants(&["application/grpc-web-text"]));
+        assert!(wants(&["application/grpc-web-text+proto"]));
+        assert!(wants(&["text/html, application/grpc-web-text;q=0.9"]));
+        assert!(wants(&["text/html", "application/grpc-web-text"]));
+        assert!(!wants(&["application/grpc-web"]));
+        assert!(!wants(&["*/*"]));
+        assert!(!wants(&[]));
+    }
+
+    #[test]
+    fn the_answer_says_grpc_web_with_the_upstreams_suffix() {
+        let answer = |upstream: &str, text| {
+            String::from_utf8(answer_type(upstream.as_bytes(), text)).unwrap()
+        };
+        assert_eq!(answer("application/grpc", false), "application/grpc-web");
+        assert_eq!(
+            answer("application/grpc", true),
+            "application/grpc-web-text"
+        );
+        assert_eq!(
+            answer("application/grpc+proto", true),
+            "application/grpc-web-text+proto"
+        );
+        assert_eq!(
+            answer("application/grpc+json;charset=utf-8", false),
+            "application/grpc-web+json"
+        );
     }
 
     #[test]

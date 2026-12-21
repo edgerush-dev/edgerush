@@ -694,6 +694,14 @@ fn h2_failed(
         {
             Answer::BodyTimedOut
         }
+        h2_exchange::ExchangeError::RequestBody(cause)
+            if matches!(
+                cause.downcast_ref::<RequestBodyError>(),
+                Some(RequestBodyError::GrpcWeb(_))
+            ) =>
+        {
+            Answer::GrpcWebMalformed
+        }
         h2_exchange::ExchangeError::RequestBody(_) => Answer::BadBody,
         h2_exchange::ExchangeError::Exhausted => Answer::Exhausted,
         h2_exchange::ExchangeError::TooSlow { .. } | h2_exchange::ExchangeError::Idle { .. } => {

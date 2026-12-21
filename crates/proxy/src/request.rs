@@ -23,6 +23,7 @@ use crate::basic::{self, BasicRefusal};
 use crate::client_name::{self, CertificateRefusal};
 use crate::cors::Preflight;
 use crate::forwarding::{Client, Requester, forward};
+use crate::grpc::web::Bridged;
 use crate::head::{Head, Survey};
 use crate::hop_by_hop::ConnectionError;
 use crate::host::{HostError, bare_host};
@@ -410,12 +411,14 @@ pub fn decide<'a, H: Head>(
         id,
         |request| listener.router.route(request).copied(),
         Marking::Enforced,
+        &Cell::new(None),
     )
 }
 
 /// [`decide`], noting in `routed` the rule the request was routed to, if it was routed: what
 /// the serving path answers basic credentials refused by, the realm of that rule
-/// (RFC 7617), which the rejection does not carry.
+/// (RFC 7617), which the rejection does not carry; and in `bridged` what the grpc-web
+/// bridge made of it, if its rule bridged it: from then on a gRPC call, answered as one.
 ///
 /// # Errors
 ///
@@ -434,6 +437,7 @@ pub(crate) fn decide_noting<'a, H: Head>(
     clock: &mut impl FnMut() -> u64,
     id: Option<&HeaderValue>,
     routed: &Cell<Option<RuleId>>,
+    bridged: &Cell<Option<Bridged>>,
 ) -> Result<Decision<'a>, Rejection> {
     decide_with(
         snapshot,
@@ -450,6 +454,7 @@ pub(crate) fn decide_noting<'a, H: Head>(
             rule
         },
         Marking::Enforced,
+        bridged,
     )
 }
 
@@ -497,6 +502,7 @@ pub fn decide_routed<'a, H: Head>(
         id,
         route,
         Marking::All,
+        &Cell::new(None),
     )
 }
 
@@ -534,6 +540,7 @@ fn decide_with<'a, H: Head>(
     id: Option<&HeaderValue>,
     route: impl FnOnce(&RequestParts<'_, H::Fields<'_>>) -> Option<RuleId>,
     marking: Marking,
+    bridged: &Cell<Option<Bridged>>,
 ) -> Result<Decision<'a>, Rejection> {
     let found = head.survey();
     // An extended CONNECT is for WebSocket or for nothing the gateway carries: it cannot be
@@ -685,6 +692,17 @@ fn decide_with<'a, H: Head>(
         }
         None => None,
     };
+    // A grpc-web call its rule bridges is a native gRPC call from here on, to all that
+    // reads it after routing: answered as one, and its head made a native call's before
+    // an authorization service, its limits, its rule's changes, its mirrors and its backend
+    // read it (03 §5). A rule that bridges nothing costs this one branch.
+    let mut bridging = match rule.outcome {
+        Outcome::Forward { grpc_web: true, .. } => crate::grpc::web::read(&*head)?,
+        _ => None,
+    };
+    if let Some(reading) = &bridging {
+        bridged.set(Some(reading.bridged));
+    }
     // Who the request must be, before anything the rule does to it or answers it with
     // (03 §5), and what that establishes: the client certificate its connection showed
     // first, then a method's credential. A rule that asks nothing costs this one branch.
@@ -746,6 +764,9 @@ fn decide_with<'a, H: Head>(
                 marking,
                 origin,
             };
+            if let Some(reading) = bridging.take() {
+                reading.apply(head)?;
+            }
             return Ok(Decision::Check(checking(id, verified, caller, paused)));
         }
     }
@@ -862,9 +883,13 @@ fn decide_with<'a, H: Head>(
         None
     };
 
-    // What every copy has: the normal target, no hop-by-hop headers.
+    // What every copy has: the normal target, no hop-by-hop headers; a bridged call's, a
+    // native call's head.
     if let Some(target) = target {
         head.set_uri(target);
+    }
+    if let Some(reading) = bridging {
+        reading.apply(head)?;
     }
     let trailers = if found.hop_by_hop {
         head.strip_request()?
@@ -5477,5 +5502,163 @@ upstreams:
         let rejection = refused.unwrap_err();
         assert_eq!(rejection.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(rejection.reason(), "auth_basic_unknown_user");
+    }
+
+    /// Rules bridging grpc-web, and one that does not: `/web` forwards, `/asked` asks a
+    /// service first and is refused without a token on `/token`.
+    const BRIDGING: &str = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: echo
+    listeners: [web]
+    hostnames: [{ name: "*", falls_through: true }]
+    rules:
+      - matches: [{ path: { prefix: /web } }]
+        forward: { backends: [{ upstream: h2, weight: 1 }], grpc_web: true }
+      - matches: [{ path: { prefix: /asked } }]
+        auth: { external: { upstream: authz, protocol: http } }
+        forward: { backends: [{ upstream: h2, weight: 1 }], grpc_web: true }
+      - matches: [{ path: { prefix: /token } }]
+        auth: { api_key: { header: x-key, keys: callers } }
+        forward: { backends: [{ upstream: h2, weight: 1 }], grpc_web: true }
+      - matches: [{ path: { prefix: /plain } }]
+        forward: { backends: [{ upstream: h2, weight: 1 }] }
+upstreams:
+  h2: { load_balancer: p2c, endpoints: { listed: [] }, protocol: http2 }
+  authz: { load_balancer: p2c, endpoints: { listed: [] } }
+"#;
+
+    /// Decides `head` on [`BRIDGING`], noting what the bridge made of it.
+    fn bridging(head: &mut Parts) -> (Result<Decision<'static>, Rejection>, Option<Bridged>) {
+        let mut config = serde_saphyr::from_str::<Config>(BRIDGING).unwrap();
+        // A set of no keys, which refuses everyone.
+        config.api_keys.insert("callers".to_owned(), String::new());
+        let compiled: &'static Compiled = Box::leak(Box::new(compile(&config).unwrap()));
+        let web = &compiled.listeners()[0];
+        let bridged = Cell::new(None);
+        let decided = decide_noting(
+            compiled,
+            &JwtKeys::default(),
+            web,
+            head,
+            &peer(),
+            &mut || 0,
+            &mut || 0,
+            None,
+            &Cell::new(None),
+            &bridged,
+        );
+        (decided, bridged.get())
+    }
+
+    /// A grpc-web call its rule bridges is a native call's by the time anything after
+    /// routing reads it: gRPC's content type with its suffix, asking for trailers and for
+    /// messages its client can read, and a text body's length gone; what the bridge made of
+    /// it is noted, for the call it is.
+    #[test]
+    fn a_bridged_grpc_web_call_goes_on_as_a_native_call() {
+        let mut asked = head(
+            "/web/Echo",
+            &[
+                ("host", "a.example"),
+                ("content-type", "application/grpc-web-text+proto"),
+                ("accept", "application/grpc-web-text"),
+                ("content-length", "12"),
+                ("grpc-timeout", "5S"),
+                ("x-grpc-web", "1"),
+            ],
+        );
+        let (decided, bridged) = bridging(&mut asked);
+        forwarding(decided.unwrap());
+        assert_eq!(
+            bridged,
+            Some(Bridged {
+                text_body: true,
+                text_answer: true,
+                timeout: Some(std::time::Duration::from_secs(5)),
+            })
+        );
+        assert_eq!(asked.headers["content-type"], "application/grpc+proto");
+        assert_eq!(asked.headers["te"], "trailers");
+        assert_eq!(asked.headers["grpc-accept-encoding"], "identity");
+        assert!(asked.headers.get("content-length").is_none());
+        assert_eq!(asked.headers["x-grpc-web"], "1");
+
+        // Binary keeps its length, and what its client said it reads.
+        let mut asked = head_of(&[
+            ("content-type", "application/grpc-web"),
+            ("content-length", "12"),
+            ("grpc-accept-encoding", "gzip"),
+        ]);
+        let (_, bridged) = bridging(&mut asked);
+        assert!(bridged.is_some_and(|bridged| !bridged.text_body && !bridged.text_answer));
+        assert_eq!(asked.headers["content-type"], "application/grpc");
+        assert_eq!(asked.headers["content-length"], "12");
+        assert_eq!(asked.headers["grpc-accept-encoding"], "gzip");
+    }
+
+    fn head_of(fields: &[(&str, &str)]) -> Parts {
+        let mut all = vec![("host", "a.example")];
+        all.extend_from_slice(fields);
+        head("/web/Echo", &all)
+    }
+
+    /// What is not a grpc-web call, or not on a rule that bridges, is left as it came.
+    #[test]
+    fn nothing_else_is_bridged() {
+        for fields in [
+            &[("content-type", "application/grpc")][..],
+            &[("content-type", "application/json")],
+            &[],
+            &[
+                ("content-type", "application/grpc-web"),
+                ("content-type", "application/grpc-web"),
+            ],
+        ] {
+            let mut asked = head_of(fields);
+            let (decided, bridged) = bridging(&mut asked);
+            forwarding(decided.unwrap());
+            assert_eq!(bridged, None, "{fields:?}");
+            assert!(asked.headers.get("grpc-accept-encoding").is_none());
+        }
+        let mut asked = head(
+            "/plain/Echo",
+            &[
+                ("host", "a.example"),
+                ("content-type", "application/grpc-web"),
+            ],
+        );
+        let (_, bridged) = bridging(&mut asked);
+        assert_eq!(bridged, None);
+        assert_eq!(asked.headers["content-type"], "application/grpc-web");
+    }
+
+    /// An authorization service is asked about the native call, as the backend gets it;
+    /// a refusal by auth is of a call already, to be answered as one.
+    #[test]
+    fn auth_sees_the_native_call_and_refuses_a_call() {
+        let mut asked = head(
+            "/asked/Echo",
+            &[
+                ("host", "a.example"),
+                ("content-type", "application/grpc-web"),
+            ],
+        );
+        let (decided, bridged) = bridging(&mut asked);
+        assert!(matches!(decided, Ok(Decision::Check(_))), "{decided:?}");
+        assert!(bridged.is_some());
+        assert_eq!(asked.headers["content-type"], "application/grpc");
+
+        let mut asked = head(
+            "/token/Echo",
+            &[
+                ("host", "a.example"),
+                ("content-type", "application/grpc-web"),
+            ],
+        );
+        let (decided, bridged) = bridging(&mut asked);
+        assert!(matches!(decided, Err(Rejection::ApiKey(_))), "{decided:?}");
+        assert!(bridged.is_some());
     }
 }

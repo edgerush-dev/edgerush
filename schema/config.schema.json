@@ -782,6 +782,10 @@
           },
           "minItems": 1
         },
+        "grpc_web": {
+          "description": "Whether browsers' grpc-web calls are bridged: turned into native gRPC for the\nbackends, and their answers back into grpc-web (gRPC's PROTOCOL-WEB). Off unless\nsaid, so that a service exposed as gRPC is not also exposed as grpc-web, over\nHTTP/1.1, to clients nobody meant it for. Every backend that names an upstream must\nspeak to it in `http2`. A browser on another origin needs the rule's `cors` too.",
+          "type": "boolean"
+        },
         "retry": {
           "description": "Sending a request again when its answer says to; none is never.",
           "anyOf": [

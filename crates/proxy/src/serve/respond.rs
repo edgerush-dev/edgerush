@@ -526,10 +526,10 @@ impl Worker {
         // How the body is to be sent on, worked out from what arrived and before `direct`
         // takes the hop-by-hop fields off it — and before the body itself is touched,
         // because the path is chosen while there is still nothing to undo.
-        let sending = sending_for(&head, &body);
+        let mut sending = sending_for(&head, &body);
         // A gRPC call is answered as one, the gateway's own answers included; read from the
         // head as the client sent it, before any filter touches it (15 §6).
-        let call = Call::of(head.version(), head.method(), head.outgoing(), Instant::now);
+        let mut call = Call::of(head.version(), head.method(), head.outgoing(), Instant::now);
         let deadline = call.and_then(|call| call.deadline());
         if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
             return self
@@ -551,16 +551,46 @@ impl Worker {
             // The client, for the limits: handed back by a check, so that its wait holds
             // none (`ask`).
             let from: &Client;
-            (directed, kept, from) = match self.proxy.direct(
-                snapshot,
-                listener,
-                client,
-                &mut head,
-                id,
-                &self.balancing,
-                logging,
-                sharing,
-            ) {
+            let directing = {
+                // In a block of its own, which waits for nothing, so that no request's
+                // future holds it.
+                let bridged = Cell::new(None);
+                let directing = self.proxy.direct(
+                    snapshot,
+                    listener,
+                    client,
+                    &mut head,
+                    id,
+                    &self.balancing,
+                    logging,
+                    sharing,
+                    &bridged,
+                );
+                // A grpc-web call its rule bridged is a gRPC call from here on, answered as
+                // one whatever answers it, its body decoded as it comes for all that reads
+                // it after (03 §5).
+                if let Some(made) = bridged.get() {
+                    call = Some(Call::bridged(made, Instant::now));
+                    if made.text_body {
+                        body = RequestBody::web_text(body);
+                        // Its decoded length is known only at its end.
+                        if matches!(sending, Sending::Length(length) if length > 0) {
+                            sending = Sending::Chunked;
+                        }
+                    }
+                    if call
+                        .and_then(|call| call.deadline())
+                        .is_some_and(|deadline| deadline <= Instant::now())
+                    {
+                        return self
+                            .proxy
+                            .answer_to(listener, Answer::DeadlineExceeded, call)
+                            .into();
+                    }
+                }
+                directing
+            };
+            (directed, kept, from) = match directing {
                 Ok(Directing::Upstream(directed)) => (directed, None, &**client),
                 Ok(Directing::Redirect(redirect)) => {
                     return self.proxy.redirect(listener, redirect, call).into();
@@ -853,7 +883,24 @@ impl Worker {
                     logging: directed.logging.clone(),
                 };
                 let answered = GrpcAnswered::counted(body, &parts.headers, timing.deadline, called);
-                Answered::Map(Response::from_parts(parts, Body::Grpc(Box::new(answered))))
+                let mut parts = parts;
+                let mut body = Body::Grpc(Box::new(answered));
+                // A bridged call's is said as grpc-web, for its client to read (03 §5).
+                if let Some(web) = call.and_then(|call| call.web()) {
+                    let native = parts
+                        .headers
+                        .get(http::header::CONTENT_TYPE)
+                        .map(HeaderValue::as_bytes)
+                        .unwrap_or_default();
+                    let said = edgerush_filters::grpc_web::answer_type(native, web.text);
+                    // Made of what a field held: it is one.
+                    if let Ok(said) = HeaderValue::from_bytes(&said) {
+                        parts.headers.insert(http::header::CONTENT_TYPE, said);
+                    }
+                    parts.headers.remove(http::header::CONTENT_LENGTH);
+                    body = Body::Web(Box::new(crate::grpc::web::Answering::new(body, web.text)));
+                }
+                Answered::Map(Response::from_parts(parts, body))
             }
             // Any other answer is cut off where its deadline passes, as one that failed.
             Ok(answered) => match timing.deadline {
@@ -1114,6 +1161,9 @@ impl Proxy {
                 counters.called(answer.grpc().0 as usize);
             }
             way_back::call_answer(&mut response, answer);
+            if let Some(web) = call.and_then(|call| call.web()) {
+                way_back::web_answer(&mut response, web);
+            }
         }
         response
     }
@@ -1199,6 +1249,7 @@ impl Proxy {
         balancing: &RefCell<Balancing>,
         logging: Option<Rc<Logging>>,
         sharing: &Cell<Option<Shared>>,
+        bridged: &Cell<Option<crate::grpc::web::Bridged>>,
     ) -> Result<Directing, Answer> {
         let came_on = listener;
         let listener = snapshot
@@ -1220,6 +1271,7 @@ impl Proxy {
             &mut unix_seconds,
             id,
             &routed,
+            bridged,
         ) {
             Err(Rejection::MaxForwards { options }) => {
                 return Ok(Directing::FinalRecipient { options });
