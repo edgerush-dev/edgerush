@@ -104,7 +104,7 @@ mod tests {
         assert_eq!(default_max_key_bytes(None, workers(4)), 256 * MIB);
     }
 
-    /// The figures the default was chosen by, on 4 workers (Lucas, #609).
+    /// The figures the default was chosen by, on 4 workers (#609).
     #[test]
     fn a_small_pod_gives_its_keys_a_quarter_and_a_big_one_what_nothing_else_uses() {
         let four = workers(4);

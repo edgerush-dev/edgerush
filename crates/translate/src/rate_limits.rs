@@ -392,7 +392,7 @@ pub(crate) type Forced = BTreeMap<Object, Problem>;
 /// takes, the specs of the policies of `applied` whose limits it is under that are changes,
 /// not their version in `accepted` as it is, the youngest first, until it would not be.
 /// Only a change is refused: a rule still over with none left, as a route's change brings
-/// it under more policies, is left so, and the config is refused whole (Lucas). Whether it
+/// it under more policies, is left so, and the config is refused whole. Whether it
 /// refused any.
 pub(crate) fn refuse_overfull(
     config: &Config,
@@ -1106,7 +1106,7 @@ impl RateLimits {
                 });
             }
             // No object it names there at all is likely a mistake, and no status can say it:
-            // reaching nothing, it has none (Lucas). A section not there is said on the
+            // reaching nothing, it has none. A section not there is said on the
             // ancestor its object reaches.
             let none_there = stated
                 .targets
@@ -1700,7 +1700,7 @@ spec:
 
     /// Policies that all apply as they were accepted, and put a rule over together, as a
     /// change to a route can have them: none is refused, and the data plane refuses the
-    /// config whole, its last staying (Lucas). So too where a change refused leaves its
+    /// config whole, its last staying. So too where a change refused leaves its
     /// version last accepted putting the rule over.
     #[test]
     fn policies_unchanged_putting_a_rule_over_have_the_config_refused() {
@@ -1884,8 +1884,8 @@ spec:
     }
 
     /// A target not there, and one forwarding nothing, are notes, not faults: the policy
-    /// applies to it once it is there and forwards, so files applied in any order validate
-    /// (Lucas); none there at all is a fault.
+    /// applies to it once it is there and forwards, so files applied in any order validate;
+    /// none there at all is a fault.
     #[test]
     fn a_target_not_there_or_forwarding_nothing_is_a_note() {
         let not_there = Problem::LimitTargetNotFound {
@@ -1894,7 +1894,7 @@ spec:
         };
         assert!(not_there.is_note());
         assert!(Problem::LimitNotForwarding("HTTPRoute shop/moved".to_owned()).is_note());
-        // But none of a policy's targets there is a fault, likely a mistake (Lucas).
+        // But none of a policy's targets there is a fault, likely a mistake.
         assert!(!Problem::LimitTargetsNoneThere.is_note());
     }
 

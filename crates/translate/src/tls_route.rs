@@ -2,7 +2,7 @@
 //! ([04 §2](../../../docs/04-control-plane.md)), attached as HTTPRoutes are (`http_route`):
 //! each attachment a passthrough route of the data plane's (17), its hostnames the route's
 //! own and its listener's met, its connections sent to the backends in proportion to their
-//! weights, an invalid backend's share closed, as the spec has it (Lucas).
+//! weights, an invalid backend's share closed, as the spec has it.
 
 use crate::backend_tls::Policies;
 use crate::gateway::GatewayOutcome;

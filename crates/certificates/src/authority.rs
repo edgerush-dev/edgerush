@@ -33,7 +33,7 @@ use boring::x509::store::X509StoreBuilder;
 use boring::x509::verify::X509VerifyFlags;
 use boring::x509::{X509, X509Builder, X509NameBuilder, X509StoreContext};
 
-/// How long a leaf lives: a week (Lucas, 05 §2).
+/// How long a leaf lives: a week (05 §2).
 pub const LEAF_SECONDS: i64 = 7 * 86_400;
 
 /// How long an authority made here lives: ten years, as Istio's own (05 §2).
