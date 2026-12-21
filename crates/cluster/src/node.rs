@@ -131,8 +131,9 @@ type Behind = (NodeId, u64, Vec<Key>);
 
 /// A replica a new owner may go on from: one holding the shard from `from` under shard term
 /// `term`, as far as a copy from `least` to `most`, is told it holds the new owner's copy
-/// `as_version`, and sent `keys` and what changed since as a repair (#616). A move's replicas
-/// wait for the old owner's word of them, `least` the most there is until it comes.
+/// `as_version`, and sent `keys` and what changed since as a repair (#616): the keys the new
+/// owner decided from its copy as a replica, and at a move those the old owner named. A move's
+/// replicas wait for the old owner's word of them, `least` the most there is until it comes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GoOn {
     from: NodeId,
@@ -397,6 +398,11 @@ pub struct Node<V> {
     /// where it came from another: what it holds goes past what it says it holds, until it
     /// holds as far, or a whole copy.
     beyond: BTreeMap<ShardId, Option<u64>>,
+    /// As replica: the keys of each shard it changed itself, deciding from its copy with the
+    /// owner unheard ([`update_copy`](Self::update_copy)), until a whole copy from the owner
+    /// replaces them: changes copied to nobody, which a replica it goes on from, should it take
+    /// the shard, lacks, and is sent as a repair.
+    decided: BTreeMap<ShardId, BTreeSet<Key>>,
     /// As taker: each owner's last changes of a shard coming in parts, by the shard and that
     /// owner: their shard term and the number of the part that comes next in turn.
     handing_in: BTreeMap<(ShardId, NodeId), (u64, u32)>,
@@ -511,6 +517,7 @@ impl<V: Held> Node<V> {
             taken_from: BTreeMap::new(),
             handed_behind: BTreeMap::new(),
             beyond: BTreeMap::new(),
+            decided: BTreeMap::new(),
             handing_in: BTreeMap::new(),
             announced: BTreeMap::new(),
             awaiting: BTreeMap::new(),
@@ -748,7 +755,8 @@ impl<V: Held> Node<V> {
     /// shard's owner within `stop_serving` — by when an owner dead, or cut off from the
     /// majority, has stopped serving: for a mode that decides a key from a copy while its owner
     /// is failed over. What `change` changes is copied to nobody, and lost if another replica
-    /// takes the shard. `None`, and nothing called, otherwise.
+    /// takes the shard; should this one, it sends it to the replicas it goes on from. `None`,
+    /// and nothing called, otherwise.
     pub fn update_copy<R>(
         &mut self,
         key: Key,
@@ -769,6 +777,7 @@ impl<V: Held> Node<V> {
         let held = self.data.len();
         let (result, _) = self.data.change(shard, key, |kept| change(kept, wall));
         self.made += (self.data.len() - held) as u64;
+        self.decided.entry(shard).or_default().insert(key);
         Some(result)
     }
 
@@ -880,6 +889,7 @@ impl<V: Held> Node<V> {
             self.building_bytes = self.building_bytes.saturating_sub(bytes);
             self.dropped.extend(self.data.put_shard(shard, keys));
             self.beyond.remove(&shard);
+            self.decided.remove(&shard);
             let held = self.hold_whole(shard, from, (term, assignment, version), under, true);
             out.push((
                 from,
@@ -1807,6 +1817,7 @@ impl<V: Held> Node<V> {
                 self.dirty.remove(&id);
                 self.have.remove(&id);
                 self.copied_under.remove(&id);
+                self.decided.remove(&id);
             }
             if !mine {
                 self.announced.remove(&id);
@@ -1828,6 +1839,9 @@ impl<V: Held> Node<V> {
                 .map(|before| copies_to(before, id));
             let mut waits = false;
             if had.is_none() {
+                // What it decided from its copy as a replica, copied to nobody: sent after to
+                // each replica it goes on from; a replica copied whole is sent it anyway.
+                let decided = self.decided.remove(&id).unwrap_or_default();
                 self.versions.insert(id, 1);
                 self.acked.retain(|(shard, _), _| *shard != id);
                 self.behind.retain(|(shard, _), _| *shard != id);
@@ -1898,7 +1912,7 @@ impl<V: Held> Node<V> {
                             term,
                             least,
                             most,
-                            keys: BTreeSet::new(),
+                            keys: decided.clone(),
                             as_version: version,
                         };
                         self.going_on.insert((id, *replica), go_on);
@@ -2305,17 +2319,27 @@ impl<V: Held> Node<V> {
         if from != sender {
             return;
         }
+        // The keys it decided from its copy, set for each replica as it took the shard, go with
+        // those the old owner names.
+        let decided: BTreeMap<NodeId, BTreeSet<Key>> = self
+            .going_on
+            .iter()
+            .filter(|((held, _), _)| *held == shard)
+            .map(|((_, replica), go_on)| (*replica, go_on.keys.clone()))
+            .collect();
         self.going_on.retain(|(held, _), _| *held != shard);
         for (replica, said, keys) in behind {
             if replica == self.id || !self.assignments.contains_key(&(shard, replica)) {
                 continue;
             }
+            let mut keys: BTreeSet<Key> = keys.into_iter().collect();
+            keys.extend(decided.get(&replica).into_iter().flatten().copied());
             let go_on = GoOn {
                 from,
                 term,
                 least: said,
                 most: u64::MAX,
-                keys: keys.into_iter().collect(),
+                keys,
                 as_version: version,
             };
             self.going_on.insert((shard, replica), go_on);
@@ -6995,6 +7019,196 @@ mod tests {
             told(&out, 3, shard),
             (Vec::new(), vec![3]),
             "a move: goes on"
+        );
+    }
+
+    /// `node`, pod 2, leased by heartbeats from pods 1 and 3 at 5 ms and from pod 3 alone at
+    /// 300 ms: pod 1 unheard past `stop_serving` from 405 ms, its lease held until past 600 ms.
+    fn owner_1_unheard(node: &mut Node) {
+        for (from, at) in [(1, ms(5)), (3, ms(5)), (3, ms(300))] {
+            let beat = Message::Heartbeat {
+                term: 1,
+                leader: Some(1),
+                committed: node.committed_stamp(),
+                fresh: false,
+                sent: at,
+                wall: 0,
+                hears: vec![(1, at), (2, at), (3, at)],
+                leased: true,
+                lacking: Vec::new(),
+            };
+            let _ = node.receive_built(from, beat, at);
+        }
+    }
+
+    /// A request decided from a copy: one more counted.
+    fn decide(kept: &mut Kept<Counts>, _: Time) -> ((), Changed) {
+        kept.value.add(0);
+        ((), Changed::Whole)
+    }
+
+    /// Whether `out` repairs pod 3's copy numbered `after` over `key`.
+    fn repairs(out: &Outbox, after: u64, key: Key) -> bool {
+        out.iter().any(|(to, message)| {
+            *to == 3
+                && matches!(message, Message::Replicate { after: Some(from), entries, .. }
+                    if *from == after && entries.iter().any(|(named, _)| *named == key))
+        })
+    }
+
+    /// Keys a replica decided from its copy, its owner unheard, are copied to nobody
+    /// (`update_copy`): taking the shard at the failover, it goes on from a replica holding the
+    /// copy it held, and sends it those keys after, as a repair, which that replica lacks.
+    #[test]
+    fn a_new_owner_repairs_the_keys_it_decided_from_its_copy() {
+        let (mut node, shard, key) = holding_from_1(3);
+        owner_1_unheard(&mut node);
+        let decided = key_in_also(shard, key);
+        assert_eq!(node.update_copy(decided, ms(420), decide), Some(()));
+        let table = node.committed().cloned().unwrap();
+        let failed = failed_over(&table, shard, 2, &[3]);
+        let term = failed.shards[usize::from(shard)].term;
+        let out = node.receive_built(3, Message::TableReply { table: failed }, ms(421));
+        let out = agreed(&mut node, out, ms(421));
+        assert_eq!(told(&out, 3, shard), (Vec::new(), Vec::new()), "at once");
+        let word = Message::Lacking {
+            lacked: vec![(shard, term, Some((1, 1, 3)))],
+        };
+        let out = node.receive_built(3, word, ms(422));
+        assert_eq!(told(&out, 3, shard), (Vec::new(), vec![3]), "not gone on");
+        let assignment = node.assignments.get(&(shard, 3)).copied().unwrap();
+        let held = Message::Replicated {
+            shard,
+            term,
+            assignment,
+            version: 3,
+            senders: 0,
+        };
+        let out = node.receive_built(3, held, ms(423));
+        assert!(repairs(&out, 3, decided), "the key it decided: {out:?}");
+    }
+
+    /// As at a failover, a move's taker that decided keys from its copy, its owner unheard,
+    /// sends them with the keys the old owner named to each replica it goes on from.
+    #[test]
+    fn a_moves_taker_repairs_the_keys_it_decided_from_its_copy() {
+        let (mut node, shard, key) = holding_from_1(3);
+        owner_1_unheard(&mut node);
+        let decided = key_in_also(shard, key);
+        assert_eq!(node.update_copy(decided, ms(420), decide), Some(()));
+        let table = node.committed().cloned().unwrap();
+        let mut moving = table.clone();
+        moving.version = 2;
+        moving.moves = vec![handing(shard, 2, moving.stamp())];
+        let _ = node.receive_built(
+            3,
+            Message::TableReply {
+                table: moving.clone(),
+            },
+            ms(421),
+        );
+        let Some(mut moved) = table::moved(&moving, shard, 2) else {
+            panic!("not moved");
+        };
+        moved.version = 3;
+        let term = moved.shards[usize::from(shard)].term;
+        let out = node.receive_built(3, Message::TableReply { table: moved }, ms(422));
+        let _ = agreed(&mut node, out, ms(422));
+        let last = Message::Handoff {
+            shard,
+            term,
+            entries: Vec::new(),
+            dropped: Vec::new(),
+            part: 0,
+            more: false,
+            behind: vec![(3, 3, Vec::new())],
+        };
+        let _ = node.receive_built(1, last, ms(423));
+        let word = Message::Lacking {
+            lacked: vec![(shard, term, Some((1, 1, 3)))],
+        };
+        let out = node.receive_built(3, word, ms(424));
+        assert_eq!(told(&out, 3, shard), (Vec::new(), vec![3]), "not gone on");
+        let assignment = node.assignments.get(&(shard, 3)).copied().unwrap();
+        let held = Message::Replicated {
+            shard,
+            term,
+            assignment,
+            version: 3,
+            senders: 0,
+        };
+        let out = node.receive_built(3, held, ms(425));
+        assert!(repairs(&out, 3, decided), "the key it decided: {out:?}");
+    }
+
+    /// A whole copy from the owner replaces what a replica decided from its copy, as the owner
+    /// holds it: taking the shard at a failover after, it repairs nothing it decided before.
+    #[test]
+    fn keys_decided_from_a_copy_go_with_a_whole_copy_taken_after() {
+        let (mut node, shard, key) = holding_from_1(3);
+        owner_1_unheard(&mut node);
+        let decided = key_in_also(shard, key);
+        assert_eq!(node.update_copy(decided, ms(420), decide), Some(()));
+        let table = node.committed().cloned().unwrap();
+        let whole = Message::Replicate {
+            shard,
+            term: table.shards[usize::from(shard)].term,
+            assignment: 2,
+            after: None,
+            version: 4,
+            under: node.committed_stamp(),
+            entries: vec![(key, Kept::new(Counts::of(1)))],
+            dropped: Vec::new(),
+            part: 0,
+            more: false,
+        };
+        let _ = node.receive_built(1, whole, ms(430));
+        assert!(
+            !node.keys_of(shard).contains(&decided),
+            "kept past the whole copy"
+        );
+        let failed = failed_over(&table, shard, 2, &[3]);
+        let term = failed.shards[usize::from(shard)].term;
+        let out = node.receive_built(3, Message::TableReply { table: failed }, ms(431));
+        let _ = agreed(&mut node, out, ms(431));
+        let word = Message::Lacking {
+            lacked: vec![(shard, term, Some((1, 1, 4)))],
+        };
+        let out = node.receive_built(3, word, ms(432));
+        assert_eq!(told(&out, 3, shard), (Vec::new(), vec![4]), "not gone on");
+        let assignment = node.assignments.get(&(shard, 3)).copied().unwrap();
+        let held = Message::Replicated {
+            shard,
+            term,
+            assignment,
+            version: 4,
+            senders: 0,
+        };
+        let out = node.receive_built(3, held, ms(433));
+        assert!(
+            !out.iter()
+                .any(|(to, message)| *to == 3 && matches!(message, Message::Replicate { .. })),
+            "repaired over a key the whole copy replaced: {out:?}"
+        );
+    }
+
+    /// A shard dropped takes what the replica decided from its copy with it: nothing is kept
+    /// for a shard it no longer holds.
+    #[test]
+    fn keys_decided_from_a_copy_go_with_their_shard() {
+        let (mut node, shard, key) = holding_from_1(3);
+        owner_1_unheard(&mut node);
+        let decided = key_in_also(shard, key);
+        assert_eq!(node.update_copy(decided, ms(420), decide), Some(()));
+        assert!(node.decided.contains_key(&shard), "not kept");
+        let mut off = node.committed().cloned().unwrap();
+        off.shards[usize::from(shard)].replicas = vec![3];
+        off.version += 1;
+        let _ = node.receive_built(3, Message::TableReply { table: off }, ms(421));
+        assert!(node.keys_of(shard).is_empty(), "not dropped");
+        assert!(
+            !node.decided.contains_key(&shard),
+            "kept for a shard dropped"
         );
     }
 
