@@ -60,7 +60,7 @@
 # run lay outside the envelope ("-" for nothing).
 #
 # The gate: each count may lie outside its fault's envelope by 5% of what the window's
-# limit takes (Lucas): admitted over the limit, either way, and unanswered there, by 30 of
+# limit takes: admitted over the limit, either way, and unanswered there, by 30 of
 # 600; refused or unanswered within the other limit by 24, of the some 480 its load sends;
 # admitted after, either way, by 11 of 220; and the time to heal may be half again its most.
 

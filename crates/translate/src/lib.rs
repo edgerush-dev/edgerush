@@ -1100,7 +1100,7 @@ pub enum Problem {
     },
     /// A RateLimitPolicy no object of whose targets is there: a fault, unlike a target not
     /// there beside one that is, or a section not there of one that is, as it is likely a
-    /// mistake, and reaching nothing, the policy has no status to say so (Lucas, 04 §4).
+    /// mistake, and reaching nothing, the policy has no status to say so (04 §4).
     #[error("none of its targets is there, so it applies nothing and has no status")]
     LimitTargetsNoneThere,
     /// A RateLimitPolicy's target that forwards nothing: a rule that redirects, or a route
@@ -1296,7 +1296,7 @@ pub enum Problem {
     },
     /// The data plane's listener Ingress's TLS hosts are served on, on a port whose UDP
     /// socket a UDP listener of the Gateway has: served without the HTTP/3 its settings ask
-    /// for, as the Gateway's listeners never hang on Ingresses (Lucas, 04 §2). A note.
+    /// for, as the Gateway's listeners never hang on Ingresses (04 §2). A note.
     #[error(
         "listener {name}: has port {port}'s UDP socket, so Ingress's TLS hosts there are served \
          without HTTP/3"
@@ -1348,7 +1348,7 @@ pub fn translate(plane: &Plane, cluster: &Cluster) -> Translation {
 /// that reach it until it is not, the youngest first, each pass translating again with
 /// those refused, a refused change applying its version last accepted. A rule still over
 /// with no change left to refuse, as a route's change brings it under more policies, is
-/// left so, and the config is refused whole (Lucas); one past half the most is noted.
+/// left so, and the config is refused whole; one past half the most is noted.
 #[must_use]
 pub fn translate_from(
     plane: &Plane,
@@ -1659,7 +1659,7 @@ fn translated(
     }
     // The port a redirect to HTTPS states: the Ingress HTTPS port, where its TLS hosts are
     // served, none where that is 443, the default; pods bind ports as written and so are
-    // reached on them (05 §2, Lucas).
+    // reached on them (05 §2).
     let https_port = Some(plane.ingress_https_port).filter(|port| *port != 443);
     // Each object's config routes, with its rank: those of every Ingress and HTTPRoute are
     // put in the config in one order, oldest first, whichever API each is of (04 §1).
@@ -2520,7 +2520,7 @@ fn rules_said(
 /// Where an object's config routes go among all others: oldest first, then by namespace and
 /// name, as Gateway API ranks routes, whichever API each is of (04 §1); an Ingress and a
 /// route of the Gateway API alike in all three, the Gateway API's first, as the rule they
-/// share is its (Lucas), and an HTTPRoute before a GRPCRoute. The order is precedence's
+/// share is its, and an HTTPRoute before a GRPCRoute. The order is precedence's
 /// last tie-breaker (07 §1).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Rank {
@@ -2867,7 +2867,7 @@ fn client_certificate(config: &mut Config, name: &str, cluster: &Cluster) {
 /// so that a request for another's host than its connection's SNI is answered 421 (03 §3,
 /// 04 §2): each Gateway HTTPS listener served there, the Gateway's and its ListenerSets',
 /// in their order (one with no certificate it can use is served nowhere); then the hosts
-/// Ingress serves over TLS there, one listener together (Lucas), those a Gateway listener
+/// Ingress serves over TLS there, one listener together, those a Gateway listener
 /// names being that listener's.
 fn shared_by(
     config: &mut Config,

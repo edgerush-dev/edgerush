@@ -4,7 +4,7 @@
 //! TCP route: the oldest TCPRoute attached to it, its connections sent to the backends in
 //! proportion to their weights, an invalid backend's share closed, as the spec has it; or,
 //! until one is, a route that closes every connection, so that the port is bound as every
-//! accepted listener's is (Lucas, Q-c2).
+//! accepted listener's is (Q-c2).
 
 use crate::backend_tls::Policies;
 use crate::gateway::GatewayOutcome;

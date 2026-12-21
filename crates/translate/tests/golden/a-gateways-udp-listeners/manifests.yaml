@@ -2,7 +2,7 @@
 # `port-<n>-udp`, beside a listener of another protocol on that port number, TCP's
 # included, and distinct by port alone, its hostname not read, so a second on a port is
 # refused. Where an HTTPS listener on its port serves HTTP/3, as the settings have it, the
-# port's UDP socket is HTTP/3's and the UDP listener is not accepted (Lucas). The settings
+# port's UDP socket is HTTP/3's and the UDP listener is not accepted. The settings
 # give a port's UDP listener its sessions' idle bound, the answers they expect and its
 # access log, and the TCP listener there what is TCP's. Where no UDPRoute serves one, its
 # datagrams are dropped, its port bound all the same. The kinds a UDP listener names that

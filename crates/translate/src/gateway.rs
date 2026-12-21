@@ -368,7 +368,7 @@ pub enum ListenerProblem {
     },
     /// A UDP listener on a port whose accepted HTTPS listener serves HTTP/3, as the data
     /// plane's settings have it: the port's UDP socket is HTTP/3's, whatever the order
-    /// (Lucas; `ProtocolConflict`).
+    /// (`ProtocolConflict`).
     #[error(
         "port {port} serves HTTP/3 over UDP, as the data plane's settings have it for the \
          HTTPS listener there"
@@ -1101,7 +1101,7 @@ pub(crate) struct Written {
 /// A UDP listener is distinct by port alone, as a TCP one, its port number another
 /// protocol's too, whose socket is not its (04 §2); except where an HTTPS listener accepted
 /// on its port serves HTTP/3, as `http3` holds the ports whose settings have it: there the
-/// port's UDP socket is HTTP/3's, whatever the order (Lucas), and the UDP listener is
+/// port's UDP socket is HTTP/3's, whatever the order, and the UDP listener is
 /// refused, taking no port. A UDP listener refused so leaves its slot to a later listener,
 /// which may be an HTTPS one on a port of HTTP/3 where another UDP listener was accepted:
 /// so the listeners are judged again until no more is refused so, each time refusing more
@@ -1816,7 +1816,7 @@ spec:
     }
 
     /// Where an HTTPS listener accepted on a port serves HTTP/3, as the settings have it,
-    /// the port's UDP socket is HTTP/3's, whatever the order (Lucas); where none is accepted
+    /// the port's UDP socket is HTTP/3's, whatever the order; where none is accepted
     /// there, or the settings serve no HTTP/3 there, a UDP listener has it.
     #[test]
     fn a_udp_listener_yields_to_http3_on_its_port() {
