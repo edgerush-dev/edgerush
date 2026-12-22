@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 edgerush-config.workspace = true
+edgerush-filters.workspace = true
 # What a request's token established, which an explanation shows; and its refusals, each a
 # rejection a test may expect.
 edgerush-jwt.workspace = true

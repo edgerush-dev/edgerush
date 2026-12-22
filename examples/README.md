@@ -6,7 +6,7 @@ harness; none of them limits requests.
 
 | Example | Shows |
 |---|---|
-| [All features](all-features.yaml) | Every implemented feature once: five listeners (HTTP, TCP, TLS passthrough and UDP), weighted and mirrored routes, every filter, redirects, gRPC, WebSockets, timeouts, retries, health checks, JSON Web Token auth, with [routing checks](all-features-tests.yaml) |
+| [All features](all-features.yaml) | Every implemented feature once: five listeners (HTTP, TCP, TLS passthrough and UDP), weighted and mirrored routes, every filter, redirects, compression, gRPC, WebSockets, timeouts, retries, health checks, JSON Web Token auth, with [routing checks](all-features-tests.yaml) |
 | [Docker Compose](docker-compose/README.md) | Two NGINX backends, load balancing, health checks, rewrites, redirects, forwarding headers, access logs, metrics and config reloads |
 | [Development config](dev-harness.yaml) | An API prefix rewritten to one upstream, with other requests sent to another; JSON access logs |
 | [gRPC](grpc.yaml) | Service and method matching, HTTP/2 upstreams, health checks, retries on UNAVAILABLE and a canary mirror |

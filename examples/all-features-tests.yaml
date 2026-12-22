@@ -83,6 +83,19 @@ tests:
       route: assets
       rule: 0
       forward: { backends: [{ upstream: canary, weight: 1 }], mirrors: [] }
+  - name: a stylesheet is compressed for a client that accepts gzip
+    request: { listener: web, client: 203.0.113.7, protocol: "1.1", method: GET, url: "http://cdn.example.net/assets/main.css?version=2", headers: [{ name: x-client, value: web }, { name: accept-encoding, value: "gzip, br" }] }
+    upstream_answer: { status: 200, headers: [{ name: content-type, value: text/css }, { name: content-length, value: "9000" }] }
+    expect:
+      route: assets
+      rule: 0
+      forward: { backends: [{ upstream: canary, weight: 1 }] }
+      response:
+        status: 200
+        headers:
+          - { name: content-encoding, value: gzip }
+          - { name: vary, value: Accept-Encoding }
+          - { name: content-length, absent: true }
   - name: one-label wildcard does not match two labels
     request: { listener: web, client: 203.0.113.7, protocol: "1.1", method: GET, url: "http://a.b.example.net/assets/main.css?version=2", headers: [{ name: x-client, value: mobile }] }
     expect:

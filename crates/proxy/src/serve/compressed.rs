@@ -2,6 +2,7 @@
 //! ([03 §5](../../../docs/03-data-plane.md)): judged by its head as it is to go, and its
 //! body then put behind a compressor, if the worker has room for one.
 
+use super::logged::Logging;
 use super::{Body, Directed, Proxy, Worker};
 use crate::compression::{Compressed, Compressor, Tally};
 use crate::downstream::h1::connection::Answered;
@@ -13,16 +14,21 @@ use http_body::Body as _;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Where what is read and written of a compressed answer is counted: its listener's.
+/// Where what is read and written of a compressed answer is counted: its listener's, and
+/// what is read in its request's record, if its listener logs.
 pub(super) struct Counted {
     proxy: Arc<Proxy>,
     listener: usize,
+    logging: Option<Rc<Logging>>,
 }
 
 impl Tally for Counted {
     fn read(&self, bytes: usize) {
         if let Some(counters) = self.proxy.metrics.listener(self.listener) {
             counters.compression_read.add(as_count(bytes));
+        }
+        if let Some(logging) = &self.logging {
+            logging.uncompressed(bytes);
         }
     }
 
@@ -61,6 +67,7 @@ impl Worker {
                 let counted = Counted {
                     proxy: Arc::clone(&self.proxy),
                     listener,
+                    logging: directed.logging.clone(),
                 };
                 Body::Compressed(Box::new(Compressed::new(body, compressor, counted)))
             }
@@ -104,37 +111,32 @@ impl Worker {
         answer: &mut A,
         ended: bool,
     ) -> Result<Option<Compressor>, Answer> {
-        if compression
-            .judge(answer.status(), answer.as_fields())
-            .is_err()
-        {
-            return Ok(None);
-        }
-        way_back::may_be_coded(answer).map_err(|_| Answer::Edits)?;
-        let Some(coding) = directed.coding else {
-            return Ok(None);
-        };
-        // HEAD's answer is GET's head, of a body that never comes (RFC 9110 §9.3.2).
-        if *method == Method::HEAD {
-            way_back::coded_answer(answer, coding).map_err(|_| Answer::Edits)?;
-            return Ok(None);
-        }
-        if ended {
-            return Ok(None);
-        }
-        let counters = self.proxy.metrics.listener(listener);
-        // Paid for before the head says so, while the answer can still go as it came.
-        let storage = Rc::clone(self.blocks.borrow().storage());
-        let Ok(compressor) = Compressor::new(coding, &storage) else {
-            if let Some(counters) = counters {
-                counters.compression(Coded::NoRoom);
+        let went = |coded: Coded| {
+            if let Some(counters) = self.proxy.metrics.listener(listener) {
+                counters.compression(coded);
             }
-            return Ok(None);
+            if let Some(logging) = &directed.logging {
+                logging.compression(coded);
+            }
         };
-        way_back::coded_answer(answer, coding).map_err(|_| Answer::Edits)?;
-        if let Some(counters) = counters {
-            counters.compression(Coded::In(coding));
-        }
-        Ok(Some(compressor))
+        way_back::compressed_answer(answer, compression, directed.coding, |coding| {
+            // HEAD's answer is GET's head, of a body that never comes (RFC 9110 §9.3.2).
+            if *method == Method::HEAD {
+                return Some(None);
+            }
+            if ended {
+                return None;
+            }
+            let storage = Rc::clone(self.blocks.borrow().storage());
+            let compressor = Compressor::new(coding, &storage).ok();
+            went(
+                compressor
+                    .as_ref()
+                    .map_or(Coded::NoRoom, |_| Coded::In(coding)),
+            );
+            compressor.map(Some)
+        })
+        .map(Option::flatten)
+        .map_err(|_| Answer::Edits)
     }
 }

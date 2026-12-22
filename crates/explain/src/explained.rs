@@ -10,11 +10,13 @@
 use crate::asked::{Asked, Invalid, Said, Shown};
 use edgerush_config::{
     CertificateName, Compiled, CompiledApiKeys, CompiledLimit, CompiledListener, CompiledMethod,
-    CompiledModel, CompiledRule, CompiledUsers, Config, ConfigError, EXTERNAL_TIMEOUT,
+    CompiledModel, CompiledRule, CompiledUsers, Compression, Config, ConfigError, EXTERNAL_TIMEOUT,
     EncodedSlash, ExternalAuth, ExternalProtocol, Filter, HeaderChanges, MatchId, Matches,
     PathChange, Protocol, RequestId, Rule, RuleAuth, RuleMethod, Scheme, compile_with_matches,
 };
+use edgerush_filters::compression::{self, MIN_LENGTH};
 use edgerush_proxy::Asked as Handshake;
+use edgerush_proxy::way_back;
 use edgerush_proxy::{
     CertificateRefusal, Change, Client, Decision, JwtKeys, KeyRefused, Rejection, decide_routed,
     resume,
@@ -294,6 +296,21 @@ impl<'s> Explained<'s> {
         }
     }
 
+    /// Whether the request is a gRPC call, or one its rule makes of a grpc-web call, which
+    /// is answered as gRPC answers and is never compressed whole.
+    pub(crate) fn is_call(&self) -> bool {
+        let native =
+            |version| way_back::is_grpc_call(version, &self.asked.method, &self.after.headers);
+        // Bridged, it is a native call's head that goes upstream, in whatever version it came.
+        let bridges = self.routed().is_some_and(|(_, rule, _)| {
+            rule.forward
+                .as_ref()
+                .is_some_and(|forward| forward.grpc_web)
+        });
+        way_back::is_grpc_call(self.asked.protocol, &self.asked.method, &self.before)
+            || (bridges && native(Version::HTTP_2))
+    }
+
     /// The head as the upstream would be sent it, for a request that goes to one.
     #[must_use]
     pub fn upstream(&self) -> &http::request::Parts {
@@ -471,6 +488,13 @@ fn text(
                 });
             }
             field(&mut lines, "cors", said);
+        }
+        if let Some(compression) = &rule.compression {
+            field(
+                &mut lines,
+                "compress",
+                compression_said(compression, outcome),
+            );
         }
         if let Some(forward) = &rule.forward {
             if let Some(timeouts) = &forward.timeouts {
@@ -656,6 +680,32 @@ fn text(
     let mut text = lines.join("\n");
     text.push('\n');
     text
+}
+
+/// Which of a rule's answers are compressed, and whether this request's may be: what its
+/// answer is then decides, which only a test can say.
+fn compression_said(compression: &Compression, outcome: &Explained<'_>) -> Vec<String> {
+    let types = compression.content_types.as_ref().map_or_else(
+        || "HTML, CSS, plain text, JavaScript, JSON, XML and SVG".to_owned(),
+        |types| types.join(", "),
+    );
+    let least = compression.min_length.unwrap_or(MIN_LENGTH);
+    let mut said = vec![format!("{types}, from {least} bytes")];
+    if let Ok(Decision::Forward(forward)) = &outcome.decided {
+        said.push(if outcome.is_call() {
+            "not this answer: the request is a gRPC call".to_owned()
+        } else if forward.websocket.is_some() {
+            "not this answer: the request opens a WebSocket".to_owned()
+        } else {
+            let certified = outcome.asked.client_certificate.as_ref();
+            let certified = certified.is_some_and(|shown| *shown != Shown::None);
+            match compression::asked(outcome.asked.protocol, &outcome.before, certified) {
+                Ok(coding) => format!("this answer: {}, if it is one of those", coding.name()),
+                Err(why) => format!("not this answer: {why}"),
+            }
+        });
+    }
+    said
 }
 
 /// What a request's token established under `rule`, a line each: its principal, and each
@@ -2630,5 +2680,114 @@ answer    200 cors_preflight
             ),
             "{preflight}"
         );
+    }
+
+    /// Rules with compression: `/usual`, with every default; `/listed`, of a type and a
+    /// length of its own; and `/calls`, whose grpc-web calls are bridged.
+    const COMPRESSED: &str = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: api.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /usual } }]
+        filters: [{ type: request_header_modifier, remove: [accept-encoding] }]
+        forward: { backends: [{ upstream: items, weight: 1 }] }
+        compression: {}
+      - matches: [{ path: { prefix: /listed } }]
+        forward: { backends: [{ upstream: items, weight: 1 }] }
+        compression: { content_types: [application/json, text/event-stream], min_length: 5000 }
+      - matches: [{ path: { prefix: /calls } }]
+        forward: { backends: [{ upstream: calls, weight: 1 }], grpc_web: true }
+        compression: {}
+upstreams:
+  items: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9000"] } }
+  calls: { load_balancer: p2c, protocol: http2, endpoints: { listed: ["127.0.0.1:9001"] } }
+"#;
+
+    /// What is said of compression for a request to a rule with it: its lines, trimmed.
+    fn compression_of(protocol: &str, method: &str, path: &str, headers: &[&str]) -> Vec<String> {
+        let snapshot = Snapshot::new(serde_saphyr::from_str(COMPRESSED).unwrap()).unwrap();
+        let web = snapshot.listener("web").unwrap();
+        let url = format!("http://api.example.com{path}");
+        let text = snapshot
+            .explain(web, &asked(protocol, method, &url, headers))
+            .unwrap()
+            .text();
+        let from = text
+            .lines()
+            .skip_while(|line| !line.starts_with("compress "));
+        let lines: Vec<String> = from
+            .enumerate()
+            .take_while(|(at, line)| *at == 0 || line.starts_with("          "))
+            .map(|(_, line)| line.trim_start_matches("compress").trim().to_owned())
+            .collect();
+        assert!(!lines.is_empty(), "{text}");
+        lines
+    }
+
+    /// A rule's compression says which answers it is for, and whether this request's may be
+    /// one, read of the request as its client sent it; or why it is not, whatever the answer.
+    #[test]
+    fn a_rule_s_compression_says_whether_the_answer_may_be_compressed() {
+        const USUAL: &str = "HTML, CSS, plain text, JavaScript, JSON, XML and SVG, from 1024 bytes";
+        const TAKES: &str = "Accept-Encoding: gzip, br";
+        const YES: &str = "this answer: gzip, if it is one of those";
+        assert_eq!(
+            compression_of("1.1", "GET", "/usual", &[TAKES]),
+            [USUAL, YES]
+        );
+        assert_eq!(
+            compression_of("2", "GET", "/listed", &[TAKES]),
+            ["application/json, text/event-stream, from 5000 bytes", YES]
+        );
+        for (protocol, headers, why) in [
+            (
+                "1.1",
+                &["Accept-Encoding: br"][..],
+                "its Accept-Encoding asks for no coding the gateway has",
+            ),
+            (
+                "1.1",
+                &[],
+                "its Accept-Encoding asks for no coding the gateway has",
+            ),
+            ("1.0", &[TAKES], "its client speaks HTTP/1.0"),
+            (
+                "2",
+                &[TAKES, "Sec-Fetch-Site: cross-site", "Cookie: a=1"],
+                "another site may have made it, with its client's credentials",
+            ),
+            (
+                "2",
+                &[TAKES, "Content-Type: application/grpc"],
+                "the request is a gRPC call",
+            ),
+            (
+                "1.1",
+                &[
+                    TAKES,
+                    "Upgrade: websocket",
+                    "Connection: upgrade",
+                    "Sec-WebSocket-Version: 13",
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+                ],
+                "the request opens a WebSocket",
+            ),
+        ] {
+            assert_eq!(
+                compression_of(protocol, "GET", "/usual", headers),
+                [USUAL.to_owned(), format!("not this answer: {why}")]
+            );
+        }
+        // A grpc-web call is a call where its rule bridges it, and nowhere else.
+        let web = [TAKES, "Content-Type: application/grpc-web+proto"];
+        assert_eq!(
+            compression_of("1.1", "POST", "/calls/pages.Pages/About", &web),
+            [USUAL, "not this answer: the request is a gRPC call"]
+        );
+        assert_eq!(compression_of("1.1", "POST", "/usual", &web), [USUAL, YES]);
     }
 }

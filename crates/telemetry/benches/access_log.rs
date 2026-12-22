@@ -50,6 +50,8 @@ fn proxied() -> Record<'static> {
         grpc_status: None,
         bytes_in: Some(0),
         bytes_out: Some(1_532),
+        compression: None,
+        bytes_uncompressed: None,
         duration_us: Some(1_234),
         upstream_us: Some(1_101),
     }

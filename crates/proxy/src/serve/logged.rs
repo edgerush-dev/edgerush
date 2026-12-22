@@ -17,7 +17,7 @@ use crate::access_log::Sink;
 use crate::downstream::h1::connection::{self as h1, Answered};
 use crate::forwarding::{Client, Cut, FORWARDED_FOR};
 use crate::head::Forwarded;
-use crate::metrics::{SessionEnd, Tunnel};
+use crate::metrics::{Coded, SessionEnd, Tunnel};
 use crate::ratelimit::Established;
 use crate::request_body::Counts;
 use crate::tunnel::Tunneled;
@@ -77,6 +77,10 @@ pub(super) struct Logging {
     grpc_status: Cell<Option<u32>>,
     received: Cell<u64>,
     sent: Cell<u64>,
+    /// What became of the answer's compression, if it was to be compressed.
+    compression: Cell<Option<Coded>>,
+    /// What a compressed answer's body came to before it was.
+    uncompressed: Cell<u64>,
     /// Whether the answer's body was gone through to its end, or had nothing to go through.
     whole: Cell<bool>,
     /// Whether the core switched a backend for it, a WebSocket's handshake.
@@ -160,6 +164,8 @@ impl Logging {
             grpc_status: Cell::new(None),
             received: Cell::new(0),
             sent: Cell::new(0),
+            compression: Cell::new(None),
+            uncompressed: Cell::new(0),
             whole: Cell::new(false),
             switched: Cell::new(false),
             opened: Cell::new(None),
@@ -279,6 +285,18 @@ impl Logging {
         self.tunneled.set(Some(tunneled));
     }
 
+    /// Notes that the answer was compressed, or would have been but for want of room.
+    pub(super) fn compression(&self, went: Coded) {
+        self.compression.set(Some(went));
+    }
+
+    /// Notes `bytes` more of a compressed answer's body, as its upstream sent them.
+    pub(super) fn uncompressed(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        self.uncompressed
+            .set(self.uncompressed.get().saturating_add(bytes));
+    }
+
     fn sent(&self, bytes: usize) {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         self.sent.set(self.sent.get().saturating_add(bytes));
@@ -334,6 +352,9 @@ impl Logging {
             grpc_status: self.grpc_status.get(),
             bytes_in: Some(self.received.get()),
             bytes_out: Some(self.sent.get()),
+            compression: self.compression.get().map(Coded::label),
+            bytes_uncompressed: matches!(self.compression.get(), Some(Coded::In(_)))
+                .then(|| self.uncompressed.get()),
             duration_us: Some(microseconds(self.came_in)),
             upstream_us: self.upstream_us.get(),
         };

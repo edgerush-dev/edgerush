@@ -3,7 +3,7 @@
 //! expected beside got; a test with none passed.
 
 use crate::asked::{self, Asked};
-use crate::explained::{STAND_IN_ID, Snapshot, Unexplained, limits_under};
+use crate::explained::{Explained, STAND_IN_ID, Snapshot, Unexplained, limits_under};
 use crate::test_file::{
     Asking, Backend, Expect, Fraction, HeaderExpected, Mirror, Prepared, UpstreamAnswer,
 };
@@ -224,13 +224,7 @@ fn request(
     }
 
     if let Some(response) = &expect.response
-        && let Some(got) = answer(
-            listener,
-            asked,
-            decided,
-            explained.denied(),
-            upstream_answer,
-        )
+        && let Some(got) = answer(listener, asked, &explained, upstream_answer)
     {
         if let Some(status) = response.status {
             differ(
@@ -258,10 +252,10 @@ fn request(
 fn answer(
     listener: &CompiledListener,
     asked: &Asked,
-    decided: Result<&Decision<'_>, Rejection>,
-    denied: Option<StatusCode>,
+    explained: &Explained<'_>,
     stated: Option<&UpstreamAnswer>,
 ) -> Option<http::Response<()>> {
+    let (decided, denied) = (explained.decided(), explained.denied());
     // Read from the head as the client sent it, as `serve` reads it.
     let sent: HeaderMap = asked.headers.iter().cloned().collect();
     let call = way_back::is_grpc_call(asked.protocol, &asked.method, &sent);
@@ -283,6 +277,13 @@ fn answer(
             // A map takes every field it is given, and no WebSocket's answer is told here:
             // nothing fails.
             let _edited = way_back::upstream_answer(&mut answer, &way);
+            // As for a worker with room for a compressor, of an answer with a body.
+            if let Some(compression) = &forward.rule.compression
+                && !explained.is_call()
+            {
+                let _coded =
+                    way_back::compressed_answer(&mut answer, compression, forward.coding, Some);
+            }
         }
         Ok(Decision::Redirect(_)) if call => way_back::call_redirected(&mut answer),
         Ok(Decision::Redirect(redirected)) => {
@@ -1183,5 +1184,62 @@ upstreams:
             ran(&snapshot, &preflight("https://app.example"), None, expect),
             ["outcome: expected redirect 301 to /x, got answer cors_preflight"]
         );
+    }
+
+    /// Under a rule with compression the answer is told as its client gets it: coded, if the
+    /// answer and its request allow it, and saying that it may be, if the answer does.
+    #[test]
+    fn a_compressed_answer_is_told_as_its_client_gets_it() {
+        const CONFIG: &str = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: api.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: items, weight: 1 }] }
+        compression: {}
+upstreams:
+  items: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9000"] } }
+"#;
+        let snapshot = Snapshot::new(serde_saphyr::from_str(CONFIG).unwrap()).unwrap();
+        let told = |protocol: &str, more: &str, content_type: &str, coded: bool, varies: bool| {
+            let request = format!(
+                "{{ listener: web, client: 203.0.113.7, protocol: \"{protocol}\", method: GET, url: \"http://api.example.com/\", headers: [{{ name: Accept-Encoding, value: gzip }}{more}] }}"
+            );
+            let answer = format!(
+                "{{ status: 200, headers: [{{ name: Content-Type, value: {content_type} }}, {{ name: Content-Length, value: \"5000\" }}, {{ name: ETag, value: '\"v1\"' }}] }}"
+            );
+            let coding = if coded {
+                "{ name: Content-Encoding, value: gzip }, { name: Content-Length, absent: true }, { name: ETag, value: 'W/\"v1\"' }"
+            } else {
+                "{ name: Content-Encoding, absent: true }, { name: Content-Length, value: \"5000\" }, { name: ETag, value: '\"v1\"' }"
+            };
+            let vary = if varies {
+                "{ name: Vary, value: Accept-Encoding }"
+            } else {
+                "{ name: Vary, absent: true }"
+            };
+            let expect = format!(
+                "{{ route: api, rule: 0, forward: {{ backends: [{{ upstream: items, weight: 1 }}] }}, response: {{ status: 200, headers: [{coding}, {vary}] }} }}"
+            );
+            let differences = ran(&snapshot, &request, Some(&answer), &expect);
+            assert_eq!(
+                differences,
+                Vec::<String>::new(),
+                "{protocol} {more} {content_type}"
+            );
+        };
+        told("1.1", "", "application/json", true, true);
+        told("2", "", "application/json", true, true);
+        told("1.0", "", "application/json", false, true);
+        told("1.1", "", "image/png", false, false);
+        let probed = ", { name: Sec-Fetch-Site, value: cross-site }, { name: Cookie, value: a=1 }";
+        told("1.1", probed, "application/json", false, true);
+        // Nothing of a gRPC call's, what its backend gave in place of gRPC's own included.
+        let call = ", { name: Content-Type, value: application/grpc }";
+        told("2", call, "application/json", false, false);
     }
 }

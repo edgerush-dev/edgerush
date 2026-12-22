@@ -1,7 +1,7 @@
 //! Response compression: which answers a rule has compressed, in which coding, and what
 //! their heads then say (RFC 9110 §8.4 and §12.5.3; 03 §5 in the docs).
 //!
-//! Four questions, each answered from what is passed in:
+//! Four questions, each answered from what is passed in, the first two together by [`asked`]:
 //!
 //! - **In which coding** a client would have its answer: [`Coding::accepted`], from its
 //!   request's `Accept-Encoding`.
@@ -17,10 +17,10 @@
 use crate::grpc_web::is_any_grpc;
 use edgerush_router::Fields;
 use http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ETAG,
-    VARY,
+    ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
+    COOKIE, ETAG, VARY,
 };
-use http::{HeaderName, HeaderValue, StatusCode};
+use http::{HeaderName, HeaderValue, StatusCode, Version};
 
 /// The most content types a rule may list.
 pub const MOST_TYPES: usize = 64;
@@ -67,10 +67,16 @@ impl Coding {
 
     /// What `Content-Encoding` calls it.
     #[must_use]
-    pub fn value(self) -> HeaderValue {
+    pub fn name(self) -> &'static str {
         match self {
-            Self::Gzip => HeaderValue::from_static("gzip"),
+            Self::Gzip => "gzip",
         }
+    }
+
+    /// Its name, as `Content-Encoding`'s value.
+    #[must_use]
+    pub fn value(self) -> HeaderValue {
+        HeaderValue::from_static(self.name())
     }
 
     /// Whether `name`, from an `Accept-Encoding`, is this coding, in any case: `x-gzip` is
@@ -130,6 +136,43 @@ impl Coding {
         // Unsaid, `identity` is acceptable and preferred to nothing.
         best.filter(|_| highest >= identity.or(any).unwrap_or(0))
     }
+}
+
+/// Why a request's answer goes uncompressed, whatever the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Unasked {
+    /// Its client speaks HTTP/1.0, and is told of no body's length but by its connection
+    /// closing.
+    #[error("its client speaks HTTP/1.0")]
+    Http10,
+    /// Its `Accept-Encoding` accepts none of the codings, or would rather have none.
+    #[error("its Accept-Encoding asks for no coding the gateway has")]
+    NotAccepted,
+    /// Another site may have made it, with its client's credentials ([`could_be_probed`]).
+    #[error("another site may have made it, with its client's credentials")]
+    Probed,
+}
+
+/// The coding a request may have its answer in, under a rule with compression, from the
+/// `version` it came in and its `fields` as its client sent them; `certified` where its
+/// client showed a certificate.
+///
+/// # Errors
+///
+/// [`Unasked`], if in none.
+pub fn asked<F: Fields + ?Sized>(
+    version: Version,
+    fields: &F,
+    certified: bool,
+) -> Result<Coding, Unasked> {
+    if version <= Version::HTTP_10 {
+        return Err(Unasked::Http10);
+    }
+    let coding = Coding::accepted(fields.values(&ACCEPT_ENCODING)).ok_or(Unasked::NotAccepted)?;
+    if could_be_probed(fields, certified) {
+        return Err(Unasked::Probed);
+    }
+    Ok(coding)
 }
 
 /// Where a browser says a request of its comes from (Fetch Metadata Request Headers §2.4).

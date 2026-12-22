@@ -18,7 +18,7 @@ use crate::metrics::Answer;
 use crate::request::Rejection;
 use crate::websocket::{self, Key, WEBSOCKET};
 use edgerush_config::CompiledListener;
-use edgerush_filters::compression::{self, Coding, Tag};
+use edgerush_filters::compression::{self, Coding, Compression, Tag};
 use edgerush_filters::cors::Cors;
 use edgerush_filters::{HeaderModifier, request_id};
 use edgerush_router::Fields;
@@ -355,6 +355,36 @@ pub fn coded_answer<A: AnswerHead + ?Sized>(
         Tag::Dropped => answer.remove_field(&ETAG),
     }
     Ok(())
+}
+
+/// Has `answer`, an upstream's as it is to go to its client under a rule with `compression`,
+/// say what it is to of being compressed (03 §5), and gives what compresses its body, if
+/// anything is to. `coding` is what its request may have it in, and `compressor` what does
+/// it, or none where it goes as it came: the worker has no room for one, say.
+///
+/// # Errors
+///
+/// [`OverlayFull`] if a field cannot be added, which a map never fails at.
+pub fn compressed_answer<A: AnswerHead + ?Sized, C>(
+    answer: &mut A,
+    compression: &Compression,
+    coding: Option<Coding>,
+    compressor: impl FnOnce(Coding) -> Option<C>,
+) -> Result<Option<C>, OverlayFull> {
+    if compression
+        .judge(answer.status(), answer.as_fields())
+        .is_err()
+    {
+        return Ok(None);
+    }
+    may_be_coded(answer)?;
+    // Had before the head says so, while the answer can still go as it came.
+    let Some((coding, compressor)) = coding.and_then(|coding| Some((coding, compressor(coding)?)))
+    else {
+        return Ok(None);
+    };
+    coded_answer(answer, coding)?;
+    Ok(Some(compressor))
 }
 
 /// Makes a redirect's answer of `answer`: its `status` and `location`, with its rule's

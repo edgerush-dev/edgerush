@@ -3,6 +3,7 @@
 //!
 //! [03 §5]: ../../../../../docs/03-data-plane.md
 
+use super::access_logs::recording;
 use super::*;
 use crate::compression::testing::Gunzip;
 use crate::downstream::h3::testing::{Answer as H3Answer, Client as H3Client};
@@ -788,6 +789,46 @@ async fn an_answer_there_is_no_room_to_compress_goes_as_it_came() {
             let got = asked(Over::H1, front, "GET", GZIP).await;
             assert_eq!(got.unzipped(), json().as_bytes());
             assert_eq!(counted(worker.proxy())[..2], [1, 1]);
+        })
+        .await;
+}
+
+/// A listener that logs says of each answer its rule would have had compressed what became
+/// of it, and of one that was what it came to before; of any other, nothing.
+#[tokio::test]
+async fn the_access_log_says_what_was_compressed() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _) = saying(json_answer("")).await;
+            let config = compressing(everything_config(upstream), "{}");
+            let logged = recording("compressed", config).await;
+            let coded = asked(Over::H1, logged.front, "GET", GZIP).await;
+            let _plain = asked(Over::H1, logged.front, "GET", &[]).await;
+            let _head = asked(Over::H1, logged.front, "HEAD", GZIP).await;
+            // And one there is no room for: others hold all that compressors may.
+            let storage = Rc::clone(logged.worker.blocks.borrow().storage());
+            let mut others = Vec::new();
+            while let Ok(charge) = storage.reserve_compressor(256 << 10) {
+                others.push(charge);
+            }
+            let _plain = asked(Over::H1, logged.front, "GET", GZIP).await;
+            let records = logged.records(4).await;
+            let said = |at: usize| {
+                let record = &records[at];
+                assert_eq!(record["status"], 200, "{record}");
+                (
+                    record["compression"].as_str(),
+                    record["bytes_uncompressed"].as_u64(),
+                    usize::try_from(record["bytes_out"].as_u64().unwrap()).unwrap(),
+                )
+            };
+            let whole = json().len();
+            let before = u64::try_from(whole).unwrap();
+            assert_eq!(said(0), (Some("gzip"), Some(before), coded.body.len()));
+            assert_eq!(said(1), (None, None, whole));
+            assert_eq!(said(2), (None, None, 0));
+            assert_eq!(said(3), (Some("no_room"), None, whole));
         })
         .await;
 }

@@ -32,7 +32,7 @@ use edgerush_config::{
     Caller, Compiled, CompiledExternal, CompiledListener, CompiledMethod, CompiledRule,
     Destination, ExternalProtocol, Outcome, Protocol, RuleId, Step, UpstreamId,
 };
-use edgerush_filters::compression::{Coding, could_be_probed};
+use edgerush_filters::compression::{self, Coding};
 use edgerush_filters::{Requested, Scheme, UrlRewrite};
 use edgerush_jwt::{Refusal, Verified, bearer, check};
 use edgerush_router::{
@@ -40,7 +40,7 @@ use edgerush_router::{
     normalise_path_with, without_parameters,
 };
 use edgerush_rules::{Address, Context, Named, Tables, Text};
-use http::header::{ACCEPT_ENCODING, AUTHORIZATION, HeaderMap, HeaderName};
+use http::header::{AUTHORIZATION, HeaderMap, HeaderName};
 use http::uri::PathAndQuery;
 use http::{HeaderValue, Method, StatusCode, Uri, Version};
 use std::borrow::Cow;
@@ -704,12 +704,8 @@ fn decide_with<'a, H: Head>(
     // came: a rule may take the field off so that its backend does not compress. A rule
     // without compression costs this one branch.
     let coding = match &rule.compression {
-        Some(_) if head.version() > Version::HTTP_10 => {
-            let fields = head.fields();
-            Coding::accepted(fields.values(&ACCEPT_ENCODING))
-                .filter(|_| !could_be_probed(&fields, client.showed_any()))
-        }
-        _ => None,
+        Some(_) => compression::asked(head.version(), &head.fields(), client.showed_any()).ok(),
+        None => None,
     };
     // A grpc-web call its rule bridges is a native gRPC call from here on, to all that
     // reads it after routing: answered as one, and its head made a native call's before

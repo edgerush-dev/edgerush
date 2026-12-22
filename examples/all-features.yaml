@@ -194,6 +194,9 @@ routes:
             query: [{ name: version, value: { exact: "2" } }]
         forward:
           backends: [{ upstream: canary, weight: 1 }]
+        # Answers go in gzip to clients that accept it. {} is with the defaults: the usual
+        # text types, from 1024 bytes.
+        compression: { content_types: [text/css], min_length: 2048 }
 
   # One exact path on one host, and no catch-all: anything else on `internal` is 404.
   - name: internal_status

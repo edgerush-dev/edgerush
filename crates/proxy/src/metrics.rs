@@ -1090,7 +1090,8 @@ pub(crate) enum Coded {
 impl Coded {
     const ALL: [Self; Coding::ALL.len() + 1] = [Self::In(Coding::Gzip), Self::NoRoom];
 
-    fn label(self) -> &'static str {
+    /// What the metrics and the access log call it.
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::In(Coding::Gzip) => "gzip",
             Self::NoRoom => "no_room",

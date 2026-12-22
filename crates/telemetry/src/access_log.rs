@@ -121,6 +121,11 @@ pub struct Record<'a> {
     pub bytes_in: Option<u64>,
     /// Body bytes sent, or what a tunnel carried to the client.
     pub bytes_out: Option<u64>,
+    /// What became of the answer's compression, under a rule that asks for it and for a
+    /// client that accepts it: the coding, or why it went as it came.
+    pub compression: Option<&'a str>,
+    /// What a compressed answer's body came to before it was, of which `bytes_out` was sent.
+    pub bytes_uncompressed: Option<u64>,
     /// From the head arriving to the answer's last byte going; for a WebSocket's second
     /// record, from its handshake's answer going to its tunnel's end; for a connection, from
     /// accept to its end. In microseconds.
@@ -196,6 +201,8 @@ impl Record<'_> {
         optional_number(out, b",\"grpc_status\":", self.grpc_status.map(u64::from));
         optional_number(out, b",\"bytes_in\":", self.bytes_in);
         optional_number(out, b",\"bytes_out\":", self.bytes_out);
+        optional_string(out, b",\"compression\":", self.compression);
+        optional_number(out, b",\"bytes_uncompressed\":", self.bytes_uncompressed);
         if let Some(us) = self.duration_us {
             out.extend_from_slice(b",\"duration_ms\":");
             milliseconds(out, us);
@@ -566,9 +573,29 @@ mod tests {
             grpc_status: None,
             bytes_in: Some(0),
             bytes_out: Some(512),
+            compression: None,
+            bytes_uncompressed: None,
             duration_us: Some(1234),
             upstream_us: Some(87),
         }
+    }
+
+    /// A compressed answer is said with its coding and what it came to before, beside what
+    /// was sent of it.
+    #[test]
+    fn a_compressed_answer_says_what_it_was() {
+        let record = Record {
+            compression: Some("gzip"),
+            bytes_uncompressed: Some(4096),
+            ..proxied()
+        };
+        assert!(
+            line(&record).contains(
+                "\"bytes_out\":512,\"compression\":\"gzip\",\"bytes_uncompressed\":4096,\"duration_ms\""
+            ),
+            "{}",
+            line(&record)
+        );
     }
 
     /// A request that passed with an API key is said with its name, never the key, where
