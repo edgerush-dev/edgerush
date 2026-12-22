@@ -43,6 +43,10 @@ name = "request_id"
 harness = false
 
 [[bench]]
+name = "compression"
+harness = false
+
+[[bench]]
 name = "cors"
 harness = false
 

@@ -18,13 +18,15 @@ use crate::metrics::Answer;
 use crate::request::Rejection;
 use crate::websocket::{self, Key, WEBSOCKET};
 use edgerush_config::CompiledListener;
+use edgerush_filters::compression::{self, Coding, Tag};
 use edgerush_filters::cors::Cors;
 use edgerush_filters::{HeaderModifier, request_id};
 use edgerush_router::Fields;
 use http::header::{
-    ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
-    CONTENT_TYPE, LOCATION, SEC_WEBSOCKET_ACCEPT, UPGRADE, VARY, WWW_AUTHENTICATE,
+    ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
+    ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
+    ACCESS_CONTROL_MAX_AGE, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, LOCATION,
+    SEC_WEBSOCKET_ACCEPT, UPGRADE, VARY, WWW_AUTHENTICATE,
 };
 use http::{HeaderName, HeaderValue, Method, Response, StatusCode, Version};
 
@@ -34,6 +36,9 @@ const TRUE: HeaderValue = HeaderValue::from_static("true");
 
 /// What `Vary` says of an answer that depends on the origin asking.
 const ORIGIN_VARIES: HeaderValue = HeaderValue::from_static("Origin");
+
+/// What `Vary` says of an answer that may be compressed.
+const CODING_VARIES: HeaderValue = HeaderValue::from_static("Accept-Encoding");
 
 /// An answer's head, as the way back edits it: its status and its fields.
 pub trait AnswerHead {
@@ -312,6 +317,42 @@ pub fn cors_answer<A: AnswerHead + ?Sized>(
     }
     if cors.varies() {
         answer.append_field(VARY, ORIGIN_VARIES)?;
+    }
+    Ok(())
+}
+
+/// Has an answer that may be compressed (`Compression::judge`) say that it differs by its
+/// request's `Accept-Encoding` (03 §5), whether or not this one is: a cache that kept a
+/// compressed one without it would give it to a client that cannot read it.
+///
+/// # Errors
+///
+/// [`OverlayFull`] if the field cannot be added, which a map never fails at.
+pub fn may_be_coded<A: AnswerHead + ?Sized>(answer: &mut A) -> Result<(), OverlayFull> {
+    if compression::varies(answer.as_fields()) {
+        return Ok(());
+    }
+    answer.append_field(VARY, CODING_VARIES)
+}
+
+/// Makes `answer` the head of its body compressed in `coding` (03 §5): it says so, and what
+/// was said of the bytes its backend sent goes, their length and that a range of them may be
+/// asked for. A strong `ETag` is made weak, as it names those bytes too.
+///
+/// # Errors
+///
+/// [`OverlayFull`] if a field cannot be added, which a map never fails at.
+pub fn coded_answer<A: AnswerHead + ?Sized>(
+    answer: &mut A,
+    coding: Coding,
+) -> Result<(), OverlayFull> {
+    answer.set_field(CONTENT_ENCODING, coding.value())?;
+    answer.remove_field(&CONTENT_LENGTH);
+    answer.remove_field(&ACCEPT_RANGES);
+    match compression::coded_tag(answer.as_fields()) {
+        Tag::Kept => {}
+        Tag::Weak(tag) => answer.set_field(ETAG, tag)?,
+        Tag::Dropped => answer.remove_field(&ETAG),
     }
     Ok(())
 }
@@ -899,6 +940,90 @@ mod tests {
             cors: Some(Sharing { cors, origin }),
             ..Way::default()
         }
+    }
+
+    /// What the answer `sent` comes to once compressed, or, without a coding, once it is
+    /// said that it may be; the same both ways it can be held.
+    fn coded(sent: &str, coding: Option<Coding>) -> Said {
+        fn code<A: AnswerHead>(answer: &mut A, coding: Option<Coding>) {
+            may_be_coded(answer).unwrap();
+            if let Some(coding) = coding {
+                coded_answer(answer, coding).unwrap();
+            }
+        }
+        let (mut raw, mut map) = both(sent);
+        code(&mut raw, coding);
+        code(&mut map, coding);
+        let (raw, map) = (of_raw(raw), of_map(&map));
+        assert_eq!(raw, map, "{sent}");
+        raw
+    }
+
+    /// 03 §5: a compressed answer says its coding, and no longer what was so of the bytes
+    /// its backend sent.
+    #[test]
+    fn a_compressed_answer_says_so_and_nothing_of_the_bytes_it_was() {
+        let sent = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5000\r\n\
+                    Accept-Ranges: bytes\r\nETag: \"33a6\"\r\nVary: Origin\r\nx-a: 1\r\n\r\n";
+        assert_eq!(
+            Ok(coded(sent, Some(Coding::Gzip))),
+            expected(
+                200,
+                &[
+                    ("content-encoding", "gzip"),
+                    ("content-type", "text/html"),
+                    ("etag", "W/\"33a6\""),
+                    ("vary", "Origin"),
+                    ("vary", "Accept-Encoding"),
+                    ("x-a", "1"),
+                ]
+            )
+        );
+        // The same answer to a client that accepts no coding differs in `Vary` alone.
+        assert_eq!(
+            Ok(coded(sent, None)),
+            expected(
+                200,
+                &[
+                    ("accept-ranges", "bytes"),
+                    ("content-length", "5000"),
+                    ("content-type", "text/html"),
+                    ("etag", "\"33a6\""),
+                    ("vary", "Origin"),
+                    ("vary", "Accept-Encoding"),
+                    ("x-a", "1"),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn a_compressed_answer_keeps_a_weak_tag_and_a_vary_that_says_enough() {
+        for vary in ["Accept-Language, accept-encoding", "*"] {
+            let sent = format!("HTTP/1.1 200 OK\r\nETag: W/\"33a6\"\r\nVary: {vary}\r\n\r\n");
+            assert_eq!(
+                Ok(coded(&sent, Some(Coding::Gzip))),
+                expected(
+                    200,
+                    &[
+                        ("content-encoding", "gzip"),
+                        ("etag", "W/\"33a6\""),
+                        ("vary", vary),
+                    ]
+                )
+            );
+        }
+        // What is no entity tag cannot be made weak, and could stand for either body.
+        assert_eq!(
+            Ok(coded(
+                "HTTP/1.1 200 OK\r\nETag: 33a6\r\n\r\n",
+                Some(Coding::Gzip)
+            )),
+            expected(
+                200,
+                &[("content-encoding", "gzip"), ("vary", "Accept-Encoding")]
+            )
+        );
     }
 
     /// An answer that says of CORS what a backend of its own mind says, in whatever case.

@@ -6,9 +6,11 @@
 //!
 //! So far: header modification ([`HeaderModifier`]), changes to a path ([`PathModifier`]),
 //! redirects ([`Redirect`]), rewrites ([`UrlRewrite`]), what an upstream is told of the
-//! client ([`forwarding`]), a request's ID ([`request_id`]), CORS ([`cors`]), and the
-//! grpc-web bridge's wire forms ([`grpc_web`]).
+//! client ([`forwarding`]), a request's ID ([`request_id`]), CORS ([`cors`]), the
+//! grpc-web bridge's wire forms ([`grpc_web`]), and which answers are compressed
+//! ([`compression`]).
 
+pub mod compression;
 pub mod cors;
 pub mod forwarding;
 pub mod grpc_web;

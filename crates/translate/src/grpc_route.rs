@@ -110,6 +110,7 @@ pub(crate) fn translated(
                 rate_limits: Vec::new(),
                 auth: None,
                 cors: None,
+                compression: None,
             },
         };
         if let Some(why) = refused(&compiled, &upstreams) {

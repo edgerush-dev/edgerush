@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b88531d0e52b13a22cae9f97df03befb9c2678026726a61220b1ada0ed01d1ed # shrinks to values = [[("identity", ";q=0.", ""), ("*", "; q=0.5", ""), ("identity", ";q=1.0", "")]]
+cc 77edfe3f1cc60e4a4816c14e6aa62618aff5f64ee7a2f6a95ea831cf8a571eb2 # shrinks to values = [[("identity", "; q=0.5", "")], [("gzip", "; q=0.5", "")]]
+cc 95a33114815f07f54ac7d2cbbfb19922530a52204ae5cc33e9fc378e23c35b8b # shrinks to values = ["*,"]
+cc d1026462553812692590991bb2955ac2577341d903c8a1ff605a44e01b878cd8 # shrinks to values = [[("x-gzip", "", "")]]
+cc 36fc2c3170604382a61a3c0d5bf70bbae5e30b4b547e90fac739bd9631b92ff7 # shrinks to values = [[("gzip", ";q=0.0000", ""), ("gzip", ";q=1", "")]]
+cc 7ecf9c3bc0badbf436495e41a1b7db7003c8e9fe74b3759cd67a08ee3d7badb5 # shrinks to values = [[("gzip", ";q=1.1", "")]]

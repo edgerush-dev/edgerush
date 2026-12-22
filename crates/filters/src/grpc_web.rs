@@ -96,6 +96,11 @@ pub fn form(content_type: &[u8]) -> Option<Form<'_>> {
     })
 }
 
+/// Whether a content type is gRPC's or grpc-web's, in either of its forms.
+pub(crate) fn is_any_grpc(content_type: &[u8]) -> bool {
+    form(content_type).is_some() || strip(content_type, GRPC).and_then(suffix_of).is_some()
+}
+
 /// The native content type a grpc-web request of `form` is sent on with:
 /// `application/grpc`, with the same suffix; parameters are not carried.
 #[must_use]

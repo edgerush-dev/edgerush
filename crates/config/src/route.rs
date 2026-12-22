@@ -148,6 +148,37 @@ pub struct Rule {
     /// nothing of it, and a browser's preflight is a request like any other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cors: Option<Cors>,
+    /// Having its answers compressed for the clients that accept it; left out, none is.
+    /// `{}` is with every default. Only with `forward`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<Compression>,
+}
+
+/// Which of a rule's answers are compressed, in gzip, for a client whose `Accept-Encoding`
+/// takes it. An answer goes as its backend sent it where it is a 204, 206 or 304, or has a
+/// `Content-Encoding`, a `Cache-Control: no-transform`, a digest of its bytes
+/// (`Content-Digest`, `Repr-Digest`, `Content-MD5`) or no `Content-Type`; and gRPC's and
+/// the gateway's own always do. One that is compressed has its `ETag` made weak, so
+/// that a client's `If-None-Match` still gets its 304 and its `If-Match` fails: leave this
+/// off for an API whose clients save by `If-Match`. Leave it off too for pages that hold a
+/// secret beside something a request chose, whose compressed length can give the secret away
+/// (BREACH).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Compression {
+    /// The content types compressed, each `type/subtype` in lower case, with no parameters
+    /// and no `*`, and none of gRPC's; an answer's parameters and case do not matter. Left
+    /// out: HTML, CSS, plain text, JavaScript, JSON, XML, SVG, and every `+json` and `+xml`.
+    /// A list is in place of all of those. `text/event-stream` is compressed only where it
+    /// is listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = edgerush_filters::compression::MOST_TYPES)))]
+    pub content_types: Option<Vec<String>>,
+    /// The fewest bytes of an answer that is compressed, 1024 where left out. One whose
+    /// length its backend does not state is compressed whatever this says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_length: Option<u64>,
 }
 
 /// Which origins' pages may read a rule's answers (Gateway API's `CORS` filter). The rule

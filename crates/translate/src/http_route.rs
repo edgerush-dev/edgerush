@@ -716,6 +716,7 @@ pub(crate) fn translated(
                 rate_limits: Vec::new(),
                 auth: None,
                 cors: cors.clone(),
+                compression: None,
             },
             Ok((
                 Filtered {
@@ -755,6 +756,7 @@ pub(crate) fn translated(
                 rate_limits: Vec::new(),
                 auth: None,
                 cors: cors.clone(),
+                compression: None,
             },
         };
         if let Some(why) = refused(&compiled, &upstreams) {
@@ -908,6 +910,7 @@ pub(crate) fn answering(matches: Vec<Match>, why: &str) -> Rule {
         rate_limits: Vec::new(),
         auth: None,
         cors: None,
+        compression: None,
     }
 }
 

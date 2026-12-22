@@ -1,0 +1,2 @@
+x-gzip ; Q=1.,,gzip;q=2
+identity;q=0;v=1, *;q=0.001

@@ -351,6 +351,34 @@
         }
       ]
     },
+    "Compression": {
+      "description": "Which of a rule's answers are compressed, in gzip, for a client whose `Accept-Encoding`\ntakes it. An answer goes as its backend sent it where it is a 204, 206 or 304, or has a\n`Content-Encoding`, a `Cache-Control: no-transform`, a digest of its bytes\n(`Content-Digest`, `Repr-Digest`, `Content-MD5`) or no `Content-Type`; and gRPC's and\nthe gateway's own always do. One that is compressed has its `ETag` made weak, so\nthat a client's `If-None-Match` still gets its 304 and its `If-Match` fails: leave this\noff for an API whose clients save by `If-Match`. Leave it off too for pages that hold a\nsecret beside something a request chose, whose compressed length can give the secret away\n(BREACH).",
+      "type": "object",
+      "properties": {
+        "content_types": {
+          "description": "The content types compressed, each `type/subtype` in lower case, with no parameters\nand no `*`, and none of gRPC's; an answer's parameters and case do not matter. Left\nout: HTML, CSS, plain text, JavaScript, JSON, XML, SVG, and every `+json` and `+xml`.\nA list is in place of all of those. `text/event-stream` is compressed only where it\nis listed.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64,
+          "minItems": 1
+        },
+        "min_length": {
+          "description": "The fewest bytes of an answer that is compressed, 1024 where left out. One whose\nlength its backend does not state is compressed whatever this says.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "Cors": {
       "description": "Which origins' pages may read a rule's answers (Gateway API's `CORS` filter). The rule\nanswers a browser's preflight itself — an `OPTIONS` with an `Origin` and an\n`Access-Control-Request-Method` — before its `auth`, and sends none to its backends. It\nrefuses no other request: one from an origin not allowed goes on as it would without\nthis, and its answer carries no `Access-Control-…` header, so that the browser keeps it\nfrom the page. Every `Access-Control-…` header of the rule's answers is made from what\nis said here: its backends' own are taken off, and a `response_header_modifier` beside\nit may not name one.",
       "type": "object",
@@ -2079,6 +2107,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/RuleAuth"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "compression": {
+          "description": "Having its answers compressed for the clients that accept it; left out, none is.\n`{}` is with every default. Only with `forward`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Compression"
             },
             {
               "type": "null"

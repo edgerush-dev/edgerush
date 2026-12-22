@@ -570,6 +570,9 @@ pub struct CompiledRule {
     /// Which origins' pages may read its answers, if it says
     /// ([03 §5](../../../docs/03-data-plane.md)): none costs a request one branch.
     pub cors: Option<edgerush_filters::cors::Cors>,
+    /// Which of its answers are compressed, if any is
+    /// ([03 §5](../../../docs/03-data-plane.md)): none costs an answer one branch.
+    pub compression: Option<edgerush_filters::compression::Compression>,
 }
 
 impl CompiledRule {
@@ -2104,6 +2107,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 limits,
                 auth,
                 cors: cors(rule, &place, &mut errors),
+                compression: compression(rule, &place, &mut errors),
             }));
         }
         rules.push(compiled_rules);
@@ -3141,6 +3145,29 @@ fn cors(
     .ok()
 }
 
+/// A rule's compression, checked; none for a rule that asks for none, or whose own is
+/// refused.
+fn compression(
+    rule: &Rule,
+    place: &Place,
+    errors: &mut Vec<ConfigError>,
+) -> Option<edgerush_filters::compression::Compression> {
+    let compression = rule.compression.as_ref()?;
+    // A redirect's answer has no body.
+    if rule.redirect.is_some() {
+        errors.push(place.problem(Problem::BesideRedirect("compression")));
+    }
+    edgerush_filters::compression::Compression::new(
+        compression
+            .content_types
+            .as_ref()
+            .map(|types| types.iter().map(String::as_str)),
+        compression.min_length,
+    )
+    .map_err(|problem| errors.push(place.problem(Problem::Compression(problem))))
+    .ok()
+}
+
 /// What becomes of a rule's requests: it says `forward` or `redirect`, one and not both.
 fn outcome(
     rule: &Rule,
@@ -3920,7 +3947,7 @@ pub enum Problem {
     /// A prefix to replace that the rule's matches do not give.
     #[error("`replace_prefix` needs every match of the rule to be of the one prefix")]
     ReplacePrefixMatch,
-    /// A filter that acts on what goes upstream, beside a redirect.
+    /// What acts on what goes upstream or comes back, beside a redirect.
     #[error("`{0}` has nothing to act on beside a `redirect`: nothing goes upstream")]
     BesideRedirect(&'static str),
     /// A change to the response's `Location` beside a redirect, which makes its own.
@@ -3935,6 +3962,9 @@ pub enum Problem {
         "`cors` makes the `access-control-` headers; `response_header_modifier` cannot name one"
     )]
     BesideCors,
+    /// The rule's compression is not valid.
+    #[error("{0}")]
+    Compression(edgerush_filters::compression::CompressionError),
     /// The backend names an upstream the config does not have.
     #[error("there is no upstream `{0}`")]
     UnknownUpstream(String),
@@ -4798,7 +4828,16 @@ upstreams:
 
     /// The problems of a config with these rules, one route of them on `web`.
     fn rule_problems(rules: &str) -> Vec<String> {
-        let yaml = format!(
+        compile(&config(&rules_yaml(rules)))
+            .err()
+            .map_or_else(Vec::new, |errors| {
+                errors.iter().map(ToString::to_string).collect()
+            })
+    }
+
+    /// A config of one route, `a`, with these rules, and one upstream, `u`.
+    fn rules_yaml(rules: &str) -> String {
+        format!(
             r#"
 listeners:
   web: {{ address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
@@ -4811,12 +4850,7 @@ routes:
 upstreams:
   u: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }}
 "#
-        );
-        compile(&config(&yaml))
-            .err()
-            .map_or_else(Vec::new, |errors| {
-                errors.iter().map(ToString::to_string).collect()
-            })
+        )
     }
 
     /// A rule may keep an encoded slash inside a segment (`paths: { encoded_slash: keep }`),
@@ -5190,6 +5224,60 @@ upstreams:
         assert!(parse("{ allow_credentials: false }").is_err());
         assert!(parse("{ allow_credentials: false, max_age_s: 5, allow_origin: [] }").is_err());
         assert!(parse("{ allow_credentials: false, max_age_s: -1 }").is_err());
+    }
+
+    /// A rule's `compression` is checked once and kept with the rule: `{}` for every
+    /// default, and none for a rule that does not ask.
+    #[test]
+    fn a_rule_s_compression_compiles_to_what_it_states() {
+        use edgerush_filters::compression::Compression;
+
+        let compiled = compile(&config(&rules_yaml(
+            r#"      - matches: [{ path: { prefix: /a } }]
+        forward: { backends: [{ upstream: u, weight: 1 }] }
+        compression: {}
+      - matches: [{ path: { prefix: /b } }]
+        forward: { backends: [{ upstream: u, weight: 1 }] }
+        compression: { content_types: [text/event-stream, font/ttf], min_length: 0 }
+      - matches: [{ path: { prefix: /c } }]
+        forward: { backends: [{ upstream: u, weight: 1 }] }"#,
+        )))
+        .unwrap();
+        let rule = |at: usize| &compiled.rules_of(0)[at].compression;
+        assert_eq!(
+            *rule(0),
+            Some(Compression::new(None::<[&str; 0]>, None).unwrap())
+        );
+        assert_eq!(
+            *rule(1),
+            Some(Compression::new(Some(["text/event-stream", "font/ttf"]), Some(0)).unwrap())
+        );
+        assert_eq!(*rule(2), None);
+    }
+
+    #[test]
+    fn every_compression_problem_is_reported_with_its_place() {
+        let problems = rule_problems(
+            r#"      - matches: [{ path: { prefix: /a } }]
+        forward: { backends: [{ upstream: u, weight: 1 }] }
+        compression: { content_types: ["text/*"] }
+      - matches: [{ path: { prefix: /a } }]
+        forward: { backends: [{ upstream: u, weight: 1 }] }
+        compression: { content_types: [] }
+      - matches: [{ path: { prefix: /a } }]
+        redirect: { status: 302, query: keep }
+        compression: {}"#,
+        );
+        assert_eq!(
+            problems,
+            [
+                "route `a`, rules[0]: compression content type `text/*`: `type/subtype` in lower \
+                 case, with no parameters and no `*`",
+                "route `a`, rules[1]: compression content_types: 0 types, 1 to 64",
+                "route `a`, rules[2]: `compression` has nothing to act on beside a `redirect`: \
+                 nothing goes upstream",
+            ]
+        );
     }
 
     /// A rule bridges grpc-web only where its `forward` says so, and then only to backends
