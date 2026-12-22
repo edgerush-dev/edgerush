@@ -137,7 +137,8 @@ const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
 /// Whether a request with these fields may be another site's doing, made with its client's
 /// credentials: its browser says it comes from another site, and it carries a `Cookie` or an
-/// `Authorization`.
+/// `Authorization`, or came on a connection whose client showed a certificate, as `certified`
+/// says: a browser gives each of the three unasked.
 ///
 /// Its answer is not to be compressed. Text that repeats compresses smaller, so a page that
 /// can have a browser ask for one that holds a secret beside something the request chose, and
@@ -145,13 +146,14 @@ const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 /// asks is another site's, and without the client's credentials the answer has no secret of
 /// the client's to tell.
 #[must_use]
-pub fn could_be_probed<F: Fields + ?Sized>(fields: &F) -> bool {
+pub fn could_be_probed<F: Fields + ?Sized>(fields: &F, certified: bool) -> bool {
     fields
         .values(&SEC_FETCH_SITE)
         .any(|site| trimmed(site).eq_ignore_ascii_case(b"cross-site"))
-        && [COOKIE, AUTHORIZATION]
-            .iter()
-            .any(|credentials| fields.values(credentials).next().is_some())
+        && (certified
+            || [COOKIE, AUTHORIZATION]
+                .iter()
+                .any(|credentials| fields.values(credentials).next().is_some()))
 }
 
 /// An element of an `Accept-Encoding`: its coding, and its weight in thousandths, 1000 where
@@ -517,7 +519,7 @@ mod tests {
     /// with its client's credentials.
     #[test]
     fn a_request_could_be_probed_from_another_site_with_credentials() {
-        let probed = |fields: &[(&'static str, &'static str)]| {
+        let shown = |fields: &[(&'static str, &'static str)], certified| {
             let fields: HeaderMap = fields
                 .iter()
                 .map(|(name, value)| {
@@ -527,8 +529,9 @@ mod tests {
                     )
                 })
                 .collect();
-            could_be_probed(&fields)
+            could_be_probed(&fields, certified)
         };
+        let probed = |fields: &[(&'static str, &'static str)]| shown(fields, false);
         const CROSS: (&str, &str) = ("sec-fetch-site", "cross-site");
         const COOKIE: (&str, &str) = ("cookie", "session=1");
         const AUTHORIZATION: (&str, &str) = ("authorization", "Basic YTpi");
@@ -552,6 +555,10 @@ mod tests {
         ] {
             assert!(!probed(fields), "{fields:?}");
         }
+        // A certificate is one too, which no field says.
+        assert!(shown(&[CROSS], true));
+        assert!(!shown(&[("sec-fetch-site", "same-origin")], true));
+        assert!(!shown(&[], true));
     }
 
     #[test]

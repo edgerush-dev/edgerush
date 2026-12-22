@@ -706,7 +706,8 @@ fn decide_with<'a, H: Head>(
     let coding = match &rule.compression {
         Some(_) if head.version() > Version::HTTP_10 => {
             let fields = head.fields();
-            Coding::accepted(fields.values(&ACCEPT_ENCODING)).filter(|_| !could_be_probed(&fields))
+            Coding::accepted(fields.values(&ACCEPT_ENCODING))
+                .filter(|_| !could_be_probed(&fields, client.showed_any()))
         }
         _ => None,
     };
@@ -1945,6 +1946,8 @@ upstreams:
     /// rule takes them off before its backend is asked.
     #[test]
     fn a_request_another_site_may_have_made_has_no_coding() {
+        use crate::forwarding::Showed;
+        use std::sync::Arc;
         const COMPRESSED: &str = r#"
 listeners:
   web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
@@ -1963,7 +1966,11 @@ upstreams:
 "#;
         let compiled = compile(&serde_saphyr::from_str::<Config>(COMPRESSED).unwrap()).unwrap();
         let web = &compiled.listeners()[0];
-        let coding = |site: &str, cookie: Option<&str>| {
+        let coding_shown = |site: &str, cookie: Option<&str>, showed: Option<Showed>| {
+            let client = peer();
+            if let Some(showed) = showed {
+                client.showed(Arc::new(showed));
+            }
             let mut fields = vec![
                 ("host", "a.test"),
                 ("accept-encoding", "gzip"),
@@ -1971,14 +1978,25 @@ upstreams:
             ];
             fields.extend(cookie.map(|cookie| ("cookie", cookie)));
             let mut head = head("/", &fields);
-            match decide(&compiled, web, &mut head, &peer(), &mut || 0, None).unwrap() {
+            match decide(&compiled, web, &mut head, &client, &mut || 0, None).unwrap() {
                 Decision::Forward(forward) => forward.coding,
                 other => panic!("not forwarded: {other:?}"),
             }
         };
+        let coding = |site: &str, cookie: Option<&str>| coding_shown(site, cookie, None);
         assert_eq!(coding("cross-site", Some("session=1")), None);
         assert_eq!(coding("cross-site", None), Some(Coding::Gzip));
         assert_eq!(coding("same-origin", Some("session=1")), Some(Coding::Gzip));
+        // A certificate is a credential too, whether or not it verified; showing none is not.
+        let certified = |site: &str, showed| coding_shown(site, None, Some(showed));
+        let verified = || Showed::verified(None, None);
+        assert_eq!(certified("cross-site", verified()), None);
+        assert_eq!(certified("cross-site", Showed::unverified()), None);
+        assert_eq!(
+            certified("cross-site", Showed::nothing()),
+            Some(Coding::Gzip)
+        );
+        assert_eq!(certified("same-origin", verified()), Some(Coding::Gzip));
     }
 
     const ASKS_PUT: (&str, &str) = ("access-control-request-method", "PUT");

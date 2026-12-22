@@ -164,10 +164,10 @@ pub struct Rule {
 ///
 /// The length of a compressed answer that holds a secret beside something its request chose
 /// can give the secret away to a page that has a browser ask for it (BREACH). So a request
-/// with a `Cookie` or an `Authorization` that its browser says comes from another site
-/// (`Sec-Fetch-Site: cross-site`) is answered uncompressed. That leaves browsers that do not
-/// say, and pages of the same site: leave this off for pages that show such a secret where
-/// those are a worry.
+/// with a `Cookie`, an `Authorization` or a client certificate that its browser says comes
+/// from another site (`Sec-Fetch-Site: cross-site`) is answered uncompressed. That leaves
+/// browsers that do not say, and pages of the same site: leave this off for pages that show
+/// such a secret where those are a worry.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

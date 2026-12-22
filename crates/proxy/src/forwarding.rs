@@ -191,6 +191,13 @@ impl Client {
         self.showed.get().map(|showed| &showed.shown)
     }
 
+    /// Whether its client showed a certificate at the handshake, one that verified or not:
+    /// never on a listener that asks for none.
+    #[must_use]
+    pub fn showed_any(&self) -> bool {
+        self.shown().is_some_and(|shown| *shown != Shown::Nothing)
+    }
+
     /// What `X-Forwarded-Client-Cert` says of its client's certificate, if it is told.
     #[must_use]
     pub fn certificate(&self) -> Option<&HeaderValue> {
