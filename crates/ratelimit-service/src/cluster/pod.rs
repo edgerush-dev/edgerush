@@ -139,6 +139,10 @@ fn building(
 /// How often a pod that is no member asks its seeds who answers there.
 const ASK_SEEDS: Duration = Duration::from_secs(1);
 
+/// How often a pod forgets the clients gone since: often enough that streams opened and closed
+/// in a loop leave few behind, each with a copy of the table.
+const FORGET_CLIENTS: Duration = Duration::from_secs(1);
+
 /// A seed's addresses, as its name resolves, a lookup at a time.
 type Resolving = std::pin::Pin<
     Box<dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>> + Send>,
@@ -570,6 +574,7 @@ impl StorePod {
             seeds,
             resolve: looked_up,
             asked_at: None,
+            forgot_at: None,
             addresses: BTreeMap::new(),
             links: BTreeMap::new(),
             counts,
@@ -911,6 +916,8 @@ struct Running {
     seeds: Vec<String>,
     resolve: Resolve,
     asked_at: Option<Instant>,
+    /// When it last forgot the clients gone, every [`FORGET_CLIENTS`].
+    forgot_at: Option<Instant>,
     /// Where each peer is reached, as last learnt.
     addresses: BTreeMap<NodeId, String>,
     links: BTreeMap<NodeId, Link>,
@@ -1071,6 +1078,7 @@ impl Running {
                 self.warn_skews();
                 self.warn_lapses();
                 self.count_pods();
+                self.forget_clients();
                 self.readiness.say(self.node.store().ready(now));
             }
             Taken::Command(command) => {
@@ -1328,6 +1336,19 @@ impl Running {
         if gone {
             self.clients.remove(&client);
         }
+    }
+
+    /// Forgets the clients gone, every [`FORGET_CLIENTS`]: one the pod has nothing more to
+    /// tell is not found gone as it is told ([`Self::answer`]), as a stream that only checks
+    /// the pod, or one that ended idle, while no table changes.
+    fn forget_clients(&mut self) {
+        let now = Instant::now();
+        let lately = |at: Instant| now.duration_since(at) < FORGET_CLIENTS;
+        if self.forgot_at.is_some_and(lately) {
+            return;
+        }
+        self.forgot_at = Some(now);
+        self.clients.retain(|_, to| !to.answers.is_closed());
     }
 
     /// A new client: its id, the next from [`CLIENTS`], and where what it is told goes, the
@@ -2283,6 +2304,7 @@ mod tests {
             seeds: Vec::new(),
             resolve: looked_up,
             asked_at: None,
+            forgot_at: None,
             addresses: BTreeMap::new(),
             links: BTreeMap::new(),
             counts: Arc::default(),
@@ -2669,6 +2691,38 @@ mod tests {
         // One answered it as it ended is not held for good.
         running.answer(id, answers(100));
         assert_eq!(holds.held(), 0);
+    }
+
+    /// A client whose stream has ended is forgotten within [`FORGET_CLIENTS`], though the pod
+    /// has nothing to tell it and commits no table: kept until then, each held a copy of the
+    /// table, for as long as the cluster stayed as it was. One still there is kept, and told.
+    #[tokio::test]
+    async fn a_client_whose_stream_ended_with_nothing_to_tell_it_is_forgotten() {
+        let mut running = running();
+        let holds = Holds::new(u64::MAX, |_| {});
+        let (there, mut client, _holding) = exchanging(&mut running, &holds).await;
+        let _on = running.turn(Taken::Tick, 0);
+        let mut ended = Vec::new();
+        for _ in 0..3 {
+            let (id, client, holding) = exchanging(&mut running, &holds).await;
+            let batches = Batches { ended: true };
+            let written =
+                data_plane_stream::<Exchange, _>(client, batches, reader(), holding, None);
+            drop(written);
+            ended.push(id);
+        }
+        until("their streams ended", || {
+            let closed = |id| running.clients[id].answers.is_closed();
+            ended.iter().all(closed)
+        })
+        .await;
+        let _on = running.turn(Taken::Tick, 0);
+        assert_eq!(running.clients.len(), 4, "looked at a moment ago");
+        running.forgot_at = Instant::now().checked_sub(FORGET_CLIENTS);
+        let _on = running.turn(Taken::Tick, 0);
+        assert_eq!(running.clients.keys().collect::<Vec<_>>(), [&there]);
+        running.answer(there, answers(1));
+        assert_eq!(client.answer().await, Some(answers(1)));
     }
 
     /// What `written` gives its writer next, as tonic takes it.
