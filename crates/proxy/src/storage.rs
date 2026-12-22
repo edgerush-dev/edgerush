@@ -68,6 +68,8 @@ pub struct Storage {
     used: Cell<usize>,
     /// What the worker's own answers hold: the charges made under [`Ceiling::Provision`].
     answers: Cell<usize>,
+    /// What answers' compressors hold: the charges made under [`Ceiling::Compressors`].
+    compressors: Cell<usize>,
     /// Asked before a reservation is refused ([`Storage::when_short`]).
     short: RefCell<Option<Short>>,
     /// Whether `short` is being asked: what it gives back must not ask it again.
@@ -103,6 +105,7 @@ impl Storage {
             provision,
             used: Cell::new(0),
             answers: Cell::new(0),
+            compressors: Cell::new(0),
             short: RefCell::new(None),
             asking: Cell::new(false),
             outlived: RefCell::new(VecDeque::new()),
@@ -245,6 +248,29 @@ impl Storage {
         self.charge(bytes, Ceiling::SevenEighths)
     }
 
+    /// Reserves `bytes` for an answer's compressor (03 §5). Compressors together hold no more
+    /// than half the limit, and one more takes the account no further than seven eighths of
+    /// it: an answer can go as it came, and most of what is held is for those that cannot
+    /// do with less.
+    ///
+    /// # Errors
+    ///
+    /// [`Exhausted`] if they do not fit under seven eighths of the limit with everything
+    /// already held, or under half of it with the other compressors.
+    pub fn reserve_compressor(self: &Rc<Self>, bytes: usize) -> Result<Charge, Exhausted> {
+        // Looked at first: what `take` does to find room makes none among the compressors.
+        let used = self.compressors.get();
+        let limit = self.limit / 2;
+        if used.checked_add(bytes).is_none_or(|total| total > limit) {
+            return Err(Exhausted {
+                wanted: bytes,
+                used,
+                limit,
+            });
+        }
+        self.charge(bytes, Ceiling::Compressors)
+    }
+
     /// Charges `bytes` of memory already held, which cannot be refused: counted whether or
     /// not they fit, past the limit if need be, so that the account says what is held while
     /// room is made by letting other memory go (15 §3).
@@ -269,7 +295,7 @@ impl Storage {
     /// Counts `bytes` more as held, if they fit under `ceiling`.
     fn take(&self, bytes: usize, ceiling: Ceiling) -> Result<(), Exhausted> {
         let limit = match ceiling {
-            Ceiling::SevenEighths => seven_eighths(self.limit),
+            Ceiling::SevenEighths | Ceiling::Compressors => seven_eighths(self.limit),
             Ceiling::Limit => self.limit,
             Ceiling::Provision => self.limit.saturating_add(self.provision),
         };
@@ -299,7 +325,7 @@ impl Storage {
         match fits(used) {
             Some(total) => {
                 self.used.set(total);
-                self.answered(ceiling, bytes, 0);
+                self.tallied(ceiling, bytes, 0);
                 Ok(())
             }
             None => Err(Exhausted {
@@ -316,17 +342,20 @@ impl Storage {
         let used = self.used.get();
         debug_assert!(bytes <= used, "{bytes} released of {used}");
         self.used.set(used.saturating_sub(bytes));
-        self.answered(ceiling, 0, bytes);
+        self.tallied(ceiling, 0, bytes);
     }
 
-    /// Keeps the count of what the worker's own answers hold, for a charge under `ceiling`
-    /// that grew by `more` or shrank by `less`.
-    fn answered(&self, ceiling: Ceiling, more: usize, less: usize) {
-        if ceiling == Ceiling::Provision {
-            let answers = self.answers.get().saturating_add(more);
-            debug_assert!(less <= answers, "{less} answered of {answers}");
-            self.answers.set(answers.saturating_sub(less));
-        }
+    /// Keeps the count of what the worker's own answers hold, and of what compressors do, for
+    /// a charge under `ceiling` that grew by `more` or shrank by `less`.
+    fn tallied(&self, ceiling: Ceiling, more: usize, less: usize) {
+        let tally = match ceiling {
+            Ceiling::Provision => &self.answers,
+            Ceiling::Compressors => &self.compressors,
+            Ceiling::SevenEighths | Ceiling::Limit => return,
+        };
+        let held = tally.get().saturating_add(more);
+        debug_assert!(less <= held, "{less} let go of {held}");
+        tally.set(held.saturating_sub(less));
     }
 
     /// What the worker's own answers hold.
@@ -352,6 +381,8 @@ enum Ceiling {
     /// Seven eighths of the limit, for what the kernel holds past each socket's first
     /// 64 KiB.
     SevenEighths,
+    /// The same, for answers' compressors, which hold no more than half the limit together.
+    Compressors,
     /// The limit, which everything is held to.
     Limit,
     /// The limit and the provision above it, for the worker's own answers alone.
@@ -375,7 +406,7 @@ impl Charge {
     pub fn grow_past(&mut self, more: usize) {
         let storage = &self.storage;
         storage.used.set(storage.used.get().saturating_add(more));
-        storage.answered(self.ceiling, more, 0);
+        storage.tallied(self.ceiling, more, 0);
         self.bytes += more;
     }
 
@@ -411,8 +442,8 @@ impl Charge {
         debug_assert!(Rc::ptr_eq(&self.storage, &other.storage));
         let bytes = std::mem::take(&mut other.bytes);
         // Held under this one's ceiling from now on: an answer's no longer, or now one.
-        self.storage.answered(other.ceiling, 0, bytes);
-        self.storage.answered(self.ceiling, bytes, 0);
+        self.storage.tallied(other.ceiling, 0, bytes);
+        self.storage.tallied(self.ceiling, bytes, 0);
         self.bytes += bytes;
     }
 
@@ -428,7 +459,7 @@ impl Charge {
         if !held_by_nothing_else(&mut memory, self.bytes) {
             let bytes = std::mem::take(&mut self.bytes);
             // Held by the account from now on, and no answer's.
-            self.storage.answered(self.ceiling, 0, bytes);
+            self.storage.tallied(self.ceiling, 0, bytes);
             self.storage.wait_on(memory, bytes);
         }
     }
@@ -682,6 +713,55 @@ mod tests {
         assert_eq!(storage.room_within_seven_eighths(), 0);
         drop((kernel, last));
         assert_eq!(storage.used(), 0);
+    }
+
+    /// Compressors hold up to half the limit together, and take the account no further than
+    /// seven eighths of it; what they give back is theirs to take again.
+    #[test]
+    fn compressors_hold_half_the_limit_at_most_and_none_of_the_last_eighth() {
+        let storage = Storage::new(800);
+        let first = storage.reserve_compressor(300).unwrap();
+        // Half of it is theirs together, however much more is free.
+        assert_eq!(
+            storage.reserve_compressor(101).unwrap_err(),
+            Exhausted {
+                wanted: 101,
+                used: 300,
+                limit: 400
+            }
+        );
+        let second = storage.reserve_compressor(100).unwrap();
+        assert!(storage.reserve_compressor(1).is_err());
+        assert_eq!(storage.used(), 400);
+        // What one gives back another takes.
+        drop(second);
+        let second = storage.reserve_compressor(50).unwrap();
+        drop((first, second));
+        assert_eq!(storage.used(), 0);
+
+        // The last eighth is requests', whoever holds the rest.
+        let mut held = storage.reserve(650).unwrap();
+        assert_eq!(
+            storage.reserve_compressor(51).unwrap_err(),
+            Exhausted {
+                wanted: 51,
+                used: 650,
+                limit: 700
+            }
+        );
+        let _compressor = storage.reserve_compressor(50).unwrap();
+        // Which they still have.
+        held.grow(100).unwrap();
+        assert_eq!(storage.used(), 800);
+    }
+
+    /// A reservation for a compressor that would overflow the count is refused.
+    #[test]
+    fn a_compressors_reservation_that_would_overflow_is_refused() {
+        let storage = Storage::new(usize::MAX);
+        let _held = storage.reserve_compressor(1).unwrap();
+        assert!(storage.reserve_compressor(usize::MAX).is_err());
+        assert_eq!(storage.used(), 1);
     }
 
     /// Memory let go of while a piece of it is held elsewhere keeps its charge, through any

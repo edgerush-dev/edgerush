@@ -44,6 +44,7 @@ mod workers;
 
 mod access_logs;
 mod auth;
+mod compression;
 mod cors;
 mod datagrams;
 mod deadlines;

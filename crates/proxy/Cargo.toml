@@ -51,6 +51,8 @@ edgerush-ratelimit-service.workspace = true
 edgerush-router.workspace = true
 edgerush-rules.workspace = true
 edgerush-telemetry.workspace = true
+# Answers compressed in gzip (03 §5).
+flate2.workspace = true
 h2.workspace = true
 http.workspace = true
 http-body.workspace = true
@@ -138,6 +140,11 @@ required-features = ["fuzzing"]
 
 [[bench]]
 name = "jwt"
+harness = false
+required-features = ["fuzzing"]
+
+[[bench]]
+name = "compression"
 harness = false
 required-features = ["fuzzing"]
 

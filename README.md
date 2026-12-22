@@ -40,7 +40,7 @@ change takes over without dropping a request.
   mTLS towards clients and towards backends.
 - **Routing** with Gateway API's matches and precedence (host, path, method, headers,
   query); header changes, redirects, rewrites and mirrors; CORS, a browser's preflights
-  answered by the gateway; weighted backends.
+  answered by the gateway; answers compressed in gzip where a rule asks; weighted backends.
 - **Upstreams:** pooled connections; power-of-two-choices or round-robin, with slow start;
   HTTP, gRPC and TCP health checks; endpoints that cannot be connected to set aside;
   timeouts for the request and for each try; retries on HTTP and gRPC statuses, within a

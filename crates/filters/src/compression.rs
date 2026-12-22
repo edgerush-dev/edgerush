@@ -1,10 +1,12 @@
 //! Response compression: which answers a rule has compressed, in which coding, and what
 //! their heads then say (RFC 9110 §8.4 and §12.5.3; 03 §5 in the docs).
 //!
-//! Three questions, each answered from what is passed in:
+//! Four questions, each answered from what is passed in:
 //!
 //! - **In which coding** a client would have its answer: [`Coding::accepted`], from its
 //!   request's `Accept-Encoding`.
+//! - **Whether its size could be used against its client**: [`could_be_probed`], from the same
+//!   request, whose answer then goes uncompressed.
 //! - **Whether an answer may be compressed** at all: [`Compression::judge`], from its status
 //!   and fields, whatever its client accepts.
 //! - **What its head says** once it is: that it differs by `Accept-Encoding` ([`varies`]),
@@ -14,7 +16,10 @@
 
 use crate::grpc_web::is_any_grpc;
 use edgerush_router::Fields;
-use http::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, VARY};
+use http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ETAG,
+    VARY,
+};
 use http::{HeaderName, HeaderValue, StatusCode};
 
 /// The most content types a rule may list.
@@ -125,6 +130,28 @@ impl Coding {
         // Unsaid, `identity` is acceptable and preferred to nothing.
         best.filter(|_| highest >= identity.or(any).unwrap_or(0))
     }
+}
+
+/// Where a browser says a request of its comes from (Fetch Metadata Request Headers §2.4).
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+
+/// Whether a request with these fields may be another site's doing, made with its client's
+/// credentials: its browser says it comes from another site, and it carries a `Cookie` or an
+/// `Authorization`.
+///
+/// Its answer is not to be compressed. Text that repeats compresses smaller, so a page that
+/// can have a browser ask for one that holds a secret beside something the request chose, and
+/// see how long the answers are, learns the secret guess by guess (BREACH). The page that
+/// asks is another site's, and without the client's credentials the answer has no secret of
+/// the client's to tell.
+#[must_use]
+pub fn could_be_probed<F: Fields + ?Sized>(fields: &F) -> bool {
+    fields
+        .values(&SEC_FETCH_SITE)
+        .any(|site| trimmed(site).eq_ignore_ascii_case(b"cross-site"))
+        && [COOKIE, AUTHORIZATION]
+            .iter()
+            .any(|credentials| fields.values(credentials).next().is_some())
 }
 
 /// An element of an `Accept-Encoding`: its coding, and its weight in thousandths, 1000 where
@@ -264,12 +291,12 @@ impl Compression {
             _ => return Err(Unfit::ContentType),
         }
         // None stated is a body whose length its backend did not know as it began, which is
-        // seldom a short one.
+        // seldom a short one. One of nothing would come out longer, whatever the rule says.
         let length = fields
             .values(&CONTENT_LENGTH)
             .next()
             .and_then(|length| std::str::from_utf8(length).ok()?.parse::<u64>().ok());
-        if length.is_some_and(|length| length < self.min_length) {
+        if length.is_some_and(|length| length < self.min_length.max(1)) {
             return Err(Unfit::Short);
         }
         if fields.values(&CONTENT_ENCODING).next().is_some() {
@@ -486,6 +513,47 @@ mod tests {
         Coding::accepted(values.iter().map(|value| value.as_bytes()))
     }
 
+    /// Another site's request is one its browser says is, and has something to give away only
+    /// with its client's credentials.
+    #[test]
+    fn a_request_could_be_probed_from_another_site_with_credentials() {
+        let probed = |fields: &[(&'static str, &'static str)]| {
+            let fields: HeaderMap = fields
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        HeaderName::from_static(name),
+                        HeaderValue::from_static(value),
+                    )
+                })
+                .collect();
+            could_be_probed(&fields)
+        };
+        const CROSS: (&str, &str) = ("sec-fetch-site", "cross-site");
+        const COOKIE: (&str, &str) = ("cookie", "session=1");
+        const AUTHORIZATION: (&str, &str) = ("authorization", "Basic YTpi");
+        for fields in [
+            &[CROSS, COOKIE][..],
+            &[CROSS, AUTHORIZATION],
+            &[CROSS, COOKIE, AUTHORIZATION],
+            &[("sec-fetch-site", " Cross-Site "), COOKIE],
+            // Said twice, the worse is believed.
+            &[("sec-fetch-site", "same-origin"), CROSS, COOKIE],
+        ] {
+            assert!(probed(fields), "{fields:?}");
+        }
+        for fields in [
+            &[][..],
+            &[CROSS],
+            &[COOKIE, AUTHORIZATION],
+            &[("sec-fetch-site", "same-origin"), COOKIE],
+            &[("sec-fetch-site", "same-site"), COOKIE],
+            &[("sec-fetch-site", "none"), COOKIE],
+        ] {
+            assert!(!probed(fields), "{fields:?}");
+        }
+    }
+
     #[test]
     fn a_client_is_answered_in_a_coding_it_accepts() {
         for says in [
@@ -667,8 +735,10 @@ mod tests {
         assert_eq!(judged(&built_in(), &[page]), Ok(()));
 
         let rule = |least| Compression::new(None::<[&str; 0]>, Some(least)).unwrap();
-        assert_eq!(sent(&rule(0), "0"), Ok(()));
         assert_eq!(sent(&rule(5000), "4999"), Err(Unfit::Short));
+        // Nothing at all is never compressed: it would come out longer.
+        assert_eq!(sent(&rule(0), "1"), Ok(()));
+        assert_eq!(sent(&rule(0), "0"), Err(Unfit::Short));
         assert_eq!(sent(&rule(5000), "5000"), Ok(()));
     }
 

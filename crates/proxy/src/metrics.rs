@@ -18,6 +18,7 @@ use crate::forwarding::Cut;
 use crate::grpc::status::{Code, NAMES};
 use crate::ratelimit::Usage;
 use crate::request::Rejection;
+use edgerush_filters::compression::Coding;
 use edgerush_jwt::Refusal;
 use edgerush_telemetry::{Counter, Exposition, Gauge, Histogram, Kind, Sharded};
 use http::{HeaderValue, StatusCode};
@@ -1070,6 +1071,31 @@ pub(crate) struct ListenerCounters {
     sessions: [Counter; SessionEnd::ALL.len()],
     dropped: [Counter; Dropped::ALL.len()],
     proxy_headers: [Counter; ProxyHeader::ALL.len()],
+    /// Answers a rule had compressed, by what became of them.
+    compressions: [Counter; Coded::ALL.len()],
+    /// What was read of the bodies compressed, and what was written for them.
+    pub(crate) compression_read: Counter,
+    pub(crate) compression_written: Counter,
+}
+
+/// What became of an answer its rule has compressed, whose client accepts it so (03 §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Coded {
+    /// Compressed, in this.
+    In(Coding),
+    /// Sent as it came: compressors held all the storage they may.
+    NoRoom,
+}
+
+impl Coded {
+    const ALL: [Self; Coding::ALL.len() + 1] = [Self::In(Coding::Gzip), Self::NoRoom];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::In(Coding::Gzip) => "gzip",
+            Self::NoRoom => "no_room",
+        }
+    }
 }
 
 impl ListenerCounters {
@@ -1087,12 +1113,15 @@ impl ListenerCounters {
             &self.sessions[..],
             &self.dropped[..],
             &self.proxy_headers[..],
+            &self.compressions[..],
         ];
         for counter in arrays.into_iter().flatten() {
             counter.reset();
         }
         self.accepted.reset();
         self.accept_errors.reset();
+        self.compression_read.reset();
+        self.compression_written.reset();
         self.active.reset();
         self.head_time.reset();
     }
@@ -1103,6 +1132,14 @@ impl ListenerCounters {
             class.inc();
         }
         self.head_time.observe(&HEAD_TIME_BOUNDS, nanoseconds);
+    }
+
+    /// An answer its rule has compressed, whose client accepts it so, went so.
+    pub(crate) fn compression(&self, went: Coded) {
+        let position = Coded::ALL.iter().position(|other| *other == went);
+        if let Some(counter) = position.and_then(|position| self.compressions.get(position)) {
+            counter.inc();
+        }
     }
 
     /// A gRPC call ended with `code`, gRPC's number for it.
@@ -1980,6 +2017,42 @@ impl Metrics {
                     |shard: &ListenerCounters| shard.grpc.get(position).map_or(0, Counter::get);
                 scrape.sample(name, &labels, series.sum(count));
             }
+        }
+        let name = "edgerush_listener_compressions_total";
+        let help = "Answers their rule has compressed, to clients that accept it, by what \
+                    became of them: compressed, in the coding named, or sent as they came for \
+                    want of storage for a compressor (no_room).";
+        scrape.family(name, Kind::Counter, help);
+        for (listener, series) in listeners() {
+            for (position, went) in Coded::ALL.iter().enumerate() {
+                let labels = [("listener", listener.as_str()), ("outcome", went.label())];
+                let count = |shard: &ListenerCounters| {
+                    shard.compressions.get(position).map_or(0, Counter::get)
+                };
+                scrape.sample(name, &labels, series.sum(count));
+            }
+        }
+        let name = "edgerush_listener_compression_read_bytes_total";
+        let help = "Bytes read of the answers compressed, as their upstreams sent them.";
+        scrape.family(name, Kind::Counter, help);
+        for (listener, series) in listeners() {
+            let labels = [("listener", listener.as_str())];
+            scrape.sample(
+                name,
+                &labels,
+                series.sum(|shard| shard.compression_read.get()),
+            );
+        }
+        let name = "edgerush_listener_compression_written_bytes_total";
+        let help = "Bytes written for the answers compressed, before any framing.";
+        scrape.family(name, Kind::Counter, help);
+        for (listener, series) in listeners() {
+            let labels = [("listener", listener.as_str())];
+            scrape.sample(
+                name,
+                &labels,
+                series.sum(|shard| shard.compression_written.get()),
+            );
         }
         let name = "edgerush_listener_quic_datagrams_total";
         let help = "HTTP/3 datagrams not simply handed to their connection: forwarded to the \

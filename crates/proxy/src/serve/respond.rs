@@ -869,6 +869,20 @@ impl Worker {
         {
             logging.upstream_answered();
         }
+        // Compressed once it is known to be the one its client gets, a retry's or not: never
+        // a call's, whose messages say for themselves how they are compressed, nor a
+        // handshake's (03 §5).
+        let outcome = match directed
+            .rule
+            .as_deref()
+            .and_then(|rule| rule.compression.as_ref())
+        {
+            Some(compression) if call.is_none() && directed.websocket.is_none() => outcome
+                .and_then(|answered| {
+                    self.compressed(listener, compression, &directed, head.method(), answered)
+                }),
+            _ => outcome,
+        };
         match outcome {
             // A gRPC call's answer that is gRPC's own ends with one status, whatever becomes
             // of it; any other answer goes on as it came, for the client to read (15 §6).
@@ -1561,6 +1575,7 @@ impl Proxy {
         }
         let kept = forward.rule.response_headers.is_some()
             || forward.rule.cors.is_some()
+            || forward.rule.compression.is_some()
             || forward.rule.retry().is_some()
             || forward.rule.timeouts().is_some()
             || forward.limited != 0;
@@ -1576,6 +1591,7 @@ impl Proxy {
         Ok(Directing::Upstream(Directed {
             rule: kept.then(|| Arc::clone(forward.rule)),
             origin: forward.origin,
+            coding: forward.coding,
             limited: forward.limited,
             client: (forward.limited != 0).then_some(forward.client),
             verified: forward.verified.filter(|_| forward.limited != 0),

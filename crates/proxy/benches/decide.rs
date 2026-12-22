@@ -42,6 +42,9 @@ use std::sync::Arc;
 /// the filters crate's `request_id` benchmark.
 const ID: HeaderValue = HeaderValue::from_static("0199e8a4-7c1b-7d2e-9a57-3f1c2b4d5e6f");
 
+/// What browsers say of codings.
+const BROWSER_ACCEPTS: (&str, &str) = ("accept-encoding", "gzip, deflate, br, zstd");
+
 const SHOP: &str = r#"
 listeners:
   web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }, request_id: generate }
@@ -89,6 +92,16 @@ fn peer() -> Client {
 
 fn shop() -> Compiled {
     let config: Config = serde_saphyr::from_str(SHOP).expect("valid YAML");
+    compile(&config).expect("valid config")
+}
+
+/// The shop, the answers of every rule to its pages compressed for clients that accept it.
+fn compressing() -> Compiled {
+    let config: Config = serde_saphyr::from_str(&SHOP.replace(
+        "backends:\n            - { upstream: pages, weight: 1 }\n",
+        "backends: [{ upstream: pages, weight: 1 }]\n        compression: {}\n",
+    ))
+    .expect("valid YAML");
     compile(&config).expect("valid config")
 }
 
@@ -390,6 +403,25 @@ fn clock() -> u64 {
     shop(),
     peer(),
     mapped(head("/old/orders/42?expand=items", Some("shop.example.com")))
+)]
+#[bench::compressed(
+    compressing(),
+    peer(),
+    mapped(head_with("/pages/about?lang=en", Some("shop.example.com"), &[BROWSER_ACCEPTS]))
+)]
+#[bench::compressed_and_signed_in(
+    compressing(),
+    peer(),
+    mapped(head_with(
+        "/pages/about?lang=en",
+        Some("shop.example.com"),
+        &[BROWSER_ACCEPTS, ("sec-fetch-site", "same-origin"), ("cookie", "session=42")]
+    ))
+)]
+#[bench::accepting_without_compression(
+    shop(),
+    peer(),
+    mapped(head_with("/pages/about?lang=en", Some("shop.example.com"), &[BROWSER_ACCEPTS]))
 )]
 #[bench::keyed_shop_without_auth(
     keyed(),

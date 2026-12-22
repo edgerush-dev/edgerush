@@ -160,9 +160,14 @@ pub struct Rule {
 /// (`Content-Digest`, `Repr-Digest`, `Content-MD5`) or no `Content-Type`; and gRPC's and
 /// the gateway's own always do. One that is compressed has its `ETag` made weak, so
 /// that a client's `If-None-Match` still gets its 304 and its `If-Match` fails: leave this
-/// off for an API whose clients save by `If-Match`. Leave it off too for pages that hold a
-/// secret beside something a request chose, whose compressed length can give the secret away
-/// (BREACH).
+/// off for an API whose clients save by `If-Match`.
+///
+/// The length of a compressed answer that holds a secret beside something its request chose
+/// can give the secret away to a page that has a browser ask for it (BREACH). So a request
+/// with a `Cookie` or an `Authorization` that its browser says comes from another site
+/// (`Sec-Fetch-Site: cross-site`) is answered uncompressed. That leaves browsers that do not
+/// say, and pages of the same site: leave this off for pages that show such a secret where
+/// those are a worry.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -176,7 +181,8 @@ pub struct Compression {
     #[cfg_attr(feature = "schema", schemars(length(min = 1, max = edgerush_filters::compression::MOST_TYPES)))]
     pub content_types: Option<Vec<String>>,
     /// The fewest bytes of an answer that is compressed, 1024 where left out. One whose
-    /// length its backend does not state is compressed whatever this says.
+    /// length its backend does not state is compressed whatever this says, and one of none
+    /// never is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_length: Option<u64>,
 }

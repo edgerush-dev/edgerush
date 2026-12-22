@@ -15,6 +15,7 @@
 //! `Send`. That is what lets a worker own things a thread cannot share —
 //! the pool of upstream connections to come, above all.
 
+mod compressed;
 mod connection;
 mod datagrams;
 mod exchange;
@@ -31,6 +32,7 @@ mod worker;
 
 use crate::access_log::{Batches, CannotOpen, Logs, Sink};
 use crate::balance::Tried;
+use crate::compression::{Broken, Compressed};
 use crate::connections::{Held, Loads};
 use crate::downstream::h1::connection::{self as h1, Answered};
 use crate::downstream::h1::date::HttpDate;
@@ -72,8 +74,10 @@ use crate::websocket::Key;
 use arc_swap::ArcSwap;
 use boring::ssl::{NameType, SslConnector};
 use bytes::Bytes;
+use compressed::Counted;
 use edgerush_config::{Compiled, CompiledListener, CompiledRetry, CompiledRule, Timeout};
 use edgerush_filters::HeaderModifier;
+use edgerush_filters::compression::Coding;
 use http::uri::{Authority, Scheme};
 use http::{HeaderMap, Request, StatusCode, Uri};
 use http_body::{Body as HttpBody, Frame, SizeHint};
@@ -158,6 +162,8 @@ enum Body {
     Web(Box<crate::grpc::web::Answering<Body>>),
     /// An answer held to its request's deadline (03 §6).
     Timed(Box<Timed>),
+    /// An answer compressed for its client, under a rule that asks for it (03 §5).
+    Compressed(Box<Compressed<Body, Counted>>),
     /// An answer whose request is logged, counted as it goes
     /// ([21 §4](../../docs/21-access-logs.md)).
     Logged(Box<Logged>),
@@ -287,13 +293,20 @@ enum BodyError {
     Shed,
     #[error("the request's deadline passed before its answer's end")]
     DeadlinePassed,
+    /// The gateway's own compressor failed: not known to happen.
+    #[error(transparent)]
+    Compressor(#[from] Broken),
 }
 
 impl BodyError {
     /// Whether the upstream is to answer for it: not where the worker's own storage ran
-    /// out, which cut the answer whatever the upstream did (14 §8).
+    /// out, which cut the answer whatever the upstream did (14 §8), nor the gateway's own
+    /// compressor.
     fn is_the_upstreams(&self) -> bool {
-        !matches!(self, Self::Ours(ExchangeError::Exhausted(_)) | Self::Shed)
+        !matches!(
+            self,
+            Self::Ours(ExchangeError::Exhausted(_)) | Self::Shed | Self::Compressor(_)
+        )
     }
 
     /// Why the answer failed, as the server it was going out on tells it: what it answers in
@@ -306,11 +319,13 @@ impl BodyError {
         }
     }
 
-    /// Why the answer it cut is counted and logged as cut: its deadline, the upstream, or
-    /// the worker's own storage.
+    /// Why the answer it cut is counted and logged as cut: its deadline, the upstream, the
+    /// worker's own storage, or the gateway's own failing.
     fn answer(&self) -> Answer {
         match self {
             Self::DeadlinePassed => Answer::DeadlineExceeded,
+            // An edit that could not be made, the gateway's own failing.
+            Self::Compressor(_) => Answer::Edits,
             error if error.is_the_upstreams() => Answer::UpstreamFailed,
             Self::Ours(_) | Self::H2(_) | Self::Shed => Answer::Exhausted,
         }
@@ -326,6 +341,7 @@ impl HeldBack for Body {
         match self.get_mut() {
             Self::Ours(ours, ..) => Pin::new(&mut **ours).held_back(),
             Self::Timed(timed) => Pin::new(&mut timed.body).held_back(),
+            Self::Compressed(compressed) => Pin::new(&mut **compressed).held_back(),
             Self::Logged(logged) => Pin::new(&mut logged.body).held_back(),
             // A gRPC call's answer is wrapped only where it is a map: an HTTP/2 upstream's,
             // or the gateway's own.
@@ -386,6 +402,7 @@ impl HttpBody for Body {
                 }
                 Pin::new(&mut timed.body).poll_frame(context)
             }
+            Self::Compressed(compressed) => Pin::new(&mut **compressed).poll_frame(context),
             Self::Logged(logged) => logged.poll_frame(context),
             Self::Empty => Poll::Ready(None),
             Self::Given(given) => {
@@ -404,6 +421,7 @@ impl HttpBody for Body {
             Self::Grpc(answered) => answered.is_end_stream(),
             Self::Web(answering) => answering.is_end_stream(),
             Self::Timed(timed) => timed.body.is_end_stream(),
+            Self::Compressed(compressed) => compressed.is_end_stream(),
             Self::Logged(logged) => logged.body.is_end_stream(),
             Self::Empty => true,
             Self::Given(given) => given.is_empty(),
@@ -417,6 +435,7 @@ impl HttpBody for Body {
             Self::Grpc(answered) => answered.size_hint(),
             Self::Web(answering) => answering.size_hint(),
             Self::Timed(timed) => timed.body.size_hint(),
+            Self::Compressed(compressed) => compressed.size_hint(),
             Self::Logged(logged) => logged.body.size_hint(),
             Self::Empty => SizeHint::with_exact(0),
             Self::Given(given) => SizeHint::with_exact(given.len() as u64),
@@ -1051,6 +1070,8 @@ struct Directed {
     /// ([`crate::request::Forward::origin`]): under a rule without CORS, none, and nothing
     /// more held than its room.
     origin: Option<Box<http::HeaderValue>>,
+    /// The coding its answer may be compressed in ([`crate::request::Forward::coding`]).
+    coding: Option<Coding>,
     /// Which of its rule's rate limits it is under ([`crate::request::Forward::limited`]).
     limited: u64,
     /// The slots of the config's rate limits, by position, for a request under any.
@@ -1105,6 +1126,7 @@ impl Directed {
         Self {
             rule: None,
             origin: None,
+            coding: None,
             limited: 0,
             limit_slots: None,
             client: None,

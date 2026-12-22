@@ -69,6 +69,10 @@ edgerush-translate = { path = "crates/translate" }
 # one already locked under hyper; its behaviour is pinned by the probes in
 # `crates/proxy/tests/h2_library.rs`, so moving it is a deliberate change of its own.
 h2 = "=0.4.20"
+# gzip, for compressing answers (03 §5), over zlib-rs: zlib in Rust, with no C to build, and
+# the fastest of its backends. "runtime_detection" has it use the vector instructions the
+# machine it runs on has. Only the proxy crate may depend on it.
+flate2 = { version = "1.1.11", default-features = false, features = ["runtime_detection", "zlib-rs"] }
 # Types only (header map, method): the request core works on these, never on an engine's.
 http = "1.5"
 # The body trait the request core and the upstream exchange work on, whichever engine read

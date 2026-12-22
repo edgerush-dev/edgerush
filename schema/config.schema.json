@@ -352,7 +352,7 @@
       ]
     },
     "Compression": {
-      "description": "Which of a rule's answers are compressed, in gzip, for a client whose `Accept-Encoding`\ntakes it. An answer goes as its backend sent it where it is a 204, 206 or 304, or has a\n`Content-Encoding`, a `Cache-Control: no-transform`, a digest of its bytes\n(`Content-Digest`, `Repr-Digest`, `Content-MD5`) or no `Content-Type`; and gRPC's and\nthe gateway's own always do. One that is compressed has its `ETag` made weak, so\nthat a client's `If-None-Match` still gets its 304 and its `If-Match` fails: leave this\noff for an API whose clients save by `If-Match`. Leave it off too for pages that hold a\nsecret beside something a request chose, whose compressed length can give the secret away\n(BREACH).",
+      "description": "Which of a rule's answers are compressed, in gzip, for a client whose `Accept-Encoding`\ntakes it. An answer goes as its backend sent it where it is a 204, 206 or 304, or has a\n`Content-Encoding`, a `Cache-Control: no-transform`, a digest of its bytes\n(`Content-Digest`, `Repr-Digest`, `Content-MD5`) or no `Content-Type`; and gRPC's and\nthe gateway's own always do. One that is compressed has its `ETag` made weak, so\nthat a client's `If-None-Match` still gets its 304 and its `If-Match` fails: leave this\noff for an API whose clients save by `If-Match`.\n\nThe length of a compressed answer that holds a secret beside something its request chose\ncan give the secret away to a page that has a browser ask for it (BREACH). So a request\nwith a `Cookie` or an `Authorization` that its browser says comes from another site\n(`Sec-Fetch-Site: cross-site`) is answered uncompressed. That leaves browsers that do not\nsay, and pages of the same site: leave this off for pages that show such a secret where\nthose are a worry.",
       "type": "object",
       "properties": {
         "content_types": {
@@ -368,7 +368,7 @@
           "minItems": 1
         },
         "min_length": {
-          "description": "The fewest bytes of an answer that is compressed, 1024 where left out. One whose\nlength its backend does not state is compressed whatever this says.",
+          "description": "The fewest bytes of an answer that is compressed, 1024 where left out. One whose\nlength its backend does not state is compressed whatever this says, and one of none\nnever is.",
           "type": [
             "integer",
             "null"

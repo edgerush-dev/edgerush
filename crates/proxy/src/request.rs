@@ -32,6 +32,7 @@ use edgerush_config::{
     Caller, Compiled, CompiledExternal, CompiledListener, CompiledMethod, CompiledRule,
     Destination, ExternalProtocol, Outcome, Protocol, RuleId, Step, UpstreamId,
 };
+use edgerush_filters::compression::{Coding, could_be_probed};
 use edgerush_filters::{Requested, Scheme, UrlRewrite};
 use edgerush_jwt::{Refusal, Verified, bearer, check};
 use edgerush_router::{
@@ -39,7 +40,7 @@ use edgerush_router::{
     normalise_path_with, without_parameters,
 };
 use edgerush_rules::{Address, Context, Named, Tables, Text};
-use http::header::{AUTHORIZATION, HeaderMap, HeaderName};
+use http::header::{ACCEPT_ENCODING, AUTHORIZATION, HeaderMap, HeaderName};
 use http::uri::PathAndQuery;
 use http::{HeaderValue, Method, StatusCode, Uri, Version};
 use std::borrow::Cow;
@@ -139,6 +140,13 @@ pub struct Forward<'a> {
     /// with none holds a pointer's room for it. None under a rule without CORS, and for an
     /// origin not allowed, whose answer says nothing of CORS.
     pub origin: Option<Box<HeaderValue>>,
+    /// The coding its client would have its answer in, under a rule with `compression`: read
+    /// of its `Accept-Encoding` as it came, whatever the rule has its backend sent. None
+    /// under a rule without, where none is accepted, for an HTTP/1.0 client, which is told of
+    /// no body's length but by its connection closing, and for a request another site may have
+    /// made with its client's credentials, to learn of its answer by its size
+    /// ([03 §5](../../../docs/03-data-plane.md)).
+    pub coding: Option<Coding>,
 }
 
 /// What a limit's match reads of a request while it is routed (07 §2): no headers, which a
@@ -692,6 +700,16 @@ fn decide_with<'a, H: Head>(
         }
         None => None,
     };
+    // The coding its answer may be compressed in, read as the origin is from the head as it
+    // came: a rule may take the field off so that its backend does not compress. A rule
+    // without compression costs this one branch.
+    let coding = match &rule.compression {
+        Some(_) if head.version() > Version::HTTP_10 => {
+            let fields = head.fields();
+            Coding::accepted(fields.values(&ACCEPT_ENCODING)).filter(|_| !could_be_probed(&fields))
+        }
+        _ => None,
+    };
     // A grpc-web call its rule bridges is a native gRPC call from here on, to all that
     // reads it after routing: answered as one, and its head made a native call's before
     // an authorization service, its limits, its rule's changes, its mirrors and its backend
@@ -763,6 +781,7 @@ fn decide_with<'a, H: Head>(
                 },
                 marking,
                 origin,
+                coding,
             };
             if let Some(reading) = bridging.take() {
                 reading.apply(head)?;
@@ -960,6 +979,7 @@ fn decide_with<'a, H: Head>(
         verified,
         caller,
         origin,
+        coding,
     }))
 }
 
@@ -1021,6 +1041,8 @@ struct Paused {
     /// What CORS has its answer say of its origin ([`Forward::origin`]), read before its
     /// service's allow could change the head.
     origin: Option<Box<HeaderValue>>,
+    /// The coding its answer may be compressed in ([`Forward::coding`]), read then too.
+    coding: Option<Coding>,
 }
 
 impl Checking {
@@ -1205,6 +1227,7 @@ pub fn resume<'a, H: Head>(
         verified,
         caller,
         origin: paused.origin,
+        coding: paused.coding,
     }))
 }
 
@@ -1853,6 +1876,109 @@ upstreams:
             Ok(Decision::Redirect(_)) => Err("redirected".to_owned()),
             Err(rejection) => Err(rejection.reason().to_owned()),
         }
+    }
+
+    /// Under a rule with compression a request's coding is read from its `Accept-Encoding` as
+    /// it came, though the rule takes the field off, and whether or not a service is asked
+    /// first; under a rule without, and for an HTTP/1.0 client, there is none.
+    #[test]
+    fn a_request_s_coding_is_read_as_it_came() {
+        const COMPRESSED: &str = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: shop
+    listeners: [web]
+    hostnames: [{ name: "*", falls_through: true }]
+    rules:
+      - matches: [{ path: { prefix: /on } }]
+        filters:
+          - { type: request_header_modifier, remove: [accept-encoding] }
+        forward: { backends: [{ upstream: api, weight: 1 }] }
+        compression: {}
+      - matches: [{ path: { prefix: /asked } }]
+        auth: { external: { upstream: api, protocol: http, http: { path: /check, allowed_response_headers: [] } } }
+        forward: { backends: [{ upstream: api, weight: 1 }] }
+        compression: {}
+      - matches: [{ path: { prefix: /off } }]
+        forward: { backends: [{ upstream: api, weight: 1 }] }
+upstreams:
+  api: { load_balancer: p2c, endpoints: { listed: [] } }
+"#;
+        let compiled = compile(&serde_saphyr::from_str::<Config>(COMPRESSED).unwrap()).unwrap();
+        let web = &compiled.listeners()[0];
+        let coding = |path: &str, version: Version, accepted: &[&str]| {
+            let mut fields = vec![("host", "a.test")];
+            fields.extend(accepted.iter().map(|value| ("accept-encoding", *value)));
+            let mut head = head(path, &fields);
+            head.version = version;
+            let decision = decide(&compiled, web, &mut head, &peer(), &mut || 0, None).unwrap();
+            match decision {
+                Decision::Forward(forward) => forward.coding,
+                Decision::Check(checking) => {
+                    let decided =
+                        resume(&compiled, web, &mut head, &mut || 0, *checking, &[]).unwrap();
+                    match decided {
+                        Decision::Forward(forward) => forward.coding,
+                        other => panic!("not forwarded: {other:?}"),
+                    }
+                }
+                other => panic!("not forwarded: {other:?}"),
+            }
+        };
+        let gzip = Some(Coding::Gzip);
+        for path in ["/on", "/asked"] {
+            assert_eq!(
+                coding(path, Version::HTTP_11, &["br, gzip"]),
+                gzip,
+                "{path}"
+            );
+            assert_eq!(coding(path, Version::HTTP_2, &["br", "gzip"]), gzip);
+            assert_eq!(coding(path, Version::HTTP_3, &["gzip;q=0"]), None);
+            assert_eq!(coding(path, Version::HTTP_11, &[]), None);
+            assert_eq!(coding(path, Version::HTTP_10, &["gzip"]), None);
+        }
+        assert_eq!(coding("/off", Version::HTTP_11, &["gzip"]), None);
+    }
+
+    /// A request another site may have made with its client's credentials has none, though its
+    /// rule takes them off before its backend is asked.
+    #[test]
+    fn a_request_another_site_may_have_made_has_no_coding() {
+        const COMPRESSED: &str = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: shop
+    listeners: [web]
+    hostnames: [{ name: "*", falls_through: true }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        filters:
+          - { type: request_header_modifier, remove: [cookie, sec-fetch-site] }
+        forward: { backends: [{ upstream: api, weight: 1 }] }
+        compression: {}
+upstreams:
+  api: { load_balancer: p2c, endpoints: { listed: [] } }
+"#;
+        let compiled = compile(&serde_saphyr::from_str::<Config>(COMPRESSED).unwrap()).unwrap();
+        let web = &compiled.listeners()[0];
+        let coding = |site: &str, cookie: Option<&str>| {
+            let mut fields = vec![
+                ("host", "a.test"),
+                ("accept-encoding", "gzip"),
+                ("sec-fetch-site", site),
+            ];
+            fields.extend(cookie.map(|cookie| ("cookie", cookie)));
+            let mut head = head("/", &fields);
+            match decide(&compiled, web, &mut head, &peer(), &mut || 0, None).unwrap() {
+                Decision::Forward(forward) => forward.coding,
+                other => panic!("not forwarded: {other:?}"),
+            }
+        };
+        assert_eq!(coding("cross-site", Some("session=1")), None);
+        assert_eq!(coding("cross-site", None), Some(Coding::Gzip));
+        assert_eq!(coding("same-origin", Some("session=1")), Some(Coding::Gzip));
     }
 
     const ASKS_PUT: (&str, &str) = ("access-control-request-method", "PUT");

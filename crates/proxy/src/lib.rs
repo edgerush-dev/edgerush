@@ -29,6 +29,11 @@ mod client_certificate;
 pub mod client_name;
 #[cfg(not(feature = "fuzzing"))]
 mod client_name;
+// Private, save when the benchmarks are being built, as `kept` is.
+#[cfg(feature = "fuzzing")]
+pub mod compression;
+#[cfg(not(feature = "fuzzing"))]
+mod compression;
 pub mod connections;
 mod cookies;
 pub mod cors;
