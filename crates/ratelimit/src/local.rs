@@ -714,7 +714,7 @@ struct Gone {
     /// The bytes of every key let go of, all told: with those held, the bytes of every key
     /// made.
     let_go: u64,
-    /// The bytes of keys made lately, which eviction leaves room for.
+    /// The bytes of keys made lately, which bound the room eviction leaves.
     lately: Lately,
 }
 
@@ -993,11 +993,11 @@ impl<S: BuildHasher + Clone> Local<S> {
     /// than a sweep, keys being made between sweeps faster than the cap allows (GitHub #410).
     /// Off the request path.
     ///
-    /// The cap is held by the keys kept and their tables, with room left for the keys made
-    /// over the last [`HANDLES_PRUNED`](crate::HANDLES_PRUNED): what workers may go on
-    /// holding of keys let go of. Those still held count in [`holding`](Self::holding) until
-    /// they are freed but not here, as evicting more frees none of them sooner, and counted
-    /// here each look would evict another tenth while they wait (#602). Eviction finds its
+    /// The cap is held by the keys kept and their tables, with room left for what workers go
+    /// on holding of keys let go of: at most what was made over the last
+    /// [`HANDLES_PRUNED`](crate::HANDLES_PRUNED), and at most a tenth of the cap, which keep
+    /// eviction from feeding on itself (06 §8). All of those still held count in
+    /// [`holding`](Self::holding) until they are freed. Eviction finds its
     /// keys in three passes, with nothing beside them but a table of 8 KB: one finding the
     /// span of when they will be full, one counting each key's bytes over that span, both
     /// over a sample of the shards when there are many keys, and the last, over every shard
@@ -1006,12 +1006,13 @@ impl<S: BuildHasher + Clone> Local<S> {
     pub fn evict(&self, now: u64) -> u64 {
         self.release();
         let capacity = self.capacity.load(Ordering::Relaxed);
-        let lately = {
+        let room = {
             let mut gone = write(&self.gone);
             let made = self.holding.load(Ordering::Relaxed) + gone.let_go;
-            gone.lately.at(now, made)
+            let held = gone.held;
+            gone.lately.room((now, made), held, capacity)
         };
-        let holding = self.holding.load(Ordering::Relaxed) + self.tables() + lately;
+        let holding = self.holding.load(Ordering::Relaxed) + self.tables() + room;
         if holding <= capacity {
             return 0;
         }

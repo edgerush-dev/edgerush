@@ -197,6 +197,23 @@ fn lately_counts_a_burst_at_once_and_a_quiet_span_once_it_has_passed() {
     );
 }
 
+/// The room eviction leaves is the least of what was made lately, what is held of keys let go
+/// of, and a tenth of the cap.
+#[test]
+fn the_room_left_is_the_least_of_made_held_and_a_tenth_of_the_cap() {
+    let span = HANDLES_PRUNED;
+    let room = |made: u64, held: u64, cap: u64| {
+        let mut lately = Lately::default();
+        assert_eq!(lately.room((0, 0), held, cap), 0, "nothing known made");
+        lately.room((span / 2, made), held, cap)
+    };
+    assert_eq!(room(300, 500, 10_000), 300, "made lately");
+    assert_eq!(room(500, 300, 10_000), 300, "held");
+    assert_eq!(room(5_000, 5_000, 10_000), 1_000, "a tenth of the cap");
+    assert_eq!(room(500, 0, 10_000), 0, "nothing let go of");
+    assert_eq!(room(0, 500, 10_000), 0, "nothing made");
+}
+
 #[test]
 fn a_count_takes_eight_kib() {
     assert!(size_of::<Count>() <= 8 * 1024 + 64);

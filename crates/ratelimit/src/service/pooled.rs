@@ -1209,7 +1209,7 @@ pub struct Participant<S, R: Routing> {
     gone_held: u64,
     /// The bytes of every entry made, all told.
     made: u64,
-    /// The bytes of entries made lately, which eviction leaves room for.
+    /// The bytes of entries made lately, which bound the room eviction leaves.
     lately: Lately,
     /// Scheduled, how many eviction times, in `evictions`, are of entries no longer kept,
     /// which they hold until they come or are dropped ([`Self::drop_stale`]).
@@ -2049,13 +2049,12 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             self.drop_stale();
             self.release();
         }
-        // The cap is held by the keys kept and their tables, with room for the entries made
-        // over the last `HANDLES_PRUNED`, which is the most workers may go on holding of
-        // those let go of. Those still held count in `holding()` but not here: evicting more
-        // frees none of them sooner, and counted here each cycle would evict another tenth
-        // while they wait (#602).
-        let lately = self.lately.at(now, self.made);
-        let kept = self.holding + self.tables() + lately;
+        // The cap is held by the keys kept and their tables, with room for what workers go on
+        // holding of entries let go of, within the bounds that keep eviction from feeding on
+        // itself. All of those still held count in `holding()`.
+        let made = (now, self.made);
+        let room = self.lately.room(made, self.gone_held, self.capacity);
+        let kept = self.holding + self.tables() + room;
         if kept <= self.capacity {
             return;
         }
