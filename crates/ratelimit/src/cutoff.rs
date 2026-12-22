@@ -219,11 +219,15 @@ impl Stop {
     }
 }
 
-/// The bytes of keys made lately, which eviction leaves room for: what workers may go on
-/// holding of keys let go of is at most what was made over [`HANDLES_PRUNED`]. At each look
-/// it is told the bytes made all told, and gives the more of those made over the last whole
-/// such span and those made since, so that a burst counts at once and a quiet spell after
-/// one only once its span has passed.
+/// The most of a cap eviction leaves as room for keys let go of and still held: one part in
+/// this many ([`Lately::room`]).
+const ROOM_SHARE: u64 = 10;
+
+/// The bytes of keys made lately, which the room eviction leaves is worked out from
+/// ([`Lately::room`]): what workers may go on holding of keys let go of is at most what was
+/// made over [`HANDLES_PRUNED`]. At each look it is told the bytes made all told, and gives
+/// the more of those made over the last whole such span and those made since, so that a burst
+/// counts at once and a quiet spell after one only once its span has passed.
 #[derive(Debug, Default)]
 pub(crate) struct Lately {
     /// When the span now counting began, and the bytes made all told then; none before the
@@ -250,5 +254,19 @@ impl Lately {
         self.last = u64::try_from(scaled).unwrap_or(u64::MAX);
         self.start = Some((now, made));
         self.last
+    }
+
+    /// At `now`, with `made` bytes made all told, `held` of them held of keys let go of: the
+    /// room eviction leaves in a cap of `cap` bytes for what workers go on holding of those.
+    /// What they hold, but no more than was made lately: evicting a burst puts all of it
+    /// there, and room for that would evict as much again at every look until they let go
+    /// (#602). Nor only what was made lately: with more keys in use than the cap holds, each
+    /// evicted is made again as it is next asked for, its old entry let go of, and room for
+    /// all so made evicted more, to be made again, until every key went at every look. And
+    /// never more than a [`ROOM_SHARE`]th of the cap, as an evicted key gives back only part
+    /// of what it takes until workers let go: past that, what they hold goes over the cap,
+    /// into what is set aside beside it, rather than take the place of every key in use.
+    pub(crate) fn room(&mut self, (now, made): (u64, u64), held: u64, cap: u64) -> u64 {
+        self.at(now, made).min(held).min(cap / ROOM_SHARE)
     }
 }

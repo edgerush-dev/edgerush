@@ -3412,11 +3412,9 @@ fn a_participant_past_its_capacity_evicts_the_least_recently_used() {
     }
     let each = kept_bytes(&keys[0]);
     // The tables keep their room whatever is evicted: a cap whose nine tenths hold them and
-    // two keys and a half. None counted as made lately, which would leave room for all five,
-    // made within the span.
+    // two keys and a half.
     let tables = participant.tables();
     assert_eq!(participant.holding(), tables + 5 * each);
-    participant.lately = Lately::default();
     participant.set_capacity((tables + 2 * each + each / 2) * 10 / 9);
     participant.on_cycle(5 * MS);
     let kept = |participant: &Participant<FixedState, Pods>| -> Vec<bool> {
@@ -3442,6 +3440,101 @@ fn a_participant_past_its_capacity_evicts_the_least_recently_used() {
     assert_eq!(participant.evicted(), 5);
     assert_eq!(participant.forgiven(), 2);
     assert_eq!(participant.holding(), tables, "the tables' room alone");
+}
+
+/// `clients` asking five times a second each at random, at twice their limit, their keys
+/// `percent` of the cap from two seconds on, and `flood` keys never seen again made a cycle
+/// from then: the fewest keys kept, the most held as a share of the cap, and what the clients
+/// were admitted as a share of their limits, from the third second on.
+fn past_the_cap(clients: u64, percent: u64, flood: u64) -> (usize, f64, f64) {
+    let mut participant = one_in_flight();
+    participant.set_scheduled(true);
+    let mut pod = Owner::new(0, CYCLE);
+    pod.set_life(1);
+    let mut handles = Handles::new(participant.registry(), FixedState::default());
+    let c = Contract {
+        limit: NonZeroU64::new(5).unwrap(),
+        window: NonZeroU64::new(2_000 * MS).unwrap(),
+        burst: NonZeroU64::new(2).unwrap(),
+    };
+    let mut ask = |participant: &mut Participant<FixedState, Pods>, client: u64, now: u64| {
+        let key = format!("client-{client}").into_bytes();
+        if let Some(entry) = handles.get(&key).map(|held| Arc::clone(held.entry())) {
+            let outcome = decide(&[&entry], now);
+            if outcome.signal != 0 {
+                participant.on_signals([entry]);
+            }
+            match outcome.local {
+                Local::Admit => return true,
+                Local::Refuse => return false,
+                Local::Ask => {}
+            }
+        }
+        let decision = participant.decide_all(&[(&key, c)], now);
+        for entry in participant.entries(&[(&key, c)]) {
+            handles.replace(Handle::new(entry));
+        }
+        if client.is_multiple_of(8) {
+            handles.prune_next();
+        }
+        decision == Decision::Admit
+    };
+    let (mut random, mut cap) = (88_172_645_463_325_252_u64, 0);
+    let (mut kept, mut peak, mut admitted) = (usize::MAX, 0, 0_u64);
+    for tick in 1..=600 {
+        let now = tick * CYCLE;
+        for n in 0..if tick == 1 { clients } else { clients / 20 } {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let client = if tick == 1 { n } else { random % clients };
+            let admits = ask(&mut participant, client, now);
+            admitted += u64::from(admits && tick > 300);
+        }
+        if tick == 200 {
+            cap = participant.holding() * 100 / percent;
+            participant.set_capacity(cap);
+        }
+        if tick > 200 {
+            for n in 0..flood {
+                ask(&mut participant, clients + tick * flood + n, now);
+            }
+        }
+        participant.on_cycle(now);
+        for (_, exchange, batch) in participant.take_exchanges() {
+            participant.on_answers_to(exchange, pod.on_batch(in_order(batch), now), now);
+        }
+        if tick > 300 {
+            kept = kept.min(participant.key_count());
+            peak = peak.max(participant.holding());
+        }
+    }
+    assert!(participant.evicted() > 0, "past the cap");
+    // Three seconds at half of five a second.
+    let limits = clients * 3 * 5 / 2;
+    let (peak, admitted) = (peak as f64 / cap as f64, admitted as f64 / limits as f64);
+    println!("kept {kept}, held {peak:.2} of the cap, admitted {admitted:.2} of the limits");
+    (kept, peak, admitted)
+}
+
+/// With a few more keys in use than its cap holds, a participant evicts a few and goes on
+/// limiting: each client evicted that asks again is made again, and room left for every key so
+/// made evicted more, until every key went every cycle and nothing was limited.
+#[test]
+fn a_few_more_keys_in_use_than_the_cap_holds_do_not_evict_the_rest() {
+    let (kept, peak, admitted) = past_the_cap(4_000, 110, 0);
+    assert!(kept > 2_000, "{kept} of 4,000 clients kept");
+    assert!(peak < 1.1, "{peak:.2} of the cap held");
+    assert!(admitted < 1.2, "{admitted:.2} of the limits admitted");
+}
+
+/// Clients whose keys take half the cap are limited still under a flood of new keys, as many
+/// a second as the cap holds, and what is held stays within the half again set aside.
+#[test]
+fn a_flood_of_new_keys_does_not_evict_the_clients_in_use() {
+    let (_, peak, admitted) = past_the_cap(4_000, 50, 80);
+    assert!(peak < 1.5, "{peak:.2} of the cap held");
+    assert!(admitted < 1.2, "{admitted:.2} of the limits admitted");
 }
 
 /// With many keys, a participant finds where eviction stops from a sample of its shards,

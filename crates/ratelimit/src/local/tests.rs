@@ -446,36 +446,99 @@ fn keys_evicted_and_still_held_are_not_evicted_for_again() {
     assert_eq!(local.holding(), tables + kept * each);
 }
 
-/// Eviction leaves room for the keys made over the last `HANDLES_PRUNED`, what workers may
-/// go on holding of keys let go of: keys made in a burst count at once, a process within its
-/// cap by its keys alone evicting for them.
+/// Past the cap, eviction leaves room for what workers hold of keys let go of, to a tenth of
+/// the cap, and none once they have let go; and a process within its cap evicts nothing for
+/// keys made lately, none of them let go of.
 #[test]
-fn eviction_leaves_room_for_the_keys_made_lately() {
+fn eviction_leaves_room_for_what_is_held_of_keys_let_go_of() {
+    for held in [true, false] {
+        let local = local();
+        let mut handles = Handles::new(FixedState::default());
+        let c = contract(20, SECOND, 20);
+        let each = key_bytes(long_name(0).as_bytes(), c.into());
+        assert_eq!(local.evict(0), 0, "the first look, before any key");
+        for n in 0..60 {
+            let name = long_name(n);
+            assert!(one(&local, &mut handles, name.as_bytes(), c, SECOND / 10));
+        }
+        let cap = room_for(&local, 50, each);
+        local.set_capacity(cap + 10 * each);
+        assert_eq!(
+            local.evict(SECOND / 10),
+            0,
+            "within the cap, all made lately"
+        );
+        local.set_capacity(cap);
+        let needed = |room: u64| {
+            let kept = local.tables() + local.key_count() as u64 * each;
+            (kept + room - (cap - cap / 10)).div_ceil(each)
+        };
+        let first = needed(0);
+        assert_eq!(local.evict(SECOND / 10), first, "none let go of yet");
+        assert!(first * each > cap / 10, "more than a tenth of the cap");
+        if !held {
+            handles.prune();
+        }
+        // As many again: past the cap once more.
+        for n in 60..60 + first {
+            let name = long_name(n);
+            assert!(one(&local, &mut handles, name.as_bytes(), c, SECOND / 5));
+        }
+        let second = needed(if held { cap / 10 } else { 0 });
+        assert_eq!(local.evict(SECOND / 5), second, "held: {held}");
+    }
+}
+
+/// Asks at random, as clients do that know nothing of each other.
+struct Asks(u64);
+
+impl Asks {
+    /// Below `n`.
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// With a few more keys in use than its cap holds, a process evicts a few and goes on limiting
+/// the rest: each client evicted that asks again is made again, and room left for every key so
+/// made evicted more, until every key went at every look and nothing was limited.
+#[test]
+fn a_few_more_keys_in_use_than_the_cap_holds_do_not_evict_the_rest() {
     let local = local();
     let mut handles = Handles::new(FixedState::default());
-    let c = contract(20, SECOND, 20);
-    for n in 0..6 {
-        assert!(one(&local, &mut handles, long_name(n).as_bytes(), c, 0));
+    let (clients, c) = (4_000, contract(5, 2 * SECOND, 10));
+    let mut asks = Asks(88_172_645_463_325_252);
+    let mut kept = u64::MAX;
+    for tick in 1..=600 {
+        let now = tick * 10 * MS;
+        for n in 0..if tick == 1 { clients } else { clients / 20 } {
+            let client = if tick == 1 { n } else { asks.below(clients) };
+            one(
+                &local,
+                &mut handles,
+                format!("client-{client}").as_bytes(),
+                c,
+                now,
+            );
+        }
+        if tick % 2 == 0 {
+            handles.prune_next();
+        }
+        if tick == 200 {
+            local.set_capacity(local.holding() * 100 / 102);
+        }
+        if tick % 10 == 0 {
+            local.evict(now);
+            if tick > 300 {
+                kept = kept.min(local.key_count() as u64);
+            }
+        }
     }
-    let each = key_bytes(long_name(0).as_bytes(), c.into());
-    let cap = room_for(&local, 11, each);
-    local.set_capacity(cap);
-    assert_eq!(
-        local.evict(0),
-        0,
-        "the first look, which knows of none made lately"
-    );
-    for n in 6..10 {
-        assert!(one(&local, &mut handles, long_name(n).as_bytes(), c, 0));
-    }
-    assert!(local.holding() <= cap, "within the cap by the keys alone");
-    let lately = 4 * each;
-    let needed = local.holding() + lately - (cap - cap / 10);
-    assert_eq!(
-        local.evict(SECOND / 2),
-        needed.div_ceil(each),
-        "room left for the four"
-    );
+    assert!(local.evicted() > 0, "past the cap");
+    assert!(kept > clients / 4, "{kept} of {clients} clients kept");
 }
 
 proptest! {
