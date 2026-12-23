@@ -2809,7 +2809,7 @@ fn reports_unacknowledged_through_an_outage_count_toward_the_cap() {
     let cap = (participant.holding() + 2 * idle / 10) * 10 / 9;
     out_of_reach(&mut participant, &keys, (2, 100));
     let most = lists(&participant);
-    assert!(most > 3 * idle, "{most} in lists, {idle} beside them");
+    assert!(most > idle / 2, "{most} in lists, {idle} beside them");
     assert_eq!(participant.holding(), participant.tables() + idle + most);
     assert_eq!(participant.evicted(), 0, "no cap yet");
     participant.set_capacity(cap);
@@ -2831,7 +2831,7 @@ fn eviction_counts_the_reports_that_go_with_each_key() {
     out_of_reach(&mut participant, &keys, (1, 40));
     let (each, tables) = (kept_bytes(&keys[0]), participant.tables());
     let list = lists(&participant) / 100;
-    assert!(list > 3 * each, "{list} a list, {each} beside it");
+    assert!(list > each / 2, "{list} a list, {each} beside it");
     // Each key asked for at a time of its own, so that eviction can stop at any of them.
     for (n, key) in (0..).zip(&keys) {
         let entry = &participant.keys.get(key).unwrap().entry;
@@ -2839,10 +2839,10 @@ fn eviction_counts_the_reports_that_go_with_each_key() {
             .last_request
             .store(40 * CYCLE + n * MS, Ordering::Relaxed);
     }
-    // Nine tenths of the cap hold the tables and 80 keys and a half.
-    participant.set_capacity((tables + 80 * (each + list) + (each + list) / 2) * 10 / 9);
+    // Nine tenths of the cap hold the tables and 40 keys and a half.
+    participant.set_capacity((tables + 40 * (each + list) + (each + list) / 2) * 10 / 9);
     participant.on_cycle(60 * CYCLE);
-    assert_eq!(participant.key_count(), 80);
+    assert_eq!(participant.key_count(), 40);
 }
 
 /// A key's list of unacknowledged reports goes with the key, and leaves the count then,

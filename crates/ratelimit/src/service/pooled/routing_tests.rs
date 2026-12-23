@@ -113,9 +113,14 @@ fn direct(from: u64) -> Reply<Fixed> {
 #[test]
 fn an_owner_unanswered_four_cycles_has_its_keys_sent_through_another_pod_until_it_answers() {
     let mut participant = participant(routed());
-    assert_eq!(cycle(&mut participant, 1), vec![(1, 1)]);
-    for at in 2..=4 {
+    for at in 1..=2 {
         assert_eq!(cycle(&mut participant, at), vec![(1, 1)], "cycle {at}");
+        assert_eq!(participant.unanswered(at * CYCLE).count(), 0);
+    }
+    // No hits for two cycles, leaving room for more reports out than those two.
+    for at in 3..=4 {
+        participant.on_cycle(at * CYCLE);
+        assert_eq!(sent(participant.take_outgoing()), vec![], "cycle {at}");
         assert_eq!(participant.unanswered(at * CYCLE).count(), 0);
     }
     // Four cycles since the first batch: this cycle's report and the first sent again, both

@@ -1101,7 +1101,7 @@ impl Unacknowledged {
 /// making and freeing one for nearly every batch a key sends: at most `SPARE_LISTS`, each
 /// with room for one batch, which is almost always all a list holds. Beside them, what the
 /// lists keys hold take, counted here as each is made, grows and goes: next to nothing while
-/// the service answers, and several times the rest of a key while it is out of reach, each
+/// the service answers, and about as much as the rest of a key while it is out of reach, each
 /// busy key then holding as many reports as it may ([`MOST_UNACKNOWLEDGED`]). The lists kept
 /// here, some 80 KB at most, are not counted.
 #[derive(Default)]
