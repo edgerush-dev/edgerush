@@ -89,6 +89,8 @@ pub struct Dropped {
     pub lost: u64,
     /// Messages longer than a receiver takes.
     pub too_long: u64,
+    /// Answers to a data plane past what waits for it to read.
+    pub unread: u64,
 }
 
 /// [`Dropped`], counted as the pod's sending goes.
@@ -97,6 +99,7 @@ pub(crate) struct Counts {
     full: AtomicU64,
     pub(crate) lost: AtomicU64,
     too_long: AtomicU64,
+    pub(crate) unread: AtomicU64,
 }
 
 impl Counts {
@@ -105,6 +108,7 @@ impl Counts {
             full: self.full.load(Ordering::Relaxed),
             lost: self.lost.load(Ordering::Relaxed),
             too_long: self.too_long.load(Ordering::Relaxed),
+            unread: self.unread.load(Ordering::Relaxed),
         }
     }
 }

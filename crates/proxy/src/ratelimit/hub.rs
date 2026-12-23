@@ -885,8 +885,9 @@ struct Out {
 enum Link {
     /// Not open: the next batch opens it.
     Down,
-    /// Being opened, as connection `generation`, with what is to go up once it is.
-    Opening(u64, Vec<Sending>),
+    /// Being opened, as connection `generation`, with what is to go up once it is, if anything:
+    /// the latest batch alone.
+    Opening(u64, Option<Sending>),
     /// Open, as connection `generation`.
     Up(u64, mpsc::Sender<asynchronous::Batch>),
 }
@@ -967,10 +968,13 @@ impl PodStream {
                     false
                 }
             },
-            // One batch out to a pod at a time: what waits here is one, or a few the
-            // participant gave up on while the stream opens.
+            // One batch out to a pod at a time: one that waits here already was given up on, and
+            // what it reports goes again in a later batch, as after any exchange that failed.
+            // Kept too, they would gather for as long as the stream takes to open.
             Link::Opening(_, queued) => {
-                queued.push(sending);
+                if queued.replace(sending).is_some() {
+                    self.stats.unsent();
+                }
                 true
             }
             Link::Down => {
@@ -978,7 +982,7 @@ impl PodStream {
                     return false;
                 }
                 let generation = self.opening();
-                *link = Link::Opening(generation, vec![sending]);
+                *link = Link::Opening(generation, Some(sending));
                 drop(link);
                 spawn_open(state, self, generation);
                 true
@@ -991,7 +995,7 @@ impl PodStream {
         let mut link = self.link.borrow_mut();
         if matches!(*link, Link::Down) && !self.backing_off(now) {
             let generation = self.opening();
-            *link = Link::Opening(generation, Vec::new());
+            *link = Link::Opening(generation, None);
             drop(link);
             spawn_open(state, self, generation);
         }
@@ -1032,10 +1036,8 @@ impl PodStream {
     /// for it never went.
     fn failed_out(&self, state: &State, was: Link) {
         let queued = match was {
-            Link::Opening(_, queued) => {
-                queued.into_iter().map(|sending| sending.exchange).collect()
-            }
-            Link::Up(..) | Link::Down => Vec::new(),
+            Link::Opening(_, queued) => queued.map(|sending| sending.exchange),
+            Link::Up(..) | Link::Down => None,
         };
         let out: Vec<Out> = self.out.borrow_mut().drain(..).collect();
         let Some(pod) = self.member else {
@@ -1047,7 +1049,7 @@ impl PodStream {
             self.stats.failed();
             participant.exchanged(pod, out.exchange);
         }
-        for exchange in queued {
+        if let Some(exchange) = queued {
             self.stats.unsent();
             participant.exchanged(pod, exchange);
         }
@@ -1078,11 +1080,11 @@ async fn open(state: &Rc<State>, stream: &Rc<PodStream>, generation: u64) {
                 }
                 match std::mem::replace(&mut *link, Link::Up(generation, opened.up.clone())) {
                     Link::Opening(_, queued) => queued,
-                    Link::Up(..) | Link::Down => Vec::new(),
+                    Link::Up(..) | Link::Down => None,
                 }
             };
             stream.failed.set(None);
-            for sending in queued {
+            if let Some(sending) = queued {
                 let exchange = sending.exchange;
                 if opened.up.try_send(sending.batch).is_ok() {
                     state.shared.stats.flying(sending.entries);
@@ -1122,12 +1124,11 @@ async fn open(state: &Rc<State>, stream: &Rc<PodStream>, generation: u64) {
         if state.panic_in_exchange.get() {
             panic!("a panic the test makes");
         }
-        // A message it cannot use is passed over, as a pod's of another release might send.
-        let Ok(told) = answered_from(told) else {
-            continue;
-        };
         let started = Instant::now();
-        state.told(stream, told, state.now());
+        if !heard(state, stream, generation, told) {
+            state.send();
+            return;
+        }
         state.send();
         let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         state
@@ -1136,6 +1137,25 @@ async fn open(state: &Rc<State>, stream: &Rc<PodStream>, generation: u64) {
             .answers_ns
             .fetch_add(took, Ordering::Relaxed);
     }
+}
+
+/// Takes what the pod told on connection `generation` of `stream`: whether it could be read.
+/// If not, it may have been the answer to a batch, and answers are matched to batches by their
+/// order, so every later one would be taken for another's: the connection is let go of, what
+/// is out on it failed, and the next opens no sooner than after an open that failed.
+fn heard(
+    state: &State,
+    stream: &PodStream,
+    generation: u64,
+    told: asynchronous::Answering,
+) -> bool {
+    let Ok(told) = answered_from(told) else {
+        stream.failed.set(Some(state.now()));
+        stream.ended(state, generation);
+        return false;
+    };
+    state.told(stream, told, state.now());
+    true
 }
 
 /// The decision of request `asked` at `now`, for its worker.
@@ -1382,10 +1402,57 @@ mod tests {
             entries: 1,
             batch: asynchronous::Batch::default(),
         };
-        *stream.link.borrow_mut() = Link::Opening(0, vec![sending(7), sending(8)]);
+        *stream.link.borrow_mut() = Link::Opening(0, Some(sending(7)));
         stream.shut(&state);
-        assert_eq!(stream.stats.unsent.load(Ordering::Relaxed), 2);
+        assert_eq!(stream.stats.unsent.load(Ordering::Relaxed), 1);
         assert_eq!(stream.stats.failed.load(Ordering::Relaxed), 0);
+    }
+
+    /// Of the batches sent while a stream opens, each once the one before was given up on, the
+    /// latest alone waits for it, the others counted unsent: they do not gather while a pod
+    /// takes long to open it.
+    #[test]
+    fn only_the_latest_batch_waits_for_a_stream_to_open() {
+        let state = state(&[(1, "pod-1:7000")]);
+        let stream = Rc::new(PodStream::new("127.0.0.1:9".to_owned(), Some(1)));
+        *stream.link.borrow_mut() = Link::Opening(0, None);
+        for exchange in [7, 8, 9] {
+            let sending = Sending {
+                exchange,
+                entries: 1,
+                batch: asynchronous::Batch::default(),
+            };
+            assert!(stream.send(&state, sending));
+        }
+        let Link::Opening(0, Some(waiting)) = &*stream.link.borrow() else {
+            panic!("not opening with a batch waiting");
+        };
+        assert_eq!(waiting.exchange, 9);
+        assert_eq!(stream.stats.unsent.load(Ordering::Relaxed), 2);
+    }
+
+    /// A message that cannot be read may have been an answer, which would leave every later one
+    /// matched to the batch before its own: the stream is let go of, the batches out on it
+    /// failed, and is not opened again at once. One that can be read leaves it open.
+    #[test]
+    fn a_message_that_cannot_be_read_ends_the_stream() {
+        let state = state(&[(1, "pod-1:7000")]);
+        let stream = open_with(&state, 1, &[7, 8]);
+        let answer = asynchronous::answering(
+            AsyncMessage::<edgerush_cluster_modes::Value>::Answers(answers()),
+        );
+        assert!(heard(&state, &stream, 0, answer.unwrap()));
+        assert_eq!(stream.out.borrow().len(), 1);
+        assert!(!heard(
+            &state,
+            &stream,
+            0,
+            asynchronous::Answering::default()
+        ));
+        assert!(matches!(*stream.link.borrow(), Link::Down));
+        assert!(stream.out.borrow().is_empty());
+        assert_eq!(stream.stats.failed.load(Ordering::Relaxed), 1);
+        assert!(stream.backing_off(state.now()));
     }
 
     /// The scrape has a line of each measure for each pod of the table, labelled by its

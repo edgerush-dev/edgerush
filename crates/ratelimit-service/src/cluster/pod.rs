@@ -177,8 +177,8 @@ pub const CONTROL_PLANE: NodeId = NodeId::MAX;
 /// id, as the simulation keeps its clients apart, and below the control plane's.
 pub const CLIENTS: NodeId = 1 << 63;
 
-/// How many answers wait for a client before more are dropped, as messages lost: a client
-/// reading them slowly holds up no pod. Tables do not wait among them: a client is told only
+/// How many answers wait for a client before more are dropped, as messages lost, counted
+/// ([`Dropped::unread`]): a client reading them slowly holds up no pod. Tables do not wait among them: a client is told only
 /// the newest (#252).
 const ANSWERS_WAITING: usize = 1_024;
 
@@ -1297,7 +1297,9 @@ impl Running {
     /// Hands `message` to client `client`, if it is still there, and forgets the client once
     /// it is gone: a table in place of an older one it has not been told, and never after a
     /// newer; anything else after its answers so far, dropped past [`ANSWERS_WAITING`], as a
-    /// message lost.
+    /// message lost, and counted. An asynchronous data plane matches answers to its batches by
+    /// their order, so with one missing its stream is of no more use: it is let go of, and
+    /// ends once it has read those waiting. A synchronous one matches each by its number.
     fn answer(&mut self, client: NodeId, message: PodMessage) {
         let Some(to) = self.clients.get(&client) else {
             return;
@@ -1320,6 +1322,7 @@ impl Running {
                 to.table.is_closed()
             }
             Err(message) => {
+                let asynchronous = matches!(message, PodMessage::Asynchronous(_));
                 // Held before it is queued: its stream's writer may take it at once.
                 let weight = to.held.as_ref().map(|held| {
                     let weight = weighs(&message);
@@ -1330,7 +1333,16 @@ impl Running {
                 if let (Err(_), Some((held, weight))) = (&sent, weight) {
                     held.written(weight);
                 }
-                matches!(sent, Err(mpsc::error::TrySendError::Closed(_)))
+                match sent {
+                    Ok(()) => false,
+                    Err(mpsc::error::TrySendError::Closed(_)) => true,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        self.counts
+                            .unread
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        asynchronous
+                    }
+                }
             }
         };
         if gone {
@@ -2626,6 +2638,34 @@ mod tests {
         }
         assert!(holds.held() <= (most + 1) * weight, "{}", holds.held());
         assert!(holds.held() >= most * weight, "{}", holds.held());
+    }
+
+    /// An answer past what waits for a data plane is counted dropped. An `Exchange` stream,
+    /// whose data plane matches answers by their order, is told those waiting and then ends; a
+    /// `Decide` stream goes on, one answer short.
+    #[tokio::test]
+    async fn an_answer_dropped_is_counted_and_ends_an_exchange_stream_alone() {
+        let mut running = running();
+        let holds = Holds::new(u64::MAX, |_| {});
+        let (exchange, mut exchanging, _holding) = exchanging(&mut running, &holds).await;
+        let (decide, mut deciding) = asking_client(&mut running).await;
+        for _ in 0..ANSWERS_WAITING {
+            running.answer(exchange, answers(1));
+            running.answer(decide, reply(1));
+        }
+        assert_eq!(running.counts.dropped().unread, 0);
+        assert!(running.clients.contains_key(&exchange));
+        running.answer(exchange, answers(1));
+        running.answer(decide, reply(1));
+        assert_eq!(running.counts.dropped().unread, 2);
+        assert!(!running.clients.contains_key(&exchange), "let go of");
+        for _ in 0..ANSWERS_WAITING {
+            assert_eq!(exchanging.answer().await, Some(answers(1)));
+        }
+        assert_eq!(exchanging.answer().await, None, "and ends");
+        assert_eq!(answered(&mut deciding).len(), ANSWERS_WAITING);
+        running.answer(decide, reply(2));
+        assert_eq!(answered(&mut deciding), [2], "still told");
     }
 
     /// Of the data planes' streams, only the asynchronous mode's has its answers held: a

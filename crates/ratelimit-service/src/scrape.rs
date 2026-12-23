@@ -190,14 +190,16 @@ pub fn render_store(observed: Observed) -> String {
     scrape.family(name, Kind::Gauge, help);
     scrape.sample(name, &[], observed.skewed);
     let name = "edgerush_rate_limit_messages_dropped_total";
-    let help = "Messages to other pods dropped, by why: past what their queue holds, their \
-                connection lost or the peer's address unknown, or longer than a receiver takes.";
+    let help = "Messages dropped, by why: to another pod, full, past what their queue holds, \
+                lost, their connection lost or the peer's address unknown, or too_long, longer \
+                than a receiver takes; unread, answers past what waits for a data plane to read.";
     scrape.family(name, Kind::Counter, help);
     let dropped = observed.dropped;
     for (why, count) in [
         ("full", dropped.full),
         ("lost", dropped.lost),
         ("too_long", dropped.too_long),
+        ("unread", dropped.unread),
     ] {
         scrape.sample(name, &[("why", why)], count);
     }
@@ -627,6 +629,7 @@ mod tests {
                 full: 3,
                 lost: 2,
                 too_long: 1,
+                unread: 4,
             },
             refused: Refused {
                 too_long: 8,
@@ -658,6 +661,7 @@ mod tests {
             "edgerush_rate_limit_messages_dropped_total{why=\"full\"} 3\n",
             "edgerush_rate_limit_messages_dropped_total{why=\"lost\"} 2\n",
             "edgerush_rate_limit_messages_dropped_total{why=\"too_long\"} 1\n",
+            "edgerush_rate_limit_messages_dropped_total{why=\"unread\"} 4\n",
             "edgerush_rate_limit_pod_messages_refused_total{why=\"too_long\"} 8\n",
             "edgerush_rate_limit_pod_messages_refused_total{why=\"undecodable\"} 9\n",
             "# TYPE edgerush_rate_limit_pod_messages_refused_total counter\n",
