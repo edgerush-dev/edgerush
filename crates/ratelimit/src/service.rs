@@ -86,12 +86,15 @@ pub const ACTIVE_AT_LEAST: u64 = 2_000_000_000;
 pub const CUT_OFF_CYCLES: u64 = 100;
 
 /// The most reports a data plane has out for one key, sent and not yet seen applied: past
-/// it, new hits wait in the key's ledger, one running count, until one is. Above what a
-/// healthy link has out — a report a cycle through the [`ACTIVE_CYCLES`] a lost segment takes
-/// TCP to send again — so that only an outage meets it, and it bounds what a busy key holds
-/// through one, which eviction at the cap does not reach. A service pod keeps no more of a
-/// data plane's batches waiting for a missing one.
-pub const MOST_UNACKNOWLEDGED: usize = 32;
+/// it, new hits wait in the key's ledger, one running count, until one is. A pod is sent
+/// nothing new while an exchange with it is in flight, so a key has one out while pods answer
+/// within a few cycles, and more only as answers take longer, are lost or never come. Holding
+/// more of them then gains nothing: over links of up to 200 ms there and back, with messages
+/// lost, a pod crashed, and the service out of reach for 2 and 15 s, 4 let through as little
+/// over a limit as 32, within a request or two (cluster simulator). It bounds what a busy key
+/// holds through an outage, some 220 bytes at 4 against 1.6 KB at 32. A service pod keeps no
+/// more of a data plane's batches waiting for a missing one.
+pub const MOST_UNACKNOWLEDGED: usize = 4;
 
 /// How long a service pod keeps a data plane's record of a key after the data plane last
 /// admitted it, or for the key's refill time if longer: 10 minutes, a fixed margin, not
