@@ -14,6 +14,7 @@ use crate::http_route::{
 };
 use crate::protection::Unprotected;
 use crate::rate_limits::RateLimits;
+use crate::route_policy::RoutePolicies;
 use crate::{Cluster, Plane, namespace};
 use edgerush_config::{Filter, Forward, GrpcMethod, Match, PathMatch, Rule, Upstream};
 use edgerush_gateway_api::grpc_route::{
@@ -39,6 +40,7 @@ pub(crate) fn translated(
     unprotected: &Unprotected,
     rate_limits: &RateLimits,
     auth: &Auth,
+    route_policies: &RoutePolicies,
     refused: impl Fn(&Rule, &BTreeMap<String, Upstream>) -> Option<String>,
 ) -> Translated {
     let mut translated = Translated::default();
@@ -140,7 +142,15 @@ pub(crate) fn translated(
         rules.push((compiled, rule.name.as_deref()));
     }
     if !rules.is_empty() {
-        translated.routes = config_routes("grpcroute", outcome, gateway, &rules, rate_limits, auth);
+        translated.routes = config_routes(
+            "grpcroute",
+            outcome,
+            gateway,
+            &rules,
+            rate_limits,
+            auth,
+            route_policies,
+        );
     }
     translated
 }

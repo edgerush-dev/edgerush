@@ -1079,6 +1079,13 @@ impl RateLimits {
         self.forwarding.borrow_mut().insert(route.clone());
     }
 
+    /// Whether `target`, of a policy of `namespace`, forwards nothing: a rule that redirects,
+    /// or a route none of whose rules forwards. Once every route is translated.
+    pub(crate) fn forwards_nothing(&self, target: &Target, namespace: &str) -> bool {
+        let (redirecting, forwarding) = (self.redirecting.borrow(), self.forwarding.borrow());
+        forwards_nothing(target, namespace, &redirecting, &forwarding)
+    }
+
     /// Says in `report`, of each policy judged, each target of its spec, or its
     /// `sectionName`, that `cluster` does not hold, and each rule it targets that redirects,
     /// or route none of whose rules forwards: the policy applies nothing there (04 §4); and

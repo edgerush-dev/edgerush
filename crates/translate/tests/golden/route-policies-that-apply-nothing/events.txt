@@ -1,0 +1,1 @@
+Warning RoutePolicy shop/none-there RouteTargetsNoneThere: none of its targets is there, so it applies nothing and has no status

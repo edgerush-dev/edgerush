@@ -12,6 +12,7 @@ use crate::backend_tls::Policies;
 use crate::gateway::{GatewayOutcome, ListenerOutcome};
 use crate::protection::Unprotected;
 use crate::rate_limits::{Place, RateLimits};
+use crate::route_policy::RoutePolicies;
 use crate::{Calls, Cluster, Object, Plane, RefProblem, RefReason, backend_upstream, namespace};
 use edgerush_config::{
     Backend, Cors, Filter, Forward, Fraction, Header, HeaderChanges, Hostname, Match, Mirror,
@@ -663,6 +664,7 @@ pub(crate) fn translated(
     unprotected: &Unprotected,
     rate_limits: &RateLimits,
     auth: &Auth,
+    route_policies: &RoutePolicies,
     refused: impl Fn(&Rule, &BTreeMap<String, Upstream>) -> Option<String>,
 ) -> Translated {
     let mut translated = Translated::default();
@@ -789,7 +791,15 @@ pub(crate) fn translated(
         rules.push((compiled, rule.name.as_deref()));
     }
     if !rules.is_empty() {
-        translated.routes = config_routes("httproute", outcome, gateway, &rules, rate_limits, auth);
+        translated.routes = config_routes(
+            "httproute",
+            outcome,
+            gateway,
+            &rules,
+            rate_limits,
+            auth,
+            route_policies,
+        );
     }
     translated
 }
@@ -822,6 +832,7 @@ pub(crate) fn config_routes(
     rules: &[(Rule, Option<&str>)],
     rate_limits: &RateLimits,
     auth: &Auth,
+    route_policies: &RoutePolicies,
 ) -> Vec<Route> {
     let mut routes: Vec<Route> = Vec::new();
     for parent in &outcome.parents {
@@ -876,6 +887,7 @@ pub(crate) fn config_routes(
                         if rule.forward.is_some() {
                             rate_limits.forwards(&outcome.route);
                             rule.rate_limits = rate_limits.of_rule(&place, rule.auth.as_ref());
+                            rule.compression = route_policies.compression_of_rule(&place);
                         } else {
                             rate_limits.redirects(&outcome.route, *rule_name);
                         }

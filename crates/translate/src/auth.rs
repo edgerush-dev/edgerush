@@ -190,7 +190,7 @@ impl Judged {
 }
 
 /// A target's key: its group, kind, namespace, name and section.
-type Key = (String, String, String, String, Option<String>);
+pub(crate) type Key = (String, String, String, String, Option<String>);
 
 /// The policies, judged, and which holds each target.
 #[derive(Debug, Default)]
@@ -714,7 +714,7 @@ impl Auth {
 }
 
 /// The key of `target`, of a policy of `namespace`.
-fn key(target: &Target, namespace: &str) -> Key {
+pub(crate) fn key(target: &Target, namespace: &str) -> Key {
     (
         target.group.clone(),
         target.kind.clone(),
@@ -725,9 +725,10 @@ fn key(target: &Target, namespace: &str) -> Key {
 }
 
 /// The ancestor of this data plane `target`, of a policy of `namespace`, reaches, if it
-/// reaches one: its Gateway, `gateway`, where the target is that Gateway or a route of
-/// `routes` attached to it, or a rule of one; or an Ingress of `claimed`.
-fn reached(
+/// reaches one: its Gateway, `gateway`, where the target is that Gateway or a listener of it,
+/// a ListenerSet attached to it or one of its, or a route of `routes` attached to it, or a
+/// rule of one; or an Ingress of `claimed`.
+pub(crate) fn reached(
     target: &Target,
     namespace: &str,
     gateway: Option<&GatewayOutcome>,
@@ -741,6 +742,9 @@ fn reached(
         (GATEWAY_GROUP, "Gateway") => gateway
             .filter(|gateway| is(&gateway.gateway))
             .map(|gateway| gateway.gateway.clone()),
+        (GATEWAY_GROUP, "ListenerSet") => gateway
+            .filter(|gateway| gateway.sets.iter().any(|set| set.attached && is(&set.set)))
+            .map(|gateway| gateway.gateway.clone()),
         (GATEWAY_GROUP, "HTTPRoute" | "GRPCRoute") => gateway
             .filter(|_| {
                 routes.iter().any(|route| {
@@ -753,29 +757,49 @@ fn reached(
     }
 }
 
-/// Why `policy` cannot be implemented on this data plane, if it cannot: its status holds as
-/// many ancestors as it can, none of them one of `ancestors`, those it reaches here, as this
-/// controller's, so that it may not add its own (GEP-713).
+/// Why `policy` cannot be implemented on this data plane, if it cannot, as
+/// [`full_elsewhere`] says it.
 fn unimplementable(policy: &AuthPolicy, ancestors: &[Object]) -> Option<String> {
-    if ancestors.is_empty() {
-        return None;
-    }
-    let in_namespace = namespace(&policy.metadata);
     let held = policy
         .status
         .as_ref()
         .map(|status| status.ancestors.as_slice())
-        .unwrap_or_default();
-    let ours = held.iter().any(|ancestor| {
-        let to = &ancestor.ancestor_ref;
-        ancestor.controller_name == GATEWAY_CONTROLLER
+        .unwrap_or_default()
+        .iter()
+        .map(|ancestor| {
+            let to = &ancestor.ancestor_ref;
+            let of = (
+                to.kind.as_deref(),
+                to.namespace.as_deref(),
+                to.name.as_str(),
+            );
+            (ancestor.controller_name.as_str(), of)
+        });
+    full_elsewhere(namespace(&policy.metadata), held, ancestors)
+}
+
+/// Why a policy of `in_namespace` cannot be implemented on this data plane, if it cannot: its
+/// status `held` as many ancestors as it can, each its controller and its kind, namespace and
+/// name, none of them one of `ancestors`, those it reaches here, as this controller's, so
+/// that it may not add its own (GEP-713).
+pub(crate) fn full_elsewhere<'a>(
+    in_namespace: &str,
+    mut held: impl ExactSizeIterator<Item = (&'a str, (Option<&'a str>, Option<&'a str>, &'a str))>,
+    ancestors: &[Object],
+) -> Option<String> {
+    if ancestors.is_empty() {
+        return None;
+    }
+    let count = held.len();
+    let ours = held.any(|(controller, (kind, namespace, name))| {
+        controller == GATEWAY_CONTROLLER
             && ancestors.iter().any(|reached| {
-                to.kind.as_deref().unwrap_or("Gateway") == reached.kind
-                    && to.namespace.as_deref().unwrap_or(in_namespace) == reached.namespace
-                    && to.name == reached.name
+                kind.unwrap_or("Gateway") == reached.kind
+                    && namespace.unwrap_or(in_namespace) == reached.namespace
+                    && name == reached.name
             })
     });
-    (!ours && held.len() >= MOST_ANCESTORS).then(|| {
+    (!ours && count >= MOST_ANCESTORS).then(|| {
         let named: Vec<String> = ancestors.iter().map(ToString::to_string).collect();
         format!(
             "its status holds {MOST_ANCESTORS} ancestors already, none of them {}, so it \

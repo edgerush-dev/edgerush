@@ -46,6 +46,9 @@ use edgerush_planes::rate_limit_policy::{
     RateLimitPolicyStatus, RateLimitPolicyStatusAncestors,
     RateLimitPolicyStatusAncestorsAncestorRef,
 };
+use edgerush_planes::route_policy::{
+    RoutePolicyStatus, RoutePolicyStatusAncestors, RoutePolicyStatusAncestorsAncestorRef,
+};
 use edgerush_translate::{self as translate, GATEWAY_CONTROLLER, Object};
 use k8s_openapi::api::networking::v1::IngressLoadBalancerIngress;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
@@ -130,32 +133,40 @@ const _: () = assert!(SUPPORTED_FEATURES.len() <= MOST_FEATURES);
 const CLASS_TYPES: [&str; 2] = ["Accepted", "SupportedVersion"];
 /// On a Gateway: one not wanted is taken away, as `InsecureFrontendValidationMode` is once
 /// no port is served in the insecure fallback.
-const GATEWAY_TYPES: [&str; 6] = [
+const GATEWAY_TYPES: [&str; 7] = [
     "Accepted",
     "ResolvedRefs",
     "Programmed",
     translate::AFFECTED,
     translate::AUTH_AFFECTED,
+    translate::ROUTE_AFFECTED,
     "InsecureFrontendValidationMode",
 ];
 /// On a Gateway's listener.
-const LISTENER_TYPES: [&str; 5] = [
+const LISTENER_TYPES: [&str; 6] = [
     "Accepted",
     "Conflicted",
     "ResolvedRefs",
     "Programmed",
     translate::AFFECTED,
+    translate::ROUTE_AFFECTED,
 ];
 /// On a route's parent.
-const PARENT_TYPES: [&str; 5] = [
+const PARENT_TYPES: [&str; 6] = [
     "Accepted",
     "ResolvedRefs",
     "PartiallyInvalid",
     translate::AFFECTED,
     translate::AUTH_AFFECTED,
+    translate::ROUTE_AFFECTED,
 ];
 /// On a ListenerSet.
-const SET_TYPES: [&str; 3] = ["Accepted", "Programmed", translate::AFFECTED];
+const SET_TYPES: [&str; 4] = [
+    "Accepted",
+    "Programmed",
+    translate::AFFECTED,
+    translate::ROUTE_AFFECTED,
+];
 /// On a BackendTLSPolicy's ancestor.
 const ANCESTOR_TYPES: [&str; 2] = ["Accepted", "ResolvedRefs"];
 /// On a RateLimitPolicy's ancestor.
@@ -163,6 +174,8 @@ pub(crate) const LIMIT_ANCESTOR_TYPES: [&str; 1] = ["Accepted"];
 /// On an AuthPolicy's ancestor: `Overridden` taken away once no more specific policy
 /// replaces it.
 pub(crate) const AUTH_ANCESTOR_TYPES: [&str; 3] = ["Accepted", "ResolvedRefs", "Overridden"];
+/// On a RoutePolicy's ancestor: `Overridden` as an AuthPolicy's.
+pub(crate) const ROUTE_ANCESTOR_TYPES: [&str; 2] = ["Accepted", "Overridden"];
 
 /// A condition to write.
 struct Wanted {
@@ -979,6 +992,44 @@ pub(crate) fn auth_as_tls(status: &AuthPolicyStatus) -> BackendTLSPolicyStatus {
                     controller_name,
                 } = ancestor;
                 let AuthPolicyStatusAncestorsAncestorRef {
+                    group,
+                    kind,
+                    name,
+                    namespace,
+                    port,
+                    section_name,
+                } = ancestor_ref;
+                BackendTLSPolicyStatusAncestors {
+                    ancestor_ref: BackendTLSPolicyStatusAncestorsAncestorRef {
+                        group: group.clone(),
+                        kind: kind.clone(),
+                        name: name.clone(),
+                        namespace: namespace.clone(),
+                        port: *port,
+                        section_name: section_name.clone(),
+                    },
+                    conditions: conditions.clone(),
+                    controller_name: controller_name.clone(),
+                }
+            })
+            .collect(),
+    }
+}
+
+/// A RoutePolicy's status as a BackendTLSPolicy's, as [`limits_as_tls`] has a
+/// RateLimitPolicy's.
+pub(crate) fn route_as_tls(status: &RoutePolicyStatus) -> BackendTLSPolicyStatus {
+    let RoutePolicyStatus { ancestors } = status;
+    BackendTLSPolicyStatus {
+        ancestors: ancestors
+            .iter()
+            .map(|ancestor| {
+                let RoutePolicyStatusAncestors {
+                    ancestor_ref,
+                    conditions,
+                    controller_name,
+                } = ancestor;
+                let RoutePolicyStatusAncestorsAncestorRef {
                     group,
                     kind,
                     name,

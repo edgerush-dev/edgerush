@@ -1,0 +1,7 @@
+RoutePolicy shop/full: what it targets has none of its settings: its status holds 16 ancestors already, none of them Gateway shop/web, so it cannot be implemented there
+RoutePolicy shop/invalid: what it targets has none of its settings: compression content type `text/*`: `type/subtype` in lower case, with no parameters and no `*`
+RoutePolicy shop/none-there: applies nothing to HTTPRoute shop/gone: it is not there
+RoutePolicy shop/none-there: none of its targets is there, so it applies nothing and has no status
+RoutePolicy shop/some-there: applies nothing to HTTPRoute shop/second section gone: it has no rule `gone`
+RoutePolicy shop/conflicted: its compression applies nothing to HTTPRoute shop/twice: RoutePolicy shop/older states it there, and is older
+RoutePolicy shop/moved: applies nothing to HTTPRoute shop/moved, which forwards nothing: a redirect is the gateway's own answer

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # What the install ships, judged by a real API server in a kind cluster (docs/05 §1, §2;
-# docs/10): the ControlPlane, DataPlane, PlatformDefaults, RateLimitPolicy and AuthPolicy CRDs, the five
-# ClusterRoles and the admission policies, on a control plane's Services, on what it writes beyond its own
+# docs/10): the ControlPlane, DataPlane, PlatformDefaults, RateLimitPolicy, AuthPolicy and
+# RoutePolicy CRDs, the five ClusterRoles and the admission policies, on a control plane's Services, on what it writes beyond its own
 # namespace, on generated DataPlanes, on a DataPlane's, a Gateway-first entry's and a rate-limiting
 # service's key cap and on requests above their limits, applied as a user would; beside Gateway API's CRDs, which the golden cases' Gateways need.
 #
@@ -85,6 +85,12 @@
 #     gRPC of another namespace, or beside a token and a client certificate, and asking none, are
 #     admitted, and PlatformDefaults of a key fetch's list, exact and wildcard, and plain
 #     http allowed;
+#   - a RoutePolicy on each level it takes, whole and by section, of 16 targets, of every
+#     default, of its own types and length, and disabled, is admitted; one of no target or
+#     of more than 16, of a kind it does not take, of targets of two levels or named twice,
+#     of a section on some alone or of an Ingress, or stating nothing is refused, and so is
+#     its compression disabled beside another field, of no type, of more than 64, of one
+#     that is no type in lower case, of gRPC's, of one twice, or of a length below 0;
 #   - a naming of the rate-limiting service's pods in a ControlPlane's status is read back
 #     as it was written, a member id of 64 bits among it, and is refused of no generation,
 #     of a member id that is no number or begins with a zero, or of no table;
@@ -139,10 +145,12 @@ k apply --server-side -f "$install/gateway.edgerush.dev_controlplanes.yaml" \
     -f "$install/gateway.edgerush.dev_platformdefaults.yaml" \
     -f "$install/gateway.edgerush.dev_ratelimitpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_authpolicies.yaml" \
+    -f "$install/gateway.edgerush.dev_routepolicies.yaml" \
     -f "$install/roles.yaml" -f "$install/admission.yaml" >/dev/null
 k wait --for condition=Established --timeout=60s \
     crd/controlplanes.gateway.edgerush.dev crd/dataplanes.gateway.edgerush.dev \
     crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev \
+    crd/routepolicies.gateway.edgerush.dev \
     crd/gateways.gateway.networking.k8s.io >/dev/null
 k create namespace edge >/dev/null
 
@@ -852,6 +860,84 @@ refused "a service sent a header that is no field name" "spec.external.http.allo
 refused "a service sent a header twice" "Duplicate value" "$(external "protocol: HTTP, backendRef: { name: authz, port: 9001 }, http: { allowedHeaders: [x-a, x-a] }")"
 refused "a service sent 65 headers" "spec.external.grpc.allowedHeaders" "$(external "protocol: GRPC, backendRef: { name: authz, port: 9001 }, grpc: { allowedHeaders: [$(seq -s, -f 'x-%g' 1 65)] } ")"
 refused "a service holding a field it does not know" "unknown field" "$(external "protocol: HTTP, backendRef: { name: authz, port: 9001 }, http: {}, failOpen: true")"
+
+# What a RoutePolicy's rules admit and refuse: `routed <spec>`, a policy of `spec`'s fields,
+# each line indented as spec's.
+routed() {
+    printf 'apiVersion: gateway.edgerush.dev/v1alpha1\nkind: RoutePolicy\nmetadata: { name: shop, namespace: edge }\nspec:\n%s\n' "$1"
+}
+# `types <n>`: `n` content types.
+types() { seq -s, -f 'text/t%g' "$1"; }
+admitted "a RoutePolicy on a Gateway, of every default" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: {}")"
+admitted "a RoutePolicy on two listeners" "$(routed "  targetRefs: [$(target Gateway web http), $(target Gateway web https)]
+  compression: {}")"
+admitted "a RoutePolicy on a ListenerSet" "$(routed "  targetRefs: [$(target ListenerSet team)]
+  compression: {}")"
+admitted "a RoutePolicy on a ListenerSet's listener" "$(routed "  targetRefs: [$(target ListenerSet team http)]
+  compression: {}")"
+admitted "a RoutePolicy on two HTTPRoutes" "$(routed "  targetRefs: [$(target HTTPRoute shop), $(target HTTPRoute blog)]
+  compression: {}")"
+admitted "a RoutePolicy on an HTTPRoute's rule" "$(routed "  targetRefs: [$(target HTTPRoute shop checkout)]
+  compression: {}")"
+admitted "a RoutePolicy on an Ingress" "$(routed "  targetRefs: [$(target Ingress shop)]
+  compression: {}")"
+admitted "a RoutePolicy of 16 targets" "$(routed "  targetRefs: [$(routes 16)]
+  compression: {}")"
+admitted "a RoutePolicy's compression of its own types and length" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { contentTypes: [text/html, application/vnd.api+json, text/event-stream], minLength: 0 }")"
+admitted "a RoutePolicy's compression of 64 types" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { contentTypes: [$(types 64)] }")"
+admitted "a RoutePolicy's compression disabled" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { disabled: true }")"
+admitted "a RoutePolicy's compression not disabled, of its own length" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { disabled: false, minLength: 100 }")"
+refused "a RoutePolicy of no target" "spec.targetRefs" "$(routed "  targetRefs: []
+  compression: {}")"
+refused "a RoutePolicy naming no targets" "spec.targetRefs" "$(routed "  compression: {}")"
+refused "a RoutePolicy of 17 targets" "spec.targetRefs" "$(routed "  targetRefs: [$(routes 17)]
+  compression: {}")"
+refused "a RoutePolicy on a GRPCRoute" "a target is a Gateway, ListenerSet or HTTPRoute" "$(routed "  targetRefs: [$(target GRPCRoute orders)]
+  compression: {}")"
+refused "a RoutePolicy on a Service" "a target is a Gateway, ListenerSet or HTTPRoute" "$(routed "  targetRefs: [{ group: '', kind: Service, name: shop }]
+  compression: {}")"
+refused "a RoutePolicy on an Ingress of Gateway API's group" "a target is a Gateway, ListenerSet or HTTPRoute" "$(routed "  targetRefs: [{ group: gateway.networking.k8s.io, kind: Ingress, name: shop }]
+  compression: {}")"
+refused "a RoutePolicy on a Gateway and a route" "of one level" "$(routed "  targetRefs: [$(target Gateway web), $(target HTTPRoute shop)]
+  compression: {}")"
+refused "a RoutePolicy on a Gateway and a ListenerSet" "of one level" "$(routed "  targetRefs: [$(target Gateway web), $(target ListenerSet team)]
+  compression: {}")"
+refused "a RoutePolicy on a route and an Ingress" "of one level" "$(routed "  targetRefs: [$(target HTTPRoute shop), $(target Ingress shop)]
+  compression: {}")"
+refused "a RoutePolicy on a rule and a route" "name a section, or none" "$(routed "  targetRefs: [$(target HTTPRoute shop checkout), $(target HTTPRoute blog)]
+  compression: {}")"
+refused "a RoutePolicy naming a target twice" "named once" "$(routed "  targetRefs: [$(target HTTPRoute shop), $(target HTTPRoute shop)]
+  compression: {}")"
+refused "a RoutePolicy naming an Ingress's section" "an Ingress has no sections" "$(routed "  targetRefs: [$(target Ingress shop rule)]
+  compression: {}")"
+refused "a RoutePolicy stating nothing" "at least one setting" "$(routed "  targetRefs: [$(target Gateway web)]")"
+refused "a RoutePolicy's compression disabled, of its own length" "disabled stands alone" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { disabled: true, minLength: 5 }")"
+refused "a RoutePolicy's compression disabled, of its own types" "disabled stands alone" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { disabled: true, contentTypes: [text/html] }")"
+refused "a RoutePolicy's compression of no type" "spec.compression.contentTypes" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { contentTypes: [] }")"
+refused "a RoutePolicy's compression of 65 types" "spec.compression.contentTypes" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { contentTypes: [$(types 65)] }")"
+refused "a RoutePolicy's compression of a wildcard type" "spec.compression.contentTypes[0]" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { contentTypes: ['text/*'] }")"
+refused "a RoutePolicy's compression of a type in upper case" "spec.compression.contentTypes[0]" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { contentTypes: [Text/HTML] }")"
+refused "a RoutePolicy's compression of a type with a parameter" "spec.compression.contentTypes[0]" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { contentTypes: ['text/html; charset=utf-8'] }")"
+refused "a RoutePolicy's compression of gRPC's type" "never compressed whole" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { contentTypes: [application/grpc+proto] }")"
+refused "a RoutePolicy's compression of one type twice" "Duplicate value" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { contentTypes: [text/html, text/html] }")"
+refused "a RoutePolicy's compression of a length below 0" "spec.compression.minLength" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { minLength: -1 }")"
+refused "a RoutePolicy's compression holding a field it does not know" "unknown field" "$(routed "  targetRefs: [$(target Gateway web)]
+  compression: { level: 9 }")"
 
 # A rule on a change: made, then changed.
 k apply -f - <<<"$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }

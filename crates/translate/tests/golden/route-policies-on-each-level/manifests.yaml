@@ -1,0 +1,148 @@
+# A RoutePolicy on each level: the Gateway, one of its listeners, a ListenerSet, its
+# listener, an HTTPRoute, a rule of it and an Ingress. Each rule has the `compression` of the
+# most specific alone, whole: the listener's on that listener alone, the ListenerSet's never
+# where its listener has one, the route's elsewhere but on its rule, which has it disabled. A
+# GRPCRoute has none, though its Gateway and its listener do, and the Ingress its own alone,
+# never the Gateway's. A second Ingress, that no policy names, has none.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: edgerush }
+spec:
+  controllerName: edgerush.dev/gateway-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: web, namespace: edge }
+spec:
+  gatewayClassName: edgerush
+  allowedListeners: { namespaces: { from: All } }
+  listeners:
+    - { name: http, port: 80, protocol: HTTP, allowedRoutes: { namespaces: { from: All } } }
+    - { name: admin, port: 8080, protocol: HTTP, allowedRoutes: { namespaces: { from: All } } }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: ListenerSet
+metadata: { name: team, namespace: shop }
+spec:
+  parentRef: { name: web, namespace: edge }
+  listeners:
+    - { name: api, port: 9000, protocol: HTTP, hostname: api.example.com }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: web, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge }]
+  hostnames: [shop.example.com]
+  rules:
+    - name: checkout
+      matches: [{ path: { type: PathPrefix, value: /checkout } }]
+      backendRefs: [{ name: web, port: 80 }]
+    - matches: [{ path: { type: PathPrefix, value: / } }]
+      backendRefs: [{ name: web, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: team, namespace: shop }
+spec:
+  parentRefs: [{ kind: ListenerSet, name: team }]
+  rules: [{ backendRefs: [{ name: web, port: 80 }] }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata: { name: calls, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: http }]
+  hostnames: [grpc.example.com]
+  rules: [{ name: place, backendRefs: [{ name: orders, port: 50051 }] }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: web, namespace: shop }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: ingress.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: web, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: orders, namespace: shop }
+spec:
+  ports: [{ name: grpc, port: 50051 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: plain, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge }]
+  hostnames: [plain.example.com]
+  rules: [{ backendRefs: [{ name: web, port: 80 }] }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: bare, namespace: shop }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: bare.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: on-gateway, namespace: edge, generation: 1 }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: Gateway, name: web }]
+  compression: { contentTypes: [text/html], minLength: 100 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: on-listener, namespace: edge, generation: 1 }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: Gateway, name: web, sectionName: http }]
+  compression: {}
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: on-set, namespace: shop, generation: 1 }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: ListenerSet, name: team }]
+  compression: { minLength: 300 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: on-set-listener, namespace: shop, generation: 1 }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: ListenerSet, name: team, sectionName: api }]
+  compression: { minLength: 400 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: on-route, namespace: shop, generation: 1 }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: web }]
+  compression: { contentTypes: [application/json, text/event-stream] }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: on-rule, namespace: shop, generation: 1 }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: web, sectionName: checkout }]
+  compression: { disabled: true }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: on-ingress, namespace: shop, generation: 1 }
+spec:
+  targetRefs: [{ group: networking.k8s.io, kind: Ingress, name: web }]
+  compression: { disabled: false, minLength: 0 }

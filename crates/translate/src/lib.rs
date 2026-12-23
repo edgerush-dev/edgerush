@@ -56,6 +56,7 @@ use edgerush_gateway_api::tls_route::TLSRoute;
 use edgerush_gateway_api::udp_route::UDPRoute;
 use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
+use edgerush_planes::route_policy::RoutePolicy;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service};
 use k8s_openapi::api::networking::v1::{
     Ingress, IngressBackend, IngressClass, IngressServiceBackend,
@@ -77,6 +78,7 @@ pub mod key_fetch;
 pub mod listeners;
 mod protection;
 mod rate_limits;
+mod route_policy;
 pub mod status;
 mod tcp_route;
 mod tls_route;
@@ -96,9 +98,10 @@ pub use protection::{
 pub use rate_limits::{
     AFFECTED, AcceptedPolicy, OnNoRoute, data_plane_limit, policy_refused_alone,
 };
+pub use route_policy::{ROUTE_AFFECTED, route_policy_refused_alone};
 pub use status::{
     AuthPolicyStatus, Condition, GatewayStatus, LimitPolicyStatus, ListenerSetStatus,
-    ListenerStatus, ParentStatus, PolicyStatus, RouteStatus,
+    ListenerStatus, ParentStatus, PolicyStatus, RoutePolicyStatus, RouteStatus,
 };
 
 /// The controller an IngressClass names to be served by EdgeRush (02 §2).
@@ -436,6 +439,9 @@ pub struct Cluster {
     /// Every AuthPolicy seen: the most specific of those on a rule's objects says what its
     /// requests must carry, on Gateway API's objects and on Ingresses alike (04 §4).
     pub auth_policies: Vec<AuthPolicy>,
+    /// Every RoutePolicy seen: a rule has each setting from the most specific of those on its
+    /// objects that states it, on Gateway API's objects and on Ingresses alike (04 §4).
+    pub route_policies: Vec<RoutePolicy>,
     /// What the control plane holds of each key set an AuthPolicy's issuer is fetched from,
     /// by its URL (04 §4): an issuer whose URL is not here was never fetched.
     pub fetched: BTreeMap<String, FetchedKeys>,
@@ -510,6 +516,10 @@ pub struct Translation {
     /// data plane serves: its Gateway, or Ingresses of its class; oldest first, then by
     /// namespace and name (04 §6).
     pub auth_policy_statuses: Vec<AuthPolicyStatus>,
+    /// What each RoutePolicy's status is to say of the ancestors its targets reach that this
+    /// data plane serves: its Gateway, or Ingresses of its class; oldest first, then by
+    /// namespace and name (04 §6).
+    pub route_policy_statuses: Vec<RoutePolicyStatus>,
     /// The hosts a claim of one API takes from a claim of the other, which no longer serves
     /// them: said, so that a move from one API to the other meets no surprise (04).
     pub taken: Vec<Taken>,
@@ -531,7 +541,8 @@ impl Problem {
     /// HTTPS by a Gateway listener another; so is a rule past half the most limits, a
     /// RateLimitPolicy's target not there or forwarding nothing, which it applies to once
     /// it is there and forwards, or a limit of it on no route, which counts once a rule it
-    /// would be on asks for what its key needs, and an AuthPolicy's target not there (04 §4).
+    /// would be on asks for what its key needs, an AuthPolicy's target not there, and a
+    /// RoutePolicy's, or one forwarding nothing (04 §4).
     #[must_use]
     pub fn is_note(&self) -> bool {
         matches!(
@@ -548,6 +559,8 @@ impl Problem {
                 | Self::AuthKeysStale { .. }
                 | Self::AuthCredentialsNone { .. }
                 | Self::AuthSetAside(_)
+                | Self::RouteTargetNotFound { .. }
+                | Self::RouteNotForwarding(_)
         )
     }
 }
@@ -1213,6 +1226,41 @@ pub enum Problem {
     /// targets answered 500 (04 §6).
     #[error("what it targets is answered 500: {0}")]
     AuthPolicyUnimplementable(String),
+    /// A RoutePolicy's target, or its `sectionName`, that is not there: the policy is kept,
+    /// and applies to it once it is (04 §4).
+    #[error("applies nothing to {target}: {why}")]
+    RouteTargetNotFound {
+        /// The target, as it is written.
+        target: String,
+        /// Why.
+        why: String,
+    },
+    /// A RoutePolicy no object of whose targets is there: likely a mistake, and reaching
+    /// nothing, the policy has no status to say so, as a RateLimitPolicy's (04 §4).
+    #[error("none of its targets is there, so it applies nothing and has no status")]
+    RouteTargetsNoneThere,
+    /// A setting of a RoutePolicy that an older one states on the same target: the older
+    /// holds it there, and this one's applies to its other targets alone (04 §4).
+    #[error("its {setting} applies nothing to {target}: {by} states it there, and is older")]
+    RouteConflicted {
+        /// The target, as it is written.
+        target: String,
+        /// The setting, as the policy writes it.
+        setting: &'static str,
+        /// The policy that holds it.
+        by: Object,
+    },
+    /// A RoutePolicy's target that forwards nothing: a rule that redirects, or a route every
+    /// rule of which does. The policy applies to it once it forwards (04 §4).
+    #[error(
+        "applies nothing to {0}, which forwards nothing: a redirect is the gateway's own answer"
+    )]
+    RouteNotForwarding(String),
+    /// A RoutePolicy that cannot be served, or cannot be implemented here as its status holds
+    /// as many ancestors as it can (GEP-713): it applies nothing, and what it targets has no
+    /// less specific policy's settings in its place (04 §4).
+    #[error("what it targets has none of its settings: {0}")]
+    RoutePolicyUnserved(String),
     /// A TLSRoute's hostname on a data-plane listener that an earlier TLSRoute has there
     /// too: the earlier serves it, as the one rule ranks them (04 §2).
     #[error("{hostname} on {listener} is served by {by}, which comes first")]
@@ -1555,6 +1603,18 @@ fn translated(
             &mut report,
         )
     };
+    // Each RoutePolicy likewise: a rule has each setting from the most specific that states
+    // it.
+    let route_policies = {
+        let routed: Vec<&RouteOutcome> = http_routes.iter().collect();
+        route_policy::RoutePolicies::of(
+            cluster,
+            gateway.as_ref(),
+            &routed,
+            &of_the_class,
+            &mut report,
+        )
+    };
     for ingress in ingresses {
         let object = || Object::of("Ingress", &ingress.metadata);
         let dated = ingress.metadata.creation_timestamp.is_some();
@@ -1803,9 +1863,12 @@ fn translated(
         let unvalidated: Vec<u16> = unvalidated.into_iter().collect();
         let asks = auth.of_ingress(&object, &unvalidated);
         let under = rate_limits.of_ingress(&object, asks.as_ref());
+        // The settings of its own RoutePolicies alone, as its limits are.
+        let compression = route_policies.compression_of_ingress(&object);
         for rule in routes.iter_mut().flat_map(|route| &mut route.rules) {
             if rule.forward.is_some() {
                 rule.rate_limits.clone_from(&under);
+                rule.compression.clone_from(&compression);
             }
             rule.auth.clone_from(&asks);
         }
@@ -1869,6 +1932,7 @@ fn translated(
                 &unprotected,
                 &rate_limits,
                 &auth,
+                &route_policies,
                 |rule, upstreams| refused("httproute", rule, upstreams),
             );
             rules_said(
@@ -1908,6 +1972,7 @@ fn translated(
                 &unprotected,
                 &rate_limits,
                 &auth,
+                &route_policies,
                 |rule, upstreams| refused("grpcroute", rule, upstreams),
             );
             let rules = route.spec.rules.as_ref().map_or(0, Vec::len);
@@ -2406,6 +2471,7 @@ fn translated(
     // Each limit keyed by what an authentication establishes that is on no route, as no rule
     // it would be on asks for that authentication (04 §6).
     rate_limits.say_on_no_route(&mut report);
+    route_policies.say_targets(&rate_limits, &mut report);
     // Each Service reached whose protection does not read, once every route is translated
     // (25 §2).
     for (object, why) in unprotected.said() {
@@ -2430,6 +2496,7 @@ fn translated(
         .map(|gateway| status::gateway(gateway, &route_statuses, &routes));
     rate_limits.mark_affected(cluster, gateway_status.as_mut(), &mut route_statuses);
     auth.mark_affected(gateway_status.as_mut(), &mut route_statuses);
+    route_policies.mark_affected(&rate_limits, gateway_status.as_mut(), &mut route_statuses);
     let policy_statuses = if gateway.is_some() {
         policies.statuses()
     } else {
@@ -2438,6 +2505,7 @@ fn translated(
     let limit_policy_statuses =
         rate_limits.statuses(gateway.as_ref(), &routes, &of_the_class, &report);
     let auth_policy_statuses = auth.statuses();
+    let route_policy_statuses = route_policies.statuses(&rate_limits);
     Translation {
         config,
         report,
@@ -2458,6 +2526,7 @@ fn translated(
         policy_statuses,
         limit_policy_statuses,
         auth_policy_statuses,
+        route_policy_statuses,
         taken,
         global_on_no_route: rate_limits.global_on_no_route(),
         rate_limit_policies: rate_limits.accepted,

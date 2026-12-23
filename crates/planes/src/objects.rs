@@ -56,6 +56,7 @@ use crate::control_plane::{ControlPlane, ControlPlaneWatchNamespacesSelector};
 use crate::data_plane::{DataPlane, DataPlaneRateLimiting};
 use crate::gateway_first::carried;
 use crate::rate_limit_policy::RateLimitPolicy;
+use crate::route_policy::RoutePolicy;
 use crate::workers::workers;
 
 pub mod ratelimit;
@@ -915,8 +916,8 @@ pub fn registration_name(control_plane: &str) -> String {
 }
 
 /// `control_plane`'s webhook registration, trusting `bundle`, its Service named `service`:
-/// Ingresses, RateLimitPolicies and AuthPolicies made or changed in its watch scope sent
-/// there for review, and admitted as for an outage where no answer comes (04 §3): an
+/// Ingresses, RateLimitPolicies, AuthPolicies and RoutePolicies made or changed in its watch
+/// scope sent there for review, and admitted as for an outage where no answer comes (04 §3): an
 /// AuthPolicy admitted so that cannot be served answers 500, never letting a request by. Each kind is a
 /// webhook of its own, so that a refusal names what judged it.
 fn registration(
@@ -967,6 +968,11 @@ fn registration(
                 AuthPolicy::GROUP,
                 AuthPolicy::VERSION,
                 AuthPolicy::URL_PATH_SEGMENT,
+            ),
+            hook(
+                RoutePolicy::GROUP,
+                RoutePolicy::VERSION,
+                RoutePolicy::URL_PATH_SEGMENT,
             ),
         ]),
     }

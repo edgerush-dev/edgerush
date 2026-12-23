@@ -291,6 +291,9 @@ fn cluster_answer(path: &str) -> Answer {
         "/apis/gateway.edgerush.dev/v1alpha1/authpolicies" => {
             list("AuthPolicy", "gateway.edgerush.dev/v1alpha1", "")
         }
+        "/apis/gateway.edgerush.dev/v1alpha1/routepolicies" => {
+            list("RoutePolicy", "gateway.edgerush.dev/v1alpha1", "")
+        }
         "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults" => {
             list("PlatformDefaults", "gateway.edgerush.dev/v1alpha1", "")
         }
@@ -412,7 +415,8 @@ async fn each_translation_is_said_and_written_as_a_harness_file() {
         lines[0],
         "waiting to have listed ingressclasses in the cluster, ingresses in the cluster, \
          services in the cluster, secrets in the cluster, ratelimitpolicies in the cluster, \
-         authpolicies in the cluster, platformdefaults in the cluster"
+         authpolicies in the cluster, routepolicies in the cluster, \
+         platformdefaults in the cluster"
     );
     assert!(
         lines.iter().any(|line| line.starts_with(
@@ -1003,6 +1007,33 @@ fn a_rate_limit_policy_is_judged_without_waiting_on_settings_or_classes() {
             "the data plane would refuse it: limits[per-client].model.bucket.burst: 0 is out of range"
         );
     }
+}
+
+/// A RoutePolicy is judged alone, with nothing waited on: admitted where the data plane
+/// would take its setting, refused with why where it would not.
+#[test]
+fn a_route_policy_is_judged_without_waiting_on_anything() {
+    let answered = |types: &str| {
+        let body = format!(
+            r#"{{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{{"uid":"u-1","kind":{{"group":"gateway.edgerush.dev","version":"v1alpha1","kind":"RoutePolicy"}},"operation":"CREATE","object":{{"metadata":{{"name":"shop","namespace":"shop"}},"spec":{{"targetRefs":[{{"group":"gateway.networking.k8s.io","kind":"HTTPRoute","name":"shop"}}],"compression":{{"contentTypes":["{types}"]}}}}}}}}}}"#
+        );
+        let answer = review(
+            &Planes::new(),
+            &classes(false),
+            &defaults(false, "{}"),
+            body.as_bytes(),
+        );
+        assert_eq!(answer.status, StatusCode::OK);
+        serde_json::from_slice::<serde_json::Value>(&answer.body).unwrap()
+    };
+    assert_eq!(answered("text/html")["response"]["allowed"], true);
+    let refused = answered("text/*");
+    assert_eq!(refused["response"]["allowed"], false);
+    assert_eq!(
+        refused["response"]["status"]["message"],
+        "compression content type `text/*`: `type/subtype` in lower case, with no parameters \
+         and no `*`"
+    );
 }
 
 /// The data planes `planes` names, each of these settings in YAML, of no Service.
@@ -2250,6 +2281,9 @@ async fn secured_cluster(certificate: &Certificate) -> Fake {
             }
             "/apis/gateway.edgerush.dev/v1alpha1/authpolicies" => {
                 list("AuthPolicy", "gateway.edgerush.dev/v1alpha1", "")
+            }
+            "/apis/gateway.edgerush.dev/v1alpha1/routepolicies" => {
+                list("RoutePolicy", "gateway.edgerush.dev/v1alpha1", "")
             }
             "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults" => {
                 list("PlatformDefaults", "gateway.edgerush.dev/v1alpha1", "")

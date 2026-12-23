@@ -1,0 +1,142 @@
+# RoutePolicies that apply nothing, under a Gateway whose own compresses: of two on one
+# route, the younger, its other target its own still; one the data plane would refuse, and
+# one whose status has no room for this Gateway, each leaving its route uncompressed, never
+# under the Gateway's; one of a target and a rule not there; one of no target there at all,
+# with no status to say so; and one of a rule and of a route that only redirect.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: edgerush }
+spec:
+  controllerName: edgerush.dev/gateway-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: web, namespace: shop }
+spec:
+  gatewayClassName: edgerush
+  listeners: [{ name: http, port: 80, protocol: HTTP }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: web, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: full, namespace: shop }
+spec:
+  parentRefs: [{ name: web }]
+  hostnames: [full.example.com]
+  rules:
+    - backendRefs: [{ name: web, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: invalid, namespace: shop }
+spec:
+  parentRefs: [{ name: web }]
+  hostnames: [invalid.example.com]
+  rules:
+    - backendRefs: [{ name: web, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: moved, namespace: shop }
+spec:
+  parentRefs: [{ name: web }]
+  hostnames: [moved.example.com]
+  rules:
+    - filters: [{ type: RequestRedirect, requestRedirect: { hostname: new.example.com, statusCode: 301 } }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: second, namespace: shop }
+spec:
+  parentRefs: [{ name: web }]
+  hostnames: [second.example.com]
+  rules:
+    - backendRefs: [{ name: web, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: twice, namespace: shop }
+spec:
+  parentRefs: [{ name: web }]
+  hostnames: [twice.example.com]
+  rules:
+    - backendRefs: [{ name: web, port: 80 }]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: conflicted, namespace: shop, generation: 1, creationTimestamp: "2026-02-02T00:00:00Z" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: twice }, { group: gateway.networking.k8s.io, kind: HTTPRoute, name: second }]
+  compression: { minLength: 2 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: full, namespace: shop, generation: 1, creationTimestamp: "2026-01-04T00:00:00Z" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: full }]
+  compression: {}
+status:
+  ancestors:
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-0 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-1 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-2 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-3 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-4 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-5 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-6 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-7 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-8 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-9 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-10 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-11 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-12 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-13 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-14 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-15 }, controllerName: example.com/other, conditions: [] }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: gateway, namespace: shop, generation: 1, creationTimestamp: "2026-01-01T00:00:00Z" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: Gateway, name: web }]
+  compression: { minLength: 9 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: invalid, namespace: shop, generation: 1, creationTimestamp: "2026-01-05T00:00:00Z" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: invalid }]
+  compression: { contentTypes: ["text/*"] }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: moved, namespace: shop, generation: 1, creationTimestamp: "2026-01-06T00:00:00Z" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: moved }]
+  compression: {}
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: none-there, namespace: shop, generation: 1, creationTimestamp: "2026-01-07T00:00:00Z" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: gone }]
+  compression: {}
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: older, namespace: shop, generation: 1, creationTimestamp: "2026-02-01T00:00:00Z" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: twice }]
+  compression: { minLength: 1 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: some-there, namespace: shop, generation: 1, creationTimestamp: "2026-01-08T00:00:00Z" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: second, sectionName: gone }]
+  compression: {}

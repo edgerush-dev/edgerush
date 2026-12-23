@@ -1,0 +1,42 @@
+listeners:
+  port-80:
+    address: "0.0.0.0:80"
+    protocol: http
+    proxy_protocol: off
+    forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }
+    request_id: generate
+routes:
+  - name: httproute/shop/full/http
+    listeners: [port-80]
+    hostnames: [{ name: full.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/web/http, weight: 1 }] }
+  - name: httproute/shop/invalid/http
+    listeners: [port-80]
+    hostnames: [{ name: invalid.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/web/http, weight: 1 }] }
+  - name: httproute/shop/moved/http
+    listeners: [port-80]
+    hostnames: [{ name: moved.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        redirect: { status: 301, host: new.example.com, query: keep }
+  - name: httproute/shop/second/http
+    listeners: [port-80]
+    hostnames: [{ name: second.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/web/http, weight: 1 }] }
+        compression: { min_length: 2 }
+  - name: httproute/shop/twice/http
+    listeners: [port-80]
+    hostnames: [{ name: twice.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/web/http, weight: 1 }] }
+        compression: { min_length: 1 }
+upstreams:
+  shop/web/http: { load_balancer: p2c, endpoints: { kubernetes: "web.shop.svc.cluster.local:http" } }

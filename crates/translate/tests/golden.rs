@@ -19,7 +19,7 @@
 //! `status.txt`, what the
 //! status of that Gateway, each of its listeners, each route's parent of it and each
 //! BackendTLSPolicy of it as an ancestor is to say, then each RateLimitPolicy's of the
-//! ancestors it reaches, then each AuthPolicy's, a line each; and, where the case says,
+//! ancestors it reaches, then each AuthPolicy's, then each RoutePolicy's, a line each; and, where the case says,
 //! `accepted.txt`, the version of each RateLimitPolicy that applies, a line each. The
 //! report's last lines are the hosts a claim of one API takes from the other's. And
 //! `events.txt`, what the control plane tells in Events of the objects with no status to
@@ -47,6 +47,7 @@ use edgerush_gateway_api::tls_route::TLSRoute;
 use edgerush_gateway_api::udp_route::UDPRoute;
 use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
+use edgerush_planes::route_policy::RoutePolicy;
 use edgerush_translate::{AcceptedPolicy, Cluster, Plane, translate_from};
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service};
 use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
@@ -74,6 +75,7 @@ enum Manifest {
     BackendTLSPolicy(Box<BackendTLSPolicy>),
     RateLimitPolicy(Box<RateLimitPolicy>),
     AuthPolicy(Box<AuthPolicy>),
+    RoutePolicy(Box<RoutePolicy>),
     ConfigMap(Box<ConfigMap>),
     Namespace(Box<Namespace>),
 }
@@ -105,6 +107,7 @@ fn every_case_translates_to_its_config_and_report() {
                 Manifest::BackendTLSPolicy(policy) => cluster.backend_tls_policies.push(*policy),
                 Manifest::RateLimitPolicy(policy) => cluster.rate_limit_policies.push(*policy),
                 Manifest::AuthPolicy(policy) => cluster.auth_policies.push(*policy),
+                Manifest::RoutePolicy(policy) => cluster.route_policies.push(*policy),
                 Manifest::ConfigMap(map) => cluster.config_maps.push(*map),
                 Manifest::Namespace(namespace) => cluster.namespaces.push(*namespace),
             }
@@ -300,6 +303,12 @@ fn every_case_translates_to_its_config_and_report() {
                 .chain(
                     translation
                         .auth_policy_statuses
+                        .iter()
+                        .map(ToString::to_string),
+                )
+                .chain(
+                    translation
+                        .route_policy_statuses
                         .iter()
                         .map(ToString::to_string),
                 )

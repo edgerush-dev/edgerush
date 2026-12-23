@@ -1,0 +1,5 @@
+HTTPRoute shop/full: attached to http (full.example.com)
+HTTPRoute shop/invalid: attached to http (invalid.example.com)
+HTTPRoute shop/moved: attached to http (moved.example.com)
+HTTPRoute shop/second: attached to http (second.example.com)
+HTTPRoute shop/twice: attached to http (twice.example.com)

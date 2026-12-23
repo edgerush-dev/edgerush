@@ -1,7 +1,7 @@
 //! What a translation says of the objects with no status to say it in, which the control
 //! plane writes as Events on them ([04 §6](../../../docs/04-control-plane.md)): everything
 //! it says of an Ingress, whose status holds addresses alone; a Service served unprotected,
-//! whose status is not the control plane's; and a RateLimitPolicy or an AuthPolicy none of
+//! whose status is not the control plane's; and a RateLimitPolicy, an AuthPolicy or a RoutePolicy none of
 //! whose targets is there, which has no ancestor to be written under. An object with conditions of the
 //! control plane's has them say it, and is told nothing here.
 
@@ -71,12 +71,14 @@ impl Translation {
 }
 
 /// Whether `finding` is told: of an Ingress or a Service, or a RateLimitPolicy's or an
-/// AuthPolicy's of none of its targets there.
+/// AuthPolicy's or RoutePolicy's of none of its targets there.
 fn told_of(finding: &Finding) -> bool {
     matches!(finding.object.kind, "Ingress" | "Service")
         || matches!(
             finding.problem,
-            Problem::LimitTargetsNoneThere | Problem::AuthTargetsNoneThere
+            Problem::LimitTargetsNoneThere
+                | Problem::AuthTargetsNoneThere
+                | Problem::RouteTargetsNoneThere
         )
 }
 
@@ -162,6 +164,11 @@ impl Problem {
             Self::AuthSetAside(_) => "AuthSetAside",
             Self::AuthPolicyFailing(_) => "AuthPolicyFailing",
             Self::AuthPolicyUnimplementable(_) => "AuthPolicyUnimplementable",
+            Self::RouteTargetNotFound { .. } => "RouteTargetNotFound",
+            Self::RouteTargetsNoneThere => "RouteTargetsNoneThere",
+            Self::RouteConflicted { .. } => "RouteConflicted",
+            Self::RouteNotForwarding(_) => "RouteNotForwarding",
+            Self::RoutePolicyUnserved(_) => "RoutePolicyUnserved",
             Self::HostnameTaken { .. } => "HostnameTaken",
             Self::ListenerTaken { .. } => "ListenerTaken",
             Self::MirrorLeftOff { .. } => "MirrorLeftOff",

@@ -50,10 +50,10 @@ rules:
     verbs: [list, watch]
   # Rate limits and auth on its objects, and their status (04 §4, §6).
   - apiGroups: [gateway.edgerush.dev]
-    resources: [ratelimitpolicies, authpolicies]
+    resources: [ratelimitpolicies, authpolicies, routepolicies]
     verbs: [list, watch]
   - apiGroups: [gateway.edgerush.dev]
-    resources: [ratelimitpolicies/status, authpolicies/status]
+    resources: [ratelimitpolicies/status, authpolicies/status, routepolicies/status]
     verbs: [update]
   # Events on its objects with no status to say what translation finds in them: created,
   # and their series refreshed by a merge patch (04 §6).
@@ -149,10 +149,10 @@ rules:
   # The rate limits and auth on those, which a policy holds in its targets' namespace, and
   # their status (04 §4, §6).
   - apiGroups: [gateway.edgerush.dev]
-    resources: [ratelimitpolicies, authpolicies]
+    resources: [ratelimitpolicies, authpolicies, routepolicies]
     verbs: [list, watch]
   - apiGroups: [gateway.edgerush.dev]
-    resources: [ratelimitpolicies/status, authpolicies/status]
+    resources: [ratelimitpolicies/status, authpolicies/status, routepolicies/status]
     verbs: [update]
   # Events on those of the policies none of whose targets is there (04 §6).
   - apiGroups: [events.k8s.io]

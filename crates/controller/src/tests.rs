@@ -180,13 +180,15 @@ fn page<K: Kind + Serialize>(items: &[K]) -> Answer {
     answer(200, &body.to_string())
 }
 
-/// What a fake answers for a path it is not written for: RateLimitPolicies, which every
+/// What a fake answers for a path it is not written for: EdgeRush's policies, which every
 /// control plane follows, none, their watch open and quiet; anything else, 500.
 fn otherwise(path: &str) -> Answer {
     let kind = if path.contains("/ratelimitpolicies?") {
         "RateLimitPolicyList"
     } else if path.contains("/authpolicies?") {
         "AuthPolicyList"
+    } else if path.contains("/routepolicies?") {
+        "RoutePolicyList"
     } else if path.contains("/platformdefaults?") {
         "PlatformDefaultsList"
     } else {
@@ -404,6 +406,7 @@ fn every_follows_objects_are_translated_and_its_secrets_looked_at() {
             }],
         )],
         auth_policies: Vec::new(),
+        route_policies: Vec::new(),
         platform_defaults: Vec::new(),
         own_services: Vec::new(),
         gateway_api: None,
@@ -544,6 +547,7 @@ fn a_gateway_api_kind_is_waited_on_and_translated_only_while_it_is_followed() {
         secrets: Vec::new(),
         rate_limit_policies: Vec::new(),
         auth_policies: Vec::new(),
+        route_policies: Vec::new(),
         platform_defaults: Vec::new(),
         own_services: Vec::new(),
         gateway_api: Some(gateway_api),
@@ -1249,7 +1253,7 @@ async fn the_cluster_is_translated_once_every_kind_is_listed_and_again_when_it_c
                 "waiting on ingressclasses in the cluster, ingresses in the cluster, \
                  services in the cluster, secrets in the cluster, \
                  ratelimitpolicies in the cluster, authpolicies in the cluster, \
-                 platformdefaults in the cluster"
+                 routepolicies in the cluster, platformdefaults in the cluster"
             );
 
             secrets_allowed.store(true, Ordering::SeqCst);
@@ -2084,8 +2088,10 @@ async fn each_namespace_of_the_scope_is_followed_and_all_are_translated_together
             "/api/v1/namespaces/shop/services",
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/blog/authpolicies",
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/blog/ratelimitpolicies",
+            "/apis/gateway.edgerush.dev/v1alpha1/namespaces/blog/routepolicies",
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/shop/authpolicies",
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/shop/ratelimitpolicies",
+            "/apis/gateway.edgerush.dev/v1alpha1/namespaces/shop/routepolicies",
             "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults",
             "/apis/networking.k8s.io/v1/ingressclasses",
             "/apis/networking.k8s.io/v1/namespaces/blog/ingresses",
@@ -2595,6 +2601,116 @@ async fn an_auth_policys_status_is_written_of_the_ingress_it_reaches_and_once() 
     );
     let true_ = serde_json::json!("True");
     assert_eq!(said, [(&accepted, &true_, &two), (&resolved, &true_, &two)]);
+}
+
+/// A RoutePolicy's status is written of each ancestor it reaches, here the Ingress it
+/// targets: its `Accepted`, under this controller's name, and once, as nothing changes
+/// after (04 §6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_policys_status_is_written_of_the_ingress_it_reaches_and_once() {
+    let policies = r#"{"kind":"RoutePolicyList","metadata":{"resourceVersion":"5"},"items":[{"apiVersion":"gateway.edgerush.dev/v1alpha1","kind":"RoutePolicy","metadata":{"name":"shop","namespace":"shop","uid":"shop-uid","generation":2},"spec":{"targetRefs":[{"group":"networking.k8s.io","kind":"Ingress","name":"web"}],"compression":{}}}]}"#;
+    let fake = Fake::start(&["127.0.0.1"], move |path| {
+        if path.ends_with("/status") {
+            return answer(200, "{}");
+        }
+        if path.contains("watch=true") {
+            return open();
+        }
+        if path.starts_with("/apis/networking.k8s.io/v1/ingressclasses?") {
+            page(&[class()])
+        } else if path.starts_with("/apis/networking.k8s.io/v1/ingresses?") {
+            page(&[ingress("shop", "web", "shop.example")])
+        } else if path.starts_with("/api/v1/services?") {
+            page(&[service("shop")])
+        } else if path.starts_with("/api/v1/secrets?") {
+            page(&[secret("shop", &["shop.example"])])
+        } else if path.starts_with("/apis/gateway.edgerush.dev/v1alpha1/routepolicies?") {
+            answer(200, policies)
+        } else {
+            otherwise(path)
+        }
+    })
+    .await;
+    let api = fake.client(
+        &token("controller-route-policy-status", "secret"),
+        Timing::default(),
+    );
+    let heard: Rc<RefCell<Heard>> = Rc::default();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let controlling = tokio::task::spawn_local({
+                let said = hear(&heard);
+                async move {
+                    control(
+                        api,
+                        &WatchScope::Parts(vec![Scope::Cluster]),
+                        fixed(&limiting(&[])),
+                        None,
+                        Debounce::default(),
+                        None,
+                        acks(),
+                        None,
+                        None,
+                        "replica".to_owned(),
+                        said,
+                    )
+                    .await;
+                }
+            });
+            let written = || {
+                heard
+                    .borrow()
+                    .lines
+                    .iter()
+                    .filter(|line| line.starts_with("status of RoutePolicy shop/shop"))
+                    .count()
+            };
+            until("the policy's status written", || written() == 1).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(written(), 1, "written again");
+            controlling.abort();
+        })
+        .await;
+    let bodies: Vec<serde_json::Value> = fake
+        .seen()
+        .iter()
+        .filter(|seen| seen.path.ends_with("/routepolicies/shop/status"))
+        .map(|seen| {
+            assert_eq!(seen.method, "PUT");
+            assert_eq!(
+                seen.path,
+                "/apis/gateway.edgerush.dev/v1alpha1/namespaces/shop/routepolicies/shop/status"
+            );
+            serde_json::from_str(&seen.body).unwrap()
+        })
+        .collect();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["kind"], "RoutePolicy");
+    let ancestors = bodies[0]["status"]["ancestors"].as_array().unwrap();
+    assert_eq!(ancestors.len(), 1, "{ancestors:?}");
+    assert_eq!(
+        ancestors[0]["ancestorRef"],
+        serde_json::json!({ "group": "networking.k8s.io", "kind": "Ingress", "name": "web",
+                            "namespace": "shop" })
+    );
+    assert_eq!(ancestors[0]["controllerName"], GATEWAY_CONTROLLER);
+    let said: Vec<(&serde_json::Value, &serde_json::Value, &serde_json::Value)> =
+        ancestors[0]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|condition| {
+                (
+                    &condition["type"],
+                    &condition["status"],
+                    &condition["observedGeneration"],
+                )
+            })
+            .collect();
+    let (accepted, two) = (serde_json::json!("Accepted"), serde_json::json!(2));
+    let true_ = serde_json::json!("True");
+    assert_eq!(said, [(&accepted, &true_, &two)]);
 }
 
 /// An issuer's key set, of one RSA key of 2048 bits, `kid` `k1`, with a member not read.
@@ -3783,6 +3899,7 @@ fn the_leader_merges_every_replicas_report_and_counts_the_ready_pods() {
         secrets: Vec::new(),
         rate_limit_policies: Vec::new(),
         auth_policies: Vec::new(),
+        route_policies: Vec::new(),
         platform_defaults: Vec::new(),
         own_services: Vec::new(),
         gateway_api: None,
@@ -4176,6 +4293,7 @@ async fn the_gateways_namespace_joining_keeps_its_secrets_translated() {
                 },
                 rate_limit_policies: Vec::new(),
                 auth_policies: Vec::new(),
+                route_policies: Vec::new(),
                 platform_defaults: Vec::new(),
                 own_services: Vec::new(),
                 gateway_api: None,
@@ -4211,12 +4329,17 @@ async fn the_gateways_namespace_joining_keeps_its_secrets_translated() {
                     "ratelimitpolicies in shop",
                     "authpolicies in edge",
                     "authpolicies in shop",
+                    "routepolicies in edge",
+                    "routepolicies in shop",
                 ]
             );
             // Then edge comes to match.
             let both = BTreeSet::from(["edge".to_owned(), "shop".to_owned()]);
             let became = followed.rescope(&both, &mut start);
             assert_eq!(became, [("edge".to_owned(), Membership::Joining)]);
+            // Every kind followed in the scope is waited on for a namespace to join: Ingresses,
+            // Services, Secrets, RateLimitPolicies, AuthPolicies and RoutePolicies in each.
+            assert_eq!(followed.namespace_parts().len(), 12);
             let joining = |followed: &Followed| -> Vec<(String, bool)> {
                 followed
                     .ingresses
@@ -4255,6 +4378,8 @@ async fn the_gateways_namespace_joining_keeps_its_secrets_translated() {
                     "ratelimitpolicies in shop",
                     "authpolicies in edge",
                     "authpolicies in shop",
+                    "routepolicies in edge",
+                    "routepolicies in shop",
                 ],
                 "a namespace joining waited on"
             );
@@ -5982,8 +6107,8 @@ async fn a_replica_coming_to_lead_leads_from_the_snapshot_it_took() {
 
 /// The leader alone writes an Event of each thing translation tells of an object with no
 /// status to say it in, once however many data planes tell it, reported by its pod
-/// (04 §6): an Ingress left out for its annotations, and a Service its routes reach whose
-/// protection does not read. A replica that follows writes none.
+/// (04 §6): an Ingress left out for its annotations, a Service its routes reach whose
+/// protection does not read, and a RoutePolicy none of whose targets is there. A replica that follows writes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_leader_writes_an_event_of_each_thing_told_once_for_every_data_plane() {
     const EVENTS: &str = "/apis/events.k8s.io/v1/namespaces/shop/events";
@@ -6033,6 +6158,11 @@ spec:
             page(std::slice::from_ref(&typo))
         } else if path.starts_with("/api/v1/secrets?") {
             page::<Secret>(&[])
+        } else if path.starts_with("/apis/gateway.edgerush.dev/v1alpha1/routepolicies?") {
+            answer(
+                200,
+                r#"{"kind":"RoutePolicyList","metadata":{"resourceVersion":"5"},"items":[{"apiVersion":"gateway.edgerush.dev/v1alpha1","kind":"RoutePolicy","metadata":{"name":"lost","namespace":"shop","uid":"uid-lost"},"spec":{"targetRefs":[{"group":"networking.k8s.io","kind":"Ingress","name":"gone"}],"compression":{}}}]}"#,
+            )
         } else {
             otherwise(path)
         }
@@ -6080,7 +6210,7 @@ spec:
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(posted(&fake), Vec::<serde_json::Value>::new(), "following");
             leading.send_replace(true);
-            until("two Events", || posted(&fake).len() >= 2).await;
+            until("three Events", || posted(&fake).len() >= 3).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
             let mut told: Vec<(String, String, String, String)> = posted(&fake)
                 .iter()
@@ -6111,6 +6241,7 @@ spec:
                 told,
                 [
                     owned("Ingress", "annotated", "uid-annotated", "NotSupportedYet"),
+                    owned("RoutePolicy", "lost", "uid-lost", "RouteTargetsNoneThere"),
                     owned("Service", "web", "uid-service", "Unprotected"),
                 ],
                 "{:?}",
@@ -6120,11 +6251,11 @@ spec:
             // more, it writes its own afresh, as a new leader does (04 §6).
             leading.send_replace(false);
             tokio::time::sleep(Duration::from_millis(300)).await;
-            assert_eq!(posted(&fake).len(), 2, "following again");
+            assert_eq!(posted(&fake).len(), 3, "following again");
             leading.send_replace(true);
-            until("two Events more", || posted(&fake).len() >= 4).await;
+            until("three Events more", || posted(&fake).len() >= 6).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
-            assert_eq!(posted(&fake).len(), 4, "{:?}", heard.borrow().lines);
+            assert_eq!(posted(&fake).len(), 6, "{:?}", heard.borrow().lines);
             controlling.abort();
         })
         .await;

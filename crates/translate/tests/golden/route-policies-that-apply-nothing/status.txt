@@ -1,0 +1,13 @@
+Gateway, generation 0: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/RoutePolicyAffected=True/Accepted (affected by RoutePolicy shop/gateway)
+listener http: HTTPRoute, GRPCRoute, attached 5: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/full, generation 0, parent web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/invalid, generation 0, parent web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/moved, generation 0, parent web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/second, generation 0, parent web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/RoutePolicyAffected=True/Accepted (affected by RoutePolicy shop/conflicted)
+HTTPRoute shop/twice, generation 0, parent web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/RoutePolicyAffected=True/Accepted (affected by RoutePolicy shop/older)
+RoutePolicy shop/gateway, generation 1, of Gateway shop/web: Accepted=True/Accepted; Overridden=True/Overridden (its compression replaced by RoutePolicy shop/full, RoutePolicy shop/invalid, RoutePolicy shop/older, RoutePolicy shop/conflicted)
+RoutePolicy shop/invalid, generation 1, of Gateway shop/web: Accepted=False/Invalid (compression content type `text/*`: `type/subtype` in lower case, with no parameters and no `*`)
+RoutePolicy shop/moved, generation 1, of Gateway shop/web: Accepted=False/NotForwarding (applies nothing to HTTPRoute shop/moved, which forwards nothing: a redirect is the gateway's own answer)
+RoutePolicy shop/some-there, generation 1, of Gateway shop/web: Accepted=False/TargetNotFound (applies nothing to HTTPRoute shop/second section gone: it has no rule `gone`)
+RoutePolicy shop/older, generation 1, of Gateway shop/web: Accepted=True/Accepted
+RoutePolicy shop/conflicted, generation 1, of Gateway shop/web: Accepted=False/Conflicted (its compression applies nothing to HTTPRoute shop/twice: RoutePolicy shop/older states it there, and is older)

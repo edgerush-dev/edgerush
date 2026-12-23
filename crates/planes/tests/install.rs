@@ -23,6 +23,7 @@ use k8s_openapi::api::admissionregistration::v1::{
     ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
 };
 use k8s_openapi::api::rbac::v1::ClusterRole;
+use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use serde::Deserialize;
 
 fn read(file: &str) -> String {
@@ -130,9 +131,27 @@ fn only_the_control_plane_cluster_role_reads_cluster_scoped_kinds() {
     }
 }
 
+/// Each policy's CRD is labelled as GEP-713 has a policy that its targets' lower levels
+/// inherit, which is how tools find them.
+#[test]
+fn every_policy_s_crd_says_it_is_inherited() {
+    for kind in ["ratelimitpolicies", "authpolicies", "routepolicies"] {
+        let crd: CustomResourceDefinition =
+            serde_saphyr::from_str(&read(&format!("gateway.edgerush.dev_{kind}.yaml"))).unwrap();
+        let labels = crd.metadata.labels.unwrap_or_default();
+        assert_eq!(
+            labels
+                .get("gateway.networking.k8s.io/policy")
+                .map(String::as_str),
+            Some("Inherited"),
+            "{kind}"
+        );
+    }
+}
+
 #[test]
 fn the_control_plane_reads_policies_and_writes_their_status_alone() {
-    for kind in ["ratelimitpolicies", "authpolicies"] {
+    for kind in ["ratelimitpolicies", "authpolicies", "routepolicies"] {
         // A policy is in its targets' namespace: the watch scope, and the control plane's own
         // namespace, where its Gateways and their ListenerSets are, which the scope need not
         // hold (04 §1). The leader writes its ancestors by read-modify-write, as a route's

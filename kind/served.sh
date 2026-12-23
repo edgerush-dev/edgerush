@@ -37,7 +37,10 @@
 #     Key`, and a key acme holds is served; none, or a wrong password, is answered 401
 #     `Basic realm="staff"`, and ann's is served; both policies accepted. A key added to the
 #     Secret is served from the next config; the Secret's label taken off, its policy
-#     answers 500, its status saying InvalidCredentials.
+#     answers 500, its status saying InvalidCredentials;
+#   - RoutePolicy `packed` compresses Ingress `packed`'s answers: 3,000 bytes of text are
+#     answered in gzip and in zstd to a client that takes each, the same bytes once
+#     decompressed, and as they are to one that takes neither, the policy accepted.
 #
 # Linux only (kind, docker); on Ubuntu 26.04 as the laptop is.
 set -euo pipefail
@@ -111,10 +114,12 @@ k apply --server-side -f "$install/gateway.edgerush.dev_controlplanes.yaml" \
     -f "$install/gateway.edgerush.dev_platformdefaults.yaml" \
     -f "$install/gateway.edgerush.dev_ratelimitpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_authpolicies.yaml" \
+    -f "$install/gateway.edgerush.dev_routepolicies.yaml" \
     -f "$install/roles.yaml" -f "$install/admission.yaml" >/dev/null
 k wait --for condition=Established --timeout=60s \
     crd/controlplanes.gateway.edgerush.dev crd/dataplanes.gateway.edgerush.dev \
-    crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev >/dev/null
+    crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev \
+    crd/routepolicies.gateway.edgerush.dev >/dev/null
 k apply --server-side -f "$install/operator.yaml" >/dev/null
 k -n edgerush-system rollout status deploy/edgerush-operator --timeout=120s >/dev/null ||
     fail "the operator never ran"
@@ -523,3 +528,46 @@ until_true '[ "$(answered keyed.example -H "x-api-key: acme-key-0123456789")" = 
 until_true '[ "$(said keyed ResolvedRefs)" = "False InvalidCredentials" ]' 60 ||
     fail "Secret keys unlabelled, AuthPolicy keyed's status does not say InvalidCredentials: $(k -n edge get authpolicy keyed -o jsonpath='{.status}')"
 pass "Secret keys unlabelled, Ingress keyed answers 500 and AuthPolicy keyed's status says InvalidCredentials"
+
+echo "== answers compressed under a RoutePolicy"
+k apply -f - >/dev/null <<EOF
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: packed, namespace: edge }
+spec:
+  ingressClassName: edge.web
+  rules:
+    - host: packed.example
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: shop, port: { name: http } } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: RoutePolicy
+metadata: { name: packed, namespace: edge }
+spec:
+  targetRefs: [{ group: networking.k8s.io, kind: Ingress, name: packed }]
+  compression: {}
+EOF
+answer=$(mktemp)
+text=$(printf 'compress me %.0s' $(seq 250) | tr ' ' -)
+# `packed <coding>`: the Content-Encoding of an answer to a client that takes `coding`, its
+# body kept in $answer.
+packed() {
+    curl -s -o "$answer" -D - -H "host: packed.example" -H "accept-encoding: $1" \
+        "http://127.0.0.1:$port/echo?msg=$text" |
+        awk 'tolower($1) == "content-encoding:" { sub(/\r$/, ""); print $2 }'
+}
+until_true '[ "$(packed gzip)" = gzip ]' 60 ||
+    fail "an answer under RoutePolicy packed is not compressed: $(k -n edge get routepolicy packed -o jsonpath='{.status}')"
+[ "$(gunzip -c <"$answer")" = "$text" ] || fail "the answer in gzip is not what the backend sent"
+[ "$(packed zstd)" = zstd ] || fail "a client that takes zstd is not answered in it: $(packed zstd)"
+[ "$(head -c 4 "$answer" | od -An -tx1 | tr -d ' ')" = 28b52ffd ] || fail "the answer in zstd is not zstd"
+[ -z "$(packed identity)" ] && [ "$(cat "$answer")" = "$text" ] ||
+    fail "a client that takes no coding is not answered as the backend sent it"
+until_true '[ "$(k -n edge get routepolicy packed -o jsonpath="{.status.ancestors[0].conditions[?(@.type==\"Accepted\")].status}")" = True ]' 60 ||
+    fail "RoutePolicy packed's status does not accept it: $(k -n edge get routepolicy packed -o jsonpath='{.status}')"
+pass "answers of Ingress packed are compressed in gzip and zstd as RoutePolicy packed says, and its status accepts it"
+rm -f "$answer"

@@ -771,6 +771,7 @@ dependencies = [
  "boring",
  "edgerush-certificates",
  "edgerush-config",
+ "edgerush-filters",
  "edgerush-gateway-api",
  "edgerush-jwt",
  "edgerush-planes",
