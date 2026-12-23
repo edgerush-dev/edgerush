@@ -416,12 +416,18 @@ impl Answering {
         self.0.state().handed
     }
 
-    /// Ends the stream with `status`, after what was written. Asked while part of a message
-    /// is yet to be handed over, it cuts the stream instead: a message is never left half
-    /// said with a status after it.
+    /// Ends the stream with `status`, after what was written. A message none of which was
+    /// handed over yet is let go of whole. Asked with part of one handed over and part yet
+    /// to be, it cuts the stream instead: a message is never left half said with a status
+    /// after it.
     pub fn end(&self, status: Status) {
         let mut state = self.0.state();
-        if state.writing && (state.prefix.is_some() || !state.rest.is_empty()) {
+        if state.prefix.is_some() {
+            // The prefix goes with the first piece: nothing of the message was said.
+            state.prefix = None;
+            state.rest = Bytes::new();
+            state.writing = false;
+        } else if state.writing && !state.rest.is_empty() {
             drop(state);
             self.cut(status);
             return;

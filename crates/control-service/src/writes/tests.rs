@@ -135,8 +135,31 @@ async fn nothing_the_transport_holds_keeps_a_message() {
     assert!(next(&mut answer).await.is_none());
 }
 
-/// A stream whose task is done with it ends as one that went well; one asked to end while a
-/// message is being written is cut, never left half said with a status after it; and a
+/// A stream asked to end while none of its message has been handed over ends with its status,
+/// the message let go of whole: nothing of it was said, so there is nothing to cut.
+#[tokio::test]
+async fn a_stream_ended_before_any_of_its_message_is_handed_over_says_why() {
+    let (answering, mut answer) = answer();
+    let sent = message(40_000);
+    {
+        // Given, and waited on once, the transport not back meanwhile.
+        let mut writing = std::pin::pin!(answering.write(sent.clone()));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(writing.as_mut().poll(&mut context).is_pending());
+    }
+    assert!(!sent.is_unique(), "not given");
+    answering.end(Status::unavailable("stopping"));
+    assert!(sent.is_unique(), "kept by a stream ended");
+    assert_eq!(answering.written(), 0);
+    let last = next(&mut answer).await.unwrap().expect("cut");
+    let trailers = last.into_trailers().expect("a piece of the message");
+    assert_eq!(trailers["grpc-status"], "14");
+    assert_eq!(trailers["grpc-message"], "stopping");
+    assert!(next(&mut answer).await.is_none());
+}
+
+/// A stream whose task is done with it ends as one that went well; one asked to end with
+/// part of a message handed over is cut, never left half said with a status after it; and a
 /// writer is told its caller is gone.
 #[tokio::test]
 async fn a_stream_ends_as_its_task_leaves_it() {
