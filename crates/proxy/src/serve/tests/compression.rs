@@ -5,8 +5,9 @@
 
 use super::access_logs::recording;
 use super::*;
-use crate::compression::testing::Gunzip;
+use crate::compression::testing::Reader;
 use crate::downstream::h3::testing::{Answer as H3Answer, Client as H3Client};
+use edgerush_filters::compression::Coding;
 use http::HeaderMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -64,9 +65,14 @@ impl Got {
 
     /// Its body, read as gzip to its end.
     fn unzipped(&self) -> Vec<u8> {
-        let mut reader = Gunzip::new();
+        self.read_as(Coding::Gzip)
+    }
+
+    /// Its body, read as `coding` to its end.
+    fn read_as(&self, coding: Coding) -> Vec<u8> {
+        let mut reader = Reader::new(coding);
         reader.read(&self.body);
-        assert!(reader.ended, "its gzip never ended");
+        assert!(reader.ended, "its {} never ended", coding.name());
         reader.body
     }
 }
@@ -331,6 +337,39 @@ fn counted(proxy: &Proxy) -> [u64; 4] {
             .parse()
             .unwrap()
     })
+}
+
+/// Over each protocol a client that takes both codings has its answer in zstd, HEAD's too,
+/// counted as such.
+#[tokio::test]
+async fn an_answer_goes_in_zstd_to_a_client_that_takes_it_too() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            const BOTH: &[(&str, &str)] = &[("accept-encoding", "gzip, deflate, br, zstd")];
+            for over in EACH {
+                let (upstream, _) = saying(json_answer("etag: \"v1\"\r\n")).await;
+                let config = compressing(everything_config(upstream), "{}");
+                let (front, proxy) = serving_over(over, config).await;
+                for method in ["GET", "HEAD"] {
+                    let got = asked(over, front, method, BOTH).await;
+                    assert_eq!((got.status, got.whole), (200, true), "{over:?}");
+                    assert_eq!(got.field("content-encoding"), Some("zstd"), "{over:?}");
+                    assert_eq!(got.field("vary"), Some("Accept-Encoding"), "{over:?}");
+                    assert_eq!(got.field("etag"), Some("W/\"v1\""), "{over:?}");
+                    assert_eq!(got.field("content-length"), None, "{over:?}");
+                    if method == "GET" {
+                        assert_eq!(got.read_as(Coding::Zstd), json().as_bytes(), "{over:?}");
+                        assert!(got.body.len() * 3 < json().len(), "{}", got.body.len());
+                    }
+                }
+                assert_eq!(counted(&proxy)[..2], [0, 0], "{over:?}");
+                let counts =
+                    "edgerush_listener_compressions_total{listener=\"web\",outcome=\"zstd\"} 1\n";
+                assert!(proxy.metrics().contains(counts), "{over:?}");
+            }
+        })
+        .await;
 }
 
 /// Over each protocol an answer a rule has compressed goes in gzip to a client that takes it,
@@ -669,7 +708,7 @@ async fn what_came_before_a_pause_reaches_the_client_in_it() {
                 let (front, _) = serving_over(over, config).await;
                 // Whether `body` so far reads as what came first.
                 let first = |body: &[u8]| {
-                    let mut reader = Gunzip::new();
+                    let mut reader = Reader::new(Coding::Gzip);
                     reader.read(body);
                     reader.body == b"the first of it, "
                 };
@@ -745,7 +784,7 @@ async fn an_answer_cut_short_is_not_ended() {
                 let got = asked_noting(over, front, "GET", GZIP, || cut.notify_one()).await;
                 assert_eq!(got.field("content-encoding"), Some("gzip"), "{over:?}");
                 assert!(!got.whole, "{over:?}: passed for whole");
-                let mut reader = Gunzip::new();
+                let mut reader = Reader::new(Coding::Gzip);
                 reader.read(&got.body);
                 assert!(!reader.ended, "{over:?}: ended");
                 let failed = "edgerush_upstream_body_failures_total{upstream=\"up\"} 1";

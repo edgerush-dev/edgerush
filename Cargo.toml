@@ -73,6 +73,11 @@ h2 = "=0.4.20"
 # the fastest of its backends. "runtime_detection" has it use the vector instructions the
 # machine it runs on has. Only the proxy crate may depend on it.
 flate2 = { version = "1.1.11", default-features = false, features = ["runtime_detection", "zlib-rs"] }
+# zstd, for the same: its own C library, built from the crate's copy ("vendored") and never
+# the system's, its memory taken from the binary's allocator ("with-rust-allocator") as all
+# else is, not from C's, which brings in "experimental": the size of its blocks is set with
+# it too. Only the proxy crate may depend on it.
+zstd-safe = { version = "8.5.0", default-features = false, features = ["vendored", "with-rust-allocator"] }
 # Types only (header map, method): the request core works on these, never on an engine's.
 http = "1.5"
 # The body trait the request core and the upstream exchange work on, whichever engine read

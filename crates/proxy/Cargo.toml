@@ -51,7 +51,7 @@ edgerush-ratelimit-service.workspace = true
 edgerush-router.workspace = true
 edgerush-rules.workspace = true
 edgerush-telemetry.workspace = true
-# Answers compressed in gzip (03 §5).
+# Answers compressed in gzip, and zstd below (03 §5).
 flate2.workspace = true
 h2.workspace = true
 http.workspace = true
@@ -73,6 +73,7 @@ thiserror.workspace = true
 # "sync": what an HTTP/2 upstream connection and its requests wait on each other with.
 tokio = { workspace = true, features = ["sync"] }
 tokio-boring.workspace = true
+zstd-safe.workspace = true
 
 # For a wildcard HTTP/3 or `udp` bind, reading a datagram's real destination and replying
 # from it (IP_PKTINFO).

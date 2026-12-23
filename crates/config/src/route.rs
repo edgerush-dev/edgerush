@@ -154,8 +154,8 @@ pub struct Rule {
     pub compression: Option<Compression>,
 }
 
-/// Which of a rule's answers are compressed, in gzip, for a client whose `Accept-Encoding`
-/// takes it. An answer goes as its backend sent it where it is a 204, 206 or 304, or has a
+/// Which of a rule's answers are compressed, in zstd or gzip, for a client whose
+/// `Accept-Encoding` takes it. An answer goes as its backend sent it where it is a 204, 206 or 304, or has a
 /// `Content-Encoding`, a `Cache-Control: no-transform`, a digest of its bytes
 /// (`Content-Digest`, `Repr-Digest`, `Content-MD5`) or no `Content-Type`; and gRPC's and
 /// the gateway's own always do. One that is compressed has its `ETag` made weak, so

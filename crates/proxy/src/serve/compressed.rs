@@ -128,7 +128,7 @@ impl Worker {
                 return None;
             }
             let storage = Rc::clone(self.blocks.borrow().storage());
-            let compressor = Compressor::new(coding, &storage).ok();
+            let compressor = Compressor::new(coding, &storage);
             went(
                 compressor
                     .as_ref()

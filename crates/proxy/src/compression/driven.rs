@@ -16,16 +16,19 @@ const LIMIT: usize = 16 << 20;
 /// charged to.
 #[derive(Debug)]
 pub struct Answer {
+    coding: Coding,
     frames: Vec<Bytes>,
     slow: bool,
     storage: Rc<Storage>,
 }
 
 impl Answer {
-    /// A body of `frames`, all ready at once, or where it is `slow` with a pause after each.
+    /// A body of `frames` to go in `coding`, all ready at once, or where it is `slow` with a
+    /// pause after each.
     #[must_use]
-    pub fn new(frames: Vec<Bytes>, slow: bool) -> Self {
+    pub fn new(coding: Coding, frames: Vec<Bytes>, slow: bool) -> Self {
         Self {
+            coding,
             frames,
             slow,
             storage: Storage::new(LIMIT),
@@ -60,10 +63,10 @@ impl Body for Sent {
     }
 }
 
-/// Compresses `answer` in gzip to its end; the bytes that came out.
+/// Compresses `answer` to its end; the bytes that came out.
 #[must_use]
 pub fn compressed(answer: Answer) -> usize {
-    let Ok(compressor) = Compressor::new(Coding::Gzip, &answer.storage) else {
+    let Some(compressor) = Compressor::new(answer.coding, &answer.storage) else {
         return 0;
     };
     let sent = Sent {

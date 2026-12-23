@@ -18,14 +18,15 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use bytes::Bytes;
 use edgerush_bench_support::warmed;
+use edgerush_filters::compression::Coding;
 use edgerush_proxy::compression::driven::{Answer, compressed};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use std::fmt::Write as _;
 use std::hint::black_box;
 
 /// JSON of `size` bytes, in frames of at most `frame`, the backend pausing after each where
-/// it is `slow`.
-fn json(size: usize, frame: usize, slow: bool) -> Answer {
+/// it is `slow`, to go in `coding`.
+fn json(coding: Coding, size: usize, frame: usize, slow: bool) -> Answer {
     let mut body = String::new();
     let mut at = 0_u64;
     while body.len() < size {
@@ -42,18 +43,26 @@ fn json(size: usize, frame: usize, slow: bool) -> Answer {
         .step_by(frame)
         .map(|from| body.slice(from..size.min(from + frame)))
         .collect();
-    Answer::new(frames, slow)
+    Answer::new(coding, frames, slow)
 }
 
 // The least answer compressed by default; one of 64 KiB in the frames an upstream's reads
 // make, and the same from a backend that pauses after each KiB, each pause a flush.
 #[library_benchmark]
-#[bench::least(warmed(json(1024, 16 * 1024, false)))]
-#[bench::kib_64(warmed(json(64 * 1024, 16 * 1024, false)))]
-#[bench::pausing(warmed(json(64 * 1024, 1024, true)))]
+#[bench::least(warmed(json(Coding::Gzip, 1024, 16 * 1024, false)))]
+#[bench::kib_64(warmed(json(Coding::Gzip, 64 * 1024, 16 * 1024, false)))]
+#[bench::pausing(warmed(json(Coding::Gzip, 64 * 1024, 1024, true)))]
 fn gzip(answer: Answer) -> usize {
     compressed(black_box(answer))
 }
 
-library_benchmark_group!(name = compression; benchmarks = gzip);
+#[library_benchmark]
+#[bench::least(warmed(json(Coding::Zstd, 1024, 16 * 1024, false)))]
+#[bench::kib_64(warmed(json(Coding::Zstd, 64 * 1024, 16 * 1024, false)))]
+#[bench::pausing(warmed(json(Coding::Zstd, 64 * 1024, 1024, true)))]
+fn zstd(answer: Answer) -> usize {
+    compressed(black_box(answer))
+}
+
+library_benchmark_group!(name = compression; benchmarks = gzip, zstd);
 main!(library_benchmark_groups = compression);

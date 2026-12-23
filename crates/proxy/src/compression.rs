@@ -25,8 +25,11 @@ use http_body::{Body, Frame, SizeHint};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
+use zstd_safe::zstd_sys::ZSTD_EndDirective;
+use zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer};
 
-/// The most of a body compressed before other work on the worker has its turn: some 0.1 ms.
+/// The most of a body taken in before other work on the worker has its turn: 0.1 to 0.3 ms of
+/// compressing in gzip. zstd takes it in at no cost, and compresses a [`ZSTD_BLOCK`] at once.
 const TURN: usize = 16 * 1024;
 
 /// The most a compressor hands on at once.
@@ -41,11 +44,28 @@ const GZIP_WINDOW: u8 = 15;
 /// What a gzip compressor allocates, rounded up: 371 KiB, measured, whatever its level.
 const GZIP_STATE: usize = 384 * 1024;
 
+/// zstd's level (docs 03 §5): level 3 saves a few hundredths more, for a third as much time
+/// again and up to three times it, and some three quarters more memory.
+const ZSTD_LEVEL: i32 = 1;
+
+/// zstd's window, 128 KiB, as a power of two: as far back as an answer's client must keep
+/// what it has read. The most any may be is 8 MiB (RFC 9659).
+const ZSTD_WINDOW: u32 = 17;
+
+/// The most zstd gathers before it compresses it, all at once: under 0.2 ms. As much as it
+/// would by default, 128 KiB, would hold the worker for up to 0.6 ms, and take 550 KiB more
+/// memory, to save at most a fiftieth.
+const ZSTD_BLOCK: u32 = 32 * 1024;
+
+/// What a zstd compressor allocates, rounded up: 401 KiB, measured.
+const ZSTD_STATE: usize = 416 * 1024;
+
 /// What a compressor in `coding` is charged: its own state, the piece it is filling, and the
 /// one it handed on last, which whoever writes it holds until there is room for it.
 const fn charged(coding: Coding) -> usize {
     match coding {
         Coding::Gzip => GZIP_STATE + 2 * PIECE,
+        Coding::Zstd => ZSTD_STATE + 2 * PIECE,
     }
 }
 
@@ -65,9 +85,100 @@ enum Bring {
     ToEnd,
 }
 
+/// A coding's own compressor.
+enum Stream {
+    Gzip(Compress),
+    Zstd(CCtx<'static>),
+}
+
+/// What a [`Stream`] did when asked.
+struct Did {
+    /// How much it took of what it was given.
+    read: usize,
+    /// How much it wrote of what it was given to write to.
+    written: usize,
+    /// Whether it has brought it as far as it was to.
+    there: bool,
+}
+
+impl Stream {
+    /// None where there is no memory to be had for it.
+    fn new(coding: Coding) -> Option<Self> {
+        Some(match coding {
+            Coding::Gzip => {
+                let level = flate2::Compression::new(GZIP_LEVEL);
+                Self::Gzip(Compress::new_gzip(level, GZIP_WINDOW))
+            }
+            Coding::Zstd => {
+                let mut stream = CCtx::try_create()?;
+                for says in [
+                    CParameter::CompressionLevel(ZSTD_LEVEL),
+                    CParameter::WindowLog(ZSTD_WINDOW),
+                    CParameter::MaxBlockSize(ZSTD_BLOCK),
+                ] {
+                    stream.set_parameter(says).ok()?;
+                }
+                Self::Zstd(stream)
+            }
+        })
+    }
+
+    /// Compresses what it can of `input` into `room`, and brings it as far as `bring` says.
+    fn compress(&mut self, input: &[u8], room: &mut [u8], bring: Bring) -> Result<Did, Broken> {
+        match self {
+            Self::Gzip(stream) => {
+                let flush = match bring {
+                    Bring::Along => FlushCompress::None,
+                    Bring::Out => FlushCompress::Sync,
+                    Bring::ToEnd => FlushCompress::Finish,
+                };
+                let (read, written) = (stream.total_in(), stream.total_out());
+                let status = stream.compress(input, room, flush).map_err(|_| Broken)?;
+                let moved = |now: u64, was: u64| usize::try_from(now - was).map_err(|_| Broken);
+                let read = moved(stream.total_in(), read)?;
+                let written = moved(stream.total_out(), written)?;
+                let there = match bring {
+                    Bring::Along => read == input.len(),
+                    // zlib's own rule: a flush that left room has no more to say.
+                    Bring::Out => written < room.len(),
+                    Bring::ToEnd => status == Status::StreamEnd,
+                };
+                Ok(Did {
+                    read,
+                    written,
+                    there,
+                })
+            }
+            Self::Zstd(stream) => {
+                let directive = match bring {
+                    Bring::Along => ZSTD_EndDirective::ZSTD_e_continue,
+                    Bring::Out => ZSTD_EndDirective::ZSTD_e_flush,
+                    Bring::ToEnd => ZSTD_EndDirective::ZSTD_e_end,
+                };
+                let mut from = InBuffer::around(input);
+                let mut to = OutBuffer::around(room);
+                let left = stream
+                    .compress_stream2(&mut to, &mut from, directive)
+                    .map_err(|_| Broken)?;
+                let read = from.pos();
+                let there = match bring {
+                    Bring::Along => read == input.len(),
+                    // It says how much it has still to write.
+                    Bring::Out | Bring::ToEnd => left == 0,
+                };
+                Ok(Did {
+                    read,
+                    written: to.pos(),
+                    there,
+                })
+            }
+        }
+    }
+}
+
 /// One answer's compressor, and what pays for it.
 pub(crate) struct Compressor {
-    stream: Compress,
+    stream: Stream,
     /// What has come out and not gone on: [`PIECE`] long, `filled` of it.
     piece: Box<[u8]>,
     filled: usize,
@@ -75,17 +186,12 @@ pub(crate) struct Compressor {
 }
 
 impl Compressor {
-    /// A compressor in `coding`, charged to `storage`.
-    ///
-    /// # Errors
-    ///
-    /// [`Exhausted`] where compressors have no room for another.
-    pub(crate) fn new(coding: Coding, storage: &Rc<Storage>) -> Result<Self, Exhausted> {
-        let charge = storage.reserve_compressor(charged(coding))?;
-        let stream = match coding {
-            Coding::Gzip => Compress::new_gzip(flate2::Compression::new(GZIP_LEVEL), GZIP_WINDOW),
-        };
-        Ok(Self {
+    /// A compressor in `coding`, charged to `storage`; none where compressors have no room
+    /// for another, or the machine no memory.
+    pub(crate) fn new(coding: Coding, storage: &Rc<Storage>) -> Option<Self> {
+        let charge = storage.reserve_compressor(charged(coding)).ok()?;
+        let stream = Stream::new(coding)?;
+        Some(Self {
             stream,
             piece: vec![0; PIECE].into_boxed_slice(),
             filled: 0,
@@ -97,26 +203,13 @@ impl Compressor {
     /// it that was, and whether it has brought it as far as it was to: until it has, with its
     /// piece full, it is to be asked the same again once the piece has gone.
     fn compress(&mut self, input: &[u8], bring: Bring) -> Result<(usize, bool), Broken> {
-        let flush = match bring {
-            Bring::Along => FlushCompress::None,
-            Bring::Out => FlushCompress::Sync,
-            Bring::ToEnd => FlushCompress::Finish,
-        };
         let room = self.piece.get_mut(self.filled..).ok_or(Broken)?;
-        let (read, written) = (self.stream.total_in(), self.stream.total_out());
-        let status = self
-            .stream
-            .compress(input, room, flush)
-            .map_err(|_| Broken)?;
-        let moved = |now: u64, was: u64| usize::try_from(now - was).map_err(|_| Broken);
-        let read = moved(self.stream.total_in(), read)?;
-        self.filled += moved(self.stream.total_out(), written)?;
-        let there = match bring {
-            Bring::Along => read == input.len(),
-            // zlib's own rule: a flush that left room has no more to say.
-            Bring::Out => !self.is_full(),
-            Bring::ToEnd => status == Status::StreamEnd,
-        };
+        let Did {
+            read,
+            written,
+            there,
+        } = self.stream.compress(input, room, bring)?;
+        self.filled += written;
         // With room left it either took something, or came to where it was to.
         if !there && read == 0 && !self.is_full() {
             return Err(Broken);

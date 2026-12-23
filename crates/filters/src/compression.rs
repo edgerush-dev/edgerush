@@ -57,18 +57,21 @@ const DIGESTS: [HeaderName; 3] = [
 /// A coding the gateway compresses in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Coding {
+    /// `zstd` (RFC 8878).
+    Zstd,
     /// `gzip` (RFC 1952).
     Gzip,
 }
 
 impl Coding {
     /// Every one of them, the one preferred first where a client weighs them alike.
-    pub const ALL: [Self; 1] = [Self::Gzip];
+    pub const ALL: [Self; 2] = [Self::Zstd, Self::Gzip];
 
     /// What `Content-Encoding` calls it.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
+            Self::Zstd => "zstd",
             Self::Gzip => "gzip",
         }
     }
@@ -83,6 +86,7 @@ impl Coding {
     /// gzip too (RFC 9110 §8.4.1.3).
     fn is_called(self, name: &[u8]) -> bool {
         match self {
+            Self::Zstd => name.eq_ignore_ascii_case(b"zstd"),
             Self::Gzip => {
                 name.eq_ignore_ascii_case(b"gzip") || name.eq_ignore_ascii_case(b"x-gzip")
             }
@@ -517,6 +521,7 @@ pub mod reference {
             .into_iter()
             .map(|coding| {
                 let names: &[&str] = match coding {
+                    Coding::Zstd => &["zstd"],
                     Coding::Gzip => &["gzip", "x-gzip"],
                 };
                 (coding, weighed(names).or(any).unwrap_or(0.0))
@@ -610,14 +615,14 @@ mod tests {
             "gzip",
             "GZip",
             "x-gzip",
-            "gzip, deflate, br, zstd",
+            "gzip, deflate, br",
             "br;q=1.0, gzip;q=0.8, *;q=0.1",
+            "zstd;q=0.9, gzip",
+            "zstd;q=0, *",
             "deflate , gzip ; q=0.5",
             "gzip;q=0.001",
             "gzip;Q=1.000",
             "gzip;q=1.",
-            "*",
-            "*;q=0.5, identity;q=0.5",
             "gzip, identity",
             "identity;q=0, gzip;q=0.1",
             ",, gzip,",
@@ -626,6 +631,20 @@ mod tests {
             assert_eq!(accepted(&[says]), Some(Coding::Gzip), "{says}");
         }
         assert_eq!(accepted(&["br", "gzip"]), Some(Coding::Gzip));
+        // zstd first where the two are weighed alike.
+        for says in [
+            "zstd",
+            "ZStd;q=0.1",
+            "gzip, deflate, br, zstd",
+            "gzip;q=0.5, zstd;q=0.5",
+            "gzip;q=0.5, zstd;q=0.6",
+            "gzip;q=0, *",
+            "*",
+            "*;q=0.5, identity;q=0.5",
+        ] {
+            assert_eq!(accepted(&[says]), Some(Coding::Zstd), "{says}");
+        }
+        assert_eq!(accepted(&["gzip", "zstd"]), Some(Coding::Zstd));
     }
 
     #[test]
@@ -634,15 +653,17 @@ mod tests {
             "",
             "identity",
             "br",
-            "deflate, br, zstd",
+            "deflate, br",
+            "zstd;q=0",
+            "x-zstd",
             "gzip;q=0",
             "gzip;q=0.000",
             "*;q=0",
-            "*, gzip;q=0",
+            "*, gzip;q=0, zstd;q=0",
             "gzipped",
             // `identity` is what it would rather have.
             "gzip;q=0.5, identity",
-            "gzip;q=0.5, *",
+            "gzip;q=0.5, zstd;q=0.5, *",
             // Refused once is refused, on either side.
             "gzip, gzip;q=0",
             "gzip;q=0, gzip",
