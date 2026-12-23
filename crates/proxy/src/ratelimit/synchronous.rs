@@ -77,6 +77,11 @@ const LOOK: Duration = Duration::from_millis(50);
 /// comes this late is not given back.
 const DRAINING: Duration = Duration::from_secs(1);
 
+/// How long past its request's wait an ask given up on still waits for a late admission to give
+/// back, on a connection that stays open: one that comes later is not given back. The worker's
+/// sweep forgets the ask then, as its answer may never come.
+const LATE: Duration = Duration::from_secs(1);
+
 /// How many times one key of a request is sent at most: its owner, then the owner a newer
 /// table names, or another member for one not serving or out of reach. Past it, the key is
 /// out of reach.
@@ -756,8 +761,8 @@ enum Waiter {
     /// An ask: a request's key, or a give-back.
     Asked(oneshot::Sender<Answered>),
     /// A request's key that gave up on it and was refused: an admission that comes late is
-    /// given back, under this rule.
-    GivenUp(Key, Rule),
+    /// given back, under this rule, until it is forgotten at the time said.
+    GivenUp(Key, Rule, tokio::time::Instant),
 }
 
 /// A worker's stream to one pod, by its address, and what waits on its answers, each with the
@@ -949,6 +954,19 @@ impl Stream {
         self.broke(generation, Gone::Broken);
     }
 
+    /// Forgets what waits for an answer no longer of use at `now`: an ask given up on, once its
+    /// time is past, whose late admission is then not given back; and a give-back sent again
+    /// or dropped since. An answer may never come on a connection that stays open: a pod
+    /// answers nothing for an ask it forwarded to an owner that is gone.
+    fn forget(&self, now: tokio::time::Instant) {
+        self.waiting
+            .borrow_mut()
+            .retain(|_, (_, waiter)| match waiter {
+                Waiter::Asked(asked) => !asked.is_closed(),
+                Waiter::GivenUp(.., until) => now < *until,
+            });
+    }
+
     /// Whether nothing waits on the connection of `generation`.
     fn idle(&self, generation: u64) -> bool {
         !self
@@ -1046,7 +1064,7 @@ async fn open(stream: Weak<Stream>, limiter: Weak<SyncLimiter>, generation: u64)
                 let _gone = asked.send(Ok(answer));
             }
             // Admitted after its request gave up and was refused: given back.
-            (Some(Waiter::GivenUp(key, rule)), Answer::Admitted(receipt)) => {
+            (Some(Waiter::GivenUp(key, rule, _)), Answer::Admitted(receipt)) => {
                 worker.give_back(key, rule, receipt);
             }
             (Some(Waiter::GivenUp(..)) | None, _) => {}
@@ -1242,6 +1260,22 @@ impl SyncLimiter {
         for stream in gone {
             stream.let_go();
         }
+    }
+
+    /// Forgets the asks its streams still wait on that no answer is of use to any more
+    /// ([`Stream::forget`]). For the worker's sweep.
+    pub(crate) fn forget_given_up(&self) {
+        let now = tokio::time::Instant::now();
+        for stream in self.streams.borrow().values() {
+            stream.forget(now);
+        }
+    }
+
+    /// How many asks its streams wait on, given up on or not, for a test to watch.
+    #[cfg(test)]
+    pub(crate) fn asks_waiting(&self) -> usize {
+        let streams = self.streams.borrow();
+        streams.values().map(|on| on.waiting.borrow().len()).sum()
     }
 
     /// Whether member `id` is marked down: its keys go another way.
@@ -1766,7 +1800,7 @@ impl Asked {
         let decision = self.decide(admitted, refused_by, unreached, out_of_reach);
         let refused = !matches!(&decision, Ok(decided) if decided.admitted);
         for (sent, key, rule) in std::mem::take(&mut self.given_up) {
-            let_go(&self.limiter, sent, key, rule, refused);
+            let_go(&self.limiter, sent, key, rule, refused, until);
         }
         decision
     }
@@ -1870,22 +1904,36 @@ impl Drop for Asked {
         }
         for part in self.parts.drain(..) {
             if let Some(sent) = part.sent {
-                let_go(&self.limiter, sent, part.key, part.held.rule, true);
+                let_go(
+                    &self.limiter,
+                    sent,
+                    part.key,
+                    part.held.rule,
+                    true,
+                    self.until,
+                );
             }
         }
         for (sent, key, rule) in self.given_up.drain(..) {
-            let_go(&self.limiter, sent, key, rule, true);
+            let_go(&self.limiter, sent, key, rule, true, self.until);
         }
     }
 }
 
 /// Lets go of an ask under `key` and `rule` whose request is decided, `refused` or not, or
 /// dropped undecided: an admission come already is given back if it was refused, and one to
-/// come is left on its stream to be given back when it comes; if it went on, the owner's
-/// charge counts it and nothing waits on its answer. Nothing else runs on the worker between
-/// the decision and this, so an answer already in is found here and any later one by the
-/// stream.
-fn let_go(limiter: &Rc<SyncLimiter>, mut sent: Sent, key: Key, rule: Rule, refused: bool) {
+/// come is left on its stream to be given back when it comes, for [`LATE`] past `until`,
+/// when its wait is over; if it went on, the owner's charge counts it and nothing waits on
+/// its answer. Nothing else runs on the worker between the decision and this, so an answer
+/// already in is found here and any later one by the stream.
+fn let_go(
+    limiter: &Rc<SyncLimiter>,
+    mut sent: Sent,
+    key: Key,
+    rule: Rule,
+    refused: bool,
+    until: tokio::time::Instant,
+) {
     match sent.answer.try_recv() {
         Ok(Ok(Answer::Admitted(receipt))) => {
             if refused {
@@ -1896,7 +1944,8 @@ fn let_go(limiter: &Rc<SyncLimiter>, mut sent: Sent, key: Key, rule: Rule, refus
         Err(oneshot::error::TryRecvError::Empty) => {
             let mut waiting = sent.stream.waiting.borrow_mut();
             if refused {
-                waiting.insert(sent.id, (sent.generation, Waiter::GivenUp(key, rule)));
+                let given_up = Waiter::GivenUp(key, rule, until + LATE);
+                waiting.insert(sent.id, (sent.generation, given_up));
             } else {
                 waiting.remove(&sent.id);
             }
@@ -2394,6 +2443,37 @@ upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
                 assert_eq!(second.try_recv(), empty, "and read");
             })
             .await;
+    }
+
+    /// An ask given up on is forgotten once its time is past, on a connection that stays open,
+    /// so that asks never answered do not gather there; so is a give-back nothing waits on any
+    /// more. One still waited on is kept however long it takes.
+    #[tokio::test(start_paused = true)]
+    async fn an_ask_never_answered_is_forgotten_once_its_time_is_past() {
+        use super::{Rule, Waiter};
+        let (stream, _reading) = stream_up(0);
+        let start = tokio::time::Instant::now();
+        let rule = Rule::Window { per: 1, window: 1 };
+        let bound = Duration::from_secs(1);
+        let (asked, _answer) = oneshot::channel();
+        let (dropped, _) = oneshot::channel();
+        stream.waiting.borrow_mut().extend([
+            (1, (0, Waiter::GivenUp(7, rule, start + bound))),
+            (2, (0, Waiter::Asked(asked))),
+            (3, (0, Waiter::Asked(dropped))),
+            (4, (0, Waiter::GivenUp(8, rule, start + bound * 2))),
+        ]);
+        let left = |after: Duration| {
+            stream.forget(start + after);
+            let mut left: Vec<u64> = stream.waiting.borrow().keys().copied().collect();
+            left.sort_unstable();
+            left
+        };
+        let instant = Duration::from_nanos(1);
+        assert_eq!(left(bound - instant), [1, 2, 4], "until its time");
+        assert_eq!(left(bound), [2, 4]);
+        assert_eq!(left(bound * 60), [2], "still waited on");
+        assert_eq!(stream.open_now(), Some(0), "the connection kept");
     }
 
     /// Each model goes to the store as its own rule, at the limit's numbers, with local

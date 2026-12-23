@@ -511,6 +511,9 @@ impl Worker {
             self.unacked.waits(),
         );
         self.let_go_of_old_limits();
+        if let Some((_, limiter)) = &*self.sync_limiter.borrow() {
+            limiter.forget_given_up();
+        }
         // And its rate limiter's keys, none when it has none (06 §8).
         let usage = match (&*self.limiter.borrow(), &*self.local_limiter.borrow()) {
             (Some((_, limiter)), _) => limiter.usage(),

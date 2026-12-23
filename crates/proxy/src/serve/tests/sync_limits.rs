@@ -2824,3 +2824,82 @@ async fn an_owner_gone_is_marked_down_and_the_pods_forwarding_its_keys_are_not()
         })
         .await;
 }
+
+/// The asks of a key whose owner is gone and not yet failed over, forwarded by a pod that
+/// answers nothing for them, are forgotten a while after their requests were refused: the
+/// worker's stream to that pod stays open, so nothing else would ever let go of them, for as
+/// long as the store has no majority to name another owner.
+#[tokio::test]
+async fn asks_forwarded_to_an_owner_gone_are_forgotten_after_their_refusals() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let mut listeners = Vec::new();
+            for _ in 0..3 {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap().to_string();
+                listeners.push((listener, address));
+            }
+            let store = Store::formed(listeners, &holding_config(), None).await;
+            // Every ask forwarded, none decided from a copy.
+            for pod in &store.pods {
+                pod.pod.set_forwarder_decides(false).await;
+            }
+            let (upstream, _) = counting_upstream().await;
+            let mut config = quick_checks(synchronous_in(
+                everything_config(upstream),
+                &[("per-client", 100)],
+                &store.addresses(),
+                50,
+                "deny",
+            ));
+            // The stream kept however many time out in a row, as answers for other keys
+            // between them keep it.
+            config
+                .rate_limiting
+                .as_mut()
+                .and_then(|limiting| limiting.synchronous.as_mut())
+                .unwrap()
+                .timeouts_before_reconnect = Some(1_000);
+            let (_, key) = keys_of(&config).remove(0);
+            let owner = store.owner_of(&key).await;
+            let proxy = started(&config, 1);
+            let worker = Worker::made(Arc::clone(&proxy), H1Limits::default(), SHORT, 0, None);
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = socket.local_addr().unwrap();
+            let _maintained = tokio::task::spawn_local(Rc::clone(&worker).maintain());
+            let _serving = tokio::task::spawn_local(Rc::clone(&worker).serve(0, socket));
+            // The worker's table in, from its first request.
+            let mut sends = connected(&[front]).await;
+            send_round(&mut sends, 1).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            store.stop(owner).await;
+            marked(&proxy, &store.pods[owner].address, true).await;
+            let waiting = || {
+                let limiter = worker.sync_limiter.borrow();
+                limiter.as_ref().unwrap().1.asks_waiting()
+            };
+            let mut sends = connected(&[front]).await;
+            let asked = Instant::now();
+            assert_eq!(statuses(&send_round(&mut sends, 5).await), [503; 5]);
+            assert!(waiting() >= 5, "given up on, an answer may come yet");
+            // A second past each one's wait, and the sweep after it, every second.
+            while waiting() > 0 {
+                assert!(
+                    asked.elapsed() < Duration::from_secs(10),
+                    "{} asks never forgotten",
+                    waiting()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let scrape = proxy.metrics();
+            for pod in &store.pods {
+                assert_eq!(
+                    of_pod(&scrape, "pod_reconnects_total", &pod.address),
+                    Some(0),
+                    "its stream never replaced"
+                );
+            }
+        })
+        .await;
+}

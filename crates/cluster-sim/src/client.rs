@@ -107,8 +107,8 @@ pub struct Client {
     pub requests: u64,
     /// Requests left to `when_unreachable`, with their keys and the pod each was last sent
     /// to: waited on until answered — a "counted" given back, unless `allow` admitted it — or
-    /// its pod is gone, its stream with it, as an ask given up on stays on its stream in a data
-    /// plane.
+    /// its pod is gone, its stream with it. A data plane forgets an ask given up on after a
+    /// while, its stream open or not.
     left: BTreeMap<u64, (Vec<Key>, NodeId)>,
     /// The rule its requests are held to by their keys' owners, if any.
     rule: Option<Rule>,
