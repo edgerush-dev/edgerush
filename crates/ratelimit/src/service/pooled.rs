@@ -50,7 +50,7 @@ use super::{
 use crate::chunked::{self, MinHeap};
 use crate::cutoff::{self, Count, First, Lately, Places};
 use crate::local::HANDLE_PARTS;
-use edgerush_memory::mimalloc::{allocation, arc, table};
+use edgerush_memory::mimalloc::{allocation, arc, table, vec};
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry as Slot;
 use keys::Keys;
@@ -1059,9 +1059,27 @@ impl Unacknowledged {
         self.0.as_deref_mut().map_or(&mut [], Vec::as_mut_slice)
     }
 
-    /// Adds `unseen`, last, a list taken from `spare` if it has to be made.
+    /// What its list takes, as mimalloc allocates it.
+    fn bytes(&self) -> u64 {
+        self.0.as_deref().map_or(0, |list| {
+            allocation(size_of::<Vec<Unseen>>(), align_of::<Vec<Unseen>>())
+                + vec::<Unseen>(list.capacity())
+        })
+    }
+
+    /// Adds `unseen`, last, a list taken from `spare` if it has to be made, which counts what
+    /// the list grew by.
     fn push(&mut self, unseen: Unseen, spare: &mut Spare) {
+        // It takes more only as it is made or outgrows its room, seldom.
+        let grows = self
+            .0
+            .as_deref()
+            .is_none_or(|list| list.len() == list.capacity());
+        let before = if grows { self.bytes() } else { 0 };
         self.0.get_or_insert_with(|| spare.take()).push(unseen);
+        if grows {
+            spare.held += self.bytes() - before;
+        }
     }
 
     /// Lets go of the batches seen applied, those numbered up to `seen`; of the list too,
@@ -1069,10 +1087,11 @@ impl Unacknowledged {
     fn acknowledge(&mut self, seen: u64, spare: &mut Spare) {
         if let Some(list) = &mut self.0 {
             list.retain(|unseen| unseen.sequence > seen);
-            if list.is_empty()
-                && let Some(list) = self.0.take()
-            {
-                spare.give(list);
+            if list.is_empty() {
+                spare.let_go(self);
+                if let Some(list) = self.0.take() {
+                    spare.give(list);
+                }
             }
         }
     }
@@ -1080,24 +1099,37 @@ impl Unacknowledged {
 
 /// Lists of unacknowledged batches given back, for keys to take rather than the allocator
 /// making and freeing one for nearly every batch a key sends: at most `SPARE_LISTS`, each
-/// with room for one batch, which is almost always all a list holds.
+/// with room for one batch, which is almost always all a list holds. Beside them, what the
+/// lists keys hold take, counted here as each is made, grows and goes: next to nothing while
+/// the service answers, and several times the rest of a key while it is out of reach, each
+/// busy key then holding as many reports as it may ([`MOST_UNACKNOWLEDGED`]). The lists kept
+/// here, some 80 KB at most, are not counted.
 #[derive(Default)]
-struct Spare(Vec<List>);
+struct Spare {
+    lists: Vec<List>,
+    /// The bytes of the lists keys hold ([`Unacknowledged::bytes`]).
+    held: u64,
+}
 
 /// The most lists [`Spare`] keeps.
 const SPARE_LISTS: usize = 1_024;
 
 impl Spare {
     fn take(&mut self) -> List {
-        self.0
+        self.lists
             .pop()
             .unwrap_or_else(|| Box::new(Vec::with_capacity(1)))
     }
 
+    /// `list` leaves the count, a key's no longer: every report acknowledged, or its key gone.
+    fn let_go(&mut self, list: &Unacknowledged) {
+        self.held = self.held.saturating_sub(list.bytes());
+    }
+
     /// Keeps `list`, empty, unless it has more room than one batch's or enough are kept.
     fn give(&mut self, list: List) {
-        if list.capacity() == 1 && self.0.len() < SPARE_LISTS {
-            self.0.push(list);
+        if list.capacity() == 1 && self.lists.len() < SPARE_LISTS {
+            self.lists.push(list);
         }
     }
 }
@@ -1217,7 +1249,8 @@ pub struct Participant<S, R: Routing> {
     evicted: u64,
     /// Hits given up without being seen applied, all told ([`Self::forgiven`]).
     forgiven: u64,
-    /// Lists of unacknowledged batches given back, for keys to take.
+    /// Lists of unacknowledged batches given back, for keys to take, and what those keys
+    /// hold take.
     spare: Spare,
     /// Whether each cycle visits only the keys that need it, rather than every key.
     scheduled: bool,
@@ -1678,12 +1711,12 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         self.capacity = bytes;
     }
 
-    /// The bytes its keys take in memory: each key's entry ([`entry_bytes`]), with those of
-    /// entries no longer kept until nothing holds them and the list of them, and the tables
-    /// holding them ([`tables`](Self::tables)).
+    /// The bytes its keys take in memory: each key's entry ([`entry_bytes`]) and its list of
+    /// batches not yet seen applied, with those of entries no longer kept until nothing holds
+    /// them and the list of them, and the tables holding them ([`tables`](Self::tables)).
     #[must_use]
     pub fn holding(&self) -> u64 {
-        self.holding + self.gone_held + self.gone.bytes() + self.tables()
+        self.holding + self.spare.held + self.gone_held + self.gone.bytes() + self.tables()
     }
 
     /// What the tables holding its keys take, as mimalloc allocates them: its own, of what it
@@ -1742,6 +1775,7 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         }
         if let Some(old) = self.keys.remove(key) {
             close(&old.entry);
+            self.spare.let_go(&old.unacknowledged);
             self.registry.remove(&old.entry);
             self.let_go(old.entry);
         }
@@ -1815,6 +1849,7 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         }
         if let Some(old) = self.keys.remove(&entry.key) {
             close(&old.entry);
+            self.spare.let_go(&old.unacknowledged);
             self.let_go(old.entry);
         }
         self.track(entry);
@@ -2049,12 +2084,12 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             self.drop_stale();
             self.release();
         }
-        // The cap is held by the keys kept and their tables, with room for what workers go on
-        // holding of entries let go of, within the bounds that keep eviction from feeding on
-        // itself. All of those still held count in `holding()`.
+        // The cap is held by the keys kept, their reports and their tables, with room for what
+        // workers go on holding of entries let go of, within the bounds that keep eviction
+        // from feeding on itself. All of those still held count in `holding()`.
         let made = (now, self.made);
         let room = self.lately.room(made, self.gone_held, self.capacity);
-        let kept = self.holding + self.tables() + room;
+        let kept = self.holding + self.spare.held + self.tables() + room;
         if kept <= self.capacity {
             return;
         }
@@ -2079,7 +2114,9 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         let age = |tracked: &Tracked<R::Pod, R::Key>| {
             now.saturating_sub(tracked.entry.last_request.load(Ordering::Relaxed))
         };
-        let bytes = |tracked: &Tracked<R::Pod, R::Key>| Self::key_bytes(&tracked.entry.key);
+        let bytes = |tracked: &Tracked<R::Pod, R::Key>| {
+            Self::key_bytes(&tracked.entry.key) + tracked.unacknowledged.bytes()
+        };
         let stride = cutoff::stride(self.keys.len());
         let mut span = Places::default();
         for tracked in self.keys.sampled(stride) {
@@ -2091,6 +2128,7 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
         }
         let mut stop = count.stop(needed);
         let (registry, gone, forgiven) = (&self.registry, &mut self.gone, &mut self.forgiven);
+        let spare = &mut self.spare;
         let (mut taken, mut moved, mut evicted) = (0, 0, 0);
         self.keys.retain(|tracked| {
             if !stop.takes(age(tracked), bytes(tracked)) {
@@ -2106,7 +2144,8 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
             *forgiven += unreported + tracked.unsent + unseen;
             registry.remove(&tracked.entry);
             gone.push(Arc::clone(&tracked.entry));
-            taken += bytes(tracked);
+            spare.let_go(&tracked.unacknowledged);
+            taken += Self::key_bytes(&tracked.entry.key);
             moved += entry_bytes(&tracked.entry.key);
             evicted += 1;
             false

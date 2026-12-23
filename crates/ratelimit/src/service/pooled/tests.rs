@@ -48,6 +48,12 @@ fn kept_bytes(key: &[u8]) -> u64 {
     Participant::<FixedState, Pods>::key_bytes(key)
 }
 
+/// What its keys' lists of unacknowledged reports take, a walk over every key.
+fn lists(participant: &Participant<FixedState, Pods>) -> u64 {
+    let keys = participant.keys.sampled(1);
+    keys.map(|tracked| tracked.unacknowledged.bytes()).sum()
+}
+
 /// The participant and its pod, a worker's handles to the entries it was given, and the
 /// pod's answers not yet delivered: each with its exchange and its place among the answers
 /// the pod gave.
@@ -330,7 +336,9 @@ proptest! {
     /// not yet applied forgiven, to be made again by its next request: its reports then
     /// number on past those of its earlier life, which the pod, never forgetting the key,
     /// still holds. Then no key is counted past what was admitted, and what went uncounted
-    /// is within what was forgiven: a report forgiven may still be applied.
+    /// is within what was forgiven: a report forgiven may still be applied. All along, what
+    /// it counts its lists of unacknowledged reports as taking is what a walk over the keys
+    /// finds, and nothing once every report is applied.
     #[test]
     fn no_admission_goes_uncounted_scheduled_or_not(
         events in prop::collection::vec((event_or_loss(), 0u64..4, prop::bool::weighted(0.1)), 1..300),
@@ -348,7 +356,11 @@ proptest! {
             let mut now = 0;
             let mut next_cycle = CYCLE;
             let mut evicting = false;
-            for (event, step, evict) in &events {
+            for (n, (event, step, evict)) in events.iter().enumerate() {
+                // Now and then, as a count gone wrong stays wrong.
+                if n % 16 == 15 {
+                    prop_assert_eq!(pooled.participant.spare.held, lists(&pooled.participant));
+                }
                 now += step * 40_000 * 25;
                 if *evict {
                     pooled.participant.set_capacity(1);
@@ -400,6 +412,7 @@ proptest! {
                 }
                 pooled.exchange(now);
             }
+            prop_assert_eq!(pooled.participant.spare.held, 0, "every report applied");
             let mut uncounted = 0;
             for (place, (key, _)) in keys.iter().enumerate() {
                 let counted = pooled.pod.counted(key).unwrap_or(0);
@@ -2059,7 +2072,7 @@ proptest! {
             prop_assert_eq!(list.is_empty(), model.is_empty());
             prop_assert_eq!(list.0.is_none(), model.is_empty(), "no list kept for none");
             prop_assert!(
-                spare.0.iter().all(|list| list.is_empty() && list.capacity() == 1),
+                spare.lists.iter().all(|list| list.is_empty() && list.capacity() == 1),
                 "kept empty, room for one"
             );
         }
@@ -2077,24 +2090,24 @@ fn spare_lists_are_kept_up_to_a_bound_with_room_for_one() {
     }
     grown.acknowledge(3, &mut spare);
     assert!(grown.is_empty());
-    assert_eq!(spare.0.len(), 0, "room for more than one: not kept");
+    assert_eq!(spare.lists.len(), 0, "room for more than one: not kept");
     for _ in 0..SPARE_LISTS + 5 {
         let mut list = Unacknowledged::default();
         list.push(unseen(1), &mut spare);
         list.acknowledge(1, &mut spare);
     }
-    assert_eq!(spare.0.len(), 1, "the one list taken back each time");
+    assert_eq!(spare.lists.len(), 1, "the one list taken back each time");
     let mut lists: Vec<Unacknowledged> = (0..SPARE_LISTS + 5)
         .map(|_| Unacknowledged::default())
         .collect();
     for list in &mut lists {
         list.push(unseen(1), &mut spare);
     }
-    assert_eq!(spare.0.len(), 0, "taken before any is made");
+    assert_eq!(spare.lists.len(), 0, "taken before any is made");
     for list in &mut lists {
         list.acknowledge(1, &mut spare);
     }
-    assert_eq!(spare.0.len(), SPARE_LISTS, "no more kept");
+    assert_eq!(spare.lists.len(), SPARE_LISTS, "no more kept");
 }
 
 #[test]
@@ -2761,6 +2774,99 @@ fn a_key_evicted_with_hits_outstanding_is_forgiven_and_counted_afresh() {
     let (exchange, batch) = only_exchange(&mut participant);
     participant.on_answers_to(exchange, pod.on_batch(batch, 4 * CYCLE), 4 * CYCLE);
     assert_eq!(pod.counted(a), Some(1), "the lost batch not waited for");
+}
+
+/// A participant's cycles from `from` to `to`, each of `keys` asked for in each, with every
+/// pod out of reach: each exchange fails as it is sent.
+fn out_of_reach(
+    participant: &mut Participant<FixedState, Pods>,
+    keys: &[Vec<u8>],
+    (from, to): (u64, u64),
+) {
+    for cycle in from..to {
+        for key in keys {
+            let _ = participant.decide_all(&[(key, contract(100, 100))], cycle * CYCLE);
+        }
+        participant.on_cycle(cycle * CYCLE);
+        for (pod, exchange, _) in participant.take_exchanges() {
+            participant.exchanged(pod, exchange);
+        }
+    }
+}
+
+/// With the service out of reach, the reports each busy key keeps count in what the
+/// participant holds, and a participant at its cap evicts to stay within it as they grow
+/// (uncounted, they took 4.5 times what its keys were counted at, and nothing was evicted).
+/// The keys in use kept, and what is held after, are as the cap has room for.
+#[test]
+fn reports_unacknowledged_through_an_outage_count_toward_the_cap() {
+    let keys: Vec<Vec<u8>> = (0..500).map(|n| format!("k{n:03}").into_bytes()).collect();
+    let mut participant = one_in_flight();
+    out_of_reach(&mut participant, &keys, (1, 2));
+    let (tables, idle) = (participant.tables(), 500 * kept_bytes(&keys[0]));
+    assert_eq!(participant.holding(), tables + idle + lists(&participant));
+    // Room for every key and a list of one report each.
+    let cap = (participant.holding() + 2 * idle / 10) * 10 / 9;
+    out_of_reach(&mut participant, &keys, (2, 100));
+    let most = lists(&participant);
+    assert!(most > 3 * idle, "{most} in lists, {idle} beside them");
+    assert_eq!(participant.holding(), participant.tables() + idle + most);
+    assert_eq!(participant.evicted(), 0, "no cap yet");
+    participant.set_capacity(cap);
+    for cycle in 100..200 {
+        out_of_reach(&mut participant, &keys, (cycle, cycle + 1));
+        let held = participant.holding();
+        assert!(held <= cap, "{held} held of {cap} at cycle {cycle}");
+    }
+    assert!(participant.evicted() > 0);
+    assert!(participant.key_count() > 50, "{}", participant.key_count());
+}
+
+/// A key evicted gives its list of reports back too, so no more keys are evicted than what
+/// they take with their lists comes to.
+#[test]
+fn eviction_counts_the_reports_that_go_with_each_key() {
+    let keys: Vec<Vec<u8>> = (0..100).map(|n| format!("k{n:03}").into_bytes()).collect();
+    let mut participant = one_in_flight();
+    out_of_reach(&mut participant, &keys, (1, 40));
+    let (each, tables) = (kept_bytes(&keys[0]), participant.tables());
+    let list = lists(&participant) / 100;
+    assert!(list > 3 * each, "{list} a list, {each} beside it");
+    // Each key asked for at a time of its own, so that eviction can stop at any of them.
+    for (n, key) in (0..).zip(&keys) {
+        let entry = &participant.keys.get(key).unwrap().entry;
+        entry
+            .last_request
+            .store(40 * CYCLE + n * MS, Ordering::Relaxed);
+    }
+    // Nine tenths of the cap hold the tables and 80 keys and a half.
+    participant.set_capacity((tables + 80 * (each + list) + (each + list) / 2) * 10 / 9);
+    participant.on_cycle(60 * CYCLE);
+    assert_eq!(participant.key_count(), 80);
+}
+
+/// A key's list of unacknowledged reports goes with the key, and leaves the count then,
+/// when another entry of the key takes its place: one a worker made, or one made for an
+/// entry that closed.
+#[test]
+fn a_keys_reports_leave_the_count_as_its_entry_is_replaced() {
+    let (key, c): (&[u8], Contract) = (b"k", contract(100, 100));
+    for adopted in [false, true] {
+        let mut participant = one_in_flight();
+        out_of_reach(&mut participant, &[key.to_vec()], (1, 4));
+        assert!(participant.spare.held > 0);
+        assert_eq!(participant.spare.held, lists(&participant));
+        if adopted {
+            let terms = participant.registry.terms(c, CYCLE);
+            participant.adopt(Arc::new(Entry::with_terms(key.into(), terms, 4 * CYCLE)));
+        } else {
+            close(&participant.entries(&[(key, c)])[0]);
+            participant.ensure(key, c, 4 * CYCLE);
+        }
+        assert_eq!(participant.key_count(), 1);
+        assert_eq!(lists(&participant), 0, "adopted: {adopted}");
+        assert_eq!(participant.spare.held, 0, "adopted: {adopted}");
+    }
 }
 
 /// A report not acknowledged within its key's refill time of first being sent gives up its
