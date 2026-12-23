@@ -3,7 +3,8 @@
 //! racing on a key's last room, requests under two limits, and the sweep closing a key a
 //! request is using; each for a bucket and for a fixed window. A key replaced under new
 //! numbers while a worker on the old ones charges it. And a rolling window's last
-//! room, and its slot taken off under an admission between its two writes.
+//! room, its slot taken off under an admission between its two writes, and its entries left
+//! empty by the requests such a slot held up.
 
 #![cfg(loom)]
 
@@ -253,5 +254,56 @@ fn loom_a_slot_taken_off_under_an_admission_refuses_neither() {
         // count: refused or not, its slots stay what the total says.
         early.join().unwrap();
         assert_eq!(standing(&local, rolling(), 2 * MS), (1, 1));
+    });
+}
+
+/// Asserts that nothing is left of `r`'s entry 0 at lap 1, slot 2, once its window has gone:
+/// 2,049 laps on, where an entry of 12-bit laps still tagged 1 would read as a later lap's, a
+/// slot of the same entry admits `r`'s limit and no more.
+fn assert_entry_counts_2049_laps_on(local: &Local<FixedState>, r: Rolling) {
+    let mut handles = Handles::new(FixedState::default());
+    let now = (1 + 2_049) * 2 * MS;
+    let mut admits = || local.decide(&mut handles, &[(b"k", r)], now) == Decision::Admit;
+    for _ in 0..r.limit.get() {
+        assert!(admits(), "refused, its window empty");
+    }
+    assert!(!admits(), "admitted past its limit, uncharged");
+}
+
+/// A request more than a window after another, in another entry, moving the key on while the
+/// earlier is yet to count itself: the earlier then counts itself in a slot nothing will
+/// take off again, and takes itself back out, leaving its entry as empty as it found it.
+#[test]
+fn loom_a_count_taken_back_after_its_window_leaves_its_entry_empty() {
+    model(|| {
+        let local = Arc::new(Local::new(FixedState::default()));
+        let early = request(&local, &[b"k"], rolling(), 2 * MS);
+        let late = request(&local, &[b"k"], rolling(), 5 * MS);
+        assert!(late.join().unwrap(), "refused, its window empty");
+        early.join().unwrap();
+        assert_entry_counts_2049_laps_on(&local, rolling());
+    });
+}
+
+/// The same with a request already counted in the slot, the earlier one adding itself as the
+/// later one empties it: the slot is emptied whichever comes first.
+#[test]
+fn loom_a_slot_is_emptied_under_a_request_counting_in_it() {
+    model(|| {
+        let local = Arc::new(Local::new(FixedState::default()));
+        let two = Rolling {
+            limit: NonZeroU64::new(2).unwrap(),
+            ..rolling()
+        };
+        let mut handles = Handles::new(FixedState::default());
+        assert_eq!(
+            local.decide(&mut handles, &[(b"k", two)], 2 * MS),
+            Decision::Admit
+        );
+        let early = request(&local, &[b"k"], two, 2 * MS);
+        let late = request(&local, &[b"k"], two, 5 * MS);
+        assert!(late.join().unwrap(), "refused, its window empty");
+        early.join().unwrap();
+        assert_entry_counts_2049_laps_on(&local, two);
     });
 }

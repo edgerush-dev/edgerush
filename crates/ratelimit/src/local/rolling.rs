@@ -116,7 +116,7 @@ impl Ring {
     }
 
     /// Empties the entries of the slots from `through` to below `oldest`, which a total has
-    /// just been taken off: each only while it holds what it held, so that a count made since,
+    /// just been taken off: each only while it holds its slot's lap, so that a count made since,
     /// in a later lap that took the entry over, stays. Slots more than a ring before `oldest`
     /// left their entries, at most a ring's, from `through` on.
     fn empty(&self, through: u64, oldest: u64) {
@@ -422,12 +422,21 @@ trait Entry {
         }
     }
 
-    /// One fewer for the slot of `lap` here, if the entry still holds its lap and a count.
+    /// One fewer for the slot of `lap` here, if the entry still holds its lap and a count. Its
+    /// last taken, the entry is emptied, its lap with it: the slot may have left the window
+    /// already, its entry cleared for the last time, and a lap left over no count would read
+    /// as a later one once half the laps an entry tells apart had passed, every request in the
+    /// entry's slots then admitted uncharged.
     fn sub(&self, lap: u64) {
         let lap = Self::tag(lap);
         let mut seen = self.get();
-        while seen >> Self::count_bits() == lap && seen & ((1 << Self::count_bits()) - 1) > 0 {
-            match self.swap_if(seen, seen - 1) {
+        loop {
+            let count = seen & ((1 << Self::count_bits()) - 1);
+            if seen >> Self::count_bits() != lap || count == 0 {
+                return;
+            }
+            let next = if count == 1 { 0 } else { seen - 1 };
+            match self.swap_if(seen, next) {
                 Ok(()) => return,
                 Err(now) => seen = now,
             }
@@ -452,13 +461,17 @@ trait Entry {
         }
     }
 
-    /// Emptied, if it holds the count of the slot of `lap` here and nothing has changed it
-    /// since it was read.
+    /// Emptied, if it holds the count of the slot of `lap` here, and tried again while
+    /// requests held up since before the slot left the window count themselves in it or take
+    /// themselves back: none of them is in the total, and nothing empties the slot again.
     fn clear(&self, lap: u64) {
-        let seen = self.get();
-        if seen != 0 && seen >> Self::count_bits() == Self::tag(lap) {
-            // Lost to a request counted since, the entry keeps it.
-            let _ = self.swap_if(seen, 0);
+        let lap = Self::tag(lap);
+        let mut seen = self.get();
+        while seen != 0 && seen >> Self::count_bits() == lap {
+            match self.swap_if(seen, 0) {
+                Ok(()) => return,
+                Err(now) => seen = now,
+            }
         }
     }
 }
