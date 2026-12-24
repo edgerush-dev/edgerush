@@ -107,7 +107,9 @@ impl Share {
 
 /// The endpoints of one upstream, as a balancer sees them, by position.
 pub trait Candidates {
-    /// How many there are.
+    /// How many there are to pick from. Past them may be some that only a client pinned to
+    /// one is sent to, which no balancer looks at and only [`kept`] is asked of: pods that
+    /// drain.
     fn count(&self) -> usize;
     /// Whether the endpoint at `at` passes its checks, or has none.
     fn serves(&self, at: usize) -> bool;
@@ -302,7 +304,9 @@ pub enum Unkept {
 /// room, but whatever its zone and its slow start, which share out the clients not yet
 /// pinned. One failing its checks is kept while health is ignored, so that checks that are
 /// wrong do not move every client; one set aside, which nothing connects to, never is, since
-/// its clients would otherwise be failed for as long as most of the upstream is down.
+/// its clients would otherwise be failed for as long as most of the upstream is down. Nor is
+/// a pod that drains, past those picked from, once it fails its checks: it is on its way out
+/// whatever becomes of the others, and is not counted among them.
 ///
 /// # Errors
 ///
@@ -311,7 +315,7 @@ pub fn kept(candidates: &impl Candidates, at: usize) -> Result<(), Unkept> {
     if !candidates.serves(at) {
         let endpoints = candidates.count();
         let serving = (0..endpoints).filter(|&at| candidates.serves(at)).count();
-        if candidates.set_aside(at) || !too_few(serving, endpoints) {
+        if at >= endpoints || candidates.set_aside(at) || !too_few(serving, endpoints) {
             return Err(Unkept::NotServing);
         }
     }
@@ -664,6 +668,54 @@ mod tests {
         let aside = failing(&[true, false, true], &[false, false, true]);
         assert_eq!(kept(&aside, 1), Ok(()));
         assert_eq!(kept(&aside, 2), Err(Unkept::NotServing));
+    }
+
+    /// `Endpoints`, of which only the first are picked from: the rest drain.
+    struct Draining {
+        endpoints: Endpoints,
+        taking: usize,
+    }
+
+    impl Candidates for Draining {
+        fn count(&self) -> usize {
+            self.taking
+        }
+        fn serves(&self, at: usize) -> bool {
+            self.endpoints.serves(at)
+        }
+        fn has_room(&self, at: usize) -> bool {
+            self.endpoints.has_room(at)
+        }
+        fn in_flight(&self, at: usize) -> u32 {
+            self.endpoints.in_flight(at)
+        }
+        fn share(&self, at: usize) -> Share {
+            self.endpoints.share(at)
+        }
+    }
+
+    #[test]
+    fn a_pinned_client_is_kept_on_a_draining_pod_only_while_that_serves_with_room() {
+        let draining = |serves: &[bool], taking: usize| Draining {
+            endpoints: Endpoints::with_health(serves),
+            taking,
+        };
+        assert_eq!(kept(&draining(&[true, true], 1), 1), Ok(()));
+        // The others are what they are without it: one serving of two is half.
+        assert_eq!(
+            kept(&draining(&[true, false, true], 2), 1),
+            Err(Unkept::NotServing)
+        );
+        // Checks that fail most are not believed of the others, but are of it.
+        let most = draining(&[true, false, false, false], 3);
+        assert_eq!(kept(&most, 1), Ok(()));
+        assert_eq!(kept(&most, 3), Err(Unkept::NotServing));
+        // With no other left at all.
+        assert_eq!(kept(&draining(&[true], 0), 0), Ok(()));
+        assert_eq!(kept(&draining(&[false], 0), 0), Err(Unkept::NotServing));
+        let mut full = draining(&[true, true], 1);
+        full.endpoints.room[1] = false;
+        assert_eq!(kept(&full, 1), Err(Unkept::Full));
     }
 
     /// `Endpoints`, and which of them the balancer said it passed over.

@@ -13,11 +13,11 @@ use crate::persistence::{Persisting, Pin};
 use crate::routed::Routed;
 use crate::tls::Tls;
 use crate::upstream::balancing::Carry;
-use crate::upstream::destination::{Aside, Destinations, Keys, Retiring, ReuseIdentity};
+use crate::upstream::destination::{Aside, Destinations, Keys, Listed, Retiring, ReuseIdentity};
 use crate::upstream::secure::{Secure, Stores};
 use arc_swap::ArcSwap;
 use edgerush_config::{Compiled, CompiledRateLimiting, MOST_LISTENERS};
-use edgerush_discovery::{Endpoints, SERVICE_NAME_LABEL, Transport, zone_of};
+use edgerush_discovery::{Endpoints, SERVICE_NAME_LABEL, Transport, pods_of, zone_of};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -133,11 +133,47 @@ impl std::fmt::Debug for Beside {
 /// Each upstream's endpoints, by position, and the addresses refused it, by position.
 #[derive(PartialEq, Eq)]
 struct Endpointed {
+    /// Those requests are balanced over, then, for an upstream with session persistence, the
+    /// pods that drain and still serve, for the clients pinned to them alone (03 §6).
     kept: Vec<Vec<SocketAddr>>,
-    /// How many of each upstream's kept endpoints, first, are its zone's, to be preferred
-    /// (03 §6): as many as it has when none is.
+    /// How many of each upstream's kept endpoints, first, requests are balanced over.
+    taking: Vec<usize>,
+    /// How many of those, first, are its zone's, to be preferred (03 §6): as many as there
+    /// are when none is.
     zoned: Vec<usize>,
+    /// How a cookie names each kept endpoint of an upstream with session persistence: none
+    /// for one without.
+    pins: Vec<Vec<Pin>>,
     refused: Vec<Vec<(SocketAddr, Refusal)>>,
+}
+
+/// One upstream's endpoints as they were found, before any is refused.
+struct Gathered<'a> {
+    /// Those preferred first, then the rest of those requests are balanced over, then the
+    /// pods that drain.
+    addresses: Vec<SocketAddr>,
+    /// How many requests are balanced over.
+    taking: usize,
+    /// How many are preferred.
+    preferred: usize,
+    /// Whether they are checked against what is refused.
+    checked: bool,
+    /// The UID of the pod at each address that is one, for an upstream with session
+    /// persistence.
+    pods: BTreeMap<SocketAddr, &'a str>,
+}
+
+impl Gathered<'_> {
+    /// Requests balanced over all of `addresses`, none preferred.
+    fn all_taking(addresses: Vec<SocketAddr>, checked: bool) -> Self {
+        Self {
+            taking: addresses.len(),
+            addresses,
+            preferred: 0,
+            checked,
+            pods: BTreeMap::new(),
+        }
+    }
 }
 
 /// A namespace's EndpointSlices by the Service each is labelled with, so that an upstream's
@@ -178,7 +214,8 @@ fn by_service(slices: &[EndpointSlice]) -> ByService {
 /// config lists is the operator's, and kept whatever it is.
 ///
 /// A discovered upstream's endpoints hinted for the data plane's zone, if it has found its
-/// zone and they are to be preferred, come first.
+/// zone and they are to be preferred, come first; and last, where it has session persistence,
+/// its pods that drain beside others that are ready.
 fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
     let Found {
         discovered,
@@ -189,9 +226,7 @@ fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
         let slices = discovered.get(&own.namespace)?.get(&own.service)?;
         zone_of(&own.namespace, &own.service, slices, &denied.own)
     });
-    // Each upstream's addresses, those preferred first, how many those are, and whether
-    // they are checked.
-    let all: Vec<(Vec<SocketAddr>, usize, bool)> = config
+    let all: Vec<Gathered<'_>> = config
         .upstreams()
         .iter()
         .map(|upstream| match (&upstream.discovery, &upstream.dns) {
@@ -202,11 +237,11 @@ fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
                     edgerush_config::UpstreamProtocol::Http1
                     | edgerush_config::UpstreamProtocol::Http2 => Transport::Tcp,
                 };
-                let endpoints = discovered
+                let slices = discovered
                     .get(&service.namespace)
                     .and_then(|services| services.get(&service.service))
-                    .map(|slices| Endpoints::of_over(service, slices, transport))
-                    .unwrap_or_default();
+                    .map_or(&[][..], |slices| slices);
+                let endpoints = Endpoints::of_over(service, slices, transport);
                 let preferred = zone
                     .and_then(|zone| endpoints.for_zone(zone))
                     .unwrap_or_default();
@@ -214,8 +249,24 @@ fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
                     .in_use()
                     .iter()
                     .filter(|address| !preferred.contains(address));
-                let addresses: Vec<SocketAddr> = preferred.iter().chain(rest).copied().collect();
-                (addresses, preferred.len(), true)
+                let mut addresses: Vec<SocketAddr> =
+                    preferred.iter().chain(rest).copied().collect();
+                let taking = addresses.len();
+                let mut pods = BTreeMap::new();
+                if upstream.session_persistence.is_some() {
+                    // While none is ready these are the ones in use, and here already.
+                    if !endpoints.ready().is_empty() {
+                        addresses.extend(endpoints.terminating());
+                    }
+                    pods = pods_of(service, slices, transport);
+                }
+                Gathered {
+                    addresses,
+                    taking,
+                    preferred: preferred.len(),
+                    checked: true,
+                    pods,
+                }
             }
             (None, Some(name)) => {
                 let addresses: Vec<SocketAddr> = named
@@ -227,26 +278,36 @@ fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
                             .collect()
                     })
                     .unwrap_or_default();
-                (addresses, 0, true)
+                Gathered::all_taking(addresses, true)
             }
-            (None, None) => (upstream.endpoints.clone(), 0, false),
+            (None, None) => Gathered::all_taking(upstream.endpoints.clone(), false),
         })
         .collect();
     let mut endpointed = Endpointed {
         kept: Vec::with_capacity(all.len()),
+        taking: Vec::with_capacity(all.len()),
         zoned: Vec::with_capacity(all.len()),
+        pins: Vec::with_capacity(all.len()),
         refused: Vec::with_capacity(all.len()),
     };
-    for (addresses, preferred, checked) in all {
+    for (gathered, upstream) in all.into_iter().zip(config.upstreams()) {
+        let Gathered {
+            addresses,
+            taking: found_taking,
+            preferred,
+            checked,
+            pods,
+        } = gathered;
         let mut kept = Vec::with_capacity(addresses.len());
         let mut refused = Vec::new();
-        let mut zoned = 0;
+        let (mut taking, mut zoned) = (0, 0);
         // Unrestricted, by the experimental switch, nothing is checked.
         let checked = checked && !config.data_plane().unrestricted_egress;
         for (at, address) in addresses.into_iter().enumerate() {
             match denied.refusal(address.ip()).filter(|_| checked) {
                 Some(why) => refused.push((address, why)),
                 None => {
+                    taking += usize::from(at < found_taking);
                     zoned += usize::from(at < preferred);
                     kept.push(address);
                 }
@@ -255,7 +316,16 @@ fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
         // None of the zone's kept, or all of them the zone's: none is preferred.
         endpointed
             .zoned
-            .push(if zoned == 0 { kept.len() } else { zoned });
+            .push(if zoned == 0 { taking } else { zoned });
+        endpointed.taking.push(taking);
+        let pin = |address: &SocketAddr| match pods.get(address) {
+            Some(uid) => Pin::of_pod(uid),
+            None => Pin::of_address(*address),
+        };
+        endpointed.pins.push(match upstream.session_persistence {
+            Some(_) => kept.iter().map(pin).collect(),
+            None => Vec::new(),
+        });
         endpointed.kept.push(kept);
         endpointed.refused.push(refused);
     }
@@ -323,7 +393,9 @@ impl Snapshot {
         };
         let Endpointed {
             kept: resolved,
+            taking,
             zoned,
+            pins,
             refused,
         } = resolved(&config, found);
         let endpoints = resolved
@@ -415,8 +487,11 @@ impl Snapshot {
             previous.map_or(&nothing_yet, |previous| &previous.destinations);
         let (destinations, retiring) = Destinations::prepare(
             &config,
-            &resolved,
-            &refused,
+            Listed {
+                endpoints: &resolved,
+                taking: &taking,
+                refused: &refused,
+            },
             previous_destinations,
             keys,
             &secure,
@@ -430,11 +505,10 @@ impl Snapshot {
         let persisting = config
             .upstreams()
             .iter()
-            .zip(&resolved)
-            .map(|(upstream, addresses)| {
-                let pins = || addresses.iter().copied().map(Pin::of_address).collect();
+            .zip(pins)
+            .map(|(upstream, pins)| {
                 let persistence = upstream.session_persistence.as_ref()?;
-                Some(Arc::new(Persisting::new(persistence, pins())))
+                Some(Arc::new(Persisting::new(persistence, pins)))
             })
             .collect();
         let carried = previous.map_or_else(
@@ -1218,10 +1292,13 @@ impl Proxy {
             .iter()
             .enumerate()
             .map(|(position, upstream)| {
+                // Of those requests are balanced over: a pod that drains is shown apart.
+                let taking = snapshot.destinations.taking(position);
                 let destinations = snapshot.destinations.of(position);
                 let count = |which: fn(&ReuseIdentity) -> bool| {
                     destinations
                         .iter()
+                        .take(taking)
                         .filter(|destination| which(destination))
                         .count()
                 };
@@ -1269,13 +1346,18 @@ impl Proxy {
             })
             .collect();
         scrape.push_str(&self.metrics.render_protected(&protected));
-        let persisting: Vec<(&str, usize)> = snapshot
+        let persisting: Vec<(&str, usize, usize)> = snapshot
             .config
             .upstreams()
             .iter()
             .zip(&snapshot.upstream_slots)
-            .filter(|(upstream, _)| upstream.session_persistence.is_some())
-            .map(|(upstream, slot)| (upstream.name.as_str(), *slot))
+            .enumerate()
+            .filter(|(_, (upstream, _))| upstream.session_persistence.is_some())
+            .map(|(position, (upstream, slot))| {
+                let destinations = &snapshot.destinations;
+                let draining = destinations.of(position).len() - destinations.taking(position);
+                (upstream.name.as_str(), *slot, draining)
+            })
             .collect();
         scrape.push_str(&self.metrics.render_persisting(&persisting));
         // Only a config that enforces limits shows them.

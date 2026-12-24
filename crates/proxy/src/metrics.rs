@@ -1823,12 +1823,27 @@ impl Metrics {
     }
 
     /// The scrape's session persistence, for `upstreams`, those of the current config that
-    /// have it, each with the slot it has: a scrape without any shows none of it. Upstreams
-    /// that share a series are shown once.
-    pub(crate) fn render_persisting(&self, upstreams: &[(&str, usize)]) -> String {
+    /// have it, each with the slot it has and how many of its pods drain: a scrape without
+    /// any shows none of it. Upstreams that share a series are shown once, their pods summed.
+    pub(crate) fn render_persisting(&self, upstreams: &[(&str, usize, usize)]) -> String {
         let mut scrape = Exposition::new();
         if upstreams.is_empty() {
             return scrape.finish();
+        }
+        let name = "edgerush_upstream_draining_endpoints";
+        let help = "Endpoints whose pods are terminating and still serve, kept for the clients \
+                    pinned to them alone.";
+        scrape.family(name, Kind::Gauge, help);
+        let mut unnamed = None;
+        for (upstream, slot, draining) in upstreams {
+            if *slot == OVERFLOW_SLOT {
+                *unnamed.get_or_insert(0) += *draining as u64;
+            } else {
+                scrape.sample(name, &[("upstream", *upstream)], *draining as u64);
+            }
+        }
+        if let Some(draining) = unnamed {
+            scrape.sample(name, &[("upstream", OVERFLOW_NAME)], draining);
         }
         let name = "edgerush_upstream_session_persistence_total";
         let help = "Requests sent to the upstream, by whether each was kept on the endpoint its \
@@ -1836,7 +1851,7 @@ impl Metrics {
                     because the endpoint is gone, does not serve, or is full.";
         scrape.family(name, Kind::Counter, help);
         let mut shared = false;
-        for (upstream, slot) in upstreams {
+        for (upstream, slot, _) in upstreams {
             let upstream = if *slot == OVERFLOW_SLOT {
                 if std::mem::replace(&mut shared, true) {
                     continue;

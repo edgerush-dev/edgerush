@@ -947,11 +947,12 @@ struct Snapshot {
     /// By slot: where this config has the listener of that name, if it has one. No request
     /// looks a listener up by its name.
     listeners: Vec<Option<usize>>,
-    /// By position of the upstream, then of the endpoint: where to connect, in the form a
-    /// request target takes, made once so that no request formats an address.
+    /// By position of the upstream, then of the endpoint, those requests are balanced over
+    /// before the pods that drain: where to connect, in the form a request target takes, made
+    /// once so that no request formats an address.
     endpoints: Vec<Vec<Authority>>,
     /// By position of the upstream: how many of its endpoints, first, are the data plane's
-    /// zone's, to be preferred (03 §6); as many as it has when none is.
+    /// zone's, to be preferred (03 §6); as many as requests are balanced over when none is.
     zoned: Vec<usize>,
     /// By position of the upstream: the addresses discovered or resolved for it that are
     /// not sent to, and why (03 §6).
