@@ -248,8 +248,7 @@ fn the_table_claims_the_gateway_http_profiles_core() {
 #[test]
 fn the_table_claims_the_gateway_http_extended_features_that_pass() {
     // Each passes every test the suite has of it in GATEWAY-HTTP (#446); those that fail
-    // stay out until their issues are settled (#475-#479), as do those the suite has no
-    // test of.
+    // stay out, as do those the suite has no test of.
     for extended in [
         "GatewayAddressEmpty",
         "GatewayBackendClientCertificate",
@@ -306,6 +305,13 @@ fn the_table_claims_backend_tls_policies() {
     for feature in ["BackendTLSPolicy", "BackendTLSPolicySANValidation"] {
         assert!(SUPPORTED_FEATURES.contains(&feature), "{feature}");
     }
+}
+
+#[test]
+fn the_table_claims_listener_sets() {
+    // Every test of theirs passes, in all five profiles; without the claim the suite would
+    // skip them.
+    assert!(SUPPORTED_FEATURES.contains(&"ListenerSet"));
 }
 
 #[test]
