@@ -50,6 +50,7 @@ use super::{
 use crate::chunked::{self, MinHeap};
 use crate::cutoff::{self, Count, First, Lately, Places};
 use crate::local::HANDLE_PARTS;
+use crate::tables::{HANDLES_SHARE, shrink};
 use edgerush_memory::mimalloc::{allocation, arc, table, vec};
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry as Slot;
@@ -161,9 +162,12 @@ pub struct Registry<S> {
     scan: AtomicBool,
     /// What keys share, by contract: read when an entry is made.
     terms: RwLock<HashMap<Contract, Arc<Terms>>>,
-    /// What the tables of handles take, its shards' and its workers' ([`Handles`]), as mimalloc
-    /// allocates them: added to as they grow, and given back as a worker's handles go.
-    tables: AtomicU64,
+    /// What its shards' tables take, as mimalloc allocates them: kept as they grow and shrink.
+    shard_tables: AtomicU64,
+    /// The same for the tables of its workers' handles ([`Handles`]), all together.
+    handle_tables: AtomicU64,
+    /// The most those may take: past it, workers let go of handles ([`HANDLES_SHARE`]).
+    most_handles: AtomicU64,
 }
 
 impl<S: BuildHasher + Default> Default for Registry<S> {
@@ -179,16 +183,18 @@ impl<S: BuildHasher> Registry<S> {
             shards: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
             scan: AtomicBool::new(false),
             terms: RwLock::new(HashMap::new()),
-            tables: AtomicU64::new(0),
+            shard_tables: AtomicU64::new(0),
+            handle_tables: AtomicU64::new(0),
+            most_handles: AtomicU64::new(u64::MAX),
         }
     }
 
     /// What the tables of handles take, as mimalloc allocates them: its shards', and those of
-    /// the workers' handles made on it. A table grows by doubling and never shrinks, so this
-    /// falls only as a worker's handles go.
+    /// the workers' handles made on it. A table grows by doubling, and shrinks once keys going
+    /// leave it at most a quarter full.
     #[must_use]
     pub fn tables(&self) -> u64 {
-        self.tables.load(Ordering::Relaxed)
+        self.shard_tables.load(Ordering::Relaxed) + self.handle_tables.load(Ordering::Relaxed)
     }
 
     /// Holds `handle`, its key's hash `hash`, in `shard`, one of its own under its lock,
@@ -208,10 +214,10 @@ impl<S: BuildHasher> Registry<S> {
                 room.insert(handle);
             }
         }
-        // A table only grows: never less than it was.
+        // Holding one more never shrinks a table: never less than it was.
         let grown = table(shard.allocation_size()) - before;
         if grown > 0 {
-            self.tables.fetch_add(grown, Ordering::Relaxed);
+            self.shard_tables.fetch_add(grown, Ordering::Relaxed);
         }
     }
 
@@ -353,6 +359,11 @@ impl<S: BuildHasher> Registry<S> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Ok(held) = shard.find_entry(hash, |held| Arc::ptr_eq(&held.0, entry)) {
             held.remove();
+            let shrunk = shrink(&mut shard, |held| self.hasher.hash_one(&*held.0.key));
+            if shrunk > 0 {
+                // Under the lock its growth was counted under, so never taken off before it.
+                self.shard_tables.fetch_sub(shrunk, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -366,7 +377,7 @@ const HANDLE_PART_SHIFT: u32 = 40;
 /// to closed entries a part at a time ([`Self::prune_next`]), so that those the process let
 /// go of are freed a little at a time rather than all at once, and no one table of them
 /// all doubles at once (#602). What their tables take is counted in the process's registry
-/// ([`Registry::tables`]) as they grow, and given back when they go.
+/// ([`Registry::tables`]) as they grow and shrink, and given back when they go.
 pub struct Handles<S> {
     parts: Box<[HashTable<Handle>]>,
     hasher: S,
@@ -423,31 +434,65 @@ impl<S: BuildHasher> Handles<S> {
                 self.len += 1;
             }
         }
-        // A table only grows: never less than it was.
+        // Holding one more never shrinks a table: never less than it was.
         let grown = table(part.allocation_size()) - before;
         if grown > 0 {
-            self.registry.tables.fetch_add(grown, Ordering::Relaxed);
+            self.registry
+                .handle_tables
+                .fetch_add(grown, Ordering::Relaxed);
             self.counted += grown;
+        }
+    }
+
+    /// Its tables take `bytes` less than they did.
+    fn given_back(&mut self, bytes: u64) {
+        if bytes > 0 {
+            self.registry
+                .handle_tables
+                .fetch_sub(bytes, Ordering::Relaxed);
+            self.counted -= bytes;
         }
     }
 
     /// Keeps only the handles `keep` takes.
     pub fn retain(&mut self, mut keep: impl FnMut(&Handle) -> bool) {
-        for part in &mut self.parts {
-            part.retain(|held| keep(held));
+        for part in 0..HANDLE_PARTS {
+            self.retain_part(part, &mut keep);
         }
-        self.len = self.parts.iter().map(HashTable::len).sum();
+    }
+
+    /// Keeps only the handles `keep` takes in part `part`, its table shrunk if few are left.
+    fn retain_part(&mut self, part: usize, mut keep: impl FnMut(&Handle) -> bool) {
+        let hasher = &self.hasher;
+        let part = &mut self.parts[part];
+        let before = part.len();
+        part.retain(|held| keep(held));
+        self.len -= before - part.len();
+        let shrunk = shrink(part, |held| hasher.hash_one(&*held.0.key));
+        self.given_back(shrunk);
+    }
+
+    /// Lets go of every handle in part `part`, and of its table.
+    fn clear_part(&mut self, part: usize) {
+        let gone = std::mem::replace(&mut self.parts[part], HashTable::new());
+        self.len -= gone.len();
+        self.given_back(table(gone.allocation_size()));
     }
 
     /// Lets go of the handles to closed entries in the next of its parts in turn: taken
     /// [`HANDLE_PARTS`] times a second, every handle to an entry its process let go of goes
     /// within a second, a part's worth at a time — the second the process's eviction leaves
-    /// room for (06 §8).
+    /// room for (06 §8). With the workers' tables together past a quarter of the cap, it lets
+    /// go of every handle in the part instead, each found again in the registry as its key is
+    /// next asked for.
     pub fn prune_next(&mut self) {
-        let part = &mut self.parts[self.next_part];
-        let before = part.len();
-        part.retain(|held| !held.0.closed());
-        self.len -= before - part.len();
+        let part = self.next_part;
+        let most = self.registry.most_handles.load(Ordering::Relaxed);
+        if self.registry.handle_tables.load(Ordering::Relaxed) > most {
+            self.clear_part(part);
+        } else {
+            self.retain_part(part, |held| !held.0.closed());
+        }
         self.next_part = (self.next_part + 1) % HANDLE_PARTS;
     }
 
@@ -468,7 +513,7 @@ impl<S> Drop for Handles<S> {
     /// Its table goes with it: no longer counted.
     fn drop(&mut self) {
         self.registry
-            .tables
+            .handle_tables
             .fetch_sub(self.counted, Ordering::Relaxed);
     }
 }
@@ -1709,6 +1754,9 @@ impl<S: BuildHasher + Clone, R: Routing> Participant<S, R> {
     /// As `DataPlane::set_capacity`: the bytes its keys may hold, entries included.
     pub fn set_capacity(&mut self, bytes: u64) {
         self.capacity = bytes;
+        self.registry
+            .most_handles
+            .store(bytes / HANDLES_SHARE, Ordering::Relaxed);
     }
 
     /// The bytes its keys take in memory: each key's entry ([`entry_bytes`]) and its list of

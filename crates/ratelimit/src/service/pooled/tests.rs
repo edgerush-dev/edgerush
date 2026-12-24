@@ -48,6 +48,27 @@ fn kept_bytes(key: &[u8]) -> u64 {
     Participant::<FixedState, Pods>::key_bytes(key)
 }
 
+/// What the tables of `participant` and of `workers`, all those made on it, take, a walk over
+/// every one: as it counts them, which this holds it to.
+#[track_caller]
+fn tables(participant: &Participant<FixedState, Pods>, workers: &[Handles<FixedState>]) -> u64 {
+    let registry = participant.registry();
+    let shards = registry
+        .shards
+        .iter()
+        .map(|shard| shard.read().unwrap().allocation_size());
+    let handles = workers.iter().flat_map(|worker| &worker.parts);
+    let keys = participant.keys.shards().iter();
+    let walked: u64 = shards
+        .chain(handles.map(HashTable::allocation_size))
+        .chain(keys.map(HashTable::allocation_size))
+        .map(table)
+        .sum::<u64>()
+        + participant.polls_after.bytes();
+    assert_eq!(participant.tables(), walked, "counted as they are");
+    walked
+}
+
 /// What its keys' lists of unacknowledged reports take, a walk over every key.
 fn lists(participant: &Participant<FixedState, Pods>) -> u64 {
     let keys = participant.keys.sampled(1);
@@ -1176,7 +1197,7 @@ fn a_worker_finds_the_pods_entry_without_asking() {
 }
 
 /// The handles to a key's entry count as their tables are allocated: the registry's shard
-/// and a worker's set as each grows, a worker's given back when its handles go — so that a
+/// and a worker's set as each grows, given back as the handles in them go — so that a
 /// process's cap bounds its workers' handles too, and counts only those of workers that
 /// met the key. They find an entry by its key without a copy of it. The participant's
 /// tables hold the first chunk of its polls' times besides, from the start.
@@ -1220,13 +1241,11 @@ fn handles_count_as_their_tables_are_allocated() {
     );
     assert_eq!(participant.holding(), before + grown);
     handles.retain(|_| false);
-    assert_eq!(
-        participant.holding(),
-        before + grown,
-        "a table keeps its room"
-    );
-    drop(handles);
     assert_eq!(participant.holding(), before, "given back as they go");
+    handles.replace(Handle::new(entry));
+    assert_eq!(participant.holding(), before + shard);
+    drop(handles);
+    assert_eq!(participant.holding(), before, "and with the worker's set");
     assert_eq!(size_of::<Handle>(), size_of::<usize>(), "a pointer, no key");
 }
 
@@ -2483,8 +2502,8 @@ fn a_key_evicted_for_capacity_is_freed_at_once() {
     assert_eq!(participant.key_count(), 0);
     assert_eq!(
         participant.holding(),
-        participant.tables(),
-        "the tables keep their room"
+        participant.polls_after.bytes(),
+        "the polls' first chunk alone"
     );
     assert!(held.iter().all(|entry| entry.upgrade().is_none()), "freed");
     assert!(participant.evictions.is_empty());
@@ -2514,15 +2533,12 @@ fn entries_evicted_and_still_held_are_not_evicted_for_again() {
     participant.on_cycle(CYCLE);
     let _ = participant.take_outgoing();
     let each = kept_bytes(&name(0));
-    let tables = participant.tables();
-    participant.set_capacity(tables + 7 * each);
+    let cap = participant.tables() + 7 * each;
+    participant.set_capacity(cap);
     participant.on_cycle(2 * CYCLE);
     let kept = participant.key_count();
     assert!((1..10).contains(&kept), "{kept} kept");
-    assert!(
-        participant.holding() > tables + 7 * each,
-        "past the cap with those held"
-    );
+    assert!(participant.holding() > cap, "past the cap with those held");
     // Within the keys' refill time, so that none goes idle meanwhile.
     for cycle in 3..15 {
         participant.on_cycle(cycle * CYCLE);
@@ -2531,7 +2547,9 @@ fn entries_evicted_and_still_held_are_not_evicted_for_again() {
     }
     handles.retain(|held| !held.entry().closed());
     participant.on_cycle(15 * CYCLE);
-    assert_eq!(participant.holding(), tables + kept as u64 * each);
+    let workers = [handles];
+    let left = tables(&participant, &workers);
+    assert_eq!(participant.holding(), left + kept as u64 * each);
 }
 
 /// A worker's handles let go of those to closed entries a part at a time: each of its parts
@@ -2576,6 +2594,57 @@ fn handles_to_closed_entries_go_a_part_at_a_time() {
     );
 }
 
+/// Past their share of the cap, the workers' tables are given back by letting go of handles
+/// to live entries, a part at a time, and no count with them: each is found again in the
+/// registry, the same entry. Within the share, a worker keeps its handles.
+#[test]
+fn handles_past_their_share_of_the_cap_go_and_no_entry_with_them() {
+    let mut participant = participant();
+    let c = contract(100, 10);
+    let registry = participant.registry();
+    let mut workers: Vec<_> = (0..4)
+        .map(|_| Handles::new(participant.registry(), FixedState::default()))
+        .collect();
+    let keys: Vec<Vec<u8>> = (0..2_000).map(|n| format!("k{n}").into_bytes()).collect();
+    for key in &keys {
+        participant.ensure(key, c, 0);
+        for worker in &mut workers {
+            worker.replace(Handle::new(registry.find(key, c).unwrap()));
+        }
+    }
+    let taken = |workers: &[Handles<FixedState>]| workers.iter().map(|w| w.counted).sum::<u64>();
+    let full = taken(&workers);
+    participant.set_capacity(full * HANDLES_SHARE);
+    workers[0].prune_next();
+    assert_eq!(workers[0].len(), keys.len(), "within the share");
+    participant.set_capacity((full - 1) * HANDLES_SHARE);
+    workers[0].prune_next();
+    let left = workers[0].len();
+    assert!(
+        left < keys.len() && left > keys.len() - keys.len() / 32,
+        "one part let go, of about a 64th: {left} left"
+    );
+    // A cap half what would hold them all: they go until the share is met, no further.
+    participant.set_capacity(full * HANDLES_SHARE / 2);
+    for _ in 0..HANDLE_PARTS {
+        for worker in &mut workers {
+            worker.prune_next();
+        }
+    }
+    let after = taken(&workers);
+    assert!(after <= full / 2 && after > full / 3, "{after} of {full}");
+    tables(&participant, &workers);
+    assert_eq!(participant.key_count(), keys.len());
+    for key in &keys {
+        let entry = registry.find(key, c).expect("kept");
+        let held = workers.iter().filter_map(|worker| worker.get(key));
+        assert!(
+            held.into_iter()
+                .all(|held| Arc::ptr_eq(held.entry(), &entry))
+        );
+    }
+}
+
 /// The participant's keys are held in shards, each counted as its table grows: what they
 /// take is what their tables allocate, spread over many.
 #[test]
@@ -2615,11 +2684,10 @@ fn an_entry_evicted_for_capacity_counts_until_the_workers_let_go() {
         handles.replace(Handle::new(entry));
         participant.on_cycle(CYCLE);
         let _ = participant.take_outgoing();
-        let tables = participant.tables();
         participant.set_capacity(1);
         participant.on_cycle(2 * CYCLE);
         assert_eq!(participant.key_count(), 0, "evicted");
-        let counted = tables + entry_bytes(b"k") + participant.gone.bytes();
+        let counted = participant.tables() + entry_bytes(b"k") + participant.gone.bytes();
         assert_eq!(participant.holding(), counted, "held by the worker");
         participant.on_cycle(3 * CYCLE);
         assert!(held.upgrade().is_some());
@@ -2627,7 +2695,8 @@ fn an_entry_evicted_for_capacity_counts_until_the_workers_let_go() {
         handles.retain(|held| !held.entry().closed());
         participant.on_cycle(4 * CYCLE);
         assert!(held.upgrade().is_none(), "scheduled: {scheduled}: freed");
-        assert_eq!(participant.holding(), tables, "scheduled: {scheduled}");
+        let left = participant.polls_after.bytes();
+        assert_eq!(participant.holding(), left, "scheduled: {scheduled}");
     }
 }
 
@@ -2644,7 +2713,6 @@ fn an_idle_entry_evicted_counts_until_the_workers_let_go() {
         let _ = participant.take_outgoing();
         let entry = participant.entries(&[(b"k", c)]).remove(0);
         let held = Arc::downgrade(&entry);
-        let tables = participant.tables();
         let mut at = CYCLE;
         while participant.key_count() > 0 && at < 2_000 * MS {
             at += CYCLE;
@@ -2654,13 +2722,14 @@ fn an_idle_entry_evicted_counts_until_the_workers_let_go() {
         assert_eq!(participant.key_count(), 0, "scheduled: {scheduled}: idle");
         assert_eq!(
             participant.holding(),
-            tables + entry_bytes(b"k") + participant.gone.bytes(),
+            participant.tables() + entry_bytes(b"k") + participant.gone.bytes(),
             "scheduled: {scheduled}: held"
         );
         drop(entry);
         participant.on_cycle(at + CYCLE);
         assert!(held.upgrade().is_none(), "scheduled: {scheduled}: freed");
-        assert_eq!(participant.holding(), tables, "scheduled: {scheduled}");
+        let left = participant.polls_after.bytes();
+        assert_eq!(participant.holding(), left, "scheduled: {scheduled}");
     }
 }
 
@@ -2953,8 +3022,8 @@ fn a_replaced_entry_stops_counting_when_its_time_comes() {
     assert_eq!(participant.key_count(), 0, "the new one idle too");
     assert_eq!(
         participant.holding(),
-        participant.tables(),
-        "the tables keep their room"
+        participant.polls_after.bytes(),
+        "the polls' first chunk alone"
     );
     assert!(participant.evictions.is_empty());
 }
@@ -3517,11 +3586,10 @@ fn a_participant_past_its_capacity_evicts_the_least_recently_used() {
         settle(&mut participant, &mut pod, now);
     }
     let each = kept_bytes(&keys[0]);
-    // The tables keep their room whatever is evicted: a cap whose nine tenths hold them and
-    // two keys and a half.
-    let tables = participant.tables();
-    assert_eq!(participant.holding(), tables + 5 * each);
-    participant.set_capacity((tables + 2 * each + each / 2) * 10 / 9);
+    // A cap whose nine tenths hold the tables and two keys and a half.
+    let full = tables(&participant, &[]);
+    assert_eq!(participant.holding(), full + 5 * each);
+    participant.set_capacity((full + 2 * each + each / 2) * 10 / 9);
     participant.on_cycle(5 * MS);
     let kept = |participant: &Participant<FixedState, Pods>| -> Vec<bool> {
         keys.iter()
@@ -3529,7 +3597,9 @@ fn a_participant_past_its_capacity_evicts_the_least_recently_used() {
             .collect()
     };
     assert_eq!(kept(&participant), [false, false, false, true, true]);
-    assert_eq!(participant.holding(), tables + 2 * each);
+    let left = tables(&participant, &[]);
+    assert!(left < full, "those of the keys evicted given back");
+    assert_eq!(participant.holding(), left + 2 * each);
     assert_eq!(participant.evicted(), 3);
     assert_eq!(participant.forgiven(), 0, "nothing outstanding");
     // The newest has two hits not yet acknowledged: room for less than one, and it goes,
@@ -3545,7 +3615,11 @@ fn a_participant_past_its_capacity_evicts_the_least_recently_used() {
     assert_eq!(kept(&participant), [false; 5]);
     assert_eq!(participant.evicted(), 5);
     assert_eq!(participant.forgiven(), 2);
-    assert_eq!(participant.holding(), tables, "the tables' room alone");
+    assert_eq!(
+        participant.holding(),
+        participant.polls_after.bytes(),
+        "the polls' first chunk alone"
+    );
 }
 
 /// `clients` asking five times a second each at random, at twice their limit, their keys
@@ -3641,6 +3715,98 @@ fn a_flood_of_new_keys_does_not_evict_the_clients_in_use() {
     let (_, peak, admitted) = past_the_cap(4_000, 50, 80);
     assert!(peak < 1.5, "{peak:.2} of the cap held");
     assert!(admitted < 1.2, "{admitted:.2} of the limits admitted");
+}
+
+/// New keys whose clients reach every worker, for ten seconds, and then clients at ten times
+/// their limit: no cycle evicts every key, during or after, and the clients are held to their
+/// limit. The tables alone once took nine tenths of the cap and never shrank, so that every
+/// cycle evicted every key from then on and nothing was limited.
+#[test]
+fn a_flood_of_keys_met_by_every_worker_leaves_the_rest_limited() {
+    let mut participant = one_in_flight();
+    participant.set_scheduled(true);
+    participant.set_capacity(4 << 20);
+    let mut pod = Owner::new(0, CYCLE);
+    pod.set_life(1);
+    let registry = participant.registry();
+    let mut workers: Vec<_> = (0..32)
+        .map(|_| Handles::new(participant.registry(), FixedState::default()))
+        .collect();
+    let c = Contract {
+        limit: NonZeroU64::new(60).unwrap(),
+        window: NonZeroU64::new(60_000 * MS).unwrap(),
+        burst: NonZeroU64::new(60).unwrap(),
+    };
+    // A worker's request, as the proxy decides it: a key it holds no live handle to found in
+    // the registry or made there.
+    let ask = |participant: &mut Participant<FixedState, Pods>,
+               handles: &mut Handles<FixedState>,
+               key: &str,
+               now: u64| {
+        let key = key.as_bytes();
+        let live = handles.get(key).map(|held| Arc::clone(held.entry()));
+        let entry = live.filter(|entry| !entry.closed()).unwrap_or_else(|| {
+            let (entry, made) = registry.find_or_make(key, c, CYCLE, now).unwrap();
+            if made {
+                participant.adopt(Arc::clone(&entry));
+            }
+            handles.replace(Handle::new(Arc::clone(&entry)));
+            entry
+        });
+        let outcome = decide(&[&entry], now);
+        if outcome.signal != 0 {
+            participant.on_signals([entry]);
+        }
+        outcome.local == Local::Admit
+    };
+    // The workers' turns over a cycle, and the cycle: whether it evicted every key.
+    let mut turn = |participant: &mut Participant<FixedState, Pods>,
+                    workers: &mut Vec<Handles<FixedState>>,
+                    tick: u64| {
+        if tick % 25 < 16 {
+            for worker in workers {
+                worker.prune_next();
+            }
+        }
+        let (held, before) = (participant.key_count() as u64, participant.evicted());
+        participant.on_cycle(tick * CYCLE);
+        for (_, exchange, batch) in participant.take_exchanges() {
+            let answers = pod.on_batch(in_order(batch), tick * CYCLE);
+            participant.on_answers_to(exchange, answers, tick * CYCLE);
+        }
+        held > 0 && participant.evicted() - before >= held
+    };
+    for tick in 1..=1_000 {
+        for n in 0..16 {
+            let name = format!("new-{tick}-{n}");
+            for worker in &mut workers {
+                ask(&mut participant, worker, &name, tick * CYCLE);
+            }
+        }
+        assert!(
+            !turn(&mut participant, &mut workers, tick),
+            "every key evicted at cycle {tick}"
+        );
+    }
+    assert!(participant.evicted() > 0, "past the cap");
+    let (clients, seconds) = (2_000, 10);
+    let mut admitted = 0;
+    for tick in 1_001..=1_000 + seconds * 100 {
+        for client in (0..clients).filter(|client| (client + tick) % 10 == 0) {
+            let worker = usize::try_from((client + tick) / 10 % 32).unwrap();
+            let name = format!("client-{client}");
+            let worker = &mut workers[worker];
+            admitted += u64::from(ask(&mut participant, worker, &name, tick * CYCLE));
+        }
+        assert!(
+            !turn(&mut participant, &mut workers, tick),
+            "every key evicted at cycle {tick}"
+        );
+    }
+    tables(&participant, &workers);
+    // The slack lets one more through than the bucket refills to.
+    let limit = clients * (60 + seconds + 1);
+    assert!(admitted <= limit, "{admitted} admitted of {limit}");
 }
 
 /// With many keys, a participant finds where eviction stops from a sample of its shards,

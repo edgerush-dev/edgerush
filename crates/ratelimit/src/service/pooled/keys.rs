@@ -14,6 +14,7 @@
 //! in each slot took more than the keys' entries, and a cap held a third fewer keys (#613).
 
 use super::Tracked;
+use crate::tables::shrink;
 use edgerush_memory::mimalloc::{allocation, table};
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
@@ -42,8 +43,8 @@ pub(super) struct Keys<S, P, K> {
     hasher: S,
     shards: Box<[Shard<P, K>]>,
     len: usize,
-    /// What the shards' tables take, as mimalloc allocates them: kept as they grow, which they
-    /// do only as keys come in, never shrinking as keys go.
+    /// What the shards' tables take, as mimalloc allocates them: kept as they grow, as keys
+    /// come in, and shrink, as keys go.
     bytes: u64,
 }
 
@@ -100,11 +101,15 @@ impl<S: BuildHasher, P, K> Keys<S, P, K> {
 
     pub(super) fn remove(&mut self, key: &[u8]) -> Option<Tracked<P, K>> {
         let hash = self.hash(key);
-        let found = self.shards[Self::shard(hash)]
+        let hasher = &self.hasher;
+        let shard = &mut self.shards[Self::shard(hash)];
+        let found = shard
             .find_entry(hash, |tracked| *tracked.entry.key == *key)
             .ok()?;
+        let (tracked, _) = found.remove();
         self.len -= 1;
-        Some(*found.remove().0)
+        self.bytes -= shrink(shard, |held| self::hash(hasher, &held.entry.key));
+        Some(*tracked)
     }
 
     /// Keeps `tracked`, in place of what it held for the key if anything, counting what its
@@ -125,7 +130,7 @@ impl<S: BuildHasher, P, K> Keys<S, P, K> {
                 self.len += 1;
             }
         }
-        // A table only grows: never less than it was.
+        // Holding one more never shrinks a table: never less than it was.
         self.bytes += table(shard.allocation_size()) - before;
     }
 
@@ -176,11 +181,14 @@ impl<S: BuildHasher, P, K> Keys<S, P, K> {
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&mut Tracked<P, K>) -> bool) {
+        let hasher = &self.hasher;
         for shard in &mut self.shards {
+            // An empty one was shrunk to nothing as its last key went.
             if !shard.is_empty() {
                 let before = shard.len();
                 shard.retain(|tracked| keep(tracked));
                 self.len -= before - shard.len();
+                self.bytes -= shrink(shard, |held| hash(hasher, &held.entry.key));
             }
         }
     }

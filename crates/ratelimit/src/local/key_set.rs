@@ -9,11 +9,11 @@
 //! decision.
 //!
 //! As keys go, a table left at most a quarter full shrinks, so that what a flood of keys grew
-//! is given back: a process's tables count toward its cap, and those that never shrank came to
-//! pass it alone.
+//! is given back (`tables`).
 
 use super::Key;
 use super::sync::Arc;
+use crate::tables::shrink;
 use edgerush_memory::mimalloc::table;
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
@@ -22,13 +22,6 @@ use std::hash::BuildHasher;
 /// The bits of a hash below a part's: a table places a key by the hash's low bits and tags
 /// it with its top seven, and a registry chooses its shard by bits 32 to 43 (`Local`).
 const PART_SHIFT: u32 = 40;
-
-/// A table whose keys fill at most one in this many of its slots shrinks.
-const SPARSE: usize = 4;
-
-/// The room a table shrinks to, in times the keys it holds: enough that it neither grows
-/// again at the next few keys nor shrinks again at the next few gone.
-const ROOM_KEPT: usize = 2;
 
 /// A key with its name's hash.
 #[derive(Debug)]
@@ -160,16 +153,7 @@ impl<S: BuildHasher, const PARTS: usize> KeySet<S, PARTS> {
         let before = part.len();
         part.retain(|held| keep(&held.key));
         self.len -= before - part.len();
-        // Its slots, each a key's place and a byte of its hash: `capacity` leaves out those that
-        // keys gone still mark, many just after a full table lets most of its keys go.
-        let slots = part.allocation_size() / (size_of::<Held>() + 1);
-        if part.len() * SPARSE > slots {
-            return 0;
-        }
-        let before = table(part.allocation_size());
-        part.shrink_to(part.len() * ROOM_KEPT, |held| held.hash);
-        // Shrinking never grows a table: never more than it was.
-        let shrunk = before - table(part.allocation_size());
+        let shrunk = shrink(part, |held| held.hash);
         self.bytes -= shrunk;
         shrunk
     }
