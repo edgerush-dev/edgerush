@@ -54,6 +54,13 @@ use crate::word::{local, local_parts};
 /// on its own, and [`Handles::prune_next`] reads one at a time.
 pub const HANDLE_PARTS: usize = 64;
 
+/// The tables of all the workers' handles may take one part in this many of the cap: past it,
+/// workers let go of handles, live ones too, a part at a time as they prune
+/// ([`Handles::prune_next`]). A handle only saves finding its key in the registry, so letting
+/// go of it loses no count, where evicting a key to make room for handles does: with a key's
+/// handles in 32 workers' tables, they take several times what the key does.
+const HANDLES_SHARE: u64 = 4;
+
 /// The cycle a key's last charge is kept to in its word, 10 ms, as the asynchronous mode's:
 /// how recently it was used, read by the idle rule and the sweep, which a cycle's grain
 /// serves.
@@ -693,9 +700,11 @@ pub struct Local<S> {
     gone: RwLock<Gone>,
     /// What those take ([`Gone::bytes`]), read without the lock.
     gone_bytes: AtomicU64,
-    /// What the tables of the keys take, the registry's and the workers' handles', as mimalloc
-    /// allocates them: added to as they grow, and given back as a worker's handles go.
-    tables: Arc<AtomicU64>,
+    /// What the registry's tables take, as mimalloc allocates them: kept as they grow and
+    /// shrink.
+    registry_tables: AtomicU64,
+    /// The same for the tables of the workers' handles.
+    handle_tables: Arc<HandleTables>,
     capacity: AtomicU64,
     evicted: AtomicU64,
     /// Each limit's terms, which its keys point to: read when a key is made, and let go of
@@ -703,6 +712,22 @@ pub struct Local<S> {
     /// library's SipHash, which took nearly a fifth of making a key: a limit is configured,
     /// not chosen by a client, so SipHash's guard against chosen collisions buys nothing.
     terms: RwLock<HashMap<Limit, Arc<Terms>, S>>,
+}
+
+/// What the tables of every worker's handles take together, and the most they may.
+#[derive(Debug)]
+struct HandleTables {
+    /// As mimalloc allocates them: each worker adds and takes off its own, as they grow,
+    /// shrink and go.
+    bytes: AtomicU64,
+    /// Past this workers let go of handles ([`HANDLES_SHARE`]).
+    most: AtomicU64,
+}
+
+impl HandleTables {
+    fn past_most(&self) -> bool {
+        self.bytes.load(Ordering::Relaxed) > self.most.load(Ordering::Relaxed)
+    }
 }
 
 /// The keys a [`Local`] has let go of that handles may still hold.
@@ -757,7 +782,11 @@ impl<S: BuildHasher + Clone> Local<S> {
                 lately: Lately::default(),
             }),
             gone_bytes: AtomicU64::new(0),
-            tables: Arc::new(AtomicU64::new(0)),
+            registry_tables: AtomicU64::new(0),
+            handle_tables: Arc::new(HandleTables {
+                bytes: AtomicU64::new(0),
+                most: AtomicU64::new(u64::MAX),
+            }),
             capacity: AtomicU64::new(u64::MAX),
             evicted: AtomicU64::new(0),
         }
@@ -767,6 +796,9 @@ impl<S: BuildHasher + Clone> Local<S> {
     /// sweep evicts.
     pub fn set_capacity(&self, bytes: u64) {
         self.capacity.store(bytes, Ordering::Relaxed);
+        self.handle_tables
+            .most
+            .store(bytes / HANDLES_SHARE, Ordering::Relaxed);
     }
 
     /// The bytes its keys take in memory: each key's own ([`key_bytes`]), those of keys let go
@@ -789,15 +821,18 @@ impl<S: BuildHasher + Clone> Local<S> {
     /// tests.
     #[cfg(test)]
     pub(crate) fn registry_tables(&self) -> u64 {
-        self.shards.iter().map(|shard| read(shard).bytes()).sum()
+        let walked = self.shards.iter().map(|shard| read(shard).bytes()).sum();
+        assert_eq!(self.registry_tables.load(Ordering::Relaxed), walked);
+        walked
     }
 
     /// What the tables holding its keys take, as mimalloc allocates them: its registry's, and
-    /// the handles' of every worker deciding from it. A table grows by doubling and never
-    /// shrinks, so this falls only as a worker's handles go.
+    /// the handles' of every worker deciding from it. A table grows by doubling, and shrinks
+    /// once keys going leave it at most a quarter full.
     #[must_use]
     pub fn tables(&self) -> u64 {
-        self.tables.load(Ordering::Relaxed)
+        self.registry_tables.load(Ordering::Relaxed)
+            + self.handle_tables.bytes.load(Ordering::Relaxed)
     }
 
     /// Keys evicted for the cap, all told.
@@ -873,7 +908,7 @@ impl<S: BuildHasher + Clone> Local<S> {
         }
         let (grown, _) = set.replace_hashed(hash, Arc::clone(&made));
         if grown > 0 {
-            self.tables.fetch_add(grown, Ordering::Relaxed);
+            self.registry_tables.fetch_add(grown, Ordering::Relaxed);
         }
         self.holding
             .fetch_add(key_bytes(key, contract), Ordering::Relaxed);
@@ -969,7 +1004,7 @@ impl<S: BuildHasher + Clone> Local<S> {
         let mut swept = Swept::default();
         let mut forgotten = Vec::new();
         for shard in &self.shards {
-            write(shard).retain(|key| {
+            self.retain(shard, |key| {
                 let forget = key.close_if_forgettable(now, quiet);
                 if forget {
                     forgotten.push(Arc::clone(key));
@@ -1034,7 +1069,7 @@ impl<S: BuildHasher + Clone> Local<S> {
         let mut evicted = 0;
         let mut evicting = Vec::new();
         for shard in &self.shards {
-            write(shard).retain(|key| {
+            self.retain(shard, |key| {
                 let evict = stop.takes(key.full_in(now), key_bytes(&key.key, key.limit()));
                 if evict {
                     key.close();
@@ -1051,6 +1086,17 @@ impl<S: BuildHasher + Clone> Local<S> {
         self.evicted.fetch_add(evicted, Ordering::Relaxed);
         self.release();
         evicted
+    }
+
+    /// Keeps only the keys of `shard` that `keep` takes, under its lock, what its table shrinks
+    /// by no longer counted.
+    fn retain(&self, shard: &RwLock<KeySet<S, 1>>, keep: impl FnMut(&Arc<Key>) -> bool) {
+        let mut set = write(shard);
+        let shrunk = set.retain(keep);
+        if shrunk > 0 {
+            // Under the lock its growth was counted under, so never taken off before it.
+            self.registry_tables.fetch_sub(shrunk, Ordering::Relaxed);
+        }
     }
 
     /// Takes `keys`, closed and out of the registry, off what it holds and onto what it has let
@@ -1102,15 +1148,24 @@ pub struct Handles<S> {
     set: KeySet<S, HANDLE_PARTS>,
     /// The part [`prune_next`](Self::prune_next) reads next.
     next_part: usize,
-    /// Where its tables are counted, its [`Local`]'s tables, once it has met a key.
-    counted_in: Option<Arc<AtomicU64>>,
+    /// Where its tables are counted, by its [`Local`], once it has met a key.
+    counted_in: Option<Arc<HandleTables>>,
 }
 
 impl<S> Drop for Handles<S> {
     /// Its tables go with it: no longer counted.
     fn drop(&mut self) {
-        if let Some(tables) = &self.counted_in {
-            tables.fetch_sub(self.set.bytes(), Ordering::Relaxed);
+        self.given_back(self.set.bytes());
+    }
+}
+
+impl<S> Handles<S> {
+    /// Its tables take `bytes` less than they did.
+    fn given_back(&self, bytes: u64) {
+        if bytes > 0
+            && let Some(counted) = &self.counted_in
+        {
+            counted.bytes.fetch_sub(bytes, Ordering::Relaxed);
         }
     }
 }
@@ -1141,14 +1196,24 @@ impl<S: BuildHasher + Clone> Handles<S> {
     /// Lets go of the keys forgotten or evicted: taken now and then, as a worker's handles
     /// to keys it never meets again hold them.
     pub fn prune(&mut self) {
-        self.set.retain(|key| !key.closed());
+        let shrunk = self.set.retain(|key| !key.closed());
+        self.given_back(shrunk);
     }
 
     /// The same for one of its [`HANDLE_PARTS`] parts, the next in turn: taken that many
     /// times as often as a whole prune would be, so that no one pass reads every handle —
-    /// over a million handles, a whole pass reads them for tens of milliseconds.
+    /// over a million handles, a whole pass reads them for tens of milliseconds. With the
+    /// workers' tables together past a quarter of the cap, it lets go of every handle in the
+    /// part instead, each found again in the registry as its key is next asked for.
     pub fn prune_next(&mut self) {
-        self.set.retain_part(self.next_part, |key| !key.closed());
+        let part = self.next_part;
+        let past = self.counted_in.as_ref().is_some_and(|all| all.past_most());
+        let freed = if past {
+            self.set.clear_part(part)
+        } else {
+            self.set.retain_part(part, |key| !key.closed())
+        };
+        self.given_back(freed);
         self.next_part = (self.next_part + 1) % HANDLE_PARTS;
     }
 
@@ -1186,7 +1251,8 @@ impl<S: BuildHasher + Clone> Handles<S> {
         let (grown, held) = self.set.replace_hashed(hash, made);
         if grown > 0 {
             self.counted_in
-                .get_or_insert_with(|| Arc::clone(&local.tables))
+                .get_or_insert_with(|| Arc::clone(&local.handle_tables))
+                .bytes
                 .fetch_add(grown, Ordering::Relaxed);
         }
         held

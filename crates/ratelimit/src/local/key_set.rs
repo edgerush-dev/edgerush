@@ -7,6 +7,10 @@
 //! keys are not read at all. A set split into parts by bits of the hash also doubles a part
 //! at a time: a worker's handles, in 64 parts, move a 64th of their keys in any one
 //! decision.
+//!
+//! As keys go, a table left at most a quarter full shrinks, so that what a flood of keys grew
+//! is given back: a process's tables count toward its cap, and those that never shrank came to
+//! pass it alone.
 
 use super::Key;
 use super::sync::Arc;
@@ -18,6 +22,13 @@ use std::hash::BuildHasher;
 /// The bits of a hash below a part's: a table places a key by the hash's low bits and tags
 /// it with its top seven, and a registry chooses its shard by bits 32 to 43 (`Local`).
 const PART_SHIFT: u32 = 40;
+
+/// A table whose keys fill at most one in this many of its slots shrinks.
+const SPARSE: usize = 4;
+
+/// The room a table shrinks to, in times the keys it holds: enough that it neither grows
+/// again at the next few keys nor shrinks again at the next few gone.
+const ROOM_KEPT: usize = 2;
 
 /// A key with its name's hash.
 #[derive(Debug)]
@@ -31,8 +42,8 @@ struct Held {
 pub(super) struct KeySet<S, const PARTS: usize> {
     parts: [HashTable<Held>; PARTS],
     len: usize,
-    /// What its parts' tables take, as mimalloc allocates them: kept as they grow, which they
-    /// do only as keys come in, never shrinking as keys go.
+    /// What its parts' tables take, as mimalloc allocates them: kept as they grow, as keys
+    /// come in, and shrink, as keys are let go of.
     bytes: u64,
     hasher: S,
 }
@@ -101,7 +112,7 @@ impl<S: BuildHasher, const PARTS: usize> KeySet<S, PARTS> {
         let part = &mut parts[Self::part_of(hash)];
         let before = table(part.allocation_size());
         part.reserve(1, |held| held.hash);
-        // A table only grows: never less than it was.
+        // Making room never shrinks a table: never less than it was.
         let grown = table(part.allocation_size()) - before;
         *bytes += grown;
         let held = match part.entry(hash, |held| held.key.key == key.key, |held| held.hash) {
@@ -118,7 +129,8 @@ impl<S: BuildHasher, const PARTS: usize> KeySet<S, PARTS> {
         (grown, held)
     }
 
-    /// Lets go of the key of `name`, if held.
+    /// Lets go of the key of `name`, if held. Its table keeps its room: taken on the request
+    /// path, for a key made again at once.
     pub(super) fn remove(&mut self, name: &[u8]) {
         let hash = self.hash(name);
         if let Ok(found) = self
@@ -130,20 +142,46 @@ impl<S: BuildHasher, const PARTS: usize> KeySet<S, PARTS> {
         }
     }
 
-    /// Keeps only the keys `keep` takes.
-    pub(super) fn retain(&mut self, mut keep: impl FnMut(&Arc<Key>) -> bool) {
-        for part in &mut self.parts {
-            part.retain(|held| keep(&held.key));
-        }
-        self.len = self.parts.iter().map(HashTable::len).sum();
+    /// Keeps only the keys `keep` takes: the bytes its tables shrank by.
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&Arc<Key>) -> bool) -> u64 {
+        (0..PARTS)
+            .map(|part| self.retain_part(part, &mut keep))
+            .sum()
     }
 
-    /// Keeps only the keys `keep` takes in part `part` (of `PARTS`, wrapping).
-    pub(super) fn retain_part(&mut self, part: usize, mut keep: impl FnMut(&Arc<Key>) -> bool) {
-        let table = &mut self.parts[part % PARTS];
-        let before = table.len();
-        table.retain(|held| keep(&held.key));
-        self.len -= before - table.len();
+    /// Keeps only the keys `keep` takes in part `part` (of `PARTS`, wrapping): the bytes its
+    /// table shrank by.
+    pub(super) fn retain_part(
+        &mut self,
+        part: usize,
+        mut keep: impl FnMut(&Arc<Key>) -> bool,
+    ) -> u64 {
+        let part = &mut self.parts[part % PARTS];
+        let before = part.len();
+        part.retain(|held| keep(&held.key));
+        self.len -= before - part.len();
+        // Its slots, each a key's place and a byte of its hash: `capacity` leaves out those that
+        // keys gone still mark, many just after a full table lets most of its keys go.
+        let slots = part.allocation_size() / (size_of::<Held>() + 1);
+        if part.len() * SPARSE > slots {
+            return 0;
+        }
+        let before = table(part.allocation_size());
+        part.shrink_to(part.len() * ROOM_KEPT, |held| held.hash);
+        // Shrinking never grows a table: never more than it was.
+        let shrunk = before - table(part.allocation_size());
+        self.bytes -= shrunk;
+        shrunk
+    }
+
+    /// Lets go of every key in part `part` (of `PARTS`, wrapping), and of its table: the
+    /// bytes that took.
+    pub(super) fn clear_part(&mut self, part: usize) -> u64 {
+        let gone = std::mem::replace(&mut self.parts[part % PARTS], HashTable::new());
+        let freed = table(gone.allocation_size());
+        self.len -= gone.len();
+        self.bytes -= freed;
+        freed
     }
 
     /// How many it holds.
