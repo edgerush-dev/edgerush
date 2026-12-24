@@ -224,7 +224,7 @@ fn a_quiet_rolling_window_is_forgotten_once_it_counts_none() {
     assert_eq!(
         local.holding(),
         local.tables(),
-        "freed once the worker's handles let go; the tables keep their room"
+        "freed once the worker's handles let go"
     );
 }
 
@@ -297,11 +297,7 @@ fn a_rolling_key_counts_its_ring_in_its_bytes() {
     );
     handles.prune();
     local.sweep(10 * SECOND, 0);
-    assert_eq!(
-        local.holding(),
-        local.tables(),
-        "freed once let go of; the tables keep their room"
-    );
+    assert_eq!(local.holding(), local.tables(), "freed once let go of");
 }
 
 /// A ring counts in entries of 4 bytes below 2^19, of 8 from it, as its bytes say.

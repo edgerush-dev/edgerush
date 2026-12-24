@@ -287,13 +287,12 @@ mod tests {
         let each = process.usage().bytes - process.local.tables();
         assert_eq!(each % 20, 0, "every key of the same bytes");
         let (each, tables) = (each / 20, process.local.tables());
-        // Nine tenths of the cap holds the tables, which keep their room, and nine and a half
-        // keys.
+        // Nine tenths of the cap holds the tables and nine and a half keys.
         process.set_capacity((tables + 9 * each + each / 2) * 10 / 9);
         assert_eq!(process.turn(swept, swept + CAP_LOOK), swept, "no sweep yet");
         let usage = process.usage();
         assert_eq!(usage.evicted, 11, "down to nine tenths of the cap");
-        assert_eq!(usage.bytes, tables + 9 * each);
+        assert_eq!(usage.bytes, process.local.tables() + 9 * each);
         assert_eq!(process.turn(swept, swept + SWEEP), swept + SWEEP, "a sweep");
     }
 }

@@ -286,8 +286,8 @@ proptest! {
 
 /// A key counts its own bytes as it comes, and as it goes until the last handle to it does:
 /// forgotten, it is freed only once the worker's handles let go of it. The tables holding
-/// it, the registry's and the worker's handles', count as they are allocated, keep their
-/// room as keys go, and are given back with the handles.
+/// it, the registry's and the worker's handles', count as they are allocated, and are given
+/// back as their keys go, or with the handles.
 #[test]
 fn bytes_are_counted_as_keys_come_and_go() {
     let local = local();
@@ -307,22 +307,27 @@ fn bytes_are_counted_as_keys_come_and_go() {
     );
     local.sweep(10 * SECOND, 0);
     assert_eq!(local.key_count(), 0, "both forgotten");
+    assert_eq!(local.registry_tables(), 0, "their shards' tables empty");
     assert_eq!(
         local.holding(),
-        tables + key_bytes(b"k1", c.into()) + key_bytes(b"k22", c.into()) + local.gone_room(),
+        handles.set.bytes()
+            + key_bytes(b"k1", c.into())
+            + key_bytes(b"k22", c.into())
+            + local.gone_room(),
         "and counted while the worker's handles hold them"
     );
     handles.prune();
     assert_eq!(local.evict(10 * SECOND), 0);
     assert_eq!(local.gone_room(), 0);
+    assert_eq!(local.holding(), 0, "freed once let go of, the tables too");
+    assert!(one(&local, &mut handles, b"k1", c, 10 * SECOND));
     assert_eq!(
-        local.holding(),
-        tables,
-        "freed once let go of; the tables keep their room"
+        local.tables(),
+        local.registry_tables() + handles.set.bytes()
     );
     drop(handles);
     assert_eq!(
-        local.holding(),
+        local.tables(),
         local.registry_tables(),
         "the handles' given back"
     );
@@ -353,7 +358,6 @@ fn past_its_cap_it_evicts_the_keys_full_soonest() {
         }
     }
     let each = key_bytes(b"k1", c.into());
-    let tables = local.tables();
     // Nine tenths of the cap keeps two, those full latest.
     local.set_capacity(room_for(&local, 2, each));
     let swept = local.sweep(0, SECOND);
@@ -365,7 +369,7 @@ fn past_its_cap_it_evicts_the_keys_full_soonest() {
     assert_eq!(local.evicted(), 3);
     assert_eq!(
         local.holding(),
-        tables + 5 * each + local.gone_room(),
+        local.tables() + 5 * each + local.gone_room(),
         "the three evicted counted while the worker's handles hold them"
     );
     handles.prune();
@@ -374,7 +378,7 @@ fn past_its_cap_it_evicts_the_keys_full_soonest() {
         0,
         "freed once let go of, and within the cap"
     );
-    assert_eq!(local.holding(), tables + 2 * each);
+    assert_eq!(local.holding(), local.tables() + 2 * each);
 }
 
 /// The key of `name` in `local`'s registry.
@@ -395,20 +399,19 @@ fn an_evicted_key_counts_until_the_last_handle_to_it_goes() {
     assert!(one(&local, &mut first, b"k", c, 0));
     assert!(one(&local, &mut second, b"k", c, 0));
     let held = Arc::downgrade(&registered(&local, b"k"));
-    let tables = local.tables();
     local.set_capacity(1);
     assert_eq!(local.evict(0), 1);
     assert!(!local.contains(b"k"));
-    let counted = tables + key_bytes(b"k", c.into()) + local.gone_room();
-    assert_eq!(local.holding(), counted, "held by both workers");
+    let counted = || local.tables() + key_bytes(b"k", c.into()) + local.gone_room();
+    assert_eq!(local.holding(), counted(), "held by both workers");
     first.prune();
     assert_eq!(local.evict(0), 0, "no key left to evict");
-    assert_eq!(local.holding(), counted, "still held by the second");
+    assert_eq!(local.holding(), counted(), "still held by the second");
     assert!(held.upgrade().is_some());
     second.prune();
     assert_eq!(local.evict(0), 0);
     assert!(held.upgrade().is_none(), "freed");
-    assert_eq!(local.holding(), tables);
+    assert_eq!(local.holding(), 0);
 }
 
 /// Past the cap with keys evicted earlier still held, eviction does not evict again for
@@ -427,7 +430,6 @@ fn keys_evicted_and_still_held_are_not_evicted_for_again() {
         }
     }
     let each = key_bytes(long_name(1).as_bytes(), c.into());
-    let tables = local.tables();
     let cap = room_for(&local, 8, each);
     local.set_capacity(cap);
     let evicted = local.evict(0);
@@ -443,7 +445,7 @@ fn keys_evicted_and_still_held_are_not_evicted_for_again() {
     assert_eq!(local.key_count() as u64, kept);
     handles.prune();
     assert_eq!(local.evict(SECOND), 0);
-    assert_eq!(local.holding(), tables + kept * each);
+    assert_eq!(local.holding(), local.tables() + kept * each);
 }
 
 /// Past the cap, eviction leaves room for what workers hold of keys let go of, to a tenth of
@@ -539,6 +541,113 @@ fn a_few_more_keys_in_use_than_the_cap_holds_do_not_evict_the_rest() {
     }
     assert!(local.evicted() > 0, "past the cap");
     assert!(kept > clients / 4, "{kept} of {clients} clients kept");
+}
+
+/// New keys whose clients reach every worker, for ten seconds, and then a few clients at ten
+/// times their limit: no look at the cap evicts every key, during or after, and the clients
+/// are held to their limit. The tables alone once passed the cap and never shrank, so that
+/// every look evicted every key from then on and nothing was limited.
+#[test]
+fn a_flood_of_keys_met_by_every_worker_leaves_the_rest_limited() {
+    let local = local();
+    let mut workers: Vec<_> = (0..8)
+        .map(|_| Handles::new(FixedState::default()))
+        .collect();
+    let c = contract(60, 60 * SECOND, 60);
+    local.set_capacity(4 << 20);
+    // The workers' turns over a tenth of a second, and then a look at the cap: whether it
+    // evicted every key.
+    let turn = |tick: u64, workers: &mut Vec<Handles<FixedState>>| {
+        for worker in workers {
+            for _ in 0..if tick % 5 < 2 { 7 } else { 6 } {
+                worker.prune_next();
+            }
+        }
+        let (held, now) = (local.key_count() as u64, tick * SECOND / 10);
+        let evicted = if tick.is_multiple_of(10) {
+            local.sweep(now, SECOND).evicted
+        } else {
+            local.evict(now)
+        };
+        held > 0 && evicted >= held
+    };
+    for tick in 1..=100 {
+        for n in 0..320 {
+            let name = format!("new-{tick}-{n}");
+            for worker in &mut workers {
+                one(&local, worker, name.as_bytes(), c, tick * SECOND / 10);
+            }
+        }
+        assert!(
+            !turn(tick, &mut workers),
+            "every key evicted at look {tick}"
+        );
+    }
+    assert!(local.evicted() > 0, "past the cap");
+    let (clients, seconds) = (50, 20);
+    let mut admitted = 0;
+    for tick in 101..=100 + seconds * 10 {
+        for client in 0..clients {
+            let name = format!("client-{client}");
+            let worker = usize::try_from((client + tick) % 8).unwrap();
+            let now = tick * SECOND / 10;
+            admitted += u64::from(one(&local, &mut workers[worker], name.as_bytes(), c, now));
+        }
+        assert!(
+            !turn(tick, &mut workers),
+            "every key evicted at look {tick}"
+        );
+    }
+    let limit = clients * (60 + seconds);
+    assert!(admitted <= limit, "{admitted} admitted of {limit}");
+}
+
+/// Past their share of the cap, the workers' tables are given back by letting go of handles
+/// to live keys, a part at a time, and no count with them: a key is found again as it is next
+/// asked for. Within the share, a worker keeps its handles.
+#[test]
+fn handles_past_their_share_of_the_cap_go_and_no_count_with_them() {
+    let local = local();
+    let mut workers: Vec<_> = (0..4)
+        .map(|_| Handles::new(FixedState::default()))
+        .collect();
+    let c = contract(1, 1_000 * SECOND, 1);
+    let keys: usize = 2_000;
+    let name = |k: usize| format!("k{k}");
+    for k in 0..keys {
+        for (at, worker) in workers.iter_mut().enumerate() {
+            let admitted = one(&local, worker, name(k).as_bytes(), c, 0);
+            assert_eq!(admitted, at == 0, "its one request spent by the first");
+        }
+    }
+    let handles = local.tables() - local.registry_tables();
+    local.set_capacity(handles * HANDLES_SHARE);
+    workers[0].prune_next();
+    assert_eq!(workers[0].len(), keys, "within the share");
+    local.set_capacity(handles * HANDLES_SHARE - HANDLES_SHARE);
+    workers[0].prune_next();
+    let left = workers[0].len();
+    assert!(
+        left < keys && left > keys - keys / 32,
+        "one part let go, of about a 64th: {left} of {keys} left"
+    );
+    // A cap half what would hold them all: they go until the share is met, no further.
+    local.set_capacity(handles * HANDLES_SHARE / 2);
+    for _ in 0..HANDLE_PARTS {
+        for worker in &mut workers {
+            worker.prune_next();
+        }
+    }
+    let after = local.tables() - local.registry_tables();
+    assert!(after <= handles / 2, "{after} of {handles}");
+    assert!(after > handles / 3, "{after} of {handles}");
+    assert_eq!(after, workers.iter().map(|w| w.set.bytes()).sum::<u64>());
+    assert_eq!(local.key_count(), keys);
+    for k in 0..keys {
+        for worker in &mut workers {
+            assert!(!one(&local, worker, name(k).as_bytes(), c, 0), "spent");
+        }
+    }
 }
 
 proptest! {
@@ -647,10 +756,9 @@ fn eviction_alone_evicts_past_the_cap_and_forgets_nothing() {
         }
     }
     let each = key_bytes(b"k1", c.into());
-    let tables = local.tables();
     // Every key full and quiet by then: a sweep would forget them all.
     let later = 10 * SECOND;
-    local.set_capacity(tables + 5 * each);
+    local.set_capacity(local.tables() + 5 * each);
     assert_eq!(local.evict(later), 0, "within the cap");
     assert_eq!(local.key_count(), 5);
     local.set_capacity(room_for(&local, 2, each));
@@ -662,7 +770,7 @@ fn eviction_alone_evicts_past_the_cap_and_forgets_nothing() {
     assert_eq!(local.evicted(), 3);
     assert_eq!(
         local.holding(),
-        tables + 5 * each + local.gone_room(),
+        local.tables() + 5 * each + local.gone_room(),
         "the three evicted counted while the worker's handles hold them"
     );
     handles.prune();
@@ -671,7 +779,7 @@ fn eviction_alone_evicts_past_the_cap_and_forgets_nothing() {
         0,
         "freed once let go of, and within the cap"
     );
-    assert_eq!(local.holding(), tables + 2 * each);
+    assert_eq!(local.holding(), local.tables() + 2 * each);
 }
 
 #[test]
@@ -832,12 +940,12 @@ fn held_key(name: &[u8]) -> Arc<Key> {
 }
 
 proptest! {
-    /// Whatever is held, replaced, removed or kept, and however often the set grows on
-    /// the way, in one part or in a worker's many, it finds each name's latest key, as a
-    /// map of names does.
+    /// Whatever is held, replaced, removed or kept, and however often the set grows and
+    /// shrinks on the way, in one part or in a worker's many, it finds each name's latest
+    /// key, as a map of names does, and says each change in what its tables take.
     #[test]
     fn holds_what_a_map_of_names_holds(
-        ops in proptest::collection::vec((0_u8..4, 0_u16..400), 0..3_000),
+        ops in proptest::collection::vec((0_u8..40, 0_u16..400), 0..3_000),
     ) {
         holds_what_a_map_holds::<1>(&ops)?;
         holds_what_a_map_holds::<{ HANDLE_PARTS }>(&ops)?;
@@ -850,25 +958,34 @@ fn holds_what_a_map_holds<const PARTS: usize>(
 ) -> Result<(), proptest::test_runner::TestCaseError> {
     let mut set = key_set::KeySet::<_, PARTS>::with_hasher(FixedState::default());
     let mut map: HashMap<Vec<u8>, Arc<Key>> = HashMap::new();
+    let mut bytes = 0;
+    // Mostly keys made and removed, so that the set is large when some are let go of at once.
     for &(op, at) in ops {
         let name = format!("k{at}").into_bytes();
         match op {
-            0 | 1 => {
+            0..=27 => {
                 let made = held_key(&name);
                 let hash = set.hash(&name);
-                set.replace_hashed(hash, Arc::clone(&made));
+                bytes += set.replace_hashed(hash, Arc::clone(&made)).0;
                 map.insert(name.clone(), made);
             }
-            2 => {
+            28..=37 => {
                 set.remove(&name);
                 map.remove(&name);
             }
+            38 => {
+                // Keeps the names ending in one digit.
+                let kept = b'0' + u8::try_from(at % 10).unwrap();
+                bytes -= set.retain(|key| key.key.last() == Some(&kept));
+                map.retain(|name, _| name.last() == Some(&kept));
+            }
             _ => {
-                // Keeps the names of an odd number.
-                set.retain(|key| key.key.last().is_some_and(|last| last % 2 == 1));
-                map.retain(|name, _| name.last().is_some_and(|last| last % 2 == 1));
+                let part = usize::from(at) % PARTS;
+                bytes -= set.clear_part(part);
+                map.retain(|name, _| set.get(name).is_some());
             }
         }
+        prop_assert_eq!(set.bytes(), bytes);
         prop_assert_eq!(set.len(), map.len());
         prop_assert_eq!(set.is_empty(), map.is_empty());
         let found = set.get(&name).map(Arc::as_ptr);
@@ -879,6 +996,39 @@ fn holds_what_a_map_holds<const PARTS: usize>(
     }
     prop_assert_eq!(set.iter().count(), map.len());
     Ok(())
+}
+
+/// A table shrinks once its keys going leave it at most a quarter full, to twice the room
+/// they need, and not before; emptied, it takes nothing.
+#[test]
+fn a_table_left_a_quarter_full_shrinks() {
+    let mut set = key_set::KeySet::<_, 1>::with_hasher(FixedState::default());
+    let mut made: u64 = 0;
+    let mut fill = |set: &mut key_set::KeySet<_, 1>, to: usize| {
+        while set.len() < to {
+            let name = made.to_be_bytes();
+            let hash = set.hash(&name);
+            set.replace_hashed(hash, held_key(&name));
+            made += 1;
+        }
+    };
+    fill(&mut set, 1_700);
+    let grown = set.bytes();
+    let keep = |set: &mut key_set::KeySet<_, 1>, most: usize| {
+        let mut kept = 0;
+        set.retain(|_| {
+            kept += 1;
+            kept <= most
+        })
+    };
+    assert_eq!(keep(&mut set, 600), 0, "a third full: kept as it is");
+    assert_eq!(keep(&mut set, 300), grown - set.bytes());
+    assert!(set.bytes() <= grown / 2, "{} of {grown}", set.bytes());
+    let shrunk = set.bytes();
+    fill(&mut set, 600);
+    assert_eq!(set.bytes(), shrunk, "room for as many again");
+    assert_eq!(keep(&mut set, 0), shrunk);
+    assert_eq!(set.bytes(), 0);
 }
 
 /// A worker's handles spread over all their parts, each a fair share, so that a part that
