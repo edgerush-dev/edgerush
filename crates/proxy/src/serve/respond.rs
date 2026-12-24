@@ -1574,6 +1574,10 @@ impl Proxy {
             });
         }
         let kept = forward.rule.response_headers.is_some()
+            || forward
+                .rule
+                .of_backend(forward.backend)
+                .is_some_and(|own| own.response_headers.is_some())
             || forward.rule.cors.is_some()
             || forward.rule.compression.is_some()
             || forward.rule.retry().is_some()
@@ -1592,6 +1596,8 @@ impl Proxy {
             rule: kept.then(|| Arc::clone(forward.rule)),
             origin: forward.origin,
             coding: forward.coding,
+            // No rule has more backends than this counts.
+            backend: u32::try_from(forward.backend).unwrap_or(u32::MAX),
             limited: forward.limited,
             client: (forward.limited != 0).then_some(forward.client),
             verified: forward.verified.filter(|_| forward.limited != 0),

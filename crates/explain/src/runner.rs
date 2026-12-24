@@ -270,6 +270,10 @@ fn answer(
             }
             let way = Way {
                 changes: forward.rule.response_headers.as_ref(),
+                own: forward
+                    .rule
+                    .of_backend(forward.backend)
+                    .and_then(|own| own.response_headers.as_ref()),
                 upgradable: asked.protocol == Version::HTTP_11,
                 websocket: None,
                 cors: Sharing::of(forward.rule.cors.as_ref(), forward.origin.as_deref()),

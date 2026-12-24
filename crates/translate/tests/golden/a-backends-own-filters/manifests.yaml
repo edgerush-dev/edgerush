@@ -1,0 +1,162 @@
+# The filters of a rule's backends, each kept with its backend as the config has it: changes
+# to the request's and the answer's headers and a URL rewrite, of a GRPCRoute's the first
+# two, one Service named twice with filters of its own at each. A backend with a filter that
+# cannot be served, of a type only a rule may have, of a kind or settings translation does
+# not know, or that the data plane would refuse (a header it keeps to itself, a prefix
+# replaced under matches of no one prefix, one of CORS's headers under a rule with a CORS
+# filter), is invalid: its share alone is answered 500 (a call UNAVAILABLE) and the rule's
+# other backends served, `ResolvedRefs` false saying which backend and why, and the route
+# accepted, though it be the only backend. One of weight 0 is said too. A rule's own filter
+# the data plane would refuse still answers 500 for the whole rule, and is not said of its
+# backends.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: edgerush }
+spec:
+  controllerName: edgerush.dev/gateway-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: web, namespace: edge }
+spec:
+  gatewayClassName: edgerush
+  listeners:
+    - { name: http, port: 8080, protocol: HTTP, allowedRoutes: { namespaces: { from: All } } }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: served, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge }]
+  hostnames: [served.example.com]
+  rules:
+    - matches: [{ path: { value: /shop } }]
+      filters: [{ type: RequestHeaderModifier, requestHeaderModifier: { set: [{ name: X-Tier, value: rule }] } }]
+      backendRefs:
+        - name: web
+          port: 80
+          weight: 9
+          filters:
+            - type: RequestHeaderModifier
+              requestHeaderModifier: { set: [{ name: X-Tier, value: stable }], add: [{ name: X-Tag, value: a }], remove: [X-Debug] }
+            - { type: ResponseHeaderModifier, responseHeaderModifier: { set: [{ name: X-Served-By, value: stable }] } }
+        - name: web
+          port: 80
+          weight: 1
+          filters:
+            - type: URLRewrite
+              urlRewrite: { hostname: canary.example.com, path: { type: ReplacePrefixMatch, replacePrefixMatch: /v2 } }
+        - { name: canary, port: 80 }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: shares, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge }]
+  hostnames: [shares.example.com]
+  rules:
+    - matches: [{ path: { value: /mirror } }]
+      backendRefs:
+        - { name: web, port: 80, filters: [{ type: RequestMirror, requestMirror: { backendRef: { name: canary, port: 80 } } }] }
+        - { name: canary, port: 80 }
+    - matches: [{ path: { value: /redirect } }]
+      backendRefs:
+        - { name: web, port: 80, filters: [{ type: RequestRedirect, requestRedirect: { hostname: example.org } }] }
+        - { name: canary, port: 80 }
+    - matches: [{ path: { value: /cors } }]
+      backendRefs:
+        - { name: web, port: 80, filters: [{ type: CORS, cors: { allowOrigins: ["*"] } }] }
+        - { name: canary, port: 80 }
+    - matches: [{ path: { value: /extension } }]
+      backendRefs:
+        - { name: web, port: 80, filters: [{ type: ExtensionRef, extensionRef: { group: example.com, kind: Login, name: staff } }] }
+        - { name: canary, port: 80 }
+    - matches: [{ path: { value: /host } }]
+      backendRefs:
+        - { name: web, port: 80, weight: 3, filters: [{ type: RequestHeaderModifier, requestHeaderModifier: { set: [{ name: Host, value: a.example }] } }] }
+        - { name: web, port: 80, filters: [{ type: RequestHeaderModifier, requestHeaderModifier: { set: [{ name: X-A, value: a }] } }] }
+    - matches: [{ path: { type: Exact, value: /prefix } }]
+      backendRefs:
+        - { name: web, port: 80, filters: [{ type: URLRewrite, urlRewrite: { path: { type: ReplacePrefixMatch, replacePrefixMatch: / } } }] }
+        - { name: canary, port: 80 }
+    - matches: [{ path: { value: /shared }, method: PUT }]
+      filters: [{ type: CORS, cors: { allowOrigins: ["https://app.example.com"] } }]
+      backendRefs:
+        - { name: web, port: 80, filters: [{ type: ResponseHeaderModifier, responseHeaderModifier: { remove: [Access-Control-Allow-Origin] } }] }
+        - { name: canary, port: 80, filters: [{ type: ResponseHeaderModifier, responseHeaderModifier: { remove: [Server] } }] }
+    - matches: [{ path: { value: /idle } }]
+      backendRefs:
+        - { name: web, port: 80, weight: 0, filters: [{ type: URLRewrite }] }
+        - { name: canary, port: 80 }
+    - matches: [{ path: { value: /gone } }]
+      backendRefs:
+        - { name: gone, port: 80, filters: [{ type: CORS, cors: { allowOrigins: ["*"] } }] }
+        - { name: canary, port: 80 }
+    - matches: [{ path: { value: /rule } }]
+      filters: [{ type: RequestHeaderModifier, requestHeaderModifier: { remove: [Host] } }]
+      backendRefs:
+        - { name: web, port: 80, filters: [{ type: RequestHeaderModifier, requestHeaderModifier: { set: [{ name: X-A, value: a }] } }] }
+    - matches: [{ path: { value: /mirrored } }]
+      filters: [{ type: RequestMirror, requestMirror: { backendRef: { name: copied, port: 80 } } }]
+      backendRefs:
+        - { name: copied, port: 80, filters: [{ type: URLRewrite, urlRewrite: { hostname: Not_A_Host } }] }
+        - { name: canary, port: 80 }
+---
+# Its only backend's filter refused: accepted, all it matches answered 500 as that share,
+# and the config without an upstream for the Service nothing else reaches.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: only, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge }]
+  hostnames: [only.example.com]
+  rules:
+    - backendRefs:
+        - { name: alone, port: 80, filters: [{ type: RequestMirror, requestMirror: { backendRef: { name: canary, port: 80 } } }] }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata: { name: calls, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge }]
+  hostnames: [calls.example.com]
+  rules:
+    - backendRefs:
+        - name: orders
+          port: 50051
+          filters:
+            - { type: RequestHeaderModifier, requestHeaderModifier: { set: [{ name: x-from, value: gateway }] } }
+            - { type: ResponseHeaderModifier, responseHeaderModifier: { add: [{ name: x-served-by, value: orders }] } }
+        - { name: orders, port: 50051, filters: [{ type: RequestMirror, requestMirror: { backendRef: { name: orders, port: 50051 } } }] }
+        - { name: orders, port: 50051, filters: [{ type: ResponseHeaderModifier, responseHeaderModifier: { set: [{ name: Transfer-Encoding, value: a }] } }] }
+        - { name: orders, port: 50051, filters: [{ type: ExtensionRef, extensionRef: { group: example.com, kind: Login, name: staff } }] }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: web, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: alone, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: copied, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: canary, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: orders, namespace: shop }
+spec:
+  ports: [{ name: grpc, port: 50051 }]

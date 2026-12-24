@@ -1,0 +1,99 @@
+listeners:
+  port-8080:
+    address: "0.0.0.0:8080"
+    protocol: http
+    forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }
+    request_id: generate
+    proxy_protocol: off
+routes:
+  - name: grpcroute/shop/calls/http
+    listeners: [port-8080]
+    hostnames: [{ name: calls.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward:
+          backends:
+            - { upstream: shop/orders/grpc/h2c, weight: 1, filters: [{ type: request_header_modifier, set: [{ name: x-from, value: gateway }] }, { type: response_header_modifier, add: [{ name: x-served-by, value: orders }] }] }
+            - { invalid: "backend 1, shop/orders/grpc/h2c: a filter of type `RequestMirror` is not one a backend may have, only its rule", weight: 1 }
+            - { invalid: "backend 2, shop/orders/grpc/h2c: the data plane would refuse it: route `grpcroute`, rules[0], forward.backends[2], filters[0]: header `transfer-encoding` is the gateway's own and cannot be modified", weight: 1 }
+            - { invalid: "backend 3, shop/orders/grpc/h2c: a filter of example.com/Login staff is not one EdgeRush has", weight: 1 }
+  - name: httproute/shop/only/http
+    listeners: [port-8080]
+    hostnames: [{ name: only.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ invalid: "backend 0, shop/alone/http: a filter of type `RequestMirror` is not one a backend may have, only its rule", weight: 1 }] }
+  - name: httproute/shop/served/http
+    listeners: [port-8080]
+    hostnames: [{ name: served.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /shop } }]
+        filters: [{ type: request_header_modifier, set: [{ name: X-Tier, value: rule }] }]
+        forward:
+          backends:
+            - { upstream: shop/web/http, weight: 9, filters: [{ type: request_header_modifier, set: [{ name: X-Tier, value: stable }], add: [{ name: X-Tag, value: a }], remove: [X-Debug] }, { type: response_header_modifier, set: [{ name: X-Served-By, value: stable }] }] }
+            - { upstream: shop/web/http, weight: 1, filters: [{ type: url_rewrite, host: canary.example.com, path: { replace_prefix: /v2 } }] }
+            - { upstream: shop/canary/http, weight: 1 }
+  - name: httproute/shop/shares/http
+    listeners: [port-8080]
+    hostnames: [{ name: shares.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /mirror } }]
+        forward:
+          backends:
+            - { invalid: "backend 0, shop/web/http: a filter of type `RequestMirror` is not one a backend may have, only its rule", weight: 1 }
+            - { upstream: shop/canary/http, weight: 1 }
+      - matches: [{ path: { prefix: /redirect } }]
+        forward:
+          backends:
+            - { invalid: "backend 0, shop/web/http: a filter of type `RequestRedirect` is not one a backend may have, only its rule", weight: 1 }
+            - { upstream: shop/canary/http, weight: 1 }
+      - matches: [{ path: { prefix: /cors } }]
+        forward:
+          backends:
+            - { invalid: "backend 0, shop/web/http: a filter of type `CORS` is not one a backend may have, only its rule", weight: 1 }
+            - { upstream: shop/canary/http, weight: 1 }
+      - matches: [{ path: { prefix: /extension } }]
+        forward:
+          backends:
+            - { invalid: "backend 0, shop/web/http: a filter of example.com/Login staff is not one EdgeRush has", weight: 1 }
+            - { upstream: shop/canary/http, weight: 1 }
+      - matches: [{ path: { prefix: /host } }]
+        forward:
+          backends:
+            - { invalid: "backend 0, shop/web/http: the data plane would refuse it: route `httproute`, rules[0], forward.backends[0], filters[0]: header `host` is the gateway's own and cannot be modified", weight: 3 }
+            - { upstream: shop/web/http, weight: 1, filters: [{ type: request_header_modifier, set: [{ name: X-A, value: a }] }] }
+      - matches: [{ path: { exact: /prefix } }]
+        forward:
+          backends:
+            - { invalid: "backend 0, shop/web/http: the data plane would refuse it: route `httproute`, rules[0], forward.backends[0], filters[0]: `replace_prefix` needs every match of the rule to be of the one prefix", weight: 1 }
+            - { upstream: shop/canary/http, weight: 1 }
+      - matches: [{ path: { prefix: /shared }, method: PUT }, { path: { prefix: /shared }, method: OPTIONS, headers: [{ name: origin, value: { regex: "[^,]+" } }, { name: access-control-request-method, value: { exact: PUT } }] }]
+        forward:
+          backends:
+            - { invalid: "backend 0, shop/web/http: the data plane would refuse it: route `httproute`, rules[0], forward.backends[0], filters[0]: `cors` makes the `access-control-` headers; `response_header_modifier` cannot name one", weight: 1 }
+            - { upstream: shop/canary/http, weight: 1, filters: [{ type: response_header_modifier, remove: [Server] }] }
+        cors: { allow_origins: ["https://app.example.com"], allow_methods: [], allow_headers: [], expose_headers: [], allow_credentials: false, max_age_s: 5 }
+      - matches: [{ path: { prefix: /idle } }]
+        forward:
+          backends:
+            - { invalid: "backend 0, shop/web/http: a URLRewrite filter of no settings", weight: 0 }
+            - { upstream: shop/canary/http, weight: 1 }
+      - matches: [{ path: { prefix: /gone } }]
+        forward:
+          backends:
+            - { invalid: "Service shop/gone does not exist", weight: 1 }
+            - { upstream: shop/canary/http, weight: 1 }
+      - matches: [{ path: { prefix: /rule } }]
+        forward: { backends: [{ invalid: "the data plane would refuse it: route `httproute`, rules[0], filters[0]: header `host` is the gateway's own and cannot be modified", weight: 1 }] }
+      - matches: [{ path: { prefix: /mirrored } }]
+        filters: [{ type: request_mirror, upstream: shop/copied/http, fraction: { numerator: 1, denominator: 1 } }]
+        forward:
+          backends:
+            - { invalid: "backend 0, shop/copied/http: the data plane would refuse it: route `httproute`, rules[0], forward.backends[0], filters[0]: rewrite host `Not_A_Host` is not a DNS name in lower case", weight: 1 }
+            - { upstream: shop/canary/http, weight: 1 }
+upstreams:
+  shop/canary/http: { endpoints: { kubernetes: "canary.shop.svc.cluster.local:http" }, protocol: http1, load_balancer: p2c }
+  shop/copied/http: { endpoints: { kubernetes: "copied.shop.svc.cluster.local:http" }, protocol: http1, load_balancer: p2c }
+  shop/orders/grpc/h2c: { endpoints: { kubernetes: "orders.shop.svc.cluster.local:grpc" }, protocol: http2, load_balancer: p2c }
+  shop/web/http: { endpoints: { kubernetes: "web.shop.svc.cluster.local:http" }, protocol: http1, load_balancer: p2c }

@@ -1,0 +1,15 @@
+HTTPRoute shop/only: rule 0: a backend's share is answered 500: backend 0, shop/alone/http: a filter of type `RequestMirror` is not one a backend may have, only its rule
+HTTPRoute shop/shares: rule 9 answers 500 for all it matches: the data plane would refuse it: route `httproute`, rules[0], filters[0]: header `host` is the gateway's own and cannot be modified
+HTTPRoute shop/shares: rule 0: a backend's share is answered 500: backend 0, shop/web/http: a filter of type `RequestMirror` is not one a backend may have, only its rule
+HTTPRoute shop/shares: rule 1: a backend's share is answered 500: backend 0, shop/web/http: a filter of type `RequestRedirect` is not one a backend may have, only its rule
+HTTPRoute shop/shares: rule 2: a backend's share is answered 500: backend 0, shop/web/http: a filter of type `CORS` is not one a backend may have, only its rule
+HTTPRoute shop/shares: rule 3: a backend's share is answered 500: backend 0, shop/web/http: a filter of example.com/Login staff is not one EdgeRush has
+HTTPRoute shop/shares: rule 4: a backend's share is answered 500: backend 0, shop/web/http: the data plane would refuse it: route `httproute`, rules[0], forward.backends[0], filters[0]: header `host` is the gateway's own and cannot be modified
+HTTPRoute shop/shares: rule 5: a backend's share is answered 500: backend 0, shop/web/http: the data plane would refuse it: route `httproute`, rules[0], forward.backends[0], filters[0]: `replace_prefix` needs every match of the rule to be of the one prefix
+HTTPRoute shop/shares: rule 6: a backend's share is answered 500: backend 0, shop/web/http: the data plane would refuse it: route `httproute`, rules[0], forward.backends[0], filters[0]: `cors` makes the `access-control-` headers; `response_header_modifier` cannot name one
+HTTPRoute shop/shares: rule 7: a backend's share is answered 500: backend 0, shop/web/http: a URLRewrite filter of no settings
+HTTPRoute shop/shares: rule 8: a backend's share is answered 500: Service shop/gone does not exist
+HTTPRoute shop/shares: rule 10: a backend's share is answered 500: backend 0, shop/copied/http: the data plane would refuse it: route `httproute`, rules[0], forward.backends[0], filters[0]: rewrite host `Not_A_Host` is not a DNS name in lower case
+GRPCRoute shop/calls: rule 0: a backend's share is answered UNAVAILABLE: backend 1, shop/orders/grpc/h2c: a filter of type `RequestMirror` is not one a backend may have, only its rule
+GRPCRoute shop/calls: rule 0: a backend's share is answered UNAVAILABLE: backend 2, shop/orders/grpc/h2c: the data plane would refuse it: route `grpcroute`, rules[0], forward.backends[2], filters[0]: header `transfer-encoding` is the gateway's own and cannot be modified
+GRPCRoute shop/calls: rule 0: a backend's share is answered UNAVAILABLE: backend 3, shop/orders/grpc/h2c: a filter of example.com/Login staff is not one EdgeRush has

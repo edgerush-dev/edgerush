@@ -3356,6 +3356,7 @@ fn ingress_routes(
                         upstream: Some(name),
                         invalid: None,
                         weight: 1,
+                        filters: Vec::new(),
                     }
                 }
                 Err(problem) => {
@@ -3364,6 +3365,7 @@ fn ingress_routes(
                         upstream: None,
                         invalid: Some(problem.why),
                         weight: 1,
+                        filters: Vec::new(),
                     }
                 }
             },

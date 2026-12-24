@@ -9,10 +9,11 @@
 
 use crate::asked::{Asked, Invalid, Said, Shown};
 use edgerush_config::{
-    CertificateName, Compiled, CompiledApiKeys, CompiledLimit, CompiledListener, CompiledMethod,
-    CompiledModel, CompiledRule, CompiledUsers, Compression, Config, ConfigError, EXTERNAL_TIMEOUT,
-    EncodedSlash, ExternalAuth, ExternalProtocol, Filter, HeaderChanges, MatchId, Matches,
-    PathChange, Protocol, RequestId, Rule, RuleAuth, RuleMethod, Scheme, compile_with_matches,
+    BackendFilter, CertificateName, Compiled, CompiledApiKeys, CompiledLimit, CompiledListener,
+    CompiledMethod, CompiledModel, CompiledRule, CompiledUsers, Compression, Config, ConfigError,
+    EXTERNAL_TIMEOUT, EncodedSlash, ExternalAuth, ExternalProtocol, Filter, HeaderChanges, MatchId,
+    Matches, PathChange, Protocol, RequestId, Rule, RuleAuth, RuleMethod, Scheme, UrlRewrite,
+    compile_with_matches,
 };
 use edgerush_filters::compression::{self, MIN_LENGTH};
 use edgerush_proxy::Asked as Handshake;
@@ -539,6 +540,18 @@ fn text(
                 .map_or("/", http::uri::PathAndQuery::as_str);
             let mut upstream = vec![format!("{} {target}", outcome.after.method)];
             upstream.extend(changes(&outcome.before, &outcome.after.headers));
+            let backends = rule
+                .and_then(|(_, rule)| rule.forward.as_ref())
+                .map_or(&[][..], |forward| &forward.backends);
+            // What a backend's own filters do is done for it alone, so which one this is of
+            // matters: the draw is always the first with a share.
+            if backends.iter().any(|backend| !backend.filters.is_empty())
+                && let Some(first) = backends.iter().find(|backend| backend.weight > 0)
+            {
+                upstream.push(format!(
+                    "as sent to {first}, the first of its backends with a share"
+                ));
+            }
             field(&mut lines, "upstream", upstream);
             if let Some(opening) = &forward.websocket {
                 let how = match opening {
@@ -548,9 +561,23 @@ fn text(
                 field(&mut lines, "websocket", vec![how.to_owned()]);
             }
             if let Some((_, rule)) = rule {
-                let backends = rule.forward.iter().flat_map(|forward| &forward.backends);
-                let backends: Vec<String> = backends.map(ToString::to_string).collect();
-                field(&mut lines, "backends", vec![backends.join(", ")]);
+                let names: Vec<String> = backends.iter().map(ToString::to_string).collect();
+                let mut said = vec![names.join(", ")];
+                for backend in backends {
+                    said.extend(backend.filters.iter().map(|filter| {
+                        let filter = match filter {
+                            BackendFilter::RequestHeaderModifier(changes) => {
+                                request_headers(changes)
+                            }
+                            BackendFilter::ResponseHeaderModifier(changes) => {
+                                response_headers(changes)
+                            }
+                            BackendFilter::UrlRewrite(rewrite) => url_rewrite(rewrite),
+                        };
+                        format!("{backend}: {filter}")
+                    }));
+                }
+                field(&mut lines, "backends", said);
                 let mirrors: Vec<String> = rule
                     .filters
                     .iter()
@@ -1130,28 +1157,34 @@ fn filters(rule: &Rule) -> Vec<String> {
     rule.filters
         .iter()
         .map(|filter| match filter {
-            Filter::RequestHeaderModifier(changes) => {
-                format!("request_header_modifier: {}", header_changes(changes))
-            }
-            Filter::ResponseHeaderModifier(changes) => {
-                format!("response_header_modifier: {}", header_changes(changes))
-            }
+            Filter::RequestHeaderModifier(changes) => request_headers(changes),
+            Filter::ResponseHeaderModifier(changes) => response_headers(changes),
             Filter::RequestMirror(mirror) => format!(
                 "request_mirror: {} ({}/{})",
                 mirror.upstream, mirror.fraction.numerator, mirror.fraction.denominator
             ),
-            Filter::UrlRewrite(rewrite) => {
-                let mut said = Vec::new();
-                if let Some(host) = &rewrite.host {
-                    said.push(format!("host {host}"));
-                }
-                if let Some(path) = &rewrite.path {
-                    said.push(path_change(path));
-                }
-                format!("url_rewrite: {}", said.join(", "))
-            }
+            Filter::UrlRewrite(rewrite) => url_rewrite(rewrite),
         })
         .collect()
+}
+
+fn request_headers(changes: &HeaderChanges) -> String {
+    format!("request_header_modifier: {}", header_changes(changes))
+}
+
+fn response_headers(changes: &HeaderChanges) -> String {
+    format!("response_header_modifier: {}", header_changes(changes))
+}
+
+fn url_rewrite(rewrite: &UrlRewrite) -> String {
+    let mut said = Vec::new();
+    if let Some(host) = &rewrite.host {
+        said.push(format!("host {host}"));
+    }
+    if let Some(path) = &rewrite.path {
+        said.push(path_change(path));
+    }
+    format!("url_rewrite: {}", said.join(", "))
 }
 
 fn header_changes(changes: &HeaderChanges) -> String {
@@ -1439,6 +1472,49 @@ backends  up (weight 1), invalid: Service shop/gone does not exist (weight 1)
             ),
             "{text}"
         );
+    }
+
+    /// A backend's own filters are shown with it, and what goes upstream with the backend it
+    /// goes to, the first with a share: another would be sent something else.
+    #[test]
+    fn a_backends_own_filters_are_shown_with_it() {
+        let config = r#"
+listeners: { web: { address: "127.0.0.1:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: pass } }
+routes:
+  - name: split
+    listeners: [web]
+    hostnames: [{ name: "*", falls_through: true }]
+    rules:
+      - matches: [{ path: { prefix: /shop } }]
+        forward:
+          backends:
+            - { upstream: idle, weight: 0 }
+            - { upstream: canary, weight: 1, filters: [{ type: request_header_modifier, set: [{ name: x-to, value: canary }] }, { type: url_rewrite, path: { replace_prefix: /v2 } }] }
+            - { upstream: stable, weight: 9, filters: [{ type: response_header_modifier, remove: [server] }] }
+upstreams:
+  idle: { load_balancer: p2c, endpoints: { listed: [] } }
+  canary: { load_balancer: p2c, endpoints: { listed: [] } }
+  stable: { load_balancer: p2c, endpoints: { listed: [] } }
+"#;
+        let snapshot = Snapshot::new(serde_saphyr::from_str(config).unwrap()).unwrap();
+        let listener = snapshot.listener("web").unwrap();
+        let text = snapshot
+            .explain(
+                listener,
+                &asked("1.1", "GET", "http://shop.example.com/shop/a", &[]),
+            )
+            .unwrap()
+            .text();
+        for shown in [
+            "\nupstream  GET /v2/a\n",
+            "\n          + x-to: canary\n          as sent to canary (weight 1), the first of its backends with a share\n",
+            "\nbackends  idle (weight 0), canary (weight 1), stable (weight 9)\
+             \n          canary (weight 1): request_header_modifier: set x-to: canary\
+             \n          canary (weight 1): url_rewrite: path replace_prefix /v2\
+             \n          stable (weight 9): response_header_modifier: remove server\n",
+        ] {
+            assert!(text.contains(shown), "{shown}\nin\n{text}");
+        }
     }
 
     #[test]

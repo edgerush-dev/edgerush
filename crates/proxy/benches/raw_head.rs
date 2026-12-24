@@ -400,6 +400,7 @@ fn answer(more: &[(&'static str, &'static str)]) -> Bytes {
 fn way(changes: Option<&HeaderModifier>) -> Way<'_> {
     Way {
         changes,
+        own: None,
         upgradable: true,
         websocket: None,
         cors: None,

@@ -29,11 +29,11 @@ use crate::hop_by_hop::ConnectionError;
 use crate::host::{HostError, bare_host};
 use crate::jwt::JwtKeys;
 use edgerush_config::{
-    Caller, Compiled, CompiledExternal, CompiledListener, CompiledMethod, CompiledRule,
-    Destination, ExternalProtocol, Outcome, Protocol, RuleId, Step, UpstreamId,
+    BackendChanges, Caller, Compiled, CompiledExternal, CompiledListener, CompiledMethod,
+    CompiledRule, Destination, ExternalProtocol, Outcome, Protocol, RuleId, Step, UpstreamId,
 };
 use edgerush_filters::compression::{self, Coding};
-use edgerush_filters::{Requested, Scheme, UrlRewrite};
+use edgerush_filters::{PathModifier, Requested, Scheme, UrlRewrite};
 use edgerush_jwt::{Refusal, Verified, bearer, check};
 use edgerush_router::{
     EncodedSlash, Fields, NormaliseError, PathParameters, RequestParts, normalise_path,
@@ -106,6 +106,10 @@ pub struct Forward<'a> {
     pub id: RuleId,
     /// The upstream chosen among the rule's backends: its position in the snapshot's list.
     pub upstream: UpstreamId,
+    /// The backend it was chosen for, by its place among the rule's with a share: what of
+    /// the rule's config is this backend's alone ([`CompiledRule::of_backend`]). The request
+    /// has had its changes; its answer has still to.
+    pub backend: usize,
     /// The rule's mirrors that take a copy of this request, in the rule's order. None of
     /// them is sent one for a WebSocket handshake, which a mirror could only ever be sent
     /// the handshake of, never the messages; each is drawn all the same, so that what it
@@ -813,9 +817,9 @@ fn decide_with<'a, H: Head>(
             }));
         }
     };
-    let upstream = match backends.pick(random()) {
-        Some(Destination::Upstream(upstream)) => upstream,
-        Some(Destination::Invalid(_)) => return Err(Rejection::InvalidBackend),
+    let (backend, upstream) = match backends.pick_at(random()) {
+        Some((at, Destination::Upstream(upstream))) => (at, upstream),
+        Some((_, Destination::Invalid(_))) => return Err(Rejection::InvalidBackend),
         None => return Err(Rejection::NoBackend),
     };
     let limited = if rule.limits.is_empty()
@@ -868,17 +872,12 @@ fn decide_with<'a, H: Head>(
         .rewrite
         .as_ref()
         .and_then(UrlRewrite::path)
-        .map(|change| {
-            let mut rewritten = String::with_capacity(path.len());
-            match listener.path_parameters {
-                PathParameters::Match => change.write(&path, &mut rewritten),
-                PathParameters::Ignore => {
-                    change.write_ignoring_parameters(&path, &mut rewritten);
-                }
-            }
-            with_path(head.uri(), rewritten)
-        })
+        .map(|change| changed_target(change, listener, &path, head.uri()))
         .transpose()?;
+    let own = match rule.of_backend(backend) {
+        Some(own) => Some(own_changes(own, listener, &path, head.uri())?),
+        None => None,
+    };
     // The normalised target is what goes upstream unless a rewrite takes its place; with
     // one, it is made only for a copy that stands before the rewrite.
     let copied_before_rewrite = || {
@@ -965,10 +964,14 @@ fn decide_with<'a, H: Head>(
             Step::Copy(_) => {}
         }
     }
+    if let Some(own) = own {
+        changed_for_backend(head, own, websocket.is_some(), &mut mirrors)?;
+    }
     Ok(Decision::Forward(Forward {
         rule,
         id,
         upstream,
+        backend,
         mirrors,
         websocket,
         limited,
@@ -1171,7 +1174,7 @@ pub fn resume<'a, H: Head>(
         PathParameters::Match => Cow::Borrowed(&*path),
         PathParameters::Ignore => without_parameters(&path),
     };
-    let (upstream, limited, mut mirrors, rewritten) = match choose(
+    let (upstream, backend, limited, mut mirrors, rewritten, own) = match choose(
         snapshot,
         listener,
         &*head,
@@ -1197,10 +1200,12 @@ pub fn resume<'a, H: Head>(
         }
         Chosen::Forward {
             upstream,
+            backend,
             limited,
             mirrors,
             rewritten,
-        } => (upstream, limited, mirrors, rewritten),
+            own,
+        } => (upstream, backend, limited, mirrors, rewritten, own),
     };
     let target = target_of(&*head, path, rewritten.is_some(), rule, &mirrors)?;
     changed(
@@ -1213,10 +1218,14 @@ pub fn resume<'a, H: Head>(
         &mut mirrors,
         changes,
     )?;
+    if let Some(own) = own {
+        changed_for_backend(head, own, paused.websocket.is_some(), &mut mirrors)?;
+    }
     Ok(Decision::Forward(Forward {
         rule,
         id,
         upstream,
+        backend,
         mirrors,
         websocket: paused.websocket,
         limited,
@@ -1282,7 +1291,7 @@ fn routed_path(path: &str) -> Result<(Cow<'_, str>, bool), Rejection> {
 
 /// What a request's rule makes of it once its auth has passed, worked out from its head
 /// without changing it.
-enum Chosen {
+enum Chosen<'a> {
     /// A redirect: its status, and where the client is sent.
     Redirect {
         status: StatusCode,
@@ -1291,26 +1300,28 @@ enum Chosen {
     /// An upstream, and what goes with it.
     Forward {
         upstream: UpstreamId,
+        backend: usize,
         limited: u64,
         mirrors: Vec<Mirroring>,
         rewritten: Option<Uri>,
+        own: Option<OwnChanges<'a>>,
     },
 }
 
 /// Works out what `rule` makes of a request routed on `host` and `path` (`matched` without
 /// parameters where the listener ignores them), from its head as it stands: a redirect's
 /// `Location`; or the backend picked, the limits it is under, the mirrors that take it and
-/// the target its rewrite gives it — all that can still refuse it, before anything of it
-/// changes.
+/// the targets its rewrite and its backend's own give it — all that can still refuse it,
+/// before anything of it changes.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is a different thing deciding has found, as for `decide_with`"
 )]
-fn choose<H: Head>(
+fn choose<'a, H: Head>(
     snapshot: &Compiled,
     listener: &CompiledListener,
     head: &H,
-    rule: &CompiledRule,
+    rule: &'a CompiledRule,
     host: &str,
     path: &str,
     matched: &str,
@@ -1318,7 +1329,7 @@ fn choose<H: Head>(
     requester: Requester,
     marking: Marking,
     random: &mut impl FnMut() -> u64,
-) -> Result<Chosen, Rejection> {
+) -> Result<Chosen<'a>, Rejection> {
     let backends = match &rule.outcome {
         Outcome::Forward { backends, .. } => backends,
         Outcome::Redirect(redirect) => {
@@ -1341,9 +1352,9 @@ fn choose<H: Head>(
             });
         }
     };
-    let upstream = match backends.pick(random()) {
-        Some(Destination::Upstream(upstream)) => upstream,
-        Some(Destination::Invalid(_)) => return Err(Rejection::InvalidBackend),
+    let (backend, upstream) = match backends.pick_at(random()) {
+        Some((at, Destination::Upstream(upstream))) => (at, upstream),
+        Some((_, Destination::Invalid(_))) => return Err(Rejection::InvalidBackend),
         None => return Err(Rejection::NoBackend),
     };
     let limited = if rule.limits.is_empty()
@@ -1385,19 +1396,16 @@ fn choose<H: Head>(
         .rewrite
         .as_ref()
         .and_then(UrlRewrite::path)
-        .map(|change| {
-            let mut rewritten = String::with_capacity(path.len());
-            match listener.path_parameters {
-                PathParameters::Match => change.write(path, &mut rewritten),
-                PathParameters::Ignore => {
-                    change.write_ignoring_parameters(path, &mut rewritten);
-                }
-            }
-            with_path(head.uri(), rewritten)
-        })
+        .map(|change| changed_target(change, listener, path, head.uri()))
         .transpose()?;
+    let own = match rule.of_backend(backend) {
+        Some(own) => Some(own_changes(own, listener, path, head.uri())?),
+        None => None,
+    };
     Ok(Chosen::Forward {
         upstream,
+        backend,
+        own,
         limited,
         mirrors,
         rewritten,
@@ -1533,6 +1541,84 @@ fn changed<H: Head>(
             // A handshake's mirrors are sent nothing, so nothing is copied for them.
             Step::Copy(_) => {}
         }
+    }
+    Ok(())
+}
+
+/// The target `uri` becomes when `change` is made to its normalised `path`, the one routed
+/// on. It is normal itself: on a listener that ignores path parameters, made so as to be its
+/// change once the upstream has set aside those it keeps (18 §4).
+#[inline]
+fn changed_target(
+    change: &PathModifier,
+    listener: &CompiledListener,
+    path: &str,
+    uri: &Uri,
+) -> Result<Uri, Rejection> {
+    let mut changed = String::with_capacity(path.len());
+    match listener.path_parameters {
+        PathParameters::Match => change.write(path, &mut changed),
+        PathParameters::Ignore => change.write_ignoring_parameters(path, &mut changed),
+    }
+    with_path(uri, changed)
+}
+
+/// What the backend picked has done to its request: its changes, and the target its rewrite
+/// gives, if it gives one. The target is boxed, so that a request whose backend has nothing
+/// done carries two empty pointers and no room for one.
+type OwnChanges<'a> = (&'a BackendChanges, Option<Box<Uri>>);
+
+/// The `own` changes of the backend picked, with the target they come to: made from the path
+/// routed on, whatever the rule's own rewrite makes of it, as the prefix a backend replaces
+/// is the one its rule matched (18 §4). Out of line, as `changed_for_backend` is.
+#[inline(never)]
+fn own_changes<'a>(
+    own: &'a BackendChanges,
+    listener: &CompiledListener,
+    path: &str,
+    uri: &Uri,
+) -> Result<OwnChanges<'a>, Rejection> {
+    let target = own
+        .rewrite
+        .as_ref()
+        .and_then(UrlRewrite::path)
+        .map(|change| changed_target(change, listener, path, uri).map(Box::new))
+        .transpose()?;
+    Ok((own, target))
+}
+
+/// Makes the `own` changes of the backend picked to a request's head, last, so that where
+/// its rule changes the same thing the backend's holds (03 §5): its `target`, the host, the
+/// headers. A mirror's copy is of the request as its rule has it, not as one backend does,
+/// so each of `mirrors` that would have copied the head as it goes upstream has its copy
+/// made first; none for a WebSocket's handshake (`websocket`). Out of line: a backend with
+/// changes of its own is the rare one.
+#[inline(never)]
+fn changed_for_backend<H: Head>(
+    head: &mut H,
+    (own, target): OwnChanges<'_>,
+    websocket: bool,
+    mirrors: &mut [Mirroring],
+) -> Result<(), Rejection> {
+    if own.request_headers.is_none() && own.rewrite.is_none() {
+        return Ok(());
+    }
+    if !websocket {
+        for taken in mirrors.iter_mut().filter(|taken| taken.own.is_none()) {
+            taken.own = Some(Copied {
+                target: head.uri().clone(),
+                fields: head.to_map(),
+            });
+        }
+    }
+    if let Some(target) = target {
+        head.set_uri(*target);
+    }
+    if let Some(host) = own.rewrite.as_ref().and_then(UrlRewrite::host) {
+        head.set_host(host)?;
+    }
+    if let Some(changes) = &own.request_headers {
+        head.apply(changes)?;
     }
     Ok(())
 }
@@ -3747,6 +3833,192 @@ upstreams:
         assert_eq!(first.fields["via"], "1.1 edgerush");
         assert_eq!(request.uri, "/api/b?c=d");
         assert_eq!(request.headers["host"], "one.example.org");
+    }
+
+    /// Two rules alike but that the second asks an external service first: each changes the
+    /// request, and so does its first backend, of the same upstream as its second, which
+    /// changes nothing.
+    fn own_filters_config(mirrors: &str) -> Compiled {
+        let rule = |prefix: &str, auth: &str| {
+            format!(
+                r#"
+      - matches: [{{ path: {{ prefix: {prefix} }} }}]
+        {auth}
+        filters:
+          - {{ type: request_header_modifier, set: [{{ name: x-tier, value: rule }}, {{ name: x-debug, value: "1" }}], add: [{{ name: x-tag, value: rule }}], remove: [x-gone] }}
+          - {{ type: url_rewrite, host: rule.example, path: {{ replace_prefix: /rule }} }}
+          {mirrors}
+        forward:
+          backends:
+            - upstream: up
+              weight: 1
+              filters:
+                - {{ type: request_header_modifier, set: [{{ name: x-tier, value: own }}, {{ name: x-gone, value: own }}], add: [{{ name: x-tag, value: own }}], remove: [x-debug] }}
+                - {{ type: url_rewrite, path: {{ replace_prefix: /own }} }}
+            - {{ upstream: up, weight: 1 }}
+            - {{ upstream: up, weight: 1, filters: [{{ type: url_rewrite, host: own.example }}] }}"#
+            )
+        };
+        let asking = "auth: { external: { upstream: up, protocol: http, http: { path: /check, allowed_response_headers: [] } } }";
+        let yaml = format!(
+            r#"
+listeners:
+  web: {{ address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: {{ trusted_proxies: [], trusted_only_headers: [] }}, request_id: generate }}
+routes:
+  - name: own
+    listeners: [web]
+    hostnames: [{{ name: "*", falls_through: true }}]
+    rules:{}{}
+upstreams:
+  up: {{ load_balancer: p2c, endpoints: {{ listed: ["127.0.0.1:9000"] }} }}
+  copy: {{ load_balancer: p2c, endpoints: {{ listed: ["127.0.0.1:9001"] }} }}
+"#,
+            rule("/a", ""),
+            rule("/asked", asking)
+        );
+        compile(&serde_saphyr::from_str::<Config>(&yaml).unwrap()).unwrap()
+    }
+
+    /// Decides on `web` of `compiled`, asking the rule's service where it asks one, which
+    /// allows it; every draw is `draw`.
+    fn allowed<'a, H: Head>(compiled: &'a Compiled, head: &mut H, draw: u64) -> Forward<'a> {
+        let web = &compiled.listeners()[0];
+        match decide(compiled, web, head, &peer(), &mut || draw, None).unwrap() {
+            Decision::Check(checking) => {
+                forwarding(resume(compiled, web, head, &mut || draw, *checking, &[]).unwrap())
+            }
+            decided => forwarding(decided),
+        }
+    }
+
+    /// What of a head the changes of [`own_filters_config`] are to.
+    fn told<H: Head>(head: &H) -> (String, Vec<String>) {
+        let fields = head.to_map();
+        let named = ["host", "x-tier", "x-tag", "x-debug", "x-gone"];
+        let said = named.iter().flat_map(|name| {
+            let values = fields.get_all(*name).iter();
+            values.map(move |value| format!("{name}: {}", value.to_str().unwrap()))
+        });
+        (head.uri().to_string(), said.collect())
+    }
+
+    /// A backend's own changes are made to the requests sent to it and to no other's, one of
+    /// the same upstream among them; after its rule's, so that where both change the same
+    /// thing the backend's holds, the host and the path each on its own; and the prefix it
+    /// replaces is the one routed on, not what the rule's rewrite made of it. So with a rule
+    /// that asks a service first as with one that does not, however the head is held.
+    #[test]
+    fn a_backends_own_changes_are_made_last_to_its_own_requests() {
+        let compiled = own_filters_config("");
+        for prefix in ["/a", "/asked"] {
+            let sent = format!(
+                "GET {prefix}/./b?c=d HTTP/1.1\r\nHost: shop.example.com\r\nx-gone: 1\r\nx-tier: client\r\n\r\n"
+            );
+            let to = |draw: u64| {
+                let (mut map, mut raw) = both_heads(sent.as_bytes()).unwrap();
+                let backend = allowed(&compiled, &mut map, draw).backend;
+                assert_eq!(allowed(&compiled, &mut raw, draw).backend, backend);
+                assert_eq!(told(&raw), told(&map), "{prefix} {draw}");
+                (backend, told(&map))
+            };
+            let said = |target: &str, fields: &[&str]| {
+                let fields = fields.iter().map(|field| (*field).to_owned());
+                (target.to_owned(), fields.collect::<Vec<_>>())
+            };
+            let own = said(
+                "/own/b?c=d",
+                &[
+                    "host: rule.example",
+                    "x-tier: own",
+                    "x-tag: rule",
+                    "x-tag: own",
+                    "x-gone: own",
+                ],
+            );
+            assert_eq!(to(0), (0, own), "{prefix}");
+            let rules = ["x-tier: rule", "x-tag: rule", "x-debug: 1"];
+            let host = |host| [&[host][..], &rules].concat();
+            let plain = said("/rule/b?c=d", &host("host: rule.example"));
+            assert_eq!(to(1), (1, plain), "{prefix}");
+            let hosted = said("/rule/b?c=d", &host("host: own.example"));
+            assert_eq!(to(2), (2, hosted), "{prefix}");
+        }
+    }
+
+    /// On a listener that ignores path parameters a backend's rewrite, as its rule's, is made
+    /// of the path as it came: the prefix goes with its parameters, those after it stay.
+    #[test]
+    fn a_backends_own_rewrite_keeps_the_parameters_after_its_prefix() {
+        let yaml = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [] }, request_id: generate, path_parameters: ignore }
+routes:
+  - name: own
+    listeners: [web]
+    hostnames: [{ name: "*", falls_through: true }]
+    rules:
+      - matches: [{ path: { prefix: /app } }]
+        forward: { backends: [{ upstream: up, weight: 1, filters: [{ type: url_rewrite, path: { replace_prefix: /v2 } }] }] }
+      - matches: [{ path: { prefix: /asked } }]
+        auth: { external: { upstream: up, protocol: http, http: { path: /check, allowed_response_headers: [] } } }
+        forward: { backends: [{ upstream: up, weight: 1, filters: [{ type: url_rewrite, path: { replace_prefix: /v2 } }] }] }
+upstreams:
+  up: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9000"] } }
+"#;
+        let compiled = compile(&serde_saphyr::from_str::<Config>(yaml).unwrap()).unwrap();
+        for prefix in ["/app", "/asked"] {
+            let target = format!("{prefix};a=1/page;id=7?q");
+            let mut request = head(&target, &[("host", "shop.example.com")]);
+            allowed(&compiled, &mut request, 0);
+            assert_eq!(request.uri, "/v2/page;id=7?q", "{prefix}");
+        }
+    }
+
+    /// No copy of a WebSocket's handshake is made, though the backend it goes to has changes
+    /// of its own: a mirror is never sent one.
+    #[test]
+    fn a_handshake_changed_for_its_backend_is_not_copied() {
+        let compiled = own_filters_config(
+            "- { type: request_mirror, upstream: copy, fraction: { numerator: 1, denominator: 1 } }",
+        );
+        let mut opening = head(
+            "/a/chat",
+            &[
+                ("host", "shop.example.com"),
+                ("connection", "Upgrade"),
+                ("upgrade", "websocket"),
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ],
+        );
+        let forward = allowed(&compiled, &mut opening, 0);
+        assert!(forward.websocket.is_some());
+        assert_eq!(opening.uri, "/own/chat");
+        assert!(forward.mirrors.iter().all(|mirror| mirror.own.is_none()));
+    }
+
+    /// A mirror's copy is of the request as its rule has it, wherever the mirror stands, and
+    /// has none of the changes of the backend the request goes to; a request whose backend
+    /// has none is copied as it goes upstream, with no head of its own made for it.
+    #[test]
+    fn a_mirrors_copy_has_none_of_the_backends_own_changes() {
+        let compiled = own_filters_config(
+            "- { type: request_mirror, upstream: copy, fraction: { numerator: 1, denominator: 1 } }",
+        );
+        for prefix in ["/a", "/asked"] {
+            let target = format!("{prefix}/b");
+            let mut request = head(&target, &[("host", "shop.example.com")]);
+            let mirrors = allowed(&compiled, &mut request, 0).mirrors;
+            assert_eq!(request.uri, "/own/b", "{prefix}");
+            let copied = mirrors[0].own.as_ref().unwrap();
+            assert_eq!(copied.target, "/rule/b", "{prefix}");
+            assert_eq!(copied.fields["x-tier"], "rule", "{prefix}");
+            assert_eq!(copied.fields["x-debug"], "1", "{prefix}");
+            assert_eq!(copied.fields.get_all("x-tag").iter().count(), 1, "{prefix}");
+            let mut request = head(&target, &[("host", "shop.example.com")]);
+            let mirrors = allowed(&compiled, &mut request, 1).mirrors;
+            assert!(mirrors[0].own.is_none(), "{prefix}");
+        }
     }
 
     #[test]

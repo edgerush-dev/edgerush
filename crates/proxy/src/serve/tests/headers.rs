@@ -560,6 +560,100 @@ async fn every_try_is_sent_the_rewritten_path_and_host() {
         .await;
 }
 
+/// `everything_config`, its one rule's requests shared between `first`, of weight 1, whose
+/// own filters send it another path and mark its answers, and `second`, of weight 0.
+fn own_filters_config(first: SocketAddr, second: SocketAddr) -> Config {
+    let mut config = everything_config(first);
+    let mut other = config.upstreams["up"].clone();
+    other.endpoints = edgerush_config::Endpoints::Listed(vec![second]);
+    config.upstreams.insert("other".to_owned(), other);
+    config.routes[0].rules[0]
+        .forward
+        .as_mut()
+        .expect("the rule forwards")
+        .backends = serde_saphyr::from_str(
+        "- upstream: up
+  weight: 1
+  filters:
+    - { type: request_header_modifier, set: [{ name: x-to, value: first }] }
+    - { type: response_header_modifier, set: [{ name: x-from, value: first }] }
+    - { type: url_rewrite, host: first.example, path: { replace_prefix: /first } }
+- { upstream: other, weight: 0 }
+",
+    )
+    .unwrap();
+    config
+}
+
+/// A backend with filters of its own is sent what they say, on every try of a request, and
+/// its answers have what they say, whatever protocol it speaks; the other backend's requests
+/// and answers have none of it, nor has an answer the gateway makes itself.
+#[tokio::test]
+async fn a_backends_own_filters_are_done_to_its_own_requests_and_answers() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (first, to_first) = recording_upstream("503 Service Unavailable");
+            let (second, to_second) = recording_upstream("200 OK");
+            let mut config = own_filters_config(first, second);
+            let rule = |config: &mut Config, weights: [u32; 2]| {
+                let forward = config.routes[0].rules[0].forward.as_mut().unwrap();
+                forward.retry = Some(retrying(1, &[503], &[], 1));
+                for (backend, weight) in forward.backends.iter_mut().zip(weights) {
+                    backend.weight = weight;
+                }
+            };
+            rule(&mut config, [1, 0]);
+            let (front, _worker) = serving_config(&config).await;
+            let answer = h1_answer(front, CLOSING_GET).await;
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+            assert!(answer.contains("\r\nx-from: first\r\n"), "{answer}");
+            assert_eq!(to_first.borrow().len(), 2, "{to_first:?}");
+            for head in to_first.borrow().iter() {
+                assert!(
+                    head.starts_with("get /first/a/b?c=d http/1.1\r\n"),
+                    "{head}"
+                );
+                assert!(head.contains("\r\nhost: first.example\r\n"), "{head}");
+                assert_eq!(head.matches("x-to: first").count(), 1, "{head}");
+            }
+
+            rule(&mut config, [0, 1]);
+            let (front, _worker) = serving_config(&config).await;
+            let answer = h1_answer(front, CLOSING_GET).await;
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+            assert!(!answer.contains("x-from"), "{answer}");
+            let head = to_second.borrow()[0].clone();
+            assert!(head.starts_with("get /a/b?c=d http/1.1\r\n"), "{head}");
+            assert!(!head.contains("x-to"), "{head}");
+
+            // Over HTTP/2 to the backend, whose answers are held another way.
+            let (upstream, seen, _gate) = h2_upstream(UpstreamH2::default()).await;
+            let mut config = own_filters_config(upstream, second);
+            config.upstreams.get_mut("up").unwrap().protocol = UpstreamProtocol::Http2;
+            let (front, _worker) = serving_config(&config).await;
+            let answer = h1_answer(front, CLOSING_GET).await;
+            assert!(answer.contains("\r\nx-from: first\r\n"), "{answer}");
+            {
+                let requests = seen.requests.borrow();
+                let (request, _) = &requests[0];
+                assert_eq!(request.uri().authority().unwrap(), "first.example");
+                assert_eq!(request.uri().path_and_query().unwrap(), "/first/a/b?c=d");
+                assert_eq!(request.headers()["x-to"], "first");
+            }
+
+            // Nowhere to connect: the answer is the gateway's.
+            let mut config = own_filters_config(first, second);
+            config.upstreams.get_mut("up").unwrap().endpoints =
+                edgerush_config::Endpoints::Listed(Vec::new());
+            let (front, _worker) = serving_config(&config).await;
+            let answer = h1_answer(front, CLOSING_GET).await;
+            assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+            assert!(!answer.contains("x-from"), "{answer}");
+        })
+        .await;
+}
+
 /// An HTTP/2 upstream's answer with a field value that starts or ends with whitespace is
 /// malformed (RFC 9113 §8.2.1), and a client of it must not take it (§8.1.1): it is
 /// answered as an upstream that failed, never passed on.

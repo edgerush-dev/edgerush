@@ -11,9 +11,9 @@ use crate::backends::Destination;
 use crate::backends::{UpstreamId, WeightedBackends};
 use crate::limits::{CompiledLimit, CompiledModel, compile_limits};
 use crate::route::{
-    EncodedSlash, Filter, Forward, Fraction, GrpcMethod, HeaderChanges, Hostname, Match,
-    PathChange, PathMatch, Query, Redirect, Route, RulePaths, Scheme, UrlRewrite, ValueMatch,
-    ValuePredicate, Wildcard,
+    BackendFilter, EncodedSlash, Filter, Forward, Fraction, GrpcMethod, HeaderChanges, Hostname,
+    Match, PathChange, PathMatch, Query, Redirect, Route, RulePaths, Scheme, UrlRewrite,
+    ValueMatch, ValuePredicate, Wildcard,
 };
 use crate::{
     AccessLog, Backend, Certificate, ClientValidation, Config, DnsName, DnsNameError, Endpoints,
@@ -554,6 +554,10 @@ pub struct CompiledRule {
     /// The changes to a request on its way, in the order its filters are written, and
     /// where in it a mirror copies the request (18 §5).
     pub steps: Box<[Step]>,
+    /// What each of its backends has done to its own requests and answers, by the backend's
+    /// place among those with a share ([`WeightedBackends::pick_at`]); empty where none of
+    /// them has anything done.
+    pub by_backend: Box<[Option<BackendChanges>]>,
     /// What becomes of its requests.
     pub outcome: Outcome,
     /// Where copies of its requests go, if anywhere.
@@ -575,7 +579,26 @@ pub struct CompiledRule {
     pub compression: Option<edgerush_filters::compression::Compression>,
 }
 
+/// What one backend has done to the requests it is sent and to its answers, after what its
+/// rule does to them: at least one of the three.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendChanges {
+    /// Changes to the request's headers, if there are any.
+    pub request_headers: Option<HeaderModifier>,
+    /// Changes to the answer's headers, if there are any.
+    pub response_headers: Option<HeaderModifier>,
+    /// Another host, path or both, each in place of what the rule's own rewrite gives.
+    pub rewrite: Option<edgerush_filters::UrlRewrite>,
+}
+
 impl CompiledRule {
+    /// What the backend at `at` among those with a share has done to its own, if anything:
+    /// one look at an empty list for a rule whose backends have nothing done.
+    #[must_use]
+    pub fn of_backend(&self, at: usize) -> Option<&BackendChanges> {
+        self.by_backend.get(at)?.as_ref()
+    }
+
     /// When a request is sent again, if ever: never, for a rule that does not forward.
     #[must_use]
     pub fn retry(&self) -> Option<&CompiledRetry> {
@@ -2101,6 +2124,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 response_headers,
                 rewrite,
                 steps,
+                by_backend: by_backend(rule, &place, &mut errors),
                 outcome: outcome(rule, &upstream_ids, &place, &mut errors),
                 mirrors,
                 keeps_encoded_slash: encoded_slash(rule) == edgerush_router::EncodedSlash::Keep,
@@ -2635,6 +2659,9 @@ fn l4_backends(
             backend: Some(at),
             ..place.clone()
         };
+        if !backend.filters.is_empty() {
+            errors.push(place.problem(Problem::BackendFilters));
+        }
         if let Some(reason) = &backend.invalid {
             // Neither both nor neither: said once, by `upstream_of`.
             if backend.upstream.is_some() {
@@ -3092,7 +3119,100 @@ fn filters(
     }
 }
 
-/// A rule's rewrite. `None` where the rule's prefix is no pattern, which is reported with
+/// What each backend of a rule has done to its own requests and answers, by its place among
+/// those with a share, as [`WeightedBackends`] has them; empty where none has anything done.
+/// The filters of a backend of weight 0 are checked all the same.
+fn by_backend(
+    rule: &Rule,
+    place: &Place,
+    errors: &mut Vec<ConfigError>,
+) -> Box<[Option<BackendChanges>]> {
+    let mut changes = Vec::new();
+    for (at, backend) in rule
+        .forward
+        .iter()
+        .flat_map(|forward| &forward.backends)
+        .enumerate()
+    {
+        let place = Place {
+            backend: Some(at),
+            ..place.clone()
+        };
+        let own = backend_changes(rule, &backend.filters, &place, errors);
+        if backend.weight > 0 {
+            changes.push(own);
+        }
+    }
+    if changes.iter().all(Option::is_none) {
+        changes.clear();
+    }
+    changes.into()
+}
+
+/// What the `filters` of a backend of `rule`'s at `place` come to, each held to what the
+/// rule's own filter of its kind is; none where they come to nothing.
+fn backend_changes(
+    rule: &Rule,
+    filters: &[BackendFilter],
+    place: &Place,
+    errors: &mut Vec<ConfigError>,
+) -> Option<BackendChanges> {
+    let mut request = None;
+    let mut response = None;
+    let mut rewrite = None;
+    let mut seen = Vec::new();
+    for (at, filter) in filters.iter().enumerate() {
+        let place = Place {
+            filter: Some(at),
+            ..place.clone()
+        };
+        let kind = match filter {
+            BackendFilter::RequestHeaderModifier(_) => "request_header_modifier",
+            BackendFilter::ResponseHeaderModifier(_) => "response_header_modifier",
+            BackendFilter::UrlRewrite(_) => "url_rewrite",
+        };
+        if seen.contains(&kind) {
+            errors.push(place.problem(Problem::BackendFilterTwice(kind)));
+        }
+        seen.push(kind);
+        let made = match filter {
+            BackendFilter::RequestHeaderModifier(changes) => header_modifier(changes)
+                .map(|modifier| request = Some(modifier))
+                .map_err(Problem::HeaderModifier),
+            BackendFilter::ResponseHeaderModifier(changes) => match header_modifier(changes) {
+                // As the rule's own: what CORS tells a browser is the rule's `cors` to say.
+                Ok(modifier)
+                    if rule.cors.is_some() && modifier.names_any(edgerush_filters::cors::owns) =>
+                {
+                    Err(Problem::BesideCors)
+                }
+                Ok(modifier) => {
+                    response = Some(modifier);
+                    Ok(())
+                }
+                Err(reason) => Err(Problem::HeaderModifier(reason)),
+            },
+            BackendFilter::UrlRewrite(asked) => {
+                url_rewrite(rule, asked).map(|compiled| rewrite = compiled)
+            }
+        };
+        if let Err(problem) = made {
+            errors.push(place.problem(problem));
+        }
+    }
+    let kept = |modifier: Option<HeaderModifier>| modifier.filter(|modifier| !modifier.is_empty());
+    let (request_headers, response_headers) = (kept(request), kept(response));
+    if request_headers.is_none() && response_headers.is_none() && rewrite.is_none() {
+        return None;
+    }
+    Some(BackendChanges {
+        request_headers,
+        response_headers,
+        rewrite,
+    })
+}
+
+/// A rule's rewrite, or a backend's of it. `None` where the rule's prefix is no pattern, which is reported with
 /// its match.
 fn url_rewrite(
     rule: &Rule,
@@ -3287,6 +3407,9 @@ fn backends(
                 ..place.clone()
             };
             if let Some(reason) = &backend.invalid {
+                if !backend.filters.is_empty() {
+                    errors.push(place.problem(Problem::BackendFilters));
+                }
                 // Neither both nor neither: said once, by `upstream_of`.
                 if backend.upstream.is_some() {
                     let _ = upstream_of(backend, &place, errors);
@@ -3351,7 +3474,8 @@ pub struct Place {
     pub rule: Option<usize>,
     /// The match's position in the rule, if the problem is in a match.
     pub matching: Option<usize>,
-    /// The filter's position in the rule, if the problem is in a filter.
+    /// The filter's position in the rule, or in the backend where the problem is in one, if
+    /// the problem is in a filter.
     pub filter: Option<usize>,
     /// The backend's position among the rule's (or passthrough route's), if the problem is
     /// in a backend.
@@ -3408,14 +3532,15 @@ impl fmt::Display for Place {
         if let Some(matching) = self.matching {
             write!(f, ", matches[{matching}]")?;
         }
-        if let Some(filter) = self.filter {
-            write!(f, ", filters[{filter}]")?;
-        }
         // A rule's backends are its `forward`'s; a passthrough route's are its own.
         match (self.rule, self.backend) {
             (Some(_), Some(backend)) => write!(f, ", forward.backends[{backend}]")?,
             (None, Some(backend)) => write!(f, ", backends[{backend}]")?,
             (_, None) => {}
+        }
+        // The backend's, beside a backend; the rule's otherwise.
+        if let Some(filter) = self.filter {
+            write!(f, ", filters[{filter}]")?;
         }
         Ok(())
     }
@@ -3912,6 +4037,10 @@ pub enum Problem {
     /// An invalid backend that does not say why.
     #[error("an `invalid` backend says why it is invalid")]
     InvalidBackendWithoutReason,
+    /// Filters on a backend whose requests nothing is done to: an invalid one, which is sent
+    /// none, or a passthrough route's, whose bytes or datagrams go as they come.
+    #[error("only a backend of an HTTP rule, one that names an `upstream`, may have `filters`")]
+    BackendFilters,
     /// The gRPC method match names no service or method, or not in their form.
     #[error("gRPC service `{service}` and method `{method}` are not names a call could have")]
     GrpcMethod {
@@ -3923,6 +4052,9 @@ pub enum Problem {
     /// The rule has two filters of a kind that it may have once.
     #[error("a rule may have one `{0}`")]
     FilterTwice(&'static str),
+    /// One of the rule's backends has two filters of a kind.
+    #[error("a backend may have one `{0}`")]
+    BackendFilterTwice(&'static str),
     /// The header modifier is not valid.
     #[error("{0}")]
     HeaderModifier(HeaderModifierError),
@@ -4764,6 +4896,116 @@ upstreams:
                  segment",
                 "route `a`, rules[3], filters[0]: `url_rewrite` has nothing to act on beside \
                  a `redirect`: nothing goes upstream",
+            ]
+        );
+    }
+
+    /// Each backend's own filters are found by the place it is picked at, one of weight 0
+    /// having none and an invalid one nothing at its own: two backends of one upstream have
+    /// each its own.
+    #[test]
+    fn a_backends_own_filters_are_found_by_where_it_is_picked() {
+        let compiled = compile(&config(&rules_yaml(
+            r#"      - matches: [{ path: { prefix: /a } }]
+        forward:
+          backends:
+            - { upstream: u, weight: 0, filters: [{ type: url_rewrite, host: idle.example }] }
+            - { upstream: u, weight: 1, filters: [{ type: url_rewrite, host: one.example, path: { replace_prefix: /b } }] }
+            - { invalid: "no Service", weight: 1 }
+            - { upstream: u, weight: 1 }
+            - upstream: u
+              weight: 1
+              filters:
+                - { type: request_header_modifier, set: [{ name: x-to, value: four }] }
+                - { type: response_header_modifier, set: [{ name: x-from, value: four }] }
+      - matches: [{ path: { prefix: /plain } }]
+        forward: { backends: [{ upstream: u, weight: 1, filters: [{ type: request_header_modifier }] }, { upstream: u, weight: 1 }] }"#,
+        )))
+        .unwrap();
+        let rule = compiled.rule(RuleId { route: 0, rule: 0 }).unwrap();
+        let Outcome::Forward { backends, .. } = &rule.outcome else {
+            panic!("the rule forwards");
+        };
+        let own: Vec<_> = (0..4)
+            .map(|point| {
+                let (at, destination) = backends.pick_at(point).unwrap();
+                assert_eq!(backends.pick(point), Some(destination));
+                rule.of_backend(at)
+            })
+            .collect();
+        let rewrite = own[0].unwrap().rewrite.as_ref().unwrap();
+        assert_eq!(rewrite.host().unwrap(), "one.example");
+        assert!(rewrite.path().is_some());
+        assert!(own[0].unwrap().request_headers.is_none());
+        assert_eq!((own[1], own[2]), (None, None));
+        let last = own[3].unwrap();
+        assert!(last.request_headers.is_some() && last.response_headers.is_some());
+        assert!(last.rewrite.is_none());
+
+        // Filters that change nothing are none, and a rule of none keeps nothing for them.
+        let plain = compiled.rule(RuleId { route: 0, rule: 1 }).unwrap();
+        assert!(plain.by_backend.is_empty());
+    }
+
+    /// A backend's filters are held to what its rule's are, each said at its place, one of
+    /// weight 0's too; and only a backend of an HTTP rule that names an upstream has any.
+    #[test]
+    fn a_backends_own_filters_are_held_to_what_a_rules_are() {
+        let problems = rule_problems(
+            r#"      - matches: [{ path: { prefix: /a } }]
+        cors: { allow_origins: ["*"], allow_methods: [], allow_headers: [], expose_headers: [], allow_credentials: false, max_age_s: 5 }
+        forward:
+          backends:
+            - { upstream: u, weight: 1 }
+            - upstream: u
+              weight: 0
+              filters:
+                - { type: request_header_modifier, set: [{ name: Host, value: a }] }
+                - { type: url_rewrite }
+                - { type: url_rewrite, host: a.example }
+                - { type: response_header_modifier, remove: [access-control-allow-origin] }
+            - { invalid: "no Service", weight: 1, filters: [{ type: url_rewrite, host: a.example }] }
+      - matches: [{ path: { exact: /a } }]
+        forward: { backends: [{ upstream: u, weight: 1, filters: [{ type: url_rewrite, path: { replace_prefix: /b } }] }] }"#,
+        );
+        assert_eq!(
+            problems,
+            [
+                "route `a`, rules[0], forward.backends[1], filters[0]: header `host` is the \
+                 gateway's own and cannot be modified",
+                "route `a`, rules[0], forward.backends[1], filters[1]: `url_rewrite` needs a \
+                 `host`, a `path` or both",
+                "route `a`, rules[0], forward.backends[1], filters[2]: a backend may have one \
+                 `url_rewrite`",
+                "route `a`, rules[0], forward.backends[1], filters[3]: `cors` makes the \
+                 `access-control-` headers; `response_header_modifier` cannot name one",
+                "route `a`, rules[0], forward.backends[2]: only a backend of an HTTP rule, one \
+                 that names an `upstream`, may have `filters`",
+                "route `a`, rules[1], forward.backends[0], filters[0]: `replace_prefix` needs \
+                 every match of the rule to be of the one prefix",
+            ]
+        );
+        // Not a type a backend may have: no config at all.
+        let mirrored = rules_yaml(
+            r#"      - matches: [{ path: { prefix: /a } }]
+        forward: { backends: [{ upstream: u, weight: 1, filters: [{ type: request_mirror, upstream: u, fraction: { numerator: 1, denominator: 1 } }] }] }"#,
+        );
+        assert!(serde_saphyr::from_str::<Config>(&mirrored).is_err());
+        // A passthrough route's bytes go as they come.
+        let tcp = compile(&config(
+            r#"
+listeners: { db: { address: "[::]:5432", protocol: tcp, proxy_protocol: off } }
+routes: []
+tcp_routes: [{ name: pg, listeners: [db], backends: [{ upstream: u, weight: 1, filters: [{ type: url_rewrite, host: a.example }] }] }]
+upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
+"#,
+        ));
+        let said: Vec<String> = tcp.unwrap_err().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            said,
+            [
+                "route `pg`, backends[0]: only a backend of an HTTP rule, one that names an \
+              `upstream`, may have `filters`"
             ]
         );
     }

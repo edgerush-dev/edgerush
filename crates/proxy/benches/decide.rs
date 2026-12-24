@@ -25,7 +25,7 @@
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use edgerush_config::ClientName;
-use edgerush_config::{Compiled, Config, compile};
+use edgerush_config::{Compiled, Config, Outcome, RuleId, compile};
 use edgerush_proxy::map_head::MapHead;
 use edgerush_proxy::storage::{LIMIT, Storage};
 use edgerush_proxy::upstream::h1::blocks::{Blocks, Sizes};
@@ -93,6 +93,38 @@ fn peer() -> Client {
 fn shop() -> Compiled {
     let config: Config = serde_saphyr::from_str(SHOP).expect("valid YAML");
     compile(&config).expect("valid config")
+}
+
+/// The shop, its pages from two backends of which the second, the one [`draw`] picks, has
+/// filters of its own: header changes and a rewrite.
+fn with_own_filters() -> Compiled {
+    let config: Config = serde_saphyr::from_str(&SHOP.replace(
+        "- path: { prefix: / }\n        forward:\n          backends:\n            - { upstream: pages, weight: 1 }\n",
+        "- path: { prefix: / }
+        forward:
+          backends:
+            - { upstream: cart, weight: 1 }
+            - upstream: pages
+              weight: 1
+              filters:
+                - { type: request_header_modifier, set: [{ name: X-Gateway, value: edgerush }], remove: [x-debug] }
+                - { type: url_rewrite, host: pages.internal, path: { replace_prefix: /v2 } }
+",
+    ))
+    .expect("valid YAML");
+    let compiled = compile(&config).expect("valid config");
+    let pages = compiled
+        .rule(RuleId { route: 0, rule: 3 })
+        .expect("the pages' rule");
+    let Outcome::Forward { backends, .. } = &pages.outcome else {
+        unreachable!("the pages are forwarded")
+    };
+    let (picked, _) = backends.pick_at(draw()).expect("a backend picked");
+    assert!(
+        pages.of_backend(picked).is_some(),
+        "the backend with filters is picked"
+    );
+    compiled
 }
 
 /// The shop, the answers of every rule to its pages compressed for clients that accept it.
@@ -398,6 +430,11 @@ fn clock() -> u64 {
     shop(),
     peer(),
     mapped(head("/api/orders/42?expand=items", Some("shop.example.com")))
+)]
+#[bench::changed_for_its_backend(
+    with_own_filters(),
+    peer(),
+    mapped(head("/pages/about?lang=en", Some("shop.example.com")))
 )]
 #[bench::redirected(
     shop(),

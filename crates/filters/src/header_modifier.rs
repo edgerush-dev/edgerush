@@ -103,9 +103,9 @@ impl Edit for HeaderMap {
 }
 
 /// The most entries each of `set`, `add` and `remove` may have: Gateway API's own bound
-/// (`HTTPHeaderFilter`, `MaxItems=16` on each). With a rule's modifier the only one a request
-/// meets, what a request's head may have added to it is bounded, which a head kept as the
-/// bytes it arrived in, with its edits beside it, relies on.
+/// (`HTTPHeaderFilter`, `MaxItems=16` on each). A request meets two modifiers at most, its
+/// rule's and that of the backend it goes to, so what its head may have added to it is
+/// bounded, which a head kept as the bytes it arrived in, with its edits beside it, relies on.
 pub const MOST_PER_LIST: usize = 16;
 
 /// A validated set of changes to a header map.

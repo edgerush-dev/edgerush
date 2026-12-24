@@ -10,15 +10,19 @@ use crate::backend_tls::Policies;
 use crate::gateway::GatewayOutcome;
 use crate::http_route::{
     Filtered, Reference, RouteOutcome, Translated, Written, answering, backends, config_routes,
-    filtered, header_changes, mirrored, no_extension, no_settings, not_read, predicate,
+    filtered, give_own_filters, header_changes, mirrored, no_extension, no_settings,
+    not_a_backends, not_read, predicate,
 };
 use crate::protection::Unprotected;
 use crate::rate_limits::RateLimits;
 use crate::route_policy::RoutePolicies;
 use crate::{Cluster, Plane, namespace};
-use edgerush_config::{Filter, Forward, GrpcMethod, Match, PathMatch, Rule, Upstream};
+use edgerush_config::{
+    BackendFilter, Filter, Forward, GrpcMethod, Match, PathMatch, Rule, Upstream,
+};
 use edgerush_gateway_api::grpc_route::{
-    GRPCRoute, GRPCRouteRules, GRPCRouteRulesFilters, GRPCRouteRulesMatchesMethod,
+    GRPCRoute, GRPCRouteRules, GRPCRouteRulesBackendRefsFilters, GRPCRouteRulesFilters,
+    GRPCRouteRulesMatchesMethod,
 };
 use std::collections::BTreeMap;
 
@@ -58,25 +62,22 @@ pub(crate) fn translated(
         let mut upstreams = BTreeMap::new();
         let mut invalid = Vec::new();
         let mut left_off = Vec::new();
-        let taken = match unsupported(rule) {
-            Some(why) => Err(why),
-            None => filtered(
-                rule.filters.iter().flatten().map(written),
-                ("GRPCRoute", route_namespace),
-                plane,
-                cluster,
-                policies,
-                unprotected,
-                &mut upstreams,
-                &mut left_off,
-            ),
-        };
+        let taken = filtered(
+            rule.filters.iter().flatten().map(written),
+            ("GRPCRoute", route_namespace),
+            plane,
+            cluster,
+            policies,
+            unprotected,
+            &mut upstreams,
+            &mut left_off,
+        );
         if taken.is_err() {
             upstreams.clear();
             left_off.clear();
         }
         // A GRPCRoute has no redirect, so its filters are all done to the call.
-        let compiled = match &taken {
+        let mut compiled = match &taken {
             Err(why) => answering(matches.clone(), why),
             Ok(Filtered { filters, .. }) => Rule {
                 matches: matches.clone(),
@@ -115,6 +116,16 @@ pub(crate) fn translated(
                 compression: None,
             },
         };
+        if taken.is_ok() {
+            give_own_filters(
+                &mut compiled,
+                (rule.backend_refs.iter().flatten())
+                    .map(|backend| own_filters(backend.filters.as_deref().unwrap_or_default())),
+                &upstreams,
+                &mut invalid,
+                &refused,
+            );
+        }
         if let Some(why) = refused(&compiled, &upstreams) {
             // As an HTTPRoute's: refused for what it does, its matches answer in its place;
             // refused for its matches, it is left out.
@@ -290,19 +301,49 @@ fn written(filter: &GRPCRouteRulesFilters) -> Result<Written<'_>, String> {
     }
 }
 
-/// What of a rule, beyond its matches, filters and backends, translation cannot take yet, if
-/// anything.
-fn unsupported(rule: &GRPCRouteRules) -> Option<String> {
-    rule.backend_refs
-        .iter()
-        .flatten()
-        .any(|written| {
-            written
-                .filters
+/// A backend's own filters as the config has them, or why one of them cannot be served: a
+/// backend may have changes to the call's and the answer's headers, and
+/// no other type ([04 §2](../../../docs/04-control-plane.md)).
+fn own_filters(filters: &[GRPCRouteRulesBackendRefsFilters]) -> Result<Vec<BackendFilter>, String> {
+    filters.iter().map(own_filter).collect()
+}
+
+fn own_filter(filter: &GRPCRouteRulesBackendRefsFilters) -> Result<BackendFilter, String> {
+    let missing = || no_settings(&filter.r#type);
+    match filter.r#type.as_str() {
+        "RequestHeaderModifier" => {
+            let changes = filter
+                .request_header_modifier
                 .as_ref()
-                .is_some_and(|filters| !filters.is_empty())
-        })
-        .then(|| "not supported yet: a backend's filters".to_owned())
+                .ok_or_else(missing)?;
+            Ok(BackendFilter::RequestHeaderModifier(header_changes(
+                changes.set.iter().flatten().map(|h| (&h.name, &h.value)),
+                changes.add.iter().flatten().map(|h| (&h.name, &h.value)),
+                changes.remove.iter().flatten(),
+            )))
+        }
+        "ResponseHeaderModifier" => {
+            let changes = filter
+                .response_header_modifier
+                .as_ref()
+                .ok_or_else(missing)?;
+            Ok(BackendFilter::ResponseHeaderModifier(header_changes(
+                changes.set.iter().flatten().map(|h| (&h.name, &h.value)),
+                changes.add.iter().flatten().map(|h| (&h.name, &h.value)),
+                changes.remove.iter().flatten(),
+            )))
+        }
+        "ExtensionRef" => {
+            let extension = filter.extension_ref.as_ref().ok_or_else(missing)?;
+            Err(no_extension(
+                &extension.group,
+                &extension.kind,
+                &extension.name,
+            ))
+        }
+        other @ "RequestMirror" => Err(not_a_backends(other)),
+        other => Err(not_read(other)),
+    }
 }
 
 #[cfg(test)]

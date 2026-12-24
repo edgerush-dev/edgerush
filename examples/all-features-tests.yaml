@@ -27,10 +27,12 @@ tests:
           - { name: x-gateway, value: edgerush }
           - { name: x-feature, value: reference }
           - { name: x-internal-token, absent: true }
+          # From the first backend's own filters, as the next.
+          - { name: x-track, value: stable }
       response:
         status: 200
         headers:
-          - { name: x-served-by, value: edgerush }
+          - { name: x-served-by, value: edgerush-stable }
           - { name: x-powered-by, absent: true }
   - name: missing API condition falls back without a rewrite
     request: { listener: web, client: 203.0.113.7, protocol: "1.1", method: GET, url: "http://localhost:8080/api/users?mode=full", headers: [] }
