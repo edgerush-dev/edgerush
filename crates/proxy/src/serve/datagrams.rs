@@ -46,6 +46,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 /// What a datagram is read into: every UDP datagram fits whole, but an IPv6 jumbogram, so
@@ -117,6 +118,7 @@ impl Worker {
             local,
             wildcard,
             sessions: RefCell::new(sessions),
+            ended: Notify::new(),
             walked: Cell::new(snapshot.generation),
             config: RefCell::new(Arc::clone(&snapshot.config)),
             buffer,
@@ -138,6 +140,8 @@ struct Listening {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     wildcard: bool,
     sessions: RefCell<Sessions<Held>>,
+    /// What wakes its serving when the last of its sessions ends as they drain.
+    ended: Notify,
     /// The snapshot its sessions were last walked for, at a reload.
     walked: Cell<u64>,
     /// That snapshot's config: one a reload replaces ends the sessions of invalid backends.
@@ -288,8 +292,13 @@ impl Listening {
             let drains = self.sessions.borrow().draining();
             let mut draining = pin!(drain.notified());
             let mut reloading = pin!(reload.notified());
+            let mut ended = pin!(self.ended.notified());
             poll_fn(|cx| {
                 if !drains && drain.poll_on(draining.as_mut(), cx).is_ready() {
+                    return Poll::Ready(());
+                }
+                // The last one's end is news then: there is nothing left to serve.
+                if drains && ended.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(());
                 }
                 if reload.poll_on(reloading.as_mut(), cx).is_ready() {
@@ -555,7 +564,7 @@ impl Listening {
                     session.answered()
                 });
                 if answered {
-                    let session = sessions.end(&client);
+                    let session = self.end(&mut sessions, &client);
                     drop(sessions);
                     // Dropped by finishing, which aborts this task: nothing more is read.
                     if let Some(session) = session {
@@ -682,13 +691,23 @@ impl Listening {
     /// unreachable), and sets the endpoint aside as a tunnel's failed connect does: the
     /// client's next datagram makes a new session, on another endpoint (24 §3).
     fn refused(&self, worker: &Worker, client: &Client) {
-        let Some(mut session) = self.sessions.borrow_mut().end(client) else {
+        let Some(mut session) = self.end(&mut self.sessions.borrow_mut(), client) else {
             return;
         };
         if let Some(connected) = &session.value_mut().connected {
             connected.endpoint.set_aside(Aside::Connect);
         }
         self.finish(worker, session, SessionEnd::Refused);
+    }
+
+    /// Takes `client`'s session out of `sessions`, this listener's: the last of a listener
+    /// that drains ends its serving, which is woken to see it.
+    fn end(&self, sessions: &mut Sessions<Held>, client: &Client) -> Option<Session<Held>> {
+        let session = sessions.end(client);
+        if sessions.draining() && sessions.is_empty() {
+            self.ended.notify_one();
+        }
+        session
     }
 
     /// A session ended `how`: counted, and its record written. Dropped here, which closes

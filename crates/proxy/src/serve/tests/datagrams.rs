@@ -692,6 +692,37 @@ async fn a_listener_stopped_drains_its_sessions_and_makes_none() {
         .await;
 }
 
+/// A listener taken away ends with its last session, however that one ends: on its answer,
+/// long before the drain's bound (24 §5).
+#[tokio::test]
+async fn a_listener_stopped_ends_as_its_last_session_is_answered() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (backend, socket) = silent_backend().await;
+            let (front, worker, serving) = serving_udp_reading(
+                udp_to(&[backend], ", session_answers: 1"),
+                H1Limits::default(),
+                1 << 16,
+            )
+            .await;
+            let client = client_of(front).await;
+            client.send(b"ask").await.unwrap();
+            let mut buffer = [0; 16];
+            let (_, session) = within(socket.recv_from(&mut buffer)).await.unwrap();
+            worker.stop(0);
+            // Its drain heard, and waited on, before the answer comes.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let answered = Instant::now();
+            socket.send_to(b"answer", session).await.unwrap();
+            within(serving).await.unwrap();
+            let took = answered.elapsed();
+            assert!(took < SLACK, "ended {took:?} after its last session");
+            counted(&worker, &sessions_ended("answered", 1)).await;
+        })
+        .await;
+}
+
 /// A listener taken away with no session ends at once.
 #[tokio::test]
 async fn a_listener_stopped_with_no_session_ends_at_once() {

@@ -95,7 +95,12 @@ impl Worker {
             // and the drain of the client validation it is accepted under, which a reload
             // that replaces the validation starts (03 §3).
             let tls = snapshot.tls.get(listener).cloned().flatten();
-            let drain = self.drain_for(listener, tls.as_ref());
+            let drain = match compiled {
+                Some(_) => self.drain_for(listener, tls.as_ref()),
+                // Taken away since it was accepted, on its way here perhaps: it drains as
+                // the listener's others do (03 §10), whose drain has been replaced since.
+                None => Rc::new(Drain::on()),
+            };
             // A `tcp` or `tls` listener's connections are carried, not served (17).
             let passthrough = compiled
                 .filter(|compiled| compiled.protocol != edgerush_config::Protocol::Https)

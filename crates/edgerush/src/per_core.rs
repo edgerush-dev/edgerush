@@ -706,8 +706,12 @@ impl Worker {
                     .proxy()
                     .accept_paused(listener, AcceptPause::Share);
             }
-            self.loads.room(self.position, listener).await;
-            // Draining, or taken away: nothing new is taken, and the socket goes with this.
+            // Draining, or taken away, while it waits for room or for a connection: nothing
+            // new is taken, and the socket goes with this.
+            let room = self.loads.room(self.position, listener);
+            if self.plane.while_listening(listener, room).await.is_none() {
+                return !self.plane.drains();
+            }
             let Some(accepted) = self.plane.accept(listener, &socket).await else {
                 return !self.plane.drains();
             };
@@ -1530,6 +1534,56 @@ upstreams:
             assert_eq!(request(&mut connection), "HTTP/1.1 503 Service Unavailable");
         }
         assert!(told.try_recv().is_err(), "a stop was told as an end");
+    }
+
+    /// A listener stopped closes its sockets on a worker at its cap too, whose connections
+    /// are another listener's and stay: its accepting waits for room then, and hears that it
+    /// was stopped all the same (03 §10).
+    #[test]
+    fn a_worker_at_its_cap_closes_the_sockets_of_a_listener_stopped() {
+        let (web, api, running, _proxy, told) = added_later(1, Port::Own, 1);
+        let mut held = std::net::TcpStream::connect(web).unwrap();
+        assert_eq!(request(&mut held), "HTTP/1.1 503 Service Unavailable");
+        assert!(!running.loads.has_room(0));
+        // Taken by accepting that began before the worker was full, if one was: from here
+        // on it waits for room.
+        let _waiting = std::net::TcpStream::connect(api).unwrap();
+        thread::sleep(Duration::from_millis(100));
+
+        running.stop(1);
+        let began = Instant::now();
+        let mut closed = Vec::new();
+        while closed.is_empty() && began.elapsed() < Duration::from_secs(10) {
+            closed.extend(running.closed());
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(closed, [(0, 1, Closed::Listener)]);
+        // Its address is free for the listener that waited for it.
+        drop(listen(api, Port::Own).unwrap());
+        assert_eq!(request(&mut held), "HTTP/1.1 503 Service Unavailable");
+        assert!(told.try_recv().is_err(), "a stop was told as an end");
+    }
+
+    /// A worker at its cap closes its listening sockets as it drains, before any of its
+    /// connections has gone (03 §10).
+    #[test]
+    fn a_worker_at_its_cap_closes_its_sockets_as_it_drains() {
+        let (address, loads, proxy, told) = capped_workers(1, Accept::Balanced, 1);
+        let _accepted = std::net::TcpStream::connect(address).unwrap();
+        assert_eq!(eventually(&loads, |now| now == [1]), [1]);
+        // One that outlasts the drain, so that no room comes back whatever the other does.
+        let _held = loads.hold(0, 0);
+        proxy.drain();
+        let ended = loop {
+            match told.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Told::Ended(ended) => break ended,
+                Told::Stop => {}
+            }
+        };
+        assert_eq!(
+            ended.to_string(),
+            "worker 0's accepting on listener \"web\" ended"
+        );
     }
 
     /// A listener's HTTP/3 stopped alone closes its UDP sockets on every worker, each saying

@@ -86,6 +86,73 @@ async fn a_listener_taken_away_closes_its_idle_connections_and_leaves_the_others
         .await;
 }
 
+/// A connection first served once its listener was taken away — accepted before, and on its
+/// way to the worker meanwhile — drains as those served before do: it is not kept for as
+/// long as its client keeps asking (03 §10).
+#[tokio::test]
+async fn a_connection_first_served_after_its_listener_was_taken_away_drains() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (upstream, _) = counting_upstream().await;
+            let mut config = everything_config(upstream);
+            let proxy = Arc::new(Proxy::new(compile(&config).unwrap(), NonZeroUsize::MIN).unwrap());
+            let worker = Worker::with_deadlines(Arc::clone(&proxy), H1Limits::default(), SHORT);
+            let _timing = tokio::task::spawn_local(Rc::clone(&worker.timers).run());
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = socket.local_addr().unwrap();
+            let mut idle = TcpStream::connect(front).await.unwrap();
+            let (idles, _) = socket.accept().await.unwrap();
+            let mut busy = TcpStream::connect(front).await.unwrap();
+            let (asks, _) = socket.accept().await.unwrap();
+
+            // `web`, in the first slot, goes; `other` takes its routes.
+            let web = config.listeners.remove("web").unwrap();
+            config.listeners.insert("other".to_owned(), web);
+            config.routes[0].listeners = vec!["other".to_owned()];
+            let changes = Changes {
+                opened: vec![Opened {
+                    name: "other".to_owned(),
+                    quic: None,
+                }],
+                closed: vec!["web".to_owned()],
+                ..Changes::default()
+            };
+            proxy
+                .reload_with(compile(&config).unwrap(), &changes)
+                .unwrap();
+            worker.stop(0);
+
+            busy.write_all(ASKED).await.unwrap();
+            let serving = [
+                tokio::task::spawn_local(Rc::clone(&worker).serve_connection(0, idles)),
+                tokio::task::spawn_local(Rc::clone(&worker).serve_connection(0, asks)),
+            ];
+            let took = closed_after(&mut idle).await;
+            assert!(took < SLACK, "the idle one closed after {took:?}");
+            // Asks for as long as it is let, never idle for as long as its keep-alive.
+            let started = tokio::time::Instant::now();
+            let mut read = [0; 1024];
+            while started.elapsed() < SHORT.drain + SLACK {
+                match within(busy.read(&mut read)).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                if busy.write_all(ASKED).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let took = started.elapsed();
+            assert!(took < SHORT.drain + SLACK, "the busy one was kept");
+            for connection in serving {
+                within(connection).await.unwrap();
+            }
+        })
+        .await;
+}
+
 /// An HTTP/2 connection of a listener taken away with a stream under way is told to go,
 /// gracefully, as at shutdown: the stream is still answered, and the connection closes.
 #[tokio::test]

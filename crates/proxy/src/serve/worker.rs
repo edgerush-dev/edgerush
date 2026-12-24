@@ -418,15 +418,27 @@ impl Worker {
             tokio::task::yield_now().await;
         }
         self.accepted.set(self.accepted.get() + 1);
+        let accepted = self.while_listening(slot, poll_fn(|cx| socket.poll_accept(cx)));
+        Some(accepted.await?.map(|(stream, _)| stream))
+    }
+
+    /// What `waited` gives, for the accepting of the listener whose slot is `slot`, or
+    /// `None` once this worker drains or the listener is taken away. For room as for a
+    /// connection: the listening socket goes with its accepting, and is to close at once
+    /// then, however long the wait would have been (03 §10).
+    pub async fn while_listening<T>(
+        &self,
+        slot: usize,
+        waited: impl Future<Output = T>,
+    ) -> Option<T> {
         let listening = self.listening(slot);
         let mut draining = pin!(listening.notified());
-        std::future::poll_fn(|cx| {
+        let mut waited = pin!(waited);
+        poll_fn(|cx| {
             if listening.poll_on(draining.as_mut(), cx).is_ready() {
                 return Poll::Ready(None);
             }
-            socket
-                .poll_accept(cx)
-                .map(|accepted| Some(accepted.map(|(stream, _)| stream)))
+            waited.as_mut().poll(cx).map(Some)
         })
         .await
     }

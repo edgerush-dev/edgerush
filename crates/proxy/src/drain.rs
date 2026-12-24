@@ -28,6 +28,13 @@ struct Waiting {
 }
 
 impl Drain {
+    /// One that has started already.
+    pub(crate) fn on() -> Self {
+        let drain = Self::default();
+        drain.start();
+        drain
+    }
+
     /// Starts draining; what waits to hear it is woken, once.
     pub(crate) fn start(&self) {
         if self.on.replace(true) {

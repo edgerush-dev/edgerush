@@ -280,6 +280,11 @@ impl Loads {
                 .tcp_listening
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
             self.listeners_changed();
+        } else {
+            // One left alone may take all the room: whoever waits for its share looks again.
+            for listener_room in &self.listener_room {
+                listener_room.notify_one();
+            }
         }
     }
 
@@ -1152,6 +1157,39 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
             .await
             .expect("not woken when it had room again")
+            .unwrap();
+    }
+
+    /// A listener waiting for its share is woken when it is left alone, whatever the one
+    /// taken away was: a lone listener may take all the room.
+    #[test]
+    fn a_listener_left_alone_no_longer_waits_for_its_share() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        for tcp in [true, false] {
+            runtime.block_on(left_alone_no_longer_waits(tcp));
+        }
+    }
+
+    async fn left_alone_no_longer_waits(tcp: bool) {
+        let loads = Loads::new(1, 8, None, 2);
+        if tcp {
+            loads.tcp_listener_added(1);
+        }
+        // Short from 7, and the first listener holds more than its share, 4.
+        let _first: Vec<Held> = (0..7).map(|_| loads.hold(0, 0)).collect();
+        let waiting = tokio::spawn({
+            let loads = Arc::clone(&loads);
+            async move { loads.room(0, 0).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "past its share");
+        loads.listener_removed(1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .unwrap_or_else(|_| panic!("not woken when left alone (over TCP: {tcp})"))
             .unwrap();
     }
 
