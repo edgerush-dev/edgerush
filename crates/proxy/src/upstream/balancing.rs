@@ -162,6 +162,7 @@ impl Carry {
                 let same = old.load_balancer == upstream.load_balancer
                     && window(old.slow_start) == window(upstream.slow_start)
                     && old.protection == upstream.protection
+                    && was.taking(from) == destinations.taking(position)
                     && keys(was.of(from)).eq(keys(destinations.of(position)));
                 if same {
                     Self::Same(from)
@@ -205,6 +206,10 @@ pub(crate) struct Upstream {
     /// What each endpoint's destination is filed under, by position: how a new config finds
     /// the counts and the turn it keeps.
     keys: Box<[u64]>,
+    /// How many of its endpoints, first, it picks from: the rest are pods that drain, which
+    /// only a client pinned to one is sent to (03 §6). No pick reaches past them, whatever
+    /// destinations it is given.
+    taking: usize,
     /// By position of the endpoint. Each count is an exchange's to hold, so that one begun
     /// on an earlier config still counts where it went, and still comes off, whatever
     /// configs come in the meantime.
@@ -219,7 +224,7 @@ impl Balancing {
     /// Made again for the config numbered `generation`, if it is not the one this was made
     /// for, whose upstreams are counted in `slots` and protected as `protected` says, by
     /// position, and became what `carried` says of the config before it: counts are kept for every destination that is the same
-    /// one, the turn for every upstream whose endpoints are all the same, in the same order,
+    /// one, the turn for every upstream that picks from the same endpoints, in the same order,
     /// and the places and the budget for every upstream of the same name. An upstream with a
     /// new list starts its turns at a place drawn at random. Once per worker per config.
     ///
@@ -271,7 +276,7 @@ impl Balancing {
                 let slot = slots.get(position).copied().unwrap_or_default();
                 Rc::new(Upstream::made(
                     upstream,
-                    destinations.of(position),
+                    (destinations.of(position), destinations.taking(position)),
                     slot,
                     protected.get(position).cloned().flatten(),
                     was,
@@ -288,13 +293,14 @@ impl Balancing {
 }
 
 impl Upstream {
-    /// The state for `upstream`, whose destinations are `destinations`, whose metrics are in
-    /// `slot` and whose protection is `protected`, made from what the state `was` for the
-    /// upstream of its name had: the counts of the destinations that stayed, the turn if
-    /// they all did, in the same order, and the places and the budget.
+    /// The state for `upstream`, whose destinations are `destinations`, the first `taking` of
+    /// them picked from, whose metrics are in `slot` and whose protection is `protected`, made
+    /// from what the state `was` for the upstream of its name had: the counts of the
+    /// destinations that stayed, the turn if those picked from all did, in the same order, and
+    /// the places and the budget.
     fn made(
         upstream: &CompiledUpstream,
-        destinations: &[Arc<ReuseIdentity>],
+        (destinations, taking): (&[Arc<ReuseIdentity>], usize),
         slot: usize,
         protected: Option<Arc<Protected>>,
         was: Option<&Self>,
@@ -312,7 +318,8 @@ impl Upstream {
                     .map_or_else(Rc::default, |count| Rc::clone(count))
             })
             .collect();
-        let round_robin = was.filter(|was| was.keys == keys).map_or_else(
+        let same = |was: &&Self| was.keys.get(..was.taking) == keys.get(..taking);
+        let round_robin = was.filter(same).map_or_else(
             // Any `usize` will do: it is taken modulo the endpoints.
             || RoundRobin::starting_at(random() as usize),
             |was| was.round_robin.get(),
@@ -325,6 +332,7 @@ impl Upstream {
             balancer: upstream.load_balancer,
             window: upstream.slow_start.map(|slow_start| slow_start.window_ms),
             keys,
+            taking,
             counts,
             round_robin: Cell::new(round_robin),
             protected,
@@ -353,6 +361,8 @@ impl Upstream {
 /// `P` says.
 struct Seen<'a, P> {
     destinations: &'a [Arc<ReuseIdentity>],
+    /// How many of them, first, are picked from.
+    taking: usize,
     counts: &'a [Rc<Cell<u32>>],
     window: Option<u64>,
     protected: P,
@@ -386,10 +396,10 @@ impl<'a> Protection<'a> for &'a Protected {
     }
 }
 
-/// An endpoint's bound under `protected`, its upstream's, of `endpoints`, at `share` of its
-/// slow start: ramped as its share of the draw is, so that a cold pod every other pod's
-/// fullness sends everything to is not given its whole bound at once (25 §4). An upstream of
-/// one endpoint never ramps (03 §6).
+/// An endpoint's bound under `protected`, its upstream's, which picks from `endpoints`, at
+/// `share` of its slow start: ramped as its share of the draw is, so that a cold pod every
+/// other pod's fullness sends everything to is not given its whole bound at once (25 §4). An
+/// upstream of one endpoint never ramps (03 §6).
 fn bound(protected: &Protected, endpoints: usize, share: Share) -> NonZeroU32 {
     if endpoints == 1 {
         return protected.cap;
@@ -399,7 +409,7 @@ fn bound(protected: &Protected, endpoints: usize, share: Share) -> NonZeroU32 {
 
 impl<'a, P: Protection<'a>> Candidates for Seen<'a, P> {
     fn count(&self) -> usize {
-        self.destinations.len().min(self.counts.len())
+        self.destinations.len().min(self.taking)
     }
 
     fn serves(&self, at: usize) -> bool {
@@ -441,12 +451,12 @@ impl<'a, P: Protection<'a>> Candidates for Seen<'a, P> {
 }
 
 impl Upstream {
-    /// The endpoint an exchange goes to, among `destinations` — this upstream's, of the
-    /// config this state was made for, the first `zoned` of them its zone's — keeping away
-    /// from those in `tried`, and the count it holds while in flight: on a protected
-    /// upstream, with a slot in the endpoint's shared count, the balancer passing over
-    /// endpoints that are full and the pick refused only if every one it may take is
-    /// (25 §4).
+    /// The endpoint an exchange goes to, among those of `destinations` — this upstream's, of
+    /// the config this state was made for, the first `zoned` of them its zone's — that are
+    /// picked from, and so never a pod that drains, keeping away from those in `tried`, and the
+    /// count it holds while in flight: on a protected upstream, with a slot in the endpoint's
+    /// shared count, the balancer passing over endpoints that are full and the pick refused
+    /// only if every one it may take is (25 §4).
     pub(crate) fn pick(
         &self,
         destinations: &[Arc<ReuseIdentity>],
@@ -528,9 +538,10 @@ impl Upstream {
         )
     }
 
-    /// The count of an exchange to the endpoint at `at` among `destinations`, which its
-    /// client is pinned to, if the client is kept there (03 §6); none, where it is only to be
-    /// looked at, for a request whose rate limits are yet to be charged (`later`, 25 §5).
+    /// The count of an exchange to the endpoint at `at` among `destinations`, a pod that drains
+    /// or not, which its client is pinned to, if the client is kept there (03 §6); none, where
+    /// it is only to be looked at, for a request whose rate limits are yet to be charged
+    /// (`later`, 25 §5).
     pub(crate) fn keep(
         &self,
         destinations: &[Arc<ReuseIdentity>],
@@ -574,6 +585,7 @@ impl Upstream {
     fn seen<'a, P>(&'a self, protected: P, destinations: &'a [Arc<ReuseIdentity>]) -> Seen<'a, P> {
         Seen {
             destinations,
+            taking: self.taking,
             counts: &self.counts,
             window: self.window,
             protected,
@@ -605,7 +617,7 @@ impl Upstream {
             // Its counts are by position of the endpoint, as the destinations are.
             Some(protected) => Some(PodCount::take(
                 protected.counts.get(at)?,
-                bound(protected, self.counts.len(), share),
+                bound(protected, self.taking, share),
             )?),
         };
         Some(InFlight::new(count, pod))
@@ -645,7 +657,7 @@ fn looked<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::upstream::destination::Keys;
+    use crate::upstream::destination::{Keys, Listed};
     use edgerush_config::{Config, compile};
     use proptest::prelude::*;
 
@@ -946,6 +958,137 @@ mod tests {
             Unpicked::Full
         );
         assert_eq!(pods[1].in_flight(), 10);
+    }
+
+    /// The destinations of `config`'s one upstream, those it lists, requests balanced over
+    /// the first `taking` alone.
+    fn draining(config: &Compiled, taking: usize, was: &Destinations, keys: &Keys) -> Destinations {
+        let endpoints = [config.upstreams()[0].endpoints.clone()];
+        let listed = Listed {
+            endpoints: &endpoints,
+            taking: &[taking],
+            ..Listed::default()
+        };
+        Destinations::prepare(config, listed, was, keys, &[None], &[]).0
+    }
+
+    /// No pick goes to a pod that drains, whichever the balancer, whatever it is told of the
+    /// zone, with every other tried, failing or full; a client pinned to it does (03 §6).
+    #[test]
+    fn only_a_pinned_client_goes_to_a_pod_that_drains() {
+        for balancer in ["p2c", "round_robin"] {
+            let addresses = ["10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80"];
+            let config = compiled(&[("u", balancer, &addresses)]);
+            let destinations = draining(&config, 2, &Destinations::default(), &Keys::default());
+            let pods: Vec<Arc<PodCount>> = (0..3).map(|_| PodCount::new()).collect();
+            let protected = vec![Some(Arc::new(Protected {
+                cap: NonZeroU32::MIN,
+                counts: pods.iter().map(Arc::clone).collect(),
+                line: edgerush_protection::Queue::new(),
+                queue: None,
+            }))];
+            let mut balancing = Balancing::default();
+            balancing.refresh(0, &config, &destinations, &[], &protected, &[]);
+            let upstream = balancing.upstream(0).unwrap();
+            let all = destinations.of(0);
+            let mut tried = Tried::default();
+            let only_the_others = |tried: &Tried| {
+                for zoned in 0..=3 {
+                    for _ in 0..20 {
+                        assert!(
+                            upstream.pick(all, zoned, tried).unwrap().at < 2,
+                            "{balancer}"
+                        );
+                        assert!(
+                            upstream.look(all, zoned, tried).unwrap().at < 2,
+                            "{balancer}"
+                        );
+                    }
+                }
+            };
+            only_the_others(&tried);
+            tried.add(0);
+            tried.add(1);
+            only_the_others(&tried);
+            all[0].set_healthy(false);
+            all[1].set_healthy(false);
+            only_the_others(&Tried::default());
+
+            let _full = [0, 1].map(|at| PodCount::take(&pods[at], NonZeroU32::MIN).unwrap());
+            assert_eq!(
+                upstream.pick(all, 0, &Tried::default()).unwrap_err(),
+                Unpicked::Full
+            );
+            let held = upstream.keep(all, 2, false).unwrap();
+            assert!(held.is_some());
+            assert_eq!(upstream.counts[2].get(), 1);
+            assert_eq!(upstream.keep(all, 2, false).unwrap_err(), Unkept::Full);
+        }
+    }
+
+    /// A pod that drains beside it leaves a lone endpoint a lone one, whose bound never
+    /// ramps: judged by both at the look and by one at the take, or the other way about, it
+    /// would be refused with room (25 §4).
+    #[test]
+    fn a_lone_endpoint_beside_a_pod_that_drains_never_ramps() {
+        let config = stated(&[(
+            "u",
+            "p2c",
+            Some(3_600_000),
+            vec!["10.0.0.1:80", "10.0.0.2:80"],
+        )]);
+        let destinations = draining(&config, 1, &Destinations::default(), &Keys::default());
+        let (protected, pods) = two_protected(20);
+        let mut balancing = Balancing::default();
+        balancing.refresh(0, &config, &destinations, &[], &protected, &[]);
+        let upstream = balancing.upstream(0).unwrap();
+        destinations.of(0)[0].start_ramp();
+        let _held: Vec<InFlight> = (0..20)
+            .map(|_| {
+                let picked = upstream.pick(destinations.of(0), 0, &Tried::default());
+                picked.unwrap().counted
+            })
+            .collect();
+        assert_eq!(pods[0].in_flight(), 20);
+    }
+
+    /// A pod that begins to drain changes its upstream, though the endpoints are the same in
+    /// the same order: a worker told it was the same would go on picking it. Once it has
+    /// gone, the turn among those that take requests goes on where it was.
+    #[test]
+    fn a_pod_that_begins_to_drain_changes_its_upstream_for_every_worker() {
+        let two = compiled(&[("u", "round_robin", &["10.0.0.1:80", "10.0.0.2:80"])]);
+        let three = compiled(&[(
+            "u",
+            "round_robin",
+            &["10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80"],
+        )]);
+        let keys = Keys::default();
+        let all = draining(&three, 3, &Destinations::default(), &keys);
+        let drains = draining(&three, 2, &all, &keys);
+        let gone = draining(&two, 2, &drains, &keys);
+        assert_eq!(
+            Carry::between(&three, &all, &three, &drains),
+            [Carry::Changed(0)]
+        );
+        assert_eq!(
+            Carry::between(&three, &drains, &three, &drains),
+            [Carry::Same(0)]
+        );
+        let mut balancing = Balancing::default();
+        balancing.refresh(0, &three, &all, &[], &[], &[]);
+        let carried = Carry::between(&three, &all, &three, &drains);
+        balancing.refresh(1, &three, &drains, &[], &[], &carried);
+        let pick = |balancing: &Balancing, destinations: &Destinations| {
+            let upstream = Rc::clone(balancing.upstream(0).unwrap());
+            let picked = upstream.pick(destinations.of(0), 0, &Tried::default());
+            picked.unwrap().at
+        };
+        let last = pick(&balancing, &drains);
+        assert!(last < 2);
+        let carried = Carry::between(&three, &drains, &two, &gone);
+        balancing.refresh(2, &two, &gone, &[], &[], &carried);
+        assert_eq!(pick(&balancing, &gone), 1 - last, "the turn goes on");
     }
 
     /// An upstream of one endpoint never ramps (03 §6), its bound neither: there is nowhere

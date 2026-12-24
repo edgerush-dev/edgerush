@@ -30,6 +30,55 @@ fn addresses(set: &BTreeSet<SocketAddr>) -> Vec<String> {
     set.iter().map(ToString::to_string).collect()
 }
 
+/// The pod at each endpoint of `web`'s port `http`, as `address uid`.
+fn pods(slices: &[EndpointSlice]) -> Vec<String> {
+    pods_of(&web(), slices, Transport::Tcp)
+        .iter()
+        .map(|(address, uid)| format!("{address} {uid}"))
+        .collect()
+}
+
+#[test]
+fn an_endpoint_is_the_pod_it_says_it_is() {
+    let found = pods(&[http(
+        "  - { addresses: [10.0.0.1, 10.0.0.9], targetRef: { kind: Pod, name: web-a, uid: a } }
+  - { addresses: [10.0.0.2], conditions: { ready: false, serving: true, terminating: true }, targetRef: { kind: Pod, uid: b } }
+  - { addresses: [10.0.0.3] }
+  - { addresses: [10.0.0.4], targetRef: { kind: Pod, name: web-d } }
+  - { addresses: [10.0.0.5], targetRef: { kind: Pod, uid: \"\" } }
+  - { addresses: [10.0.0.6], targetRef: { kind: Node, uid: f } }
+  - { addresses: [10.0.0.7], conditions: { ready: false }, targetRef: { kind: Pod, uid: g } }
+",
+    )]);
+    assert_eq!(found, ["10.0.0.1:8080 a", "10.0.0.2:8080 b"]);
+}
+
+/// An address passed on from a pod that drains to a new one is the new one's, and one of two
+/// copies as ready is the same one whatever order the slices came in.
+#[test]
+fn an_address_listed_twice_is_the_pod_its_readiest_copy_says() {
+    let old = http(
+        "  - { addresses: [10.0.0.1], conditions: { ready: false, serving: true, terminating: true }, targetRef: { kind: Pod, uid: z } }\n",
+    );
+    let new = http("  - { addresses: [10.0.0.1], targetRef: { kind: Pod, uid: a } }\n");
+    let as_ready = http("  - { addresses: [10.0.0.1], targetRef: { kind: Pod, uid: b } }\n");
+    let unnamed = http("  - { addresses: [10.0.0.1] }\n");
+    for (one, other, uid) in [
+        (&old, &new, Some("a")),
+        (&new, &as_ready, Some("b")),
+        (&new, &unnamed, Some("a")),
+        // The old pod's name is not the new one's, which did not say.
+        (&old, &unnamed, None),
+    ] {
+        let expected: Vec<String> = uid
+            .iter()
+            .map(|uid| format!("10.0.0.1:8080 {uid}"))
+            .collect();
+        assert_eq!(pods(&[one.clone(), other.clone()]), expected);
+        assert_eq!(pods(&[other.clone(), one.clone()]), expected);
+    }
+}
+
 #[test]
 fn conditions_left_out_are_read_as_the_api_asks() {
     // `ready` unknown is ready; `serving` unknown is `ready`'s value; `terminating`

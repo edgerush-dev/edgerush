@@ -9,8 +9,13 @@ type Asked = Rc<RefCell<Vec<String>>>;
 /// An HTTP/1.1 pod that answers every request with `status` and `fields`, one request to a
 /// connection.
 async fn pod(status: u16, fields: &'static str) -> (SocketAddr, Asked) {
+    pod_at([127, 0, 0, 1], status, fields).await
+}
+
+/// [`pod`], at `ip`.
+async fn pod_at(ip: [u8; 4], status: u16, fields: &'static str) -> (SocketAddr, Asked) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = TcpListener::bind(SocketAddr::from((ip, 0))).await.unwrap();
     let address = socket.local_addr().unwrap();
     let asked = Asked::default();
     let heads = Rc::clone(&asked);
@@ -569,4 +574,275 @@ async fn a_mirrors_copy_pins_no_one() {
             assert!(scrape.contains(&format!("{series}\"copies\"")), "{scrape}");
         })
         .await;
+}
+
+/// What an endpoint's slice says of a pod that drains and still serves.
+const DRAINING: &str = "conditions: { ready: false, serving: true, terminating: true }";
+
+/// `config`, whose `up` follows Service `up` of `shop`.
+fn followed(mut config: Config) -> Config {
+    discovering_up(&mut config);
+    config
+}
+
+/// Tells `proxy` that Service `up`'s pods are `pods`, each by its address, its UID and what
+/// else its slice says of it.
+fn found(proxy: &Proxy, pods: &[(SocketAddr, &str, &str)]) {
+    // A slice for each, since a slice's endpoints share a port.
+    let slices: Vec<k8s_openapi::api::discovery::v1::EndpointSlice> = pods
+        .iter()
+        .map(|(address, uid, extra)| {
+            let (ip, port) = (address.ip(), address.port());
+            let slice = format!(
+                "metadata: {{ name: up-{port}, namespace: shop, labels: {{ kubernetes.io/service-name: up }} }}\naddressType: IPv4\nports: [{{ name: http, port: {port} }}]\nendpoints: [{{ addresses: [{ip}], targetRef: {{ kind: Pod, uid: {uid} }}, {extra} }}]\n"
+            );
+            serde_saphyr::from_str(&slice).unwrap()
+        })
+        .collect();
+    let changed = proxy.rediscover([("shop".to_owned(), Some(slices.into()))]);
+    assert!(changed.unwrap(), "nothing new in {pods:?}");
+}
+
+/// The cookie that names the pod whose UID is `uid`.
+fn naming_pod(uid: &str) -> String {
+    let config = persisting(&[]);
+    let persistence = config.upstreams["up"].session_persistence.as_ref().unwrap();
+    let none = crate::persistence::Pins::read(std::iter::empty(), b"pin");
+    let pins = vec![crate::persistence::Pin::of_pod(uid)];
+    let said = crate::persistence::Persisting::new(persistence, pins)
+        .set_cookie(&none, 0, false)
+        .unwrap();
+    said.to_str().unwrap().split(';').next().unwrap().to_owned()
+}
+
+/// What the scrape says of `up` under `name`.
+fn gauge(proxy: &Proxy, name: &str) -> Option<u64> {
+    let name = format!("{name}{{upstream=\"up\"}} ");
+    let scrape = proxy.metrics();
+    scrape
+        .lines()
+        .find_map(|line| line.strip_prefix(&name)?.parse().ok())
+}
+
+/// A pod's clients stay with it while it drains and serves, and it is given no others; once
+/// it has gone they are pinned to another. The pod is named by its UID.
+#[tokio::test]
+async fn a_draining_pod_keeps_its_clients_and_takes_no_others() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (a, b) = (pod(200, "").await, pod(200, "").await);
+            let (front, worker) = serving_config(&followed(persisting(&[]))).await;
+            let proxy = worker.proxy();
+            found(proxy, &[(a.0, "a", ""), (b.0, "b", "")]);
+            let mut given_to = Vec::new();
+            for _ in 0..2 {
+                given_to.extend(given(&asks(front, &[]).await));
+            }
+            given_to.sort();
+            let mut both = [naming_pod("a"), naming_pod("b")];
+            both.sort();
+            assert_eq!(given_to, both);
+            assert_eq!(
+                gauge(proxy, "edgerush_upstream_draining_endpoints"),
+                Some(0)
+            );
+
+            found(proxy, &[(a.0, "a", ""), (b.0, "b", DRAINING)]);
+            let before = b.1.borrow().len();
+            for _ in 0..4 {
+                assert_eq!(given(&asks(front, &[]).await), Some(naming_pod("a")));
+            }
+            assert_eq!(b.1.borrow().len(), before, "a new client sent to it");
+            for _ in 0..3 {
+                assert_eq!(given(&asks(front, &[&naming_pod("b")]).await), None);
+            }
+            assert_eq!(b.1.borrow().len(), before + 3);
+            assert_eq!(outcomes(proxy, "kept"), 3);
+            assert_eq!(
+                gauge(proxy, "edgerush_upstream_draining_endpoints"),
+                Some(1)
+            );
+            assert_eq!(gauge(proxy, "edgerush_upstream_healthy_endpoints"), Some(1));
+
+            found(proxy, &[(a.0, "a", "")]);
+            let answer = asks(front, &[&naming_pod("b")]).await;
+            assert_eq!(given(&answer), Some(naming_pod("a")));
+            assert_eq!(outcomes(proxy, "gone"), 1);
+            assert_eq!(
+                gauge(proxy, "edgerush_upstream_draining_endpoints"),
+                Some(0)
+            );
+        })
+        .await;
+}
+
+/// While a Service has no pod ready, one that drains takes every request, as without
+/// persistence; the clients it was given then stay with it once another is ready.
+#[tokio::test]
+async fn clients_of_a_service_with_none_ready_stay_with_the_pod_that_drained() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (old, new) = (pod(200, "").await, pod(200, "").await);
+            let (front, worker) = serving_config(&followed(persisting(&[]))).await;
+            found(worker.proxy(), &[(old.0, "old", DRAINING)]);
+            let cookie = given(&asks(front, &[]).await).unwrap();
+            assert_eq!(cookie, naming_pod("old"));
+            // In use, it is not one kept for its own clients.
+            assert_eq!(
+                gauge(worker.proxy(), "edgerush_upstream_draining_endpoints"),
+                Some(0)
+            );
+
+            found(
+                worker.proxy(),
+                &[(old.0, "old", DRAINING), (new.0, "new", "")],
+            );
+            assert_eq!(given(&asks(front, &[&cookie]).await), None);
+            assert_eq!(given(&asks(front, &[]).await), Some(naming_pod("new")));
+            assert_eq!((old.1.borrow().len(), new.1.borrow().len()), (2, 1));
+        })
+        .await;
+}
+
+/// A pod given the address of one that has gone is not taken for it: the old pod's clients
+/// are new to it.
+#[tokio::test]
+async fn a_pod_at_anothers_address_does_not_inherit_its_clients() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (address, asked) = pod(200, "").await;
+            let (front, worker) = serving_config(&followed(persisting(&[]))).await;
+            found(worker.proxy(), &[(address, "old", "")]);
+            let old = given(&asks(front, &[]).await).unwrap();
+
+            found(worker.proxy(), &[(address, "new", "")]);
+            let answer = asks(front, &[&old]).await;
+            assert_eq!(given(&answer), Some(naming_pod("new")));
+            assert_eq!(outcomes(worker.proxy(), "gone"), 1);
+            assert_eq!(asked.borrow().len(), 2);
+        })
+        .await;
+}
+
+/// A retry never goes to a pod that drains, though every other has failed; and a pinned
+/// request whose own draining pod cannot be connected to is sent on to one that takes
+/// requests, and its client pinned there.
+#[tokio::test]
+async fn a_retry_never_goes_to_a_draining_pod() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let mut config = followed(persisting(&[]));
+            config.routes[0].rules[0].forward.as_mut().unwrap().retry =
+                Some(retrying(3, &[], &[], 1));
+            let (_held, dead) = refusing();
+            let (live, asked) = pod(200, "").await;
+            let (front, worker) = serving_config(&config).await;
+
+            found(
+                worker.proxy(),
+                &[(dead, "dead", ""), (live, "live", DRAINING)],
+            );
+            let answer = asks(front, &[]).await;
+            assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+            assert!(asked.borrow().is_empty(), "sent to the draining pod");
+
+            // Another, not yet set aside.
+            let (_held, dead) = refusing();
+            found(
+                worker.proxy(),
+                &[(dead, "dead", DRAINING), (live, "live", "")],
+            );
+            let answer = asks(front, &[&naming_pod("dead")]).await;
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            assert_eq!(given(&answer), Some(naming_pod("live")));
+        })
+        .await;
+}
+
+/// A client whose draining pod is full is moved, and one that waits in the backend's queue
+/// is called to its own draining pod once that has room.
+#[tokio::test]
+async fn a_full_draining_pod_is_as_any_full_pod() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            // A Service's pods are counted by their IP addresses.
+            let a = pod_at([127, 0, 0, 1], 200, "").await;
+            let b = pod_at([127, 0, 0, 2], 200, "").await;
+            let config = followed(one_each(persisting(&[]), true));
+            let (front, worker) = serving_config(&config).await;
+            let proxy = Arc::clone(worker.proxy());
+            found(&proxy, &[(a.0, "a", ""), (b.0, "b", DRAINING)]);
+            let full = hold(&proxy, 1);
+            let answer = asks(front, &[&naming_pod("b")]).await;
+            assert_eq!(given(&answer), Some(naming_pod("a")));
+
+            let _also = hold(&proxy, 0);
+            let asked =
+                tokio::task::spawn_local(async move { asks(front, &[&naming_pod("b")]).await });
+            let waiting = || {
+                let snapshot = proxy.current.load();
+                snapshot.protected[0].as_ref().unwrap().line.waiting()
+            };
+            until(|| waiting() == 1).await;
+            drop(full);
+            assert_eq!(given(&asked.await.unwrap()), None, "called to its own");
+        })
+        .await;
+}
+
+/// The zone's pods come first, then the rest that take requests, then those that drain,
+/// kept only for an upstream with persistence, and one refused is neither.
+#[test]
+fn draining_pods_are_kept_last_and_only_for_an_upstream_with_persistence() {
+    let slices: Vec<k8s_openapi::api::discovery::v1::EndpointSlice> = vec![
+        serde_saphyr::from_str(&format!(
+            "metadata: {{ name: up-1, namespace: shop, labels: {{ kubernetes.io/service-name: up }} }}\naddressType: IPv4\nports: [{{ name: http, port: 80 }}]\nendpoints:\n  - {{ addresses: [10.0.0.1], {DRAINING} }}\n  - {{ addresses: [10.0.0.2], hints: {{ forZones: [{{ name: b }}] }} }}\n  - {{ addresses: [10.0.0.3], hints: {{ forZones: [{{ name: a }}] }} }}\n  - {{ addresses: [169.254.0.1], {DRAINING} }}\n"
+        ))
+        .unwrap(),
+    ];
+    let edge: k8s_openapi::api::discovery::v1::EndpointSlice = serde_saphyr::from_str(
+        "metadata: { name: e, namespace: edge, labels: { kubernetes.io/service-name: edgerush } }\naddressType: IPv4\nports: []\nendpoints: [{ addresses: [10.9.0.1], zone: a }]\n",
+    )
+    .unwrap();
+    for persists in [true, false] {
+        let mut config = followed(persisting(&[]));
+        config.data_plane.experimental_unrestricted_egress = None;
+        if !persists {
+            config.upstreams.get_mut("up").unwrap().session_persistence = None;
+        }
+        let proxy = Proxy::new(compile(&config).unwrap(), NonZeroUsize::MIN).unwrap();
+        proxy.deny(
+            crate::egress::Denied {
+                own: vec!["10.9.0.1".parse().unwrap()],
+                ..crate::egress::Denied::default()
+            },
+            |_, _, _| {},
+        );
+        let namespaces = [
+            ("shop".to_owned(), Some(slices.clone().into())),
+            ("edge".to_owned(), Some(vec![edge.clone()].into())),
+        ];
+        proxy.rediscover(namespaces).unwrap();
+        let snapshot = proxy.current.load();
+        let addresses: Vec<String> = snapshot
+            .destinations
+            .of(0)
+            .iter()
+            .map(|destination| destination.address().to_string())
+            .collect();
+        let kept: &[&str] = if persists {
+            &["10.0.0.3:80", "10.0.0.2:80", "10.0.0.1:80"]
+        } else {
+            &["10.0.0.3:80", "10.0.0.2:80"]
+        };
+        assert_eq!(addresses, kept);
+        assert_eq!((snapshot.destinations.taking(0), snapshot.zoned[0]), (2, 1));
+        assert_eq!(snapshot.endpoints[0].len(), kept.len());
+        assert_eq!(snapshot.refused[0].len(), usize::from(persists));
+    }
 }

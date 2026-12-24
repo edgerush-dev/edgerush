@@ -93,53 +93,27 @@ impl Endpoints {
     ) -> Self {
         let mut fit: BTreeMap<SocketAddr, Fit> = BTreeMap::new();
         let mut zones: BTreeMap<SocketAddr, Option<BTreeSet<String>>> = BTreeMap::new();
-        for slice in slices
-            .iter()
-            .filter(|slice| is_of(&service.namespace, &service.service, slice))
-        {
-            let Some(port) = slice
-                .ports
-                .iter()
-                .flatten()
-                .find(|port| is_port(&service.port, transport, port))
-                .and_then(|port| u16::try_from(port.port?).ok())
-                .filter(|port| *port != 0)
-            else {
-                continue;
-            };
-            for endpoint in slice.endpoints.iter().flatten() {
-                let Some(ip) = endpoint
-                    .addresses
-                    .first()
-                    .and_then(|address| ip_of(&slice.address_type, address))
-                else {
-                    continue;
-                };
-                let Some(found) = fit_of(endpoint.conditions.as_ref()) else {
-                    continue;
-                };
-                let address = SocketAddr::new(ip, port);
-                let hinted = hinted_zones(endpoint);
-                match zones.entry(address) {
-                    Entry::Vacant(free) => {
-                        free.insert(hinted);
-                    }
-                    Entry::Occupied(mut listed) => {
-                        let both = listed.get_mut().take().zip(hinted).map(|(mut a, b)| {
-                            a.extend(b);
-                            a
-                        });
-                        listed.insert(both);
-                    }
+        for (address, found, endpoint) in listed(service, slices, transport) {
+            let hinted = hinted_zones(endpoint);
+            match zones.entry(address) {
+                Entry::Vacant(free) => {
+                    free.insert(hinted);
                 }
-                match fit.entry(address) {
-                    Entry::Vacant(free) => {
-                        free.insert(found);
-                    }
-                    Entry::Occupied(mut listed) => {
-                        let readiest = found.max(*listed.get());
-                        listed.insert(readiest);
-                    }
+                Entry::Occupied(mut listed) => {
+                    let both = listed.get_mut().take().zip(hinted).map(|(mut a, b)| {
+                        a.extend(b);
+                        a
+                    });
+                    listed.insert(both);
+                }
+            }
+            match fit.entry(address) {
+                Entry::Vacant(free) => {
+                    free.insert(found);
+                }
+                Entry::Occupied(mut listed) => {
+                    let readiest = found.max(*listed.get());
+                    listed.insert(readiest);
                 }
             }
         }
@@ -194,6 +168,78 @@ impl Endpoints {
         }
         (!preferred.is_empty()).then_some(preferred)
     }
+}
+
+/// The UID of the pod at each endpoint of `service`'s port over `transport` that says which
+/// pod it is, among those [`Endpoints::of_over`] finds: a name for the pod that no other
+/// ever has, where its address may be another's once it has gone. None for an endpoint that
+/// names no pod, as one written by hand may not.
+///
+/// An address listed more than once is the pod its readiest copy says, as it is that copy's
+/// readiness it has; and of two as ready, one of them, the same in every data plane whatever
+/// order it was given the slices in.
+#[must_use]
+pub fn pods_of<'a>(
+    service: &KubernetesService,
+    slices: &'a [EndpointSlice],
+    transport: Transport,
+) -> BTreeMap<SocketAddr, &'a str> {
+    let mut pods: BTreeMap<SocketAddr, (Fit, Option<&'a str>)> = BTreeMap::new();
+    for (address, fit, endpoint) in listed(service, slices, transport) {
+        let copy = (fit, pod_uid(endpoint));
+        pods.entry(address)
+            .and_modify(|readiest| *readiest = copy.max(*readiest))
+            .or_insert(copy);
+    }
+    pods.into_iter()
+        .filter_map(|(address, (_, uid))| Some((address, uid?)))
+        .collect()
+}
+
+/// The UID of the pod an endpoint is, if it says it is one.
+fn pod_uid(endpoint: &Endpoint) -> Option<&str> {
+    let target = endpoint.target_ref.as_ref()?;
+    let uid = target
+        .uid
+        .as_deref()
+        .filter(|_| target.kind.as_deref() == Some("Pod"))?;
+    (!uid.is_empty()).then_some(uid)
+}
+
+/// Every endpoint that `slices` list for `service`'s port over `transport` and that takes
+/// requests, with its address and what it is fit for: one listed twice, twice.
+fn listed<'a>(
+    service: &KubernetesService,
+    slices: &'a [EndpointSlice],
+    transport: Transport,
+) -> impl Iterator<Item = (SocketAddr, Fit, &'a Endpoint)> {
+    slices
+        .iter()
+        .filter(|slice| is_of(&service.namespace, &service.service, slice))
+        .filter_map(move |slice| {
+            let port = slice
+                .ports
+                .iter()
+                .flatten()
+                .find(|port| is_port(&service.port, transport, port))
+                .and_then(|port| u16::try_from(port.port?).ok())
+                .filter(|port| *port != 0)?;
+            Some((slice, port))
+        })
+        .flat_map(|(slice, port)| {
+            slice
+                .endpoints
+                .iter()
+                .flatten()
+                .filter_map(move |endpoint| {
+                    let ip = endpoint
+                        .addresses
+                        .first()
+                        .and_then(|address| ip_of(&slice.address_type, address))?;
+                    let fit = fit_of(endpoint.conditions.as_ref())?;
+                    Some((SocketAddr::new(ip, port), fit, endpoint))
+                })
+        })
 }
 
 /// The zone of the endpoint at one of `own`, the data plane's own addresses, in the slices

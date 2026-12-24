@@ -340,7 +340,28 @@ impl Retiring {
 /// Every destination of one compiled config, by the position of the upstream and then of
 /// the endpoint — the same order a request finds them in.
 #[derive(Debug, Default)]
-pub struct Destinations(Vec<Vec<Arc<ReuseIdentity>>>);
+pub struct Destinations(Vec<Endpoints>);
+
+/// One upstream's destinations, by endpoint.
+#[derive(Debug, Default)]
+struct Endpoints {
+    all: Vec<Arc<ReuseIdentity>>,
+    /// How many of them, first, are picked from: the rest are pods that drain, kept for the
+    /// clients pinned to them alone (03 §6).
+    taking: usize,
+}
+
+/// The endpoints a config's upstreams have, each by position of the upstream.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Listed<'a> {
+    /// Those the config lists, or those found for it: first those requests are balanced
+    /// over, then the pods that drain.
+    pub(crate) endpoints: &'a [Vec<SocketAddr>],
+    /// How many of each upstream's are the first kind: all, for one not given.
+    pub(crate) taking: &'a [usize],
+    /// The addresses refused it.
+    pub(crate) refused: &'a [Vec<(SocketAddr, Refusal)>],
+}
 
 impl Destinations {
     /// [`Destinations::reconcile`] for a config none of whose upstreams speaks TLS: for the
@@ -377,23 +398,24 @@ impl Destinations {
             .iter()
             .map(|upstream| upstream.endpoints.clone())
             .collect();
-        let (destinations, retiring) =
-            Self::prepare(config, &listed, &[], previous, keys, secure, &[]);
+        let listed = Listed {
+            endpoints: &listed,
+            ..Listed::default()
+        };
+        let (destinations, retiring) = Self::prepare(config, listed, previous, keys, secure, &[]);
         retiring.retire();
         destinations
     }
 
     /// [`Destinations::reconcile`] with those of `previous` that `config` does not have
     /// handed back to be retired, not retired yet: for a config that may still be refused,
-    /// which must leave the running one's connections as they are. `endpoints` are each
-    /// upstream's, by position: those the config lists, or those discovered for it; and
-    /// `refused` the addresses refused it, one of `previous` among them retired as refused.
+    /// which must leave the running one's connections as they are. One of `previous` among
+    /// the addresses `listed` says are refused is retired as refused.
     /// `slots` are each upstream's slot among the data plane's series, by position; one not
     /// given is the shared slot, as the tests' and benchmarks' are.
     pub(crate) fn prepare(
         config: &Compiled,
-        endpoints: &[Vec<SocketAddr>],
-        refused: &[Vec<(SocketAddr, Refusal)>],
+        listed: Listed<'_>,
         previous: &Self,
         keys: &Keys,
         secure: &[Option<Arc<Secure>>],
@@ -409,9 +431,7 @@ impl Destinations {
             Option<Version>,
         );
         let mut known: HashMap<Same<'_>, &Arc<ReuseIdentity>> = previous
-            .0
-            .iter()
-            .flatten()
+            .all()
             .map(|identity| {
                 let tls = identity.secure.as_deref().map(Secure::source);
                 let same = (
@@ -435,11 +455,16 @@ impl Destinations {
             .map(|(position, upstream)| {
                 let mut kept_any = false;
                 let mut added = Vec::new();
-                let destinations: Vec<Arc<ReuseIdentity>> = endpoints
+                let addresses = listed
+                    .endpoints
                     .get(position)
-                    .into_iter()
-                    .flatten()
-                    .map(|address| {
+                    .map_or(&[][..], Vec::as_slice);
+                let taking = listed.taking.get(position).copied().unwrap_or(usize::MAX);
+                let taking = taking.min(addresses.len());
+                let all: Vec<Arc<ReuseIdentity>> = addresses
+                    .iter()
+                    .enumerate()
+                    .map(|(at, address)| {
                         // Taken out as it is used, so that whatever is left over at the
                         // end is exactly what this config no longer has.
                         known
@@ -473,11 +498,13 @@ impl Destinations {
                                         refused: AtomicBool::new(false),
                                         ramping_since: AtomicU64::new(0),
                                     });
-                                    added.push(Arc::clone(&made));
+                                    if at < taking {
+                                        added.push(Arc::clone(&made));
+                                    }
                                     made
                                 },
                                 |kept| {
-                                    kept_any = true;
+                                    kept_any |= at < taking;
                                     if let Some(tickets) = &kept.tickets
                                         && tickets.resume_for() != upstream.resume_for
                                     {
@@ -490,20 +517,21 @@ impl Destinations {
                     .collect();
                 // Slow start is for an endpoint added beside one its upstream keeps: an
                 // upstream whose endpoints are all new, at start or all replaced at once,
-                // ramps none, since every one would ramp alike (03 §6).
+                // ramps none, since every one would ramp alike (03 §6). One kept only as it
+                // drains takes none of their requests, and is not one they are beside.
                 if kept_any {
                     for endpoint in &added {
                         endpoint.start_ramp();
                     }
                 }
-                destinations
+                Endpoints { all, taking }
             })
             .collect();
 
         let refusing: HashSet<(&str, SocketAddr)> = config
             .upstreams()
             .iter()
-            .zip(refused)
+            .zip(listed.refused)
             .flat_map(|(upstream, refused)| {
                 refused
                     .iter()
@@ -522,23 +550,29 @@ impl Destinations {
 
     /// The destination of the endpoint at `endpoint` of the upstream at `upstream`.
     pub fn at(&self, upstream: usize, endpoint: usize) -> Option<&Arc<ReuseIdentity>> {
-        self.0.get(upstream)?.get(endpoint)
+        self.0.get(upstream)?.all.get(endpoint)
     }
 
-    /// The destinations of the upstream at `upstream`, by endpoint.
+    /// The destinations of the upstream at `upstream`, by endpoint: those requests are
+    /// balanced over, then the pods that drain.
     pub(crate) fn of(&self, upstream: usize) -> &[Arc<ReuseIdentity>] {
-        self.0.get(upstream).map_or(&[], Vec::as_slice)
+        self.0.get(upstream).map_or(&[], |endpoints| &endpoints.all)
+    }
+
+    /// How many of them, first, requests are balanced over.
+    pub(crate) fn taking(&self, upstream: usize) -> usize {
+        self.0.get(upstream).map_or(0, |endpoints| endpoints.taking)
     }
 
     /// Every destination, of every upstream.
     pub(crate) fn all(&self) -> impl Iterator<Item = &Arc<ReuseIdentity>> {
-        self.0.iter().flatten()
+        self.0.iter().flat_map(|endpoints| &endpoints.all)
     }
 
     /// How many endpoints the upstream at `upstream` has.
     #[cfg(any(test, feature = "fuzzing"))]
     pub fn endpoints(&self, upstream: usize) -> usize {
-        self.0.get(upstream).map_or(0, Vec::len)
+        self.of(upstream).len()
     }
 }
 
@@ -636,7 +670,7 @@ mod tests {
 
     /// The keys of every destination, in order.
     fn keys_of(destinations: &Destinations) -> Vec<u64> {
-        destinations.0.iter().flatten().map(|d| d.key()).collect()
+        destinations.all().map(|d| d.key()).collect()
     }
 
     /// Which endpoints of the upstream at `upstream` are ramping, by position.
@@ -683,6 +717,43 @@ mod tests {
             &[],
         );
         assert_eq!(ramping(&replaced, 1), [false, false]);
+    }
+
+    /// A pod that drains keeps its connections and its counts, but is not one the pods that
+    /// replace it are added beside: they are all new, and none ramps. One added beside a pod
+    /// that still takes requests does (03 §6).
+    #[test]
+    fn a_draining_pod_is_kept_but_starts_no_ramp() {
+        let keys = Keys::default();
+        let compiled = config(&[("web", &["127.0.0.1:1", "127.0.0.1:2"])]);
+        let next = |endpoints: &[SocketAddr], taking: usize, previous: &Destinations| {
+            let listed = Listed {
+                endpoints: &[endpoints.to_vec()],
+                taking: &[taking],
+                ..Listed::default()
+            };
+            let (next, retiring) =
+                Destinations::prepare(&compiled, listed, previous, &keys, &[], &[]);
+            retiring.retire();
+            next
+        };
+        let [a, b, c, d] = [1, 2, 3, 4].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let first = next(&[a, b], 2, &Destinations::default());
+        let replaced = next(&[c, d, a, b], 2, &first);
+        assert_eq!(replaced.taking(0), 2);
+        assert_eq!(ramping(&replaced, 0), [false; 4]);
+        assert_eq!(keys_of(&replaced)[2..], keys_of(&first));
+        assert!(!first.at(0, 0).unwrap().is_retired());
+
+        let grown = next(&[b, c, a], 2, &first);
+        assert_eq!(ramping(&grown, 0), [false, true, false]);
+        // Come to only as it drains, it is new, and not ramped: nothing is drawn to it.
+        let found = next(&[a, c], 1, &next(&[a], 1, &Destinations::default()));
+        assert_eq!(ramping(&found, 0), [false, false]);
+
+        let gone = next(&[b, c], 2, &grown);
+        assert!(first.at(0, 0).unwrap().is_retired());
+        assert_eq!(gone.taking(0), 2);
     }
 
     /// A ramping endpoint's share rises with its window, reads the clock only while it
@@ -877,8 +948,12 @@ mod tests {
 
         let (second, secure) = secured(Some(60));
         let listed = vec![second.upstreams()[0].endpoints.clone()];
+        let listed = Listed {
+            endpoints: &listed,
+            ..Listed::default()
+        };
         let (after, retiring) =
-            Destinations::prepare(&second, &listed, &[], &before, &keys, &secure, &[]);
+            Destinations::prepare(&second, listed, &before, &keys, &secure, &[]);
         assert_eq!(
             after.at(0, 0).unwrap().key(),
             identity.key(),
@@ -936,8 +1011,12 @@ mod tests {
         let next = config(&[("web", &["127.0.0.1:3"])]);
         let listed = vec![vec![kept.address()]];
         let refusing = vec![vec![(refused.address(), Refusal::Gateway)]];
-        let (_after, retiring) =
-            Destinations::prepare(&next, &listed, &refusing, &before, &keys, &[], &[]);
+        let listed = Listed {
+            endpoints: &listed,
+            refused: &refusing,
+            ..Listed::default()
+        };
+        let (_after, retiring) = Destinations::prepare(&next, listed, &before, &keys, &[], &[]);
         assert!(!refused.is_refused(), "not before it is taken in");
         retiring.retire();
         assert!(refused.is_retired() && refused.is_refused());

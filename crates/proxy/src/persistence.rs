@@ -25,17 +25,31 @@ impl Pin {
     /// How long one is, written.
     const LEN: usize = 16;
 
-    /// The pin of the endpoint at `address`.
+    /// The pin of the pod whose UID is `uid`, at whichever address and port: a name no other
+    /// pod ever has, so that one given its address once it has gone is not taken for it.
+    #[must_use]
+    pub fn of_pod(uid: &str) -> Self {
+        let mut hash = boring::sha::Sha256::new();
+        // What is hashed says what it is, so that no two kinds of name hash alike.
+        hash.update(b"pod\0");
+        hash.update(uid.as_bytes());
+        Self::first_of(hash)
+    }
+
+    /// The pin of the endpoint at `address`, for one that is no pod known by its UID.
     #[must_use]
     pub fn of_address(address: SocketAddr) -> Self {
         let mut hash = boring::sha::Sha256::new();
-        // What is hashed says what it is, so that no two kinds of name hash alike.
         hash.update(b"address\0");
         match address.ip() {
             IpAddr::V4(ip) => hash.update(&ip.octets()),
             IpAddr::V6(ip) => hash.update(&ip.octets()),
         }
         hash.update(&address.port().to_be_bytes());
+        Self::first_of(hash)
+    }
+
+    fn first_of(hash: boring::sha::Sha256) -> Self {
         let [a, b, c, d, e, f, g, h, ..] = hash.finish();
         Self(u64::from_be_bytes([a, b, c, d, e, f, g, h]))
     }
@@ -141,7 +155,7 @@ impl Persisting {
             .map(|(position, pin)| (*pin, position))
             .collect();
         by_pin.sort_unstable();
-        // An endpoint listed twice under one pin is found at its first position.
+        // A pod at two addresses, one of each family, say, is found at its first position.
         by_pin.dedup_by_key(|(pin, _)| *pin);
         let age = persistence
             .max_age_seconds
@@ -228,6 +242,9 @@ mod tests {
         // printf 'address\0\x0a\x00\x00\x01\x00\x50' | sha256sum
         assert_eq!(written(pin("10.0.0.1:80")), "fe841fd234b027cf");
         assert_eq!(written(pin("[2001:db8::1]:80")), "b5aaf18100ba6b29");
+        // The same of `pod\0` and the UID.
+        let pod = Pin::of_pod("6e0c8a52-7f0b-4a43-9d4e-2f9f5c1b7a10");
+        assert_eq!(written(pod), "74e96691ff1275bc");
     }
 
     #[test]
