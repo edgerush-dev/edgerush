@@ -52,7 +52,7 @@ routes:
       - matches: [{ path: { prefix: /retried } }]
         forward: { backends: [{ upstream: shop/web/http, weight: 1 }], retry: { attempts: 2, on_timeout: true, backoff_base_ms: 25, backoff_max_ms: 250 } }
       - matches: [{ path: { prefix: /backend-filtered } }]
-        forward: { backends: [{ invalid: "not supported yet: a backend's filters", weight: 1 }] }
+        forward: { backends: [{ upstream: shop/web/http, weight: 1, filters: [{ type: request_header_modifier, set: [{ name: X-A, value: b }] }] }] }
 upstreams:
   shop/canary/http: { load_balancer: p2c, endpoints: { kubernetes: "canary.shop.svc.cluster.local:http" } }
   shop/web/http: { load_balancer: p2c, endpoints: { kubernetes: "web.shop.svc.cluster.local:http" } }

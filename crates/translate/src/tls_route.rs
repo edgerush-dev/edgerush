@@ -134,6 +134,7 @@ pub(crate) fn claims(gateway: &GatewayOutcome) -> Vec<TlsRoute> {
                         listener.name
                     )),
                     weight: 1,
+                    filters: Vec::new(),
                 }],
             })
         })

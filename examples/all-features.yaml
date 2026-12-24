@@ -125,8 +125,18 @@ routes:
             fraction: { numerator: 1, denominator: 10 }
         forward:
           backends:
-            - { upstream: web_backend, weight: 90 }
-            - { upstream: canary, weight: 10 }
+            # A backend's own filters, done after the rule's to its requests alone and to
+            # its answers: what both change is as the backend's has it.
+            - upstream: web_backend
+              weight: 90
+              filters:
+                - { type: request_header_modifier, set: [{ name: x-track, value: stable }] }
+                - { type: response_header_modifier, set: [{ name: x-served-by, value: edgerush-stable }] }
+            - upstream: canary
+              weight: 10
+              filters:
+                - { type: request_header_modifier, set: [{ name: x-track, value: canary }] }
+                - { type: url_rewrite, host: canary.example.com }
           timeouts:
             request_ms: 10000
             backend_request_ms: 3000

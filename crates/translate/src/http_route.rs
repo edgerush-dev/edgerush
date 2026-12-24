@@ -15,14 +15,15 @@ use crate::rate_limits::{Place, RateLimits};
 use crate::route_policy::RoutePolicies;
 use crate::{Calls, Cluster, Object, Plane, RefProblem, RefReason, backend_upstream, namespace};
 use edgerush_config::{
-    Backend, Cors, Filter, Forward, Fraction, Header, HeaderChanges, Hostname, Match, Mirror,
-    PathChange, PathMatch, Query, Redirect, Retry, Route, Rule, Scheme, Timeouts, Upstream,
-    UrlRewrite, ValueMatch, ValuePredicate, Wildcard,
+    Backend, BackendFilter, Cors, Filter, Forward, Fraction, Header, HeaderChanges, Hostname,
+    Match, Mirror, PathChange, PathMatch, Query, Redirect, Retry, Route, Rule, Scheme, Timeouts,
+    Upstream, UrlRewrite, ValueMatch, ValuePredicate, Wildcard,
 };
 use edgerush_gateway_api::grpc_route::GRPCRoute;
 use edgerush_gateway_api::http_route::{
-    HTTPRoute, HTTPRouteRules, HTTPRouteRulesFilters, HTTPRouteRulesFiltersCors,
-    HTTPRouteRulesFiltersRequestRedirect, HTTPRouteRulesRetry, HTTPRouteRulesTimeouts,
+    HTTPRoute, HTTPRouteRules, HTTPRouteRulesBackendRefsFilters, HTTPRouteRulesFilters,
+    HTTPRouteRulesFiltersCors, HTTPRouteRulesFiltersRequestRedirect, HTTPRouteRulesRetry,
+    HTTPRouteRulesTimeouts,
 };
 use edgerush_gateway_api::tcp_route::TCPRoute;
 use edgerush_gateway_api::tls_route::TLSRoute;
@@ -682,25 +683,22 @@ pub(crate) fn translated(
         let mut upstreams = BTreeMap::new();
         let mut invalid = Vec::new();
         let mut left_off = Vec::new();
-        let taken = match unsupported(rule) {
-            Some(why) => Err(why),
-            None => filtered(
-                rule.filters.iter().flatten().map(written),
-                ("HTTPRoute", route_namespace),
-                plane,
-                cluster,
-                policies,
-                unprotected,
-                &mut upstreams,
-                &mut left_off,
-            )
-            .and_then(|filtered| Ok((filtered, settings(rule)?))),
-        };
+        let taken = filtered(
+            rule.filters.iter().flatten().map(written),
+            ("HTTPRoute", route_namespace),
+            plane,
+            cluster,
+            policies,
+            unprotected,
+            &mut upstreams,
+            &mut left_off,
+        )
+        .and_then(|filtered| Ok((filtered, settings(rule)?)));
         if taken.is_err() {
             upstreams.clear();
             left_off.clear();
         }
-        let compiled = match &taken {
+        let mut compiled = match &taken {
             Err(why) => answering(matches.clone(), why),
             Ok((
                 Filtered {
@@ -761,6 +759,16 @@ pub(crate) fn translated(
                 compression: None,
             },
         };
+        if taken.is_ok() {
+            give_own_filters(
+                &mut compiled,
+                (rule.backend_refs.iter().flatten())
+                    .map(|backend| own_filters(backend.filters.as_deref().unwrap_or_default())),
+                &upstreams,
+                &mut invalid,
+                &refused,
+            );
+        }
         if let Some(why) = refused(&compiled, &upstreams) {
             // Refused for what the rule does, its matches answer 500 in its place; refused
             // for its matches, nothing could take its requests, and it is left out.
@@ -912,6 +920,7 @@ pub(crate) fn answering(matches: Vec<Match>, why: &str) -> Rule {
                 upstream: None,
                 invalid: Some(why.to_owned()),
                 weight: 1,
+                filters: Vec::new(),
             }],
             timeouts: None,
             retry: None,
@@ -1019,21 +1028,6 @@ fn preflight_of(written: &Match) -> Option<Match> {
     })
 }
 
-/// What of a rule, beyond its matches, filters and settings, translation cannot take yet, if
-/// anything.
-fn unsupported(rule: &HTTPRouteRules) -> Option<String> {
-    rule.backend_refs
-        .iter()
-        .flatten()
-        .any(|written| {
-            written
-                .filters
-                .as_ref()
-                .is_some_and(|filters| !filters.is_empty())
-        })
-        .then(|| "not supported yet: a backend's filters".to_owned())
-}
-
 /// A rule's filters as the config has them: those done to a request or its answer, in the
 /// order written, a redirect, and its CORS.
 #[derive(Debug)]
@@ -1055,6 +1049,69 @@ pub(crate) enum Written<'a> {
     Redirect(Redirect),
     /// The rule's CORS.
     Cors(Cors),
+}
+
+/// A backend's own filters as the config has them, or why one of them cannot be served: a
+/// backend may have changes to the request's and the answer's headers, and a URL rewrite, and
+/// no other type ([04 §2](../../../docs/04-control-plane.md)).
+fn own_filters(filters: &[HTTPRouteRulesBackendRefsFilters]) -> Result<Vec<BackendFilter>, String> {
+    filters.iter().map(own_filter).collect()
+}
+
+fn own_filter(filter: &HTTPRouteRulesBackendRefsFilters) -> Result<BackendFilter, String> {
+    let missing = || no_settings(&filter.r#type);
+    match filter.r#type.as_str() {
+        "RequestHeaderModifier" => {
+            let changes = filter
+                .request_header_modifier
+                .as_ref()
+                .ok_or_else(missing)?;
+            Ok(BackendFilter::RequestHeaderModifier(header_changes(
+                changes.set.iter().flatten().map(|h| (&h.name, &h.value)),
+                changes.add.iter().flatten().map(|h| (&h.name, &h.value)),
+                changes.remove.iter().flatten(),
+            )))
+        }
+        "ResponseHeaderModifier" => {
+            let changes = filter
+                .response_header_modifier
+                .as_ref()
+                .ok_or_else(missing)?;
+            Ok(BackendFilter::ResponseHeaderModifier(header_changes(
+                changes.set.iter().flatten().map(|h| (&h.name, &h.value)),
+                changes.add.iter().flatten().map(|h| (&h.name, &h.value)),
+                changes.remove.iter().flatten(),
+            )))
+        }
+        "URLRewrite" => {
+            let written = filter.url_rewrite.as_ref().ok_or_else(missing)?;
+            let path = written
+                .path
+                .as_ref()
+                .map(|path| {
+                    path_change(
+                        &path.r#type,
+                        path.replace_full_path.as_deref(),
+                        path.replace_prefix_match.as_deref(),
+                    )
+                })
+                .transpose()?;
+            Ok(BackendFilter::UrlRewrite(UrlRewrite {
+                host: written.hostname.clone(),
+                path,
+            }))
+        }
+        "ExtensionRef" => {
+            let extension = filter.extension_ref.as_ref().ok_or_else(missing)?;
+            Err(no_extension(
+                &extension.group,
+                &extension.kind,
+                &extension.name,
+            ))
+        }
+        other @ ("RequestMirror" | "RequestRedirect" | "CORS") => Err(not_a_backends(other)),
+        other => Err(not_read(other)),
+    }
 }
 
 /// An HTTPRoute's filter as translation reads it, or why translation cannot take it.
@@ -1197,6 +1254,60 @@ pub(crate) fn no_extension(group: &str, kind: &str, name: &str) -> String {
 /// Why a filter of a type the route's kind does not have cannot be taken.
 pub(crate) fn not_read(kind: &str) -> String {
     format!("a filter of type `{kind}` is not one translation reads")
+}
+
+/// Why a filter of a type a rule may have and a backend may not cannot be taken.
+pub(crate) fn not_a_backends(kind: &str) -> String {
+    format!("a filter of type `{kind}` is not one a backend may have, only its rule")
+}
+
+/// Gives each backend of `rule` its own filters, `written` in the order of its backends. One
+/// that has a filter translation cannot take, or that the data plane would refuse, as
+/// `refused` says, is invalid: its share alone is answered 500, a call `UNAVAILABLE`, never
+/// sent on with the filter skipped, and it is said in `invalid`; the rule's other backends
+/// are served ([04 §2](../../../docs/04-control-plane.md)).
+pub(crate) fn give_own_filters(
+    rule: &mut Rule,
+    written: impl Iterator<Item = Result<Vec<BackendFilter>, String>>,
+    upstreams: &BTreeMap<String, Upstream>,
+    invalid: &mut Vec<RefProblem>,
+    refused: &impl Fn(&Rule, &BTreeMap<String, Upstream>) -> Option<String>,
+) {
+    for (at, own) in written.enumerate() {
+        let Some(backend) = rule
+            .forward
+            .as_mut()
+            .and_then(|forward| forward.backends.get_mut(at))
+        else {
+            return;
+        };
+        let Some(upstream) = backend.upstream.clone() else {
+            // Invalid already, and said.
+            continue;
+        };
+        let why = match own {
+            Ok(own) if own.is_empty() => continue,
+            Ok(own) => {
+                backend.filters = own;
+                // The backends after it have none yet, so what is refused is this one's. A
+                // rule refused for its own part is refused with it, whatever is said here.
+                match refused(rule, upstreams) {
+                    Some(why) => why,
+                    None => continue,
+                }
+            }
+            Err(why) => why,
+        };
+        let why = format!("backend {at}, {upstream}: {why}");
+        if let Some(forward) = &mut rule.forward
+            && let Some(backend) = forward.backends.get_mut(at)
+        {
+            backend.upstream = None;
+            backend.invalid = Some(why.clone());
+            backend.filters.clear();
+        }
+        invalid.push(RefProblem::new(RefReason::Unsupported, why));
+    }
 }
 
 /// A rule's filters, `written` as translation reads them, as the config has them, its mirrors'
@@ -1505,6 +1616,7 @@ pub(crate) fn backends<'a>(
                     upstream: Some(name),
                     invalid: None,
                     weight,
+                    filters: Vec::new(),
                 });
             }
             Err(problem) => {
@@ -1512,6 +1624,7 @@ pub(crate) fn backends<'a>(
                     upstream: None,
                     invalid: Some(problem.why.clone()),
                     weight,
+                    filters: Vec::new(),
                 });
                 invalid.push(problem);
             }
@@ -1524,6 +1637,7 @@ pub(crate) fn backends<'a>(
             upstream: None,
             invalid: Some("the rule names no backend".to_owned()),
             weight: 1,
+            filters: Vec::new(),
         });
     }
     backends

@@ -39,7 +39,7 @@ change takes over without dropping a request.
 - **TLS** on BoringSSL: certificates chosen by SNI and rotated by replacing their files;
   mTLS towards clients and towards backends.
 - **Routing** with Gateway API's matches and precedence (host, path, method, headers,
-  query); header changes, redirects, rewrites and mirrors; CORS, a browser's preflights
+  query); header changes and rewrites, a rule's or a backend's own, redirects and mirrors; CORS, a browser's preflights
   answered by the gateway; answers compressed in zstd or gzip where a rule asks; weighted backends.
 - **Upstreams:** pooled connections; power-of-two-choices or round-robin, with slow start;
   HTTP, gRPC and TCP health checks; endpoints that cannot be connected to set aside;

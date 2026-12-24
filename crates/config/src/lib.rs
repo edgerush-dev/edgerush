@@ -45,14 +45,14 @@ pub use client_certificate::{
     LONGEST_CLIENT_NAME, MOST_CERTIFICATE_NAMES, certificate_name_fault,
 };
 pub use compile::{
-    Compiled, CompiledDataPlane, CompiledForwarding, CompiledListener, CompiledMirror,
-    CompiledProtection, CompiledRateLimitService, CompiledRateLimiting, CompiledRetry,
-    CompiledRule, CompiledServiceTls, CompiledSynchronous, CompiledTimeouts, CompiledTls,
-    CompiledUpstream, CompiledUpstreamTls, ConfigError, KeySecret, L4, L4Route, MOST_ATTEMPTS,
-    MOST_LIMITS, MOST_LISTENERS, MatchId, Matches, NamedCertificate, Object, Outcome, Place,
-    PodsOf, PresentedCertificate, Problem, RuleId, SharedListeners, SniRouter, Step, Timeout,
-    asynchronous_most_burst, compile, compile_with_matches, is_dns_name, is_host_name,
-    is_spiffe_id, is_uri,
+    BackendChanges, Compiled, CompiledDataPlane, CompiledForwarding, CompiledListener,
+    CompiledMirror, CompiledProtection, CompiledRateLimitService, CompiledRateLimiting,
+    CompiledRetry, CompiledRule, CompiledServiceTls, CompiledSynchronous, CompiledTimeouts,
+    CompiledTls, CompiledUpstream, CompiledUpstreamTls, ConfigError, KeySecret, L4, L4Route,
+    MOST_ATTEMPTS, MOST_LIMITS, MOST_LISTENERS, MatchId, Matches, NamedCertificate, Object,
+    Outcome, Place, PodsOf, PresentedCertificate, Problem, RuleId, SharedListeners, SniRouter,
+    Step, Timeout, asynchronous_most_burst, compile, compile_with_matches, is_dns_name,
+    is_host_name, is_spiffe_id, is_uri,
 };
 pub use config::{
     AccessLog, Certificate, ClientValidation, ClientValidationMode, Config, DataPlane, Endpoints,
@@ -72,9 +72,9 @@ pub use limits::{
     Bucket, CompiledLimit, CompiledModel, Global, Limit, LimitMatch, Limits, Model, Rolling, Window,
 };
 pub use route::{
-    Backend, Compression, Cors, EncodedSlash, Filter, Forward, Fraction, GrpcMethod, Header,
-    HeaderChanges, Hostname, Match, Mirror, PathChange, PathMatch, Query, Redirect, Retry, Route,
-    Rule, RulePaths, Scheme, TcpRoute, Timeouts, TlsRoute, UdpRoute, UrlRewrite, ValueMatch,
+    Backend, BackendFilter, Compression, Cors, EncodedSlash, Filter, Forward, Fraction, GrpcMethod,
+    Header, HeaderChanges, Hostname, Match, Mirror, PathChange, PathMatch, Query, Redirect, Retry,
+    Route, Rule, RulePaths, Scheme, TcpRoute, Timeouts, TlsRoute, UdpRoute, UrlRewrite, ValueMatch,
     ValuePredicate, Wildcard,
 };
 pub use service_file::{

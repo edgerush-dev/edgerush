@@ -1072,6 +1072,8 @@ struct Directed {
     origin: Option<Box<http::HeaderValue>>,
     /// The coding its answer may be compressed in ([`crate::request::Forward::coding`]).
     coding: Option<Coding>,
+    /// Which of its rule's backends it was sent to ([`crate::request::Forward::backend`]).
+    backend: u32,
     /// Which of its rule's rate limits it is under ([`crate::request::Forward::limited`]).
     limited: u64,
     /// The slots of the config's rate limits, by position, for a request under any.
@@ -1127,6 +1129,7 @@ impl Directed {
             rule: None,
             origin: None,
             coding: None,
+            backend: 0,
             limited: 0,
             limit_slots: None,
             client: None,
@@ -1167,13 +1170,17 @@ impl Directed {
         }
     }
 
-    /// What its upstream's answer is edited by (22 §5): its rule's changes, and what its
-    /// client asked; `connected` if a WebSocket handshake went to the backend as an extended
-    /// CONNECT.
+    /// What its upstream's answer is edited by (22 §5): its rule's changes and its backend's
+    /// own, and what its client asked; `connected` if a WebSocket handshake went to the
+    /// backend as an extended CONNECT.
     fn way(&self, connected: bool) -> Way<'_> {
         let rule = self.rule.as_deref();
         Way {
             changes: rule.and_then(|rule| rule.response_headers.as_ref()),
+            own: rule.and_then(|rule| {
+                let own = rule.of_backend(usize::try_from(self.backend).ok()?)?;
+                own.response_headers.as_ref()
+            }),
             upgradable: self.upgradable,
             websocket: self.websocket.as_deref().map(|handshake| WebSocket {
                 client: handshake.client.as_ref(),

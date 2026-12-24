@@ -537,6 +537,28 @@ pub struct Backend {
     /// This backend's share of the rule's requests, relative to the other weights. Zero
     /// is no share; if all are zero the rule has nowhere to send a request.
     pub weight: u32,
+    /// What is done to the requests sent to this backend and to its answers, each kind at
+    /// most once, after what the rule's own filters do: where both change the same thing,
+    /// this backend's holds. An HTTP rule's backend that names an upstream may have them,
+    /// and no other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<BackendFilter>,
+}
+
+/// Something done to the requests sent to one backend of a rule, or to its answers, as the
+/// rule's own filter of the same name does it to all of them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BackendFilter {
+    /// Changes the headers of a request before it goes to this backend. A copy a mirror of
+    /// the rule's is sent does not have the changes.
+    RequestHeaderModifier(HeaderChanges),
+    /// Changes the headers of this backend's answer before it goes to the client.
+    ResponseHeaderModifier(HeaderChanges),
+    /// Sends this backend another host, another path or both, the path made from the
+    /// request's, whatever the rule's own rewrite makes of it.
+    UrlRewrite(UrlRewrite),
 }
 
 impl std::fmt::Display for Backend {

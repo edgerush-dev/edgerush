@@ -128,6 +128,7 @@ pub(crate) fn claims(gateway: &GatewayOutcome, served: &[String]) -> Vec<UdpRout
                     upstream: None,
                     invalid: Some(format!("no UDPRoute serves listener {}", listener.name)),
                     weight: 1,
+                    filters: Vec::new(),
                 }],
             })
         })

@@ -1,0 +1,4 @@
+HTTPRoute shop/only: attached to http (only.example.com)
+HTTPRoute shop/served: attached to http (served.example.com)
+HTTPRoute shop/shares: attached to http (shares.example.com)
+GRPCRoute shop/calls: attached to http (calls.example.com)

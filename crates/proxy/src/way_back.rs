@@ -160,6 +160,9 @@ impl<B> AnswerHead for Response<B> {
 pub struct Way<'a> {
     /// The rule's changes to an answer's fields, if it makes any.
     pub changes: Option<&'a HeaderModifier>,
+    /// The changes of the backend that answered, its own, if it makes any: after the rule's,
+    /// so that where both change a field the backend's holds (03 §5).
+    pub own: Option<&'a HeaderModifier>,
     /// Whether the client spoke HTTP/1.1, which alone has `Upgrade`: a 426 that offers
     /// WebSocket says so to it, and to no other (19 §2).
     pub upgradable: bool,
@@ -222,7 +225,7 @@ impl From<OverlayFull> for Failed {
 
 /// Edits an upstream's answer for the client (14 §6): a name its own `Connection` gave
 /// does not travel on, and is not declared onwards either; then what is about the upstream's
-/// connection comes off, and the rule's changes are made. Last, a WebSocket's client is told
+/// connection comes off, and the rule's changes are made, then its backend's own. Last, a WebSocket's client is told
 /// of its switch as it asked for it, and an HTTP/1.1 client is told that a 426 offers
 /// WebSocket (19 §2 to §4).
 ///
@@ -243,6 +246,9 @@ pub fn upstream_answer<A: AnswerHead + ?Sized>(
     answer.strip();
     if let Some(changes) = way.changes {
         answer.apply(changes)?;
+    }
+    if let Some(own) = way.own {
+        answer.apply(own)?;
     }
     if let Some(sharing) = &way.cors {
         cors_answer(answer, sharing)?;
@@ -777,6 +783,7 @@ mod tests {
     fn handshake(client: Option<&Key>, connected: bool) -> Way<'_> {
         Way {
             changes: None,
+            own: None,
             upgradable: client.is_some(),
             websocket: Some(WebSocket { client, connected }),
             cors: None,
@@ -822,6 +829,56 @@ mod tests {
                     ("cache-tag", "orders"),
                     ("x-a", "1"),
                     ("x-served-by", "edgerush")
+                ]
+            )
+        );
+    }
+
+    /// The changes of the backend that answered come after its rule's: where both change a
+    /// field, the backend's holds, and both of two values added are there, the rule's first.
+    #[test]
+    fn a_backends_own_changes_come_after_its_rules() {
+        let sent = "HTTP/1.1 200 OK\r\nx-a: 1\r\nx-b: 1\r\n\r\n";
+        let changes = modifier(
+            &[("x-tier", "rule"), ("x-debug", "1")],
+            &[("x-tag", "rule")],
+            &["x-a"],
+        );
+        let own = modifier(
+            &[("x-tier", "backend"), ("x-a", "backend")],
+            &[("x-tag", "backend")],
+            &["x-debug", "x-b"],
+        );
+        let way = Way {
+            changes: Some(&changes),
+            own: Some(&own),
+            ..Way::default()
+        };
+        assert_eq!(
+            edited(sent, &way),
+            expected(
+                200,
+                &[
+                    ("x-a", "backend"),
+                    ("x-tag", "rule"),
+                    ("x-tag", "backend"),
+                    ("x-tier", "backend"),
+                ]
+            )
+        );
+        // Under a rule with none of its own, the backend's alone.
+        let way = Way {
+            own: Some(&own),
+            ..Way::default()
+        };
+        assert_eq!(
+            edited(sent, &way),
+            expected(
+                200,
+                &[
+                    ("x-a", "backend"),
+                    ("x-tag", "backend"),
+                    ("x-tier", "backend")
                 ]
             )
         );
@@ -921,6 +978,7 @@ mod tests {
         ] {
             let way = Way {
                 changes: Some(&changes),
+                own: None,
                 ..handshake(None, connected)
             };
             assert_eq!(edited(sent, &way), expected(200, &[("x-a", "1")]));
@@ -1164,6 +1222,7 @@ mod tests {
         );
         let way = Way {
             changes: Some(&changes),
+            own: None,
             ..sharing(&cors, Some(&origin))
         };
         assert_eq!(
@@ -1403,6 +1462,7 @@ mod tests {
             let key = Key::read(KEY).unwrap();
             let way = Way {
                 changes: Some(&changes),
+                own: None,
                 upgradable,
                 websocket: websocket.map(|(client, connected)| WebSocket {
                     client: client.then_some(&key),

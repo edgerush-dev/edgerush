@@ -88,9 +88,18 @@ impl WeightedBackends {
     /// the caller to answer with a 500, as an invalid backend is. Never allocates.
     #[must_use]
     pub fn pick(&self, random: u64) -> Option<Destination> {
+        self.pick_at(random).map(|(_, destination)| destination)
+    }
+
+    /// As [`pick`](Self::pick), with the backend's place among those with a share, in the
+    /// order they were given: what tells two backends of one upstream apart.
+    #[must_use]
+    pub fn pick_at(&self, random: u64) -> Option<(usize, Destination)> {
         let point = random.checked_rem(self.total)?;
         let at = self.shares.partition_point(|(sum, _)| *sum <= point);
-        self.shares.get(at).map(|(_, destination)| *destination)
+        self.shares
+            .get(at)
+            .map(|(_, destination)| (at, *destination))
     }
 
     /// The upstreams with a share, in the order they were given; invalid backends have none.

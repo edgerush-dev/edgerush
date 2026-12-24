@@ -179,6 +179,13 @@
       "description": "One destination of a rule: an upstream, or a backend that is invalid, one and not both.",
       "type": "object",
       "properties": {
+        "filters": {
+          "description": "What is done to the requests sent to this backend and to its answers, each kind at\nmost once, after what the rule's own filters do: where both change the same thing,\nthis backend's holds. An HTTP rule's backend that names an upstream may have them,\nand no other.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BackendFilter"
+          }
+        },
         "invalid": {
           "description": "Why this backend is invalid, which the control plane writes for a reference it\ncannot follow (a Service that does not exist): its share of the requests is answered\n500, as Gateway API has an invalid `backendRef`'s, and gRPC calls `UNAVAILABLE`. The\nreason is shown by `explain` and `test`, and acted on by nothing. HTTP rules only.",
           "type": [
@@ -206,6 +213,127 @@
       "additionalProperties": false,
       "required": [
         "weight"
+      ]
+    },
+    "BackendFilter": {
+      "description": "Something done to the requests sent to one backend of a rule, or to its answers, as the\nrule's own filter of the same name does it to all of them.",
+      "oneOf": [
+        {
+          "description": "Changes the headers of a request before it goes to this backend. A copy a mirror of\nthe rule's is sent does not have the changes.",
+          "type": "object",
+          "properties": {
+            "add": {
+              "description": "Values to append to whatever the headers had: a field line more, but for `Cookie`,\nwhose one string the value joins after `\"; \"`.",
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/Header"
+              },
+              "maxItems": 16
+            },
+            "remove": {
+              "description": "Headers to take away.",
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "set": {
+              "description": "Headers to give one value, whatever they had. A header is named once in the three\nlists.",
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/Header"
+              },
+              "maxItems": 16
+            },
+            "type": {
+              "type": "string",
+              "const": "request_header_modifier"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Changes the headers of this backend's answer before it goes to the client.",
+          "type": "object",
+          "properties": {
+            "add": {
+              "description": "Values to append to whatever the headers had: a field line more, but for `Cookie`,\nwhose one string the value joins after `\"; \"`.",
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/Header"
+              },
+              "maxItems": 16
+            },
+            "remove": {
+              "description": "Headers to take away.",
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "set": {
+              "description": "Headers to give one value, whatever they had. A header is named once in the three\nlists.",
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/Header"
+              },
+              "maxItems": 16
+            },
+            "type": {
+              "type": "string",
+              "const": "response_header_modifier"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Sends this backend another host, another path or both, the path made from the\nrequest's, whatever the rule's own rewrite makes of it.",
+          "type": "object",
+          "properties": {
+            "host": {
+              "description": "The `Host` the upstream is sent: a DNS name in lower case, with no port.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "path": {
+              "description": "The path the upstream is sent, made from the request's.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PathChange"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "type": {
+              "type": "string",
+              "const": "url_rewrite"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        }
       ]
     },
     "BasicAuth": {
