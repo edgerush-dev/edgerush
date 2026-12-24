@@ -14,10 +14,9 @@
 //! the range the bytes end in, evenly over the pass, so that the keys taken from it are spread
 //! over every shard and part of the tables they are in. Taken in the order the pass meets
 //! them, they would come from the first shards alone, emptying those, whose tables keep
-//! their room (the participant's for good, local mode's until a quarter full), while the rest
-//! grow: keys under one limit made close together fall in one range
-//! when ranges are not fitted to the span, and measured so, a process's tables grew from 0.39
-//! to 0.54 of its cap (#602).
+//! their room until a quarter full, while the rest grow: keys under one limit made close
+//! together fall in one range when ranges are not fitted to the span, and measured so, a
+//! process's tables grew from 0.39 to 0.54 of its cap (#602).
 
 #[cfg(test)]
 mod tests;

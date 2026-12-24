@@ -48,18 +48,12 @@ use std::num::NonZeroU64;
 use sync::{Arc, AtomicU64, AtomicU128, Ordering, RwLock};
 
 use crate::rate::{MASK, Rate, UNITS};
+use crate::tables::HANDLES_SHARE;
 use crate::word::{local, local_parts};
 
 /// The tables a worker's handles are split into, by bits of each key's hash: each doubles
 /// on its own, and [`Handles::prune_next`] reads one at a time.
 pub const HANDLE_PARTS: usize = 64;
-
-/// The tables of all the workers' handles may take one part in this many of the cap: past it,
-/// workers let go of handles, live ones too, a part at a time as they prune
-/// ([`Handles::prune_next`]). A handle only saves finding its key in the registry, so letting
-/// go of it loses no count, where evicting a key to make room for handles does: with a key's
-/// handles in 32 workers' tables, they take several times what the key does.
-const HANDLES_SHARE: u64 = 4;
 
 /// The cycle a key's last charge is kept to in its word, 10 ms, as the asynchronous mode's:
 /// how recently it was used, read by the idle rule and the sweep, which a cycle's grain
