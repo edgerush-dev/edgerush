@@ -59,9 +59,9 @@ pub use config::{
     Forwarding, HealthCheck, Http3, Keepalive, Listener, ListenerCertificate,
     ListenerProxyProtocol, LoadBalancer, PathParameters, Probe, Protection, ProtectionQueue,
     Protocol, ProxyProtocolVersion, RateLimitHealthCheck, RateLimitMode, RateLimitService,
-    RateLimitServiceTls, RateLimitSynchronous, RateLimiting, RequestId, SharingHostname,
-    SharingListener, SlowStart, StatedNames, Tls, Upstream, UpstreamProtocol, UpstreamTls,
-    VerifiedName, WellKnownAuthorities, WhenUnreachable,
+    RateLimitServiceTls, RateLimitSynchronous, RateLimiting, RequestId, SessionPersistence,
+    SharingHostname, SharingListener, SlowStart, StatedNames, Tls, Upstream, UpstreamProtocol,
+    UpstreamTls, VerifiedName, WellKnownAuthorities, WhenUnreachable,
 };
 pub use dns::{DnsName, DnsNameError};
 /// The authentication that establishes what a limit's key reads (07 §2).

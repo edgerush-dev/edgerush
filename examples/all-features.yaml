@@ -272,6 +272,9 @@ upstreams:
     protocol: http1
     load_balancer: p2c
     slow_start: { window_ms: 30000 }
+    # Each client kept on the endpoint that answered it first, by a cookie. Without
+    # `max_age_seconds` the cookie ends with the browser's session.
+    session_persistence: { cookie: web-session, path: /, max_age_seconds: 86400 }
     health_check:
       interval_seconds: 5
       timeout_seconds: 1

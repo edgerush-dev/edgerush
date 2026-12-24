@@ -19,8 +19,8 @@ use crate::{
     AccessLog, Backend, Certificate, ClientValidation, Config, DnsName, DnsNameError, Endpoints,
     Forwarding, HealthCheck, Http3, Keepalive, KubernetesService, Listener, ListenerProxyProtocol,
     LoadBalancer, PathParameters, Probe, ProtectionQueue, Protocol, ProxyProtocolVersion,
-    RateLimitMode, RequestId, Rule, ServiceName, ServiceNameError, SharingListener, SlowStart,
-    UpstreamProtocol, VerifiedName, WellKnownAuthorities,
+    RateLimitMode, RequestId, Rule, ServiceName, ServiceNameError, SessionPersistence,
+    SharingListener, SlowStart, UpstreamProtocol, VerifiedName, WellKnownAuthorities,
 };
 use edgerush_filters::forwarding::{ForwardingError, HeaderNames, TrustedProxies};
 use edgerush_filters::{
@@ -1297,6 +1297,8 @@ pub struct CompiledUpstream {
     pub proxy_protocol: Option<ProxyProtocolVersion>,
     /// The bound on its endpoints' requests in flight, if it has one.
     pub protection: Option<CompiledProtection>,
+    /// The cookie that keeps each client on one endpoint, if one does.
+    pub session_persistence: Option<SessionPersistence>,
 }
 
 /// An upstream's backend protection ([25](../../../docs/25-backend-protection.md)): the
@@ -1583,6 +1585,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                     Endpoints::Listed(_) | Endpoints::Dns(_) => PodsOf::Upstream(name.clone()),
                 },
             }),
+            session_persistence: upstream.session_persistence.clone(),
         })
         .collect();
     let data_plane = CompiledDataPlane {
@@ -1640,6 +1643,23 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
         {
             errors.push(Place::upstream(name).problem(Problem::SlowStartNever));
         }
+        if let Some(persistence) = &upstream.session_persistence {
+            // A header's name and a cookie's are the same token.
+            if http::HeaderName::from_bytes(persistence.cookie.as_bytes()).is_err() {
+                let problem = Problem::CookieName(persistence.cookie.clone());
+                errors.push(Place::upstream(name).problem(problem));
+            }
+            if !is_cookie_path(&persistence.path) {
+                let problem = Problem::CookiePath(persistence.path.clone());
+                errors.push(Place::upstream(name).problem(problem));
+            }
+            if let Some(problem) = persistence
+                .max_age_seconds
+                .and_then(|seconds| too_long("session_persistence.max_age_seconds", seconds.get()))
+            {
+                errors.push(Place::upstream(name).problem(problem));
+            }
+        }
         if let Some(check) = &upstream.health_check {
             let problem = if check.interval_seconds == 0
                 || check.timeout_seconds == 0
@@ -1692,6 +1712,10 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 ("health_check", upstream.health_check.is_some()),
                 ("proxy_protocol", upstream.proxy_protocol.is_some()),
                 ("protection", upstream.protection.is_some()),
+                (
+                    "session_persistence",
+                    upstream.session_persistence.is_some(),
+                ),
             ];
             for (field, _) in stated.into_iter().filter(|(_, stated)| *stated) {
                 errors.push(Place::upstream(name).problem(Problem::NotForUdp(field)));
@@ -2692,6 +2716,9 @@ fn l4_backends(
                 _ if upstream.protection.is_some() => {
                     Some(Problem::ProtectedTunnel(name.to_owned()))
                 }
+                _ if upstream.session_persistence.is_some() => {
+                    Some(Problem::PersistentTunnel(name.to_owned()))
+                }
                 _ => None,
             };
             if let Some(problem) = problem {
@@ -2701,6 +2728,15 @@ fn l4_backends(
         resolved.push((Ok(id), backend.weight));
     }
     WeightedBackends::with_invalid(resolved)
+}
+
+/// Whether `path` can be a cookie's `Path`: absolute, and visible ASCII without the `;` that
+/// would end the attribute.
+fn is_cookie_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b';')
 }
 
 /// What gRPC servers enforce by default between a client's PINGs: five minutes.
@@ -3729,6 +3765,13 @@ pub enum Problem {
     /// tunnel has none (25 §1).
     #[error("upstream `{0}` is protected, which counts requests: a TCP or TLS route has none")]
     ProtectedTunnel(String),
+    /// A TCP or TLS route's backend with session persistence, whose cookie such a route does
+    /// not see.
+    #[error(
+        "upstream `{0}` has session persistence, which goes by a cookie: a TCP or TLS route \
+         has none"
+    )]
+    PersistentTunnel(String),
     /// TLS to an upstream that trusts nobody.
     #[error("`tls` needs an authority to trust")]
     NoAuthority,
@@ -3767,6 +3810,12 @@ pub enum Problem {
     /// A slow start over no time at all, which is none: left out is how none is said.
     #[error("`slow_start.window_ms` is 0: at least 1, or no `slow_start`")]
     SlowStartNever,
+    /// A persistence cookie named by something that is not a cookie's name.
+    #[error("`session_persistence.cookie` is `{0}`: not a cookie's name")]
+    CookieName(String),
+    /// A persistence cookie's path that is not one.
+    #[error("`session_persistence.path` is `{0}`: a path from `/`, visible ASCII without `;`")]
+    CookiePath(String),
     /// An endpoint set aside for no time at all, which would probe it without pause.
     #[error("`set_aside_ms` is 0: at least 1, or left out for 5,000")]
     SetAsideNever,
@@ -6698,6 +6747,110 @@ upstreams: {{ up: {{ load_balancer: p2c, endpoints: {{ listed: [] }}, protection
         }
     }
 
+    /// Session persistence goes by a cookie: an HTTP route's upstream takes it as stated, a
+    /// TCP or TLS route's refuses it, and so is a name, path or age no cookie could have.
+    #[test]
+    fn session_persistence_is_for_http_routes_and_states_a_cookie() {
+        let compiled = |persistence: &str| -> Result<Option<SessionPersistence>, Vec<String>> {
+            let yaml = format!(
+                "listeners: {{}}
+routes: []
+upstreams: {{ up: {{ load_balancer: p2c, endpoints: {{ listed: [] }}, session_persistence: {persistence} }} }}
+"
+            );
+            compile(&config(&yaml))
+                .map(|compiled| compiled.upstreams()[0].session_persistence.clone())
+                .map_err(|errors| errors.iter().map(ToString::to_string).collect())
+        };
+        assert_eq!(
+            compiled("{ cookie: cart, path: /, max_age_seconds: 3600 }"),
+            Ok(Some(SessionPersistence {
+                cookie: "cart".to_owned(),
+                path: "/".to_owned(),
+                max_age_seconds: std::num::NonZeroU64::new(3600),
+            }))
+        );
+        assert_eq!(
+            compiled("{ cookie: __Host-cart, path: /shop }")
+                .unwrap()
+                .unwrap()
+                .max_age_seconds,
+            None
+        );
+        assert_eq!(compiled("null"), Ok(None));
+        for name in ["", "a b", "a=b", "a;b", "a,b", "caf\u{e9}"] {
+            assert_eq!(
+                compiled(&format!("{{ cookie: \"{name}\", path: / }}")),
+                Err(vec![format!(
+                    "upstream `up`: `session_persistence.cookie` is `{name}`: not a cookie's name"
+                )])
+            );
+        }
+        for path in ["", "shop", "/a;b", "/a b", "/caf\u{e9}"] {
+            assert_eq!(
+                compiled(&format!("{{ cookie: cart, path: \"{path}\" }}")),
+                Err(vec![format!(
+                    "upstream `up`: `session_persistence.path` is `{path}`: a path from `/`, visible ASCII without `;`"
+                )])
+            );
+        }
+        let long = MOST_SECONDS + 1;
+        let refused = compiled(&format!(
+            "{{ cookie: cart, path: /, max_age_seconds: {long} }}"
+        ))
+        .unwrap_err();
+        assert!(
+            refused[0].contains("`session_persistence.max_age_seconds`"),
+            "{refused:?}"
+        );
+        for missing in [
+            "{ path: / }",
+            "{ cookie: cart }",
+            "{ cookie: cart, path: /, max_age_seconds: 0 }",
+        ] {
+            let yaml = format!(
+                "listeners: {{}}
+routes: []
+upstreams: {{ up: {{ load_balancer: p2c, endpoints: {{ listed: [] }}, session_persistence: {missing} }} }}
+"
+            );
+            assert!(
+                serde_saphyr::from_str::<Config>(&yaml).is_err(),
+                "{missing}"
+            );
+        }
+
+        for (listener, routes) in [
+            (
+                r#"l: { address: "[::]:1", protocol: tcp, proxy_protocol: off }"#,
+                "tcp_routes: [{ name: db, listeners: [l], backends: [{ upstream: up, weight: 1 }] }]",
+            ),
+            (
+                r#"l: { address: "[::]:2", protocol: tls, proxy_protocol: off }"#,
+                "tls_routes: [{ name: db, listeners: [l], hostnames: [{ name: a.test, falls_through: true }], backends: [{ upstream: up, weight: 1 }] }]",
+            ),
+        ] {
+            let yaml = format!(
+                "listeners: {{ {listener} }}
+routes: []
+{routes}
+upstreams: {{ up: {{ load_balancer: p2c, endpoints: {{ listed: [] }}, session_persistence: {{ cookie: cart, path: / }} }} }}
+"
+            );
+            let errors: Vec<String> = compile(&config(&yaml))
+                .unwrap_err()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(
+                errors,
+                [
+                    "route `db`, backends[0]: upstream `up` has session persistence, which goes by a cookie: a TCP or TLS route has none"
+                ]
+            );
+        }
+    }
+
     /// A route goes only to listeners of its kind, a `tcp` listener has exactly one, a
     /// passthrough listener presents no certificate, and a passthrough route has 1 to 16
     /// backends that take plain bytes and a name no other route has.
@@ -7176,6 +7329,10 @@ udp_routes:
             (
                 ", protection: { max_in_flight: 20 }",
                 "`protection` is not for protocol `udp`, whose datagrams are sent as they come",
+            ),
+            (
+                ", session_persistence: { cookie: cart, path: / }",
+                "`session_persistence` is not for protocol `udp`, whose datagrams are sent as they come",
             ),
             (
                 ", keepalive: { interval_seconds: 300, timeout_seconds: 20, without_calls: false }",

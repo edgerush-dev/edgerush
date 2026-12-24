@@ -23,6 +23,7 @@ mod external;
 mod kubernetes;
 mod logged;
 mod passthrough;
+mod pinned;
 mod plane;
 pub use plane::{Changes, Opened, Slotted, Unkeyed};
 mod respond;
@@ -48,6 +49,7 @@ use crate::grpc::call::Call;
 use crate::interim::Interim;
 use crate::linger::Lent;
 use crate::metrics::{Answer, Metrics, Stopped};
+use crate::persistence::Persisting;
 use crate::places::{Place, Places};
 use crate::raw::RawHead;
 use crate::received::Received;
@@ -82,6 +84,7 @@ use http::uri::{Authority, Scheme};
 use http::{HeaderMap, Request, StatusCode, Uri};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use logged::{Logged, Logging};
+use pinned::Pinning;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
@@ -958,6 +961,8 @@ struct Snapshot {
     /// By position of the upstream: its protection, if it has one, its endpoints' counts
     /// every worker shares (25 §3).
     protected: Vec<Option<Arc<balancing::Protected>>>,
+    /// By position of the upstream: its session persistence, if it has any (03 §6).
+    persisting: Vec<Option<Arc<Persisting>>>,
     /// Every pod's count and backend's queue still held, for the next snapshot to find
     /// again (25 §3, §7).
     pods: crate::upstream::protected::Backends,
@@ -999,6 +1004,11 @@ impl Snapshot {
     /// preferred (03 §6): as many as it has when none is.
     fn zoned(&self, upstream: usize) -> usize {
         self.zoned.get(upstream).copied().unwrap_or(0)
+    }
+
+    /// The session persistence of the upstream at `upstream`, if it has any.
+    fn persisting(&self, upstream: usize) -> Option<&Arc<Persisting>> {
+        self.persisting.get(upstream)?.as_ref()
     }
 }
 
@@ -1101,6 +1111,9 @@ struct Directed {
     /// For a request to a protected upstream, what it has still to settle once its rate
     /// limits admit it (25 §5).
     pending: Option<Pending>,
+    /// For a request to an upstream with session persistence, where its client is pinned
+    /// (03 §6). Boxed: only such a request has it.
+    pinning: Option<Box<Pinning>>,
     /// Every endpoint of the upstream, for a request its rule may send again. Boxed: only
     /// such a request has it.
     others: Option<Box<Others>>,
@@ -1140,6 +1153,7 @@ impl Directed {
             endpoint,
             counted: None,
             pending: None,
+            pinning: None,
             others: None,
             mirrors: Vec::new(),
             websocket: None,

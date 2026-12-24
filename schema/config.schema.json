@@ -2427,6 +2427,38 @@
         }
       ]
     },
+    "SessionPersistence": {
+      "description": "Session persistence: an answer to a client not\nyet kept on an endpoint gives it a cookie that names the one that answered, and a request\nthat brings the cookie back goes there while that endpoint serves with room. The cookie\nis always `HttpOnly` and `SameSite=Lax`, and `Secure` where its client came by HTTPS.",
+      "type": "object",
+      "properties": {
+        "cookie": {
+          "description": "The cookie's name: a token, as RFC 6265 has a cookie's.",
+          "type": "string",
+          "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
+        },
+        "max_age_seconds": {
+          "description": "Seconds a client keeps the cookie, counted from when it was given; none is until the\nclient's session ends, as its browser has it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "maximum": 359996400,
+          "minimum": 1
+        },
+        "path": {
+          "description": "The path the cookie is for, and every path under it: `/` for the whole host. Stated,\nsince a client asking outside it is not kept.",
+          "type": "string",
+          "pattern": "^/[!-:<-~]*$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cookie",
+        "path"
+      ]
+    },
     "SharingHostname": {
       "description": "A hostname of a listener sharing a port.",
       "type": "object",
@@ -2769,6 +2801,18 @@
           "anyOf": [
             {
               "$ref": "#/$defs/ProxyProtocolVersion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "session_persistence": {
+          "description": "Each client kept on the endpoint its first request went to; none is each request balanced afresh. For\nan upstream of HTTP routes only: a cookie says which endpoint, which TCP, TLS and UDP\nroutes do not have.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionPersistence"
             },
             {
               "type": "null"

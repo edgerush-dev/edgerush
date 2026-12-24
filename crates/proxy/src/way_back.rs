@@ -25,14 +25,17 @@ use edgerush_router::Fields;
 use http::header::{
     ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
     ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
-    ACCESS_CONTROL_MAX_AGE, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, LOCATION,
-    SEC_WEBSOCKET_ACCEPT, UPGRADE, VARY, WWW_AUTHENTICATE,
+    ACCESS_CONTROL_MAX_AGE, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG,
+    LOCATION, SEC_WEBSOCKET_ACCEPT, SET_COOKIE, UPGRADE, VARY, WWW_AUTHENTICATE,
 };
 use http::{HeaderName, HeaderValue, Method, Response, StatusCode, Version};
 
 /// What `Access-Control-Allow-Credentials` says, the one value it has: `true`, in lower
 /// case, which a browser compares byte for byte.
 const TRUE: HeaderValue = HeaderValue::from_static("true");
+
+/// What `Cache-Control` says of an answer no shared cache may store.
+const PRIVATE: HeaderValue = HeaderValue::from_static("private");
 
 /// What `Vary` says of an answer that depends on the origin asking.
 const ORIGIN_VARIES: HeaderValue = HeaderValue::from_static("Origin");
@@ -323,6 +326,35 @@ pub fn cors_answer<A: AnswerHead + ?Sized>(
     }
     if cors.varies() {
         answer.append_field(VARY, ORIGIN_VARIES)?;
+    }
+    Ok(())
+}
+
+/// Has an answer give its client `cookie`, which pins it to an endpoint (03 §6), and keeps
+/// it out of shared caches, unless it does so itself: one that stored the answer would give
+/// one client's cookie to every client it answers from the store, and send them all to one
+/// endpoint. `private` beside whatever `Cache-Control` it has: a cache holds to the
+/// narrower of two directives (RFC 9111 §4.2.1).
+///
+/// # Errors
+///
+/// [`OverlayFull`] if a field cannot be added, which a map never fails at.
+pub fn pinned_answer<A: AnswerHead + ?Sized>(
+    answer: &mut A,
+    cookie: HeaderValue,
+) -> Result<(), OverlayFull> {
+    let unshared = answer
+        .as_fields()
+        .values(&CACHE_CONTROL)
+        .flat_map(|field| field.split(|&byte| byte == b','))
+        .map(<[u8]>::trim_ascii)
+        // `private` alone: `private="x"` keeps out only the fields it names.
+        .any(|said| {
+            said.eq_ignore_ascii_case(b"private") || said.eq_ignore_ascii_case(b"no-store")
+        });
+    answer.append_field(SET_COOKIE, cookie)?;
+    if !unshared {
+        answer.append_field(CACHE_CONTROL, PRIVATE)?;
     }
     Ok(())
 }

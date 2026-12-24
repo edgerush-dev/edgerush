@@ -3844,6 +3844,7 @@ fn backend_upstream(
         health_check: None,
         load_balancer: LoadBalancer::P2c,
         slow_start: None,
+        session_persistence: None,
         proxy_protocol: None,
         // Requests are counted, which a tunnel's bytes and datagrams are not (25 §1): their
         // upstreams, named apart, take none, whatever the Service asks.

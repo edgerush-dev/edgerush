@@ -60,6 +60,7 @@ mod kubernetes;
 mod local_limits;
 mod mirrors;
 mod passthrough;
+mod persistence;
 mod plane;
 mod protection;
 mod proxy_headers;

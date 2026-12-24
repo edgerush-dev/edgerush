@@ -1732,6 +1732,78 @@ async fn a_request_waiting_on_its_owner_holds_no_slot_of_its_backend() {
         .await;
 }
 
+/// A client pinned to a pod that fills while its limits decide is sent to one with room, as
+/// it would have been had the pod been full from the start, and pinned there (03 §6).
+#[tokio::test]
+async fn a_client_whose_pod_fills_while_its_owner_decides_is_pinned_to_another() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (_store, relay) = behind_a_relay(None).await;
+            let (first, _) = counting_upstream().await;
+            let (second, _) = counting_upstream().await;
+            let mut config = synchronous_in(
+                everything_config(first),
+                &[("per-client", 10)],
+                std::slice::from_ref(&relay.address),
+                10_000,
+                "deny",
+            );
+            let up = config.upstreams.get_mut("up").unwrap();
+            up.endpoints = edgerush_config::Endpoints::Listed(vec![first, second]);
+            up.protection = Some(edgerush_config::Protection {
+                max_in_flight: std::num::NonZeroU32::MIN,
+                queue: None,
+            });
+            up.session_persistence = Some(edgerush_config::SessionPersistence {
+                cookie: "pin".to_owned(),
+                path: "/".to_owned(),
+                max_age_seconds: None,
+            });
+            let (proxy, mut sends) = serving(&config, 1).await;
+            let snapshot = proxy.current.load_full();
+            let persisting = snapshot.persisting(0).unwrap();
+            let none = crate::persistence::Pins::read(std::iter::empty(), b"pin");
+            let cookies = [0, 1].map(|at| {
+                let cookie = persisting.set_cookie(&none, at, false).unwrap();
+                cookie.to_str().unwrap().to_owned()
+            });
+            let pinned = cookies[0].split(';').next().unwrap();
+
+            let protected = snapshot.protected[0].as_ref().unwrap();
+            let hold = |at: usize| {
+                edgerush_protection::PodCount::take(&protected.counts[at], protected.cap).unwrap()
+            };
+
+            let send = sends.remove(0);
+            for (brought, outcome) in [(pinned, "full"), ("theme=dark", "new")] {
+                relay.shut_all();
+                // The first pod alone has room, for whichever client looks.
+                let other = hold(1);
+                let mut send = within(send.clone().ready()).await.unwrap();
+                let request = Request::get("http://example.test/")
+                    .version(Version::HTTP_2)
+                    .header("cookie", brought)
+                    .body(())
+                    .unwrap();
+                let (response, _) = send.send_request(request, true).unwrap();
+                // Long past its routing, and well short of its owner's 10 s.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                drop(other);
+                let _full = hold(0);
+                relay.open_all();
+                let response = within(response).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{outcome}");
+                assert_eq!(response.headers()["set-cookie"], cookies[1], "{outcome}");
+                let counted = format!(
+                    r#"edgerush_upstream_session_persistence_total{{upstream="up",outcome="{outcome}"}}"#
+                );
+                assert_eq!(metric(&proxy.metrics(), &counted), Some(1), "{outcome}");
+            }
+        })
+        .await;
+}
+
 /// `config` with its first route's first rule under one limit, the dry run `trial`: a bucket
 /// of a thousand keyed by the client.
 fn under_a_dry_run(mut config: Config) -> Config {

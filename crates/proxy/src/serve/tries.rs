@@ -148,6 +148,9 @@ impl Worker {
             }
             head.set_uri(target);
             endpoint = drawn;
+            if let Some(pinning) = &directed.pinning {
+                pinning.tried_at(at);
+            }
             body = again;
             interim = hearing;
             admitted = next.counting(Some(counted));

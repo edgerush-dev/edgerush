@@ -97,6 +97,11 @@ mod metrics;
 mod mirror;
 // Private, save when the fuzz targets and benchmarks are being built.
 #[cfg(feature = "fuzzing")]
+pub mod persistence;
+#[cfg(not(feature = "fuzzing"))]
+mod persistence;
+// Private, save when the fuzz targets and benchmarks are being built.
+#[cfg(feature = "fuzzing")]
 pub mod places;
 #[cfg(not(feature = "fuzzing"))]
 mod places;
