@@ -1386,7 +1386,9 @@ upstreams:
         let shared = "edgerush_listener_backlog{listener=\"web\"} 72\n";
         let scrape = scraped(&proxy, shared);
         assert!(scrape.contains(shared), "{scrape}");
+        // Waited for apart: a worker gives its listeners their backlogs one after another.
         let api = "edgerush_listener_backlog{listener=\"api\"} 72\n";
+        let scrape = scraped(&proxy, api);
         assert!(scrape.contains(api), "{scrape}");
         // Each worker keeps 17 places a listener.
         let held: Vec<Held> = (0..80 - 34).map(|_| running.loads.hold(0, 0)).collect();
