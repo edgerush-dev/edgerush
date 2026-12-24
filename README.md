@@ -111,16 +111,16 @@ change takes over without dropping a request.
   the API server's, or one of the gateway's own pods or their Services' addresses, which
   the control plane names (`--own-name`); an IPv4 address carried in IPv6 is read as the
   IPv4 it is.
-- **Gateway API conformance:** the upstream suite runs in kind (`kind/conformance.sh`).
-  GATEWAY-HTTP, GATEWAY-GRPC, GATEWAY-TLS and GATEWAY-TCP pass their core tests, and the
-  extended features that pass are listed in each GatewayClass's `supportedFeatures`: only
-  those are claimed.
+- **Gateway API conformance:** the upstream suite runs in kind (`kind/conformance.sh`), and
+  every night on GitHub. GATEWAY-HTTP, GATEWAY-GRPC, GATEWAY-TLS, GATEWAY-TCP and
+  GATEWAY-UDP pass their core tests, and the extended features that pass are listed in each
+  GatewayClass's `supportedFeatures`: only those are claimed.
 - Tested end to end in kind: the operator (`kind/operator.sh`), each route kind and the
   control plane gone and back (`kind/stream.sh`), and counts shared across data-plane pods
   through the rate-limiting service (`kind/ratelimit.sh`).
 
-**Not yet:** published images; `RateLimitPolicy` (being built); GATEWAY-UDP's
-conformance; ingress-nginx's annotations; authentication.
+**Not yet:** published images; `RateLimitPolicy` (being built); ingress-nginx's annotations;
+authentication.
 
 ## Trying it
 

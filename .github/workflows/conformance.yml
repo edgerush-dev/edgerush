@@ -1,0 +1,66 @@
+name: Conformance
+
+# The upstream Gateway API conformance suite, every profile EdgeRush claims, against main as
+# it is each night. Apart from CI: it builds a release and runs for long, and conformance is
+# a goal, not a gate, so no pull request waits for it.
+on:
+  schedule:
+    # Off the hour, when GitHub's schedules are most often late.
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformance-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # The newest of kind/cluster.sh's versions.
+  KUBERNETES: "1.37"
+
+jobs:
+  conformance:
+    name: kind/conformance.sh
+    runs-on: ubuntu-24.04
+    # The suite's own 60 minutes, and the release build and the cluster before it.
+    timeout-minutes: 120
+    steps:
+      # Pinned to a commit; Dependabot moves the pin and the version after it together.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # rust-toolchain.toml pins the compiler; rustup on the runner installs it on first use.
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # The version kind/cluster.sh pins, which refuses any other: the runner has a kind of
+      # its own, but GitHub moves it on its own date. kubectl is the runner's.
+      - name: kind
+        env:
+          VERSION: v0.33.0
+          SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/$VERSION/kind-linux-amd64"
+          echo "$SHA256  $RUNNER_TEMP/kind" | sha256sum --check --strict
+          sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
+          kind version
+
+      # No build cache: nobody waits for this run, and a release build's would push out the
+      # one CI's pull requests start from.
+      - name: The suite
+        run: |
+          kind/conformance.sh "$KUBERNETES" \
+            --conformance-profiles=GATEWAY-HTTP,GATEWAY-GRPC,GATEWAY-TLS,GATEWAY-TCP,GATEWAY-UDP
+
+      # Of a failed run too: its report says which tests failed, its log why.
+      - name: Keep the report and the log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-${{ env.KUBERNETES }}
+          path: |
+            target/kind/conformance-${{ env.KUBERNETES }}-report.yaml
+            target/kind/conformance-${{ env.KUBERNETES }}.log
