@@ -83,8 +83,33 @@ fn settle_moving(driven: Driven) -> Driven {
     driven
 }
 
+/// A worker at its limit with `open` connections, none charged enough to make the room one of
+/// them is refused.
+fn full(open: usize) -> Vec<Account> {
+    let table = Received::new(Storage::with_provision(open * 100, 0));
+    let accounts: Vec<Account> = (0..open).map(|_| table.open()).collect();
+    for account in &accounts {
+        account.settle(100);
+    }
+    // The first look, which finds what the most is.
+    accounts[0].reclaim(1 << 20);
+    accounts
+}
+
+// h2 refused room again and again with nobody to close for it: the same however many
+// connections there are.
+#[library_benchmark]
+#[bench::few_open(full(10))]
+#[bench::many_open(full(10_000))]
+fn refused_with_nobody_to_close(accounts: Vec<Account>) -> Vec<Account> {
+    for _ in 0..TURNS {
+        accounts[0].reclaim(black_box(1 << 20));
+    }
+    accounts
+}
+
 library_benchmark_group!(
     name = received;
-    benchmarks = ask_and_settle, settle_moving
+    benchmarks = ask_and_settle, settle_moving, refused_with_nobody_to_close
 );
 main!(library_benchmark_groups = received);

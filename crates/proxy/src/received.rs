@@ -19,7 +19,9 @@
 //! shortage while one is going closes nobody else, and once it has gone the next is closed
 //! only for a shortage seen after, so that nothing is closed that nobody is waiting for.
 //! Where no connection could make the room, the shortage is held elsewhere and nobody is
-//! closed.
+//! closed; that is learned without looking at every connection each time, from the most any
+//! may be charged ([`Received::short_by`]), as nothing else would stop a worker held at its
+//! limit from looking at them all for every frame it refuses.
 //!
 //! One per worker, and it never leaves it. Nothing here does I/O or reads a clock.
 
@@ -47,6 +49,12 @@ pub struct Received {
     next: Cell<u64>,
     /// The connection closed to make room and not yet gone, by its number.
     closing: Cell<Option<u64>>,
+    /// No connection that could be closed is charged more than this: the most one was when
+    /// they were last looked at, raised by any settled at more since.
+    most: Cell<usize>,
+    /// How many times every connection has been looked at.
+    #[cfg(test)]
+    looks: Cell<usize>,
 }
 
 /// What one connection is charged, and whether it was closed to make room.
@@ -82,26 +90,41 @@ impl Received {
             open: RefCell::new(HashMap::new()),
             next: Cell::new(0),
             closing: Cell::new(None),
+            most: Cell::new(0),
+            #[cfg(test)]
+            looks: Cell::new(0),
         })
     }
 
     /// The worker is `bytes` short: unless a connection is already going, the one charged
     /// the most of those whose charge, with the room left, covers the shortage is closed.
-    /// With none, the shortage is held elsewhere, and nobody is.
+    /// With none, the shortage is held elsewhere, and nobody is; the connections are not
+    /// looked at to find that where the most any may be charged says it.
     fn short_by(&self, bytes: usize) {
         if self.closing.get().is_some() {
             return;
         }
         let room = self.storage.room();
+        let covers = |charged: usize| charged > 0 && charged.saturating_add(room) >= bytes;
+        if !covers(self.most.get()) {
+            return;
+        }
+        #[cfg(test)]
+        self.looks.set(self.looks.get() + 1);
         let heaviest = self
             .open
             .borrow()
             .iter()
-            .filter(|(_, holding)| !holding.shed.get() && holding.charged.get() > 0)
-            .filter(|(_, holding)| holding.charged.get().saturating_add(room) >= bytes)
+            .filter(|(_, holding)| !holding.shed.get())
             .max_by_key(|(_, holding)| holding.charged.get())
             .map(|(number, holding)| (*number, Rc::clone(holding)));
-        if let Some((number, holding)) = heaviest {
+        let charged = heaviest
+            .as_ref()
+            .map_or(0, |(_, holding)| holding.charged.get());
+        self.most.set(charged);
+        if let Some((number, holding)) = heaviest
+            && covers(charged)
+        {
             self.closing.set(Some(number));
             holding.shed();
         }
@@ -133,6 +156,10 @@ impl Account {
         }
         let storage = &self.table.storage;
         let charged = holding.charged.get();
+        // Whether or not the charge changes: a reservation absorbed may have made it `held`.
+        if held > self.table.most.get() {
+            self.table.most.set(held);
+        }
         if holding.charge_to(storage, held).is_err() {
             // Refused, so it is more than was charged and more than the room left.
             let short = held - charged - storage.room();
@@ -240,6 +267,7 @@ impl Holding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::Wake;
@@ -397,5 +425,112 @@ mod tests {
         asking.reclaim(300);
         assert!(heavy.is_shed() && !light.is_shed() && !asking.is_shed());
         assert_eq!(storage.used(), 950, "a refusal charges nothing");
+    }
+
+    /// A shortage no connection could cover is not looked into again while none is charged
+    /// more: a worker held at its limit by something else would look at every connection for
+    /// every allocation h2 is refused. One charged enough since is found.
+    #[test]
+    fn a_shortage_nobody_could_cover_is_looked_into_once() {
+        let storage = Storage::with_provision(1000, 0);
+        let table = Received::new(Rc::clone(&storage));
+        let accounts: Vec<Account> = (0..5).map(|_| table.open()).collect();
+        for account in &accounts {
+            account.settle(50);
+        }
+        // One held more for a while, which nothing says has gone but a look.
+        accounts[4].settle(400);
+        accounts[4].settle(50);
+        let elsewhere = storage.reserve(750).unwrap();
+        for _ in 0..100 {
+            accounts[0].reclaim(300);
+        }
+        assert_eq!(table.looks.get(), 1);
+        drop(elsewhere);
+        accounts[3].settle(300);
+        let _elsewhere = storage.reserve(500).unwrap();
+        accounts[0].reclaim(300);
+        assert!(accounts[3].is_shed());
+        assert_eq!(table.looks.get(), 2);
+    }
+
+    /// A reservation absorbed, and found to be just what is held, counts as a charge settled
+    /// at that does.
+    #[test]
+    fn a_connection_charged_by_what_it_absorbed_is_found() {
+        let storage = Storage::with_provision(1000, 0);
+        let table = Received::new(Rc::clone(&storage));
+        let (heavy, asking) = (table.open(), table.open());
+        heavy.absorb(storage.reserve(600).unwrap());
+        heavy.settle(600);
+        asking.reclaim(900);
+        assert!(heavy.is_shed());
+    }
+
+    /// What may happen to a table: connection `on` is settled at `bytes`, absorbs a
+    /// reservation of them and is settled at half, hands them over, is refused them, or goes
+    /// and another takes its place.
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        Settle(usize, usize),
+        Absorb(usize, usize),
+        Split(usize, usize),
+        Reclaim(usize, usize),
+        Go(usize),
+    }
+
+    /// How many connections the property below has.
+    const MANY: usize = 6;
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            4 => (0..MANY, 0..400_usize).prop_map(|(on, bytes)| Step::Settle(on, bytes)),
+            2 => (0..MANY, 0..400_usize).prop_map(|(on, bytes)| Step::Absorb(on, bytes)),
+            1 => (0..MANY, 0..400_usize).prop_map(|(on, bytes)| Step::Split(on, bytes)),
+            4 => (0..MANY, 0..1200_usize).prop_map(|(on, bytes)| Step::Reclaim(on, bytes)),
+            1 => (0..MANY).prop_map(Step::Go),
+        ]
+    }
+
+    proptest! {
+        /// Whatever came before, a refusal closes a connection just when looking at every one
+        /// says it should: when none is going and the one charged the most covers it.
+        #[test]
+        fn a_refusal_closes_just_whom_a_look_at_everyone_would(
+            steps in proptest::collection::vec(step(), 1..80),
+        ) {
+            let storage = Storage::with_provision(1000, 0);
+            let table = Received::new(Rc::clone(&storage));
+            let mut accounts: Vec<Account> = (0..MANY).map(|_| table.open()).collect();
+            for step in steps {
+                match step {
+                    Step::Settle(on, bytes) => accounts[on].settle(bytes),
+                    Step::Absorb(on, bytes) => {
+                        if !accounts[on].is_shed() && let Ok(charge) = storage.reserve(bytes) {
+                            accounts[on].absorb(charge);
+                            accounts[on].settle(accounts[on].charged() - bytes / 2);
+                        }
+                    }
+                    Step::Split(on, bytes) => drop(accounts[on].split(bytes)),
+                    Step::Go(on) => accounts[on] = table.open(),
+                    Step::Reclaim(on, bytes) => {
+                        let going = accounts.iter().any(Account::is_shed);
+                        let most = accounts.iter().map(Account::charged).max().unwrap_or(0);
+                        let closes = !going && most > 0 && most + storage.room() >= bytes;
+                        accounts[on].reclaim(bytes);
+                        let shed: Vec<usize> = accounts
+                            .iter()
+                            .filter(|account| account.is_shed())
+                            .map(Account::charged)
+                            .collect();
+                        if closes {
+                            prop_assert_eq!(shed, vec![most]);
+                        } else {
+                            prop_assert_eq!(shed.len(), usize::from(going));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
