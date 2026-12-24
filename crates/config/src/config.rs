@@ -764,6 +764,37 @@ pub struct Upstream {
     /// HTTP routes only: it counts requests, which TCP, TLS and UDP routes do not have.
     #[serde(default)]
     pub protection: Option<Protection>,
+    /// Each client kept on the endpoint its first request went to
+    /// ([03 §6](../../../docs/03-data-plane.md)); none is each request balanced afresh. For
+    /// an upstream of HTTP routes only: a cookie says which endpoint, which TCP, TLS and UDP
+    /// routes do not have.
+    #[serde(default)]
+    pub session_persistence: Option<SessionPersistence>,
+}
+
+/// Session persistence ([03 §6](../../../docs/03-data-plane.md)): an answer to a client not
+/// yet kept on an endpoint gives it a cookie that names the one that answered, and a request
+/// that brings the cookie back goes there while that endpoint serves with room. The cookie
+/// is always `HttpOnly` and `SameSite=Lax`, and `Secure` where its client came by HTTPS.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SessionPersistence {
+    /// The cookie's name: a token, as RFC 6265 has a cookie's.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(regex(pattern = "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"))
+    )]
+    pub cookie: String,
+    /// The path the cookie is for, and every path under it: `/` for the whole host. Stated,
+    /// since a client asking outside it is not kept.
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = "^/[!-:<-~]*$")))]
+    pub path: String,
+    /// Seconds a client keeps the cookie, counted from when it was given; none is until the
+    /// client's session ends, as its browser has it.
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(range(max = crate::compile::MOST_SECONDS)))]
+    pub max_age_seconds: Option<NonZeroU64>,
 }
 
 /// Backend protection ([25](../../../docs/25-backend-protection.md)): what each of an

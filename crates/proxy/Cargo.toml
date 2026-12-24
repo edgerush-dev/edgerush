@@ -125,6 +125,11 @@ harness = false
 required-features = ["fuzzing"]
 
 [[bench]]
+name = "persistence"
+harness = false
+required-features = ["fuzzing"]
+
+[[bench]]
 name = "client_name"
 harness = false
 required-features = ["fuzzing"]

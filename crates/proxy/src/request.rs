@@ -28,6 +28,7 @@ use crate::head::{Head, Survey};
 use crate::hop_by_hop::ConnectionError;
 use crate::host::{HostError, bare_host};
 use crate::jwt::JwtKeys;
+use crate::persistence::Pins;
 use edgerush_config::{
     BackendChanges, Caller, Compiled, CompiledExternal, CompiledListener, CompiledMethod,
     CompiledRule, Destination, ExternalProtocol, Outcome, Protocol, RuleId, Step, UpstreamId,
@@ -40,7 +41,7 @@ use edgerush_router::{
     normalise_path_with, without_parameters,
 };
 use edgerush_rules::{Address, Context, Named, Tables, Text};
-use http::header::{AUTHORIZATION, HeaderMap, HeaderName};
+use http::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName};
 use http::uri::PathAndQuery;
 use http::{HeaderValue, Method, StatusCode, Uri, Version};
 use std::borrow::Cow;
@@ -151,6 +152,18 @@ pub struct Forward<'a> {
     /// made with its client's credentials, to learn of its answer by its size
     /// ([03 §5](../../../docs/03-data-plane.md)).
     pub coding: Option<Coding>,
+    /// Which endpoints its cookies say its client is pinned to, for an upstream with session
+    /// persistence ([03 §6](../../../docs/03-data-plane.md)): none of one without. Read from
+    /// the head as it came, so that a rule may keep the cookie from its backend. Boxed, so
+    /// that a request without holds a pointer's room for it.
+    pub pins: Option<Box<Pins>>,
+}
+
+/// The pins the request in `head` brought for `upstream`, if it persists.
+fn pins_for<H: Head>(snapshot: &Compiled, upstream: UpstreamId, head: &H) -> Option<Box<Pins>> {
+    let persistence = snapshot.upstream(upstream)?.session_persistence.as_ref()?;
+    let name = persistence.cookie.as_bytes();
+    Some(Box::new(Pins::read(head.fields().values(&COOKIE), name)))
 }
 
 /// What a limit's match reads of a request while it is routed (07 §2): no headers, which a
@@ -822,6 +835,7 @@ fn decide_with<'a, H: Head>(
         Some((_, Destination::Invalid(_))) => return Err(Rejection::InvalidBackend),
         None => return Err(Rejection::NoBackend),
     };
+    let pins = pins_for(snapshot, upstream, &*head);
     let limited = if rule.limits.is_empty()
         || (marking == Marking::Enforced && !snapshot.rate_limiting().enforces())
     {
@@ -980,6 +994,7 @@ fn decide_with<'a, H: Head>(
         caller,
         origin,
         coding,
+        pins,
     }))
 }
 
@@ -1207,6 +1222,7 @@ pub fn resume<'a, H: Head>(
             own,
         } => (upstream, backend, limited, mirrors, rewritten, own),
     };
+    let pins = pins_for(snapshot, upstream, &*head);
     let target = target_of(&*head, path, rewritten.is_some(), rule, &mirrors)?;
     changed(
         head,
@@ -1234,6 +1250,7 @@ pub fn resume<'a, H: Head>(
         caller,
         origin: paused.origin,
         coding: paused.coding,
+        pins,
     }))
 }
 

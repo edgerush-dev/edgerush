@@ -123,6 +123,11 @@ pub trait Candidates {
     fn in_flight(&self, at: usize) -> u32;
     /// How far into slow start it is: [`Share::FULL`] for one that is not.
     fn share(&self, at: usize) -> Share;
+    /// Whether it is out for want of a connection to it, and not only for what its checks
+    /// say ([`kept`]). Never by default.
+    fn set_aside(&self, _at: usize) -> bool {
+        false
+    }
 }
 
 /// The endpoints a request has already been sent to, by position, for its retries to keep
@@ -245,7 +250,7 @@ impl Rule {
             full += usize::from(is_full);
         }
         // Fullness is not failure: it leaves the half that health needs as it is.
-        let health_ignored = serving * 2 < endpoints;
+        let health_ignored = too_few(serving, endpoints);
         let allowed = if health_ignored {
             endpoints - full
         } else {
@@ -274,6 +279,46 @@ impl Rule {
         (self.health_ignored || candidates.serves(at))
             && candidates.has_room(at)
             && (self.tried_ignored || !tried.contains(at))
+    }
+}
+
+/// Whether so few of the `endpoints`, `serving`, serve that health is ignored: fewer than
+/// half.
+fn too_few(serving: usize, endpoints: usize) -> bool {
+    serving * 2 < endpoints
+}
+
+/// Why a client is not kept on the endpoint it is pinned to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unkept {
+    /// It does not serve.
+    NotServing,
+    /// It has no room.
+    Full,
+}
+
+/// Whether a client pinned to the endpoint at `at` is kept on it
+/// ([03 §6](../../docs/03-data-plane.md)): while a balancer could take it, by health and by
+/// room, but whatever its zone and its slow start, which share out the clients not yet
+/// pinned. One failing its checks is kept while health is ignored, so that checks that are
+/// wrong do not move every client; one set aside, which nothing connects to, never is, since
+/// its clients would otherwise be failed for as long as most of the upstream is down.
+///
+/// # Errors
+///
+/// Why it is not, and then the client is anyone's: a balancer picks for it.
+pub fn kept(candidates: &impl Candidates, at: usize) -> Result<(), Unkept> {
+    if !candidates.serves(at) {
+        let endpoints = candidates.count();
+        let serving = (0..endpoints).filter(|&at| candidates.serves(at)).count();
+        if candidates.set_aside(at) || !too_few(serving, endpoints) {
+            return Err(Unkept::NotServing);
+        }
+    }
+    if candidates.has_room(at) {
+        Ok(())
+    } else {
+        Err(Unkept::Full)
     }
 }
 
@@ -559,6 +604,66 @@ mod tests {
         fn share(&self, at: usize) -> Share {
             self.share[at]
         }
+    }
+
+    /// `Endpoints`, those at `aside` out for want of a connection, as well as whatever they
+    /// say of serving.
+    #[derive(Debug)]
+    struct Aside {
+        endpoints: Endpoints,
+        aside: Vec<bool>,
+    }
+
+    impl Candidates for Aside {
+        fn count(&self) -> usize {
+            self.endpoints.count()
+        }
+        fn serves(&self, at: usize) -> bool {
+            self.endpoints.serves(at) && !self.aside[at]
+        }
+        fn has_room(&self, at: usize) -> bool {
+            self.endpoints.has_room(at)
+        }
+        fn in_flight(&self, at: usize) -> u32 {
+            self.endpoints.in_flight(at)
+        }
+        fn share(&self, at: usize) -> Share {
+            self.endpoints.share(at)
+        }
+        fn set_aside(&self, at: usize) -> bool {
+            self.aside[at]
+        }
+    }
+
+    #[test]
+    fn a_pinned_client_is_kept_while_its_endpoint_serves_with_room() {
+        let mut four = Endpoints::serving(4);
+        four.in_flight = vec![0, 90, 0, 0];
+        four.share[1] = Share::of(0);
+        assert_eq!(kept(&four, 1), Ok(()), "however busy, however new");
+        four.room[1] = false;
+        assert_eq!(kept(&four, 1), Err(Unkept::Full));
+        four.serves[1] = false;
+        assert_eq!(kept(&four, 1), Err(Unkept::NotServing));
+        assert_eq!(kept(&four, 2), Ok(()));
+    }
+
+    #[test]
+    fn a_pinned_client_is_kept_through_checks_that_fail_most_but_never_on_one_set_aside() {
+        let failing = |serves: &[bool], aside: &[bool]| Aside {
+            endpoints: Endpoints::with_health(serves),
+            aside: aside.to_vec(),
+        };
+        // Half still serve: its checks are believed.
+        let half = failing(&[true, false], &[false, false]);
+        assert_eq!(kept(&half, 1), Err(Unkept::NotServing));
+        // Fewer than half do: they are not.
+        let most = failing(&[true, false, false], &[false, false, false]);
+        assert_eq!(kept(&most, 1), Ok(()));
+        // But nothing connects to this one.
+        let aside = failing(&[true, false, true], &[false, false, true]);
+        assert_eq!(kept(&aside, 1), Ok(()));
+        assert_eq!(kept(&aside, 2), Err(Unkept::NotServing));
     }
 
     /// `Endpoints`, and which of them the balancer said it passed over.
@@ -1198,6 +1303,17 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+
+        /// A pinned client is kept exactly where a first try could go.
+        #[test]
+        fn a_pinned_client_is_kept_where_the_reference_would_send_a_first_try(
+            (endpoints, _) in endpoints(),
+        ) {
+            let allowed = may_take(&endpoints, &[]);
+            for at in 0..endpoints.count() {
+                prop_assert_eq!(kept(&endpoints, at).is_ok(), allowed.contains(&at));
             }
         }
 

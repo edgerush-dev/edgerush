@@ -22,7 +22,7 @@
 //! the rest, as Envoy hands its workers the clusters that changed. A worker further behind,
 //! which saw no request in between, makes its state again from what it had, by name.
 
-use crate::balance::{self, Candidates, RoundRobin, Share, Tried};
+use crate::balance::{self, Candidates, RoundRobin, Share, Tried, Unkept};
 use crate::random::random;
 use crate::retry::budget::Budget;
 use crate::upstream::destination::{Destinations, ReuseIdentity};
@@ -432,6 +432,12 @@ impl<'a, P: Protection<'a>> Candidates for Seen<'a, P> {
             .get(at)
             .map_or(Share::FULL, |destination| destination.share(self.window))
     }
+
+    fn set_aside(&self, at: usize) -> bool {
+        self.destinations
+            .get(at)
+            .is_some_and(|destination| destination.aside().is_some())
+    }
 }
 
 impl Upstream {
@@ -520,6 +526,32 @@ impl Upstream {
             at,
             destination.share(self.window),
         )
+    }
+
+    /// The count of an exchange to the endpoint at `at` among `destinations`, which its
+    /// client is pinned to, if the client is kept there (03 §6); none, where it is only to be
+    /// looked at, for a request whose rate limits are yet to be charged (`later`, 25 §5).
+    pub(crate) fn keep(
+        &self,
+        destinations: &[Arc<ReuseIdentity>],
+        at: usize,
+        later: bool,
+    ) -> Result<Option<InFlight>, Unkept> {
+        let protected = self.protected.as_deref();
+        match protected {
+            None => balance::kept(&self.seen(Unprotected, destinations), at)?,
+            Some(protected) => balance::kept(&self.seen(protected, destinations), at)?,
+        }
+        if later {
+            return Ok(None);
+        }
+        let share = destinations
+            .get(at)
+            .map_or(Share::FULL, |destination| destination.share(self.window));
+        // Taken by another worker since the look: full, as it reads now.
+        self.take(protected, at, share)
+            .map(Some)
+            .ok_or(Unkept::Full)
     }
 
     /// Whether its endpoints have a count every worker shares (25 §3).

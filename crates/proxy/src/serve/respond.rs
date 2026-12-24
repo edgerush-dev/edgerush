@@ -3,6 +3,7 @@
 
 use super::external::Asked;
 use super::logged::{Logging, logged};
+use super::pinned::{self, Pinning};
 use super::{
     Body, Called, Connection, Directed, Directing, Handshake, Looking, Mirrored, Others, Pending,
     Proxy, Queued, Redirect, Shared, Snapshot, TUNNEL_IDLE, Timed, Timing, Toward, Worker,
@@ -835,6 +836,9 @@ impl Worker {
         // above refused it (08 §1, C43).
         if let Some(counters) = self.proxy.metrics.upstream(directed.upstream.slot()) {
             counters.requests.inc();
+            if let Some(pinning) = &directed.pinning {
+                pinning.count(counters);
+            }
         }
         let admitted = admitted.counting(directed.counted.take());
         let body = if directed.mirrors.is_empty() {
@@ -882,6 +886,15 @@ impl Worker {
                     self.compressed(listener, compression, &directed, head.method(), answered)
                 }),
             _ => outcome,
+        };
+        // Its client pinned to the endpoint that answered, on whichever try, with whatever
+        // it answered: an answer of the gateway's own pins no one (03 §6).
+        let outcome = match &directed.pinning {
+            Some(pinning) => outcome.and_then(|mut answered| {
+                pinning.say(&mut answered)?;
+                Ok(answered)
+            }),
+            None => outcome,
         };
         match outcome {
             // A gRPC call's answer that is gRPC's own ends with one status, whatever becomes
@@ -961,7 +974,8 @@ impl Worker {
         };
         let was = Rc::clone(&directed.upstream);
         let retries = directed.others.is_some();
-        let waiting = in_line.wait(|| self.take_in_line(&queued, &was, retries));
+        let pinning = directed.pinning.as_deref();
+        let waiting = in_line.wait(|| self.take_in_line(&queued, &was, retries, pinning));
         let outcome = match until {
             Some(until) => tokio::time::timeout_at(until, waiting).await.ok(),
             None => Some(waiting.await),
@@ -992,6 +1006,7 @@ impl Worker {
         directed.upstream = taken.upstream;
         directed.endpoint = taken.destination;
         directed.counted = Some(taken.counted);
+        directed.pinning = taken.pinning;
         match taken.others {
             Some(others) => directed.others = Some(others),
             None => {
@@ -1006,13 +1021,15 @@ impl Worker {
     /// What a request called in `queued`'s line takes: an endpoint of its upstream, `was`,
     /// picked by this worker's balancer on the snapshot current now: after a reload the
     /// upstream of `was`'s name, and with it, for a request that may be sent again
-    /// (`retries`), where else it may go. None while every endpoint is full, to wait again;
+    /// (`retries`), where else it may go. The one its client is pinned to, `pinning`, first,
+    /// if it has room. None while every endpoint is full, to wait again;
     /// refused if the upstream has gone, or has no endpoint.
     fn take_in_line(
         &self,
         queued: &Queued,
         was: &balancing::Upstream,
         retries: bool,
+        pinning: Option<&Pinning>,
     ) -> Option<Result<Taken, Answer>> {
         let snapshot = self.proxy.current.load();
         let reloaded = snapshot.generation != queued.generation;
@@ -1033,20 +1050,20 @@ impl Worker {
         };
         let destinations = snapshot.destinations.of(position);
         let zoned = snapshot.zoned(position);
-        let picked = match balance.pick(destinations, zoned, &Tried::default()) {
-            Ok(picked) => picked,
+        let mut pinning = pinning.and_then(|pinning| pinning.on(&snapshot, position));
+        let chosen =
+            self.proxy
+                .chosen(&balance, destinations, zoned, false, pinning.as_deref_mut());
+        let (at, counted) = match chosen {
+            Ok((at, Some(counted))) => (at, counted),
             Err(Unpicked::Full) => return None,
-            Err(Unpicked::Nowhere) => return Some(Err(Answer::NoEndpoints)),
+            // Nothing is only looked at here.
+            Ok((_, None)) | Err(Unpicked::Nowhere) => return Some(Err(Answer::NoEndpoints)),
         };
-        if picked.passed_over
-            && let Some(counters) = self.proxy.metrics.upstream(balance.slot())
-        {
-            counters.passed_over.inc();
-        }
         let authorities = snapshot.endpoints.get(position);
         let found = authorities
-            .and_then(|authorities| authorities.get(picked.at))
-            .zip(destinations.get(picked.at));
+            .and_then(|authorities| authorities.get(at))
+            .zip(destinations.get(at));
         let Some((authority, destination)) = found else {
             return Some(Err(Answer::NoEndpoints));
         };
@@ -1055,15 +1072,16 @@ impl Worker {
                 authorities: authorities.cloned().unwrap_or_default(),
                 destinations: destinations.to_vec(),
                 zoned,
-                first: picked.at,
+                first: at,
             })
         });
         Some(Ok(Taken {
             authority: authority.clone(),
             destination: Arc::clone(destination),
             upstream: balance,
-            at: picked.at,
-            counted: picked.counted,
+            at,
+            counted,
+            pinning,
             others,
         }))
     }
@@ -1119,6 +1137,7 @@ struct Taken {
     upstream: Rc<balancing::Upstream>,
     at: usize,
     counted: InFlight,
+    pinning: Option<Box<Pinning>>,
     others: Option<Box<Others>>,
 }
 
@@ -1418,10 +1437,13 @@ impl Proxy {
         // With others waiting already it waits behind them, whatever room it might find:
         // first come, first served.
         let behind = queue.is_some_and(|(line, _)| line.waiting() > 0);
+        let mut pinning = forward
+            .pins
+            .and_then(|pins| Pinning::of(snapshot, upstream, came_on, *pins));
         let chosen = if behind {
             Err(Unpicked::Full)
         } else {
-            self.chosen(&balance, destinations, zoned, later)
+            self.chosen(&balance, destinations, zoned, later, pinning.as_deref_mut())
         };
         let (at, counted, queued) = match chosen {
             Ok((at, counted)) => (at, counted, None),
@@ -1537,7 +1559,7 @@ impl Proxy {
             // full is not sent, never queued (25 §5).
             let later = (forward.limited != 0 || queued.is_some()) && balance.is_protected();
             let zoned = snapshot.zoned(upstream);
-            let (at, counted) = match self.chosen(&balance, destinations, zoned, later) {
+            let (at, counted) = match self.chosen(&balance, destinations, zoned, later, None) {
                 Ok(chosen) => chosen,
                 Err(Unpicked::Full) => {
                     if let Some(counters) = counters {
@@ -1607,6 +1629,7 @@ impl Proxy {
             endpoint: Arc::clone(identity),
             counted,
             pending: queued.map(Pending::Line).or(looked.map(Pending::Look)),
+            pinning,
             others,
             mirrors,
             websocket,
@@ -1618,22 +1641,19 @@ impl Proxy {
 
     /// The endpoint `balance` takes among `destinations`, the first `zoned` of them its
     /// zone's, and its count; or, `later`, the one a look chose, its count taken once the
-    /// request's rate limits admit it ([`Self::aim`], 25 §5). Counted as passing over a
-    /// full endpoint where it did.
+    /// request's rate limits admit it ([`Self::aim`], 25 §5). The one its client is pinned
+    /// to, `pinning`, while it is kept there. Counted as passing over a full endpoint where
+    /// it did.
     pub(super) fn chosen(
         &self,
         balance: &balancing::Upstream,
         destinations: &[Arc<ReuseIdentity>],
         zoned: usize,
         later: bool,
+        pinning: Option<&mut Pinning>,
     ) -> Result<(usize, Option<InFlight>), Unpicked> {
-        let (at, counted, passed_over) = if later {
-            let looked = balance.look(destinations, zoned, &Tried::default())?;
-            (looked.at, None, looked.passed_over)
-        } else {
-            let picked = balance.pick(destinations, zoned, &Tried::default())?;
-            (picked.at, Some(picked.counted), picked.passed_over)
-        };
+        let (at, counted, passed_over) =
+            pinned::choose(balance, destinations, zoned, later, pinning)?;
         if passed_over && let Some(counters) = self.metrics.upstream(balance.slot()) {
             counters.passed_over.inc();
         }
@@ -1664,6 +1684,9 @@ impl Proxy {
                 directed.endpoint = moved.destination;
                 if let Some(others) = &mut directed.others {
                     others.first = moved.at;
+                }
+                if let Some(pinning) = &mut directed.pinning {
+                    pinning.moved_full(moved.at);
                 }
             }
             directed.counted = Some(counted);

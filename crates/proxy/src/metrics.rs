@@ -1302,6 +1302,9 @@ pub(crate) struct UpstreamCounters {
     pub(crate) queue_wait: Histogram<14>,
     /// Picks on a protected upstream that found an endpoint full and went to another.
     pub(crate) passed_over: Counter,
+    /// Requests to an upstream with session persistence, by whether each was kept where its
+    /// client was pinned (03 §6), as [`Persisted::ALL`] has them.
+    persisted: [Counter; Persisted::ALL.len()],
     /// Endpoints set aside because a try could not connect to them (03 §6), counted by the
     /// health checker as it finds them.
     pub(crate) set_asides: Counter,
@@ -1312,7 +1315,52 @@ pub(crate) struct UpstreamCounters {
     pub(crate) external_auth_headers_skipped: Counter,
 }
 
+/// Whether a request to an upstream with session persistence was kept on the endpoint its
+/// client was pinned to, and if not, why (03 §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Persisted {
+    /// It was.
+    Kept,
+    /// Its client was not pinned yet.
+    New,
+    /// What its cookie named is no endpoint of the upstream any more.
+    Gone,
+    /// The endpoint does not serve: it fails its checks or was set aside.
+    NotServing,
+    /// The endpoint has as many requests in flight as its protection allows.
+    Full,
+}
+
+impl Persisted {
+    /// Each of them, in the order they are counted in.
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Kept,
+        Self::New,
+        Self::Gone,
+        Self::NotServing,
+        Self::Full,
+    ];
+
+    /// What the scrape calls it.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Kept => "kept",
+            Self::New => "new",
+            Self::Gone => "gone",
+            Self::NotServing => "not_serving",
+            Self::Full => "full",
+        }
+    }
+}
+
 impl UpstreamCounters {
+    /// A request to it, an upstream with session persistence, went out.
+    pub(crate) fn persisted(&self, persisted: Persisted) {
+        if let Some(counter) = self.persisted.get(persisted as usize) {
+            counter.inc();
+        }
+    }
+
     pub(crate) fn responded(&self, status: StatusCode) {
         if let Some(class) = self.responses.get(class_of(status)) {
             class.inc();
@@ -1770,6 +1818,41 @@ impl Metrics {
             };
             let labels = [("upstream", *upstream)];
             scrape.sample(name, &labels, series.sum(|shard| shard.passed_over.get()));
+        }
+        scrape.finish()
+    }
+
+    /// The scrape's session persistence, for `upstreams`, those of the current config that
+    /// have it, each with the slot it has: a scrape without any shows none of it. Upstreams
+    /// that share a series are shown once.
+    pub(crate) fn render_persisting(&self, upstreams: &[(&str, usize)]) -> String {
+        let mut scrape = Exposition::new();
+        if upstreams.is_empty() {
+            return scrape.finish();
+        }
+        let name = "edgerush_upstream_session_persistence_total";
+        let help = "Requests sent to the upstream, by whether each was kept on the endpoint its \
+                    client's cookie names: kept; or sent to another, as a new client, or \
+                    because the endpoint is gone, does not serve, or is full.";
+        scrape.family(name, Kind::Counter, help);
+        let mut shared = false;
+        for (upstream, slot) in upstreams {
+            let upstream = if *slot == OVERFLOW_SLOT {
+                if std::mem::replace(&mut shared, true) {
+                    continue;
+                }
+                OVERFLOW_NAME
+            } else {
+                upstream
+            };
+            let Some(series) = self.upstreams.get(*slot).and_then(OnceLock::get) else {
+                continue;
+            };
+            for (at, outcome) in Persisted::ALL.into_iter().enumerate() {
+                let labels = [("upstream", upstream), ("outcome", outcome.label())];
+                let count = series.sum(|shard| shard.persisted.get(at).map_or(0, Counter::get));
+                scrape.sample(name, &labels, count);
+            }
         }
         scrape.finish()
     }

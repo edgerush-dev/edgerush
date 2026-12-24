@@ -9,6 +9,7 @@ use crate::access_log::{Logs, Sink};
 use crate::downstream::h3::listener as h3_listener;
 use crate::egress::{Denied, Refusal};
 use crate::metrics::{AcceptPause, Metrics};
+use crate::persistence::{Persisting, Pin};
 use crate::routed::Routed;
 use crate::tls::Tls;
 use crate::upstream::balancing::Carry;
@@ -426,6 +427,16 @@ impl Snapshot {
             &resolved,
             previous.map(|previous| &previous.pods),
         );
+        let persisting = config
+            .upstreams()
+            .iter()
+            .zip(&resolved)
+            .map(|(upstream, addresses)| {
+                let pins = || addresses.iter().copied().map(Pin::of_address).collect();
+                let persistence = upstream.session_persistence.as_ref()?;
+                Some(Arc::new(Persisting::new(persistence, pins())))
+            })
+            .collect();
         let carried = previous.map_or_else(
             || vec![Carry::New; config.upstreams().len()],
             |previous| {
@@ -447,6 +458,7 @@ impl Snapshot {
             refused,
             upstream_slots,
             protected,
+            persisting,
             pods,
             limit_slots,
             carried,
@@ -1257,6 +1269,15 @@ impl Proxy {
             })
             .collect();
         scrape.push_str(&self.metrics.render_protected(&protected));
+        let persisting: Vec<(&str, usize)> = snapshot
+            .config
+            .upstreams()
+            .iter()
+            .zip(&snapshot.upstream_slots)
+            .filter(|(upstream, _)| upstream.session_persistence.is_some())
+            .map(|(upstream, slot)| (upstream.name.as_str(), *slot))
+            .collect();
+        scrape.push_str(&self.metrics.render_persisting(&persisting));
         // Only a config that enforces limits shows them.
         let max_key_bytes = snapshot
             .config
