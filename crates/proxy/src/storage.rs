@@ -23,9 +23,14 @@
 //! waited longest are looked at, so that memory goes about as soon as its pieces do: a
 //! request whose body is kept leaves a block here, and left for the worker's once-a-second
 //! sweep, those are a second's worth of requests' blocks. The sweep looks at all of them,
-//! and so does a reservation that would not fit, first.
+//! and so does a reservation that would not fit, first — but not again at once after a look
+//! that found next to nothing: a worker held at its limit would otherwise pay for a look at
+//! every block with every refusal, as often as its clients cared to be refused. It waits
+//! [`PAUSE`] for each memory looked at, so that memory freed meanwhile is found that much
+//! late: 1.6 ms for a worker's whole 256 MiB in 16 KiB blocks.
 //!
-//! One per worker, and it never leaves it. Nothing here does I/O or reads a clock.
+//! One per worker, and it never leaves it. Nothing here does I/O, and a clock is read only
+//! where a reservation would be refused with more than [`FEW`] memories waiting.
 
 #![cfg_attr(not(feature = "fuzzing"), allow(unreachable_pub))]
 
@@ -33,12 +38,25 @@ use bytes::BytesMut;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 /// How many of the memories waiting on pieces of them are looked at each time another
 /// joins them, the longest waiting first. More than one, so that those nothing holds go
 /// faster than more come: what waits is then no more than about twice what is let go of
 /// while its pieces are held.
 pub const LOOKED_AT: usize = 2;
+
+/// So few memories waiting that all of them are looked at before any refusal: under half a
+/// microsecond's work.
+const FEW: usize = 64;
+
+/// A look pays for itself if it frees one in this many of the memories it looks at, and may
+/// then be followed by another at once: each is freed but once.
+const PAYS: usize = 16;
+
+/// How long to wait after a look that did not pay, for each memory looked at. Looking at one
+/// takes 4 to 8 ns, so such looks take no more than about a twelfth of a worker's time.
+const PAUSE: Duration = Duration::from_nanos(100);
 
 /// What a worker may hold for requests unless it is told otherwise: the data plane's
 /// ceiling, which its memory limit is shared out under ([`edgerush_config::memory`]).
@@ -77,6 +95,8 @@ pub struct Storage {
     /// Memory its owner let go of while something else still held a piece of it, and what
     /// it is charged: the longest waiting first, but for any passed over while still held.
     outlived: RefCell<VecDeque<(BytesMut, usize)>>,
+    /// Until when a refusal does not look at `outlived`: the last look freed too little.
+    paused: Cell<Option<Instant>>,
 }
 
 /// A reservation refused: it would have taken the worker past its limit.
@@ -109,6 +129,7 @@ impl Storage {
             short: RefCell::new(None),
             asking: Cell::new(false),
             outlived: RefCell::new(VecDeque::new()),
+            paused: Cell::new(None),
         })
     }
 
@@ -136,7 +157,8 @@ impl Storage {
 
     /// Releases the charges of memory handed over by [`Charge::outlive`] that nothing else
     /// holds any longer, and drops that memory. For the worker's once-a-second sweep, and
-    /// for a reservation that would otherwise be refused.
+    /// for a reservation that would otherwise be refused, by way of
+    /// [`Storage::sweep_unless_paused`].
     pub fn sweep(&self) {
         let mut released = 0;
         self.outlived.borrow_mut().retain_mut(|(memory, bytes)| {
@@ -147,6 +169,29 @@ impl Storage {
             !alone
         });
         self.used.set(self.used.get().saturating_sub(released));
+    }
+
+    /// Sweeps before a refusal, unless the last time freed too little to be worth doing again
+    /// so soon ([`PAYS`], [`PAUSE`]). With no more than [`FEW`] waiting it always does, and
+    /// does not ask `now` what time it is.
+    fn sweep_unless_paused(&self, now: impl FnOnce() -> Instant) {
+        let waiting = self.outlived.borrow().len();
+        if waiting <= FEW {
+            if waiting > 0 {
+                self.sweep();
+            }
+            return;
+        }
+        let now = now();
+        if self.paused.get().is_some_and(|until| now < until) {
+            return;
+        }
+        self.sweep();
+        let freed = waiting - self.outlived.borrow().len();
+        let paid = freed.saturating_mul(PAYS) >= waiting;
+        let pause = PAUSE.saturating_mul(u32::try_from(waiting).unwrap_or(u32::MAX));
+        self.paused
+            .set(if paid { None } else { now.checked_add(pause) });
     }
 
     /// Keeps `memory`, charged `bytes`, until nothing else holds it; and first frees those of
@@ -200,7 +245,7 @@ impl Storage {
     }
 
     /// Whether a byte more would fit under the limit, memory freed since the last sweep
-    /// included. Asking charges nothing.
+    /// looked for as before any refusal. Asking charges nothing.
     pub fn has_room(&self) -> bool {
         let room = self.take(1, Ceiling::Limit).is_ok();
         if room {
@@ -312,11 +357,11 @@ impl Storage {
                 .filter(|&total| total <= limit || provided)
         };
         let mut used = self.used.get();
-        if fits(used).is_none() && !self.outlived.borrow().is_empty() {
+        if fits(used).is_none() {
             // Memory outlived may have been freed since the last sweep: a worker streaming
             // fast frees far more than its limit in the time between two. Looked for only
             // here, where the answer would otherwise be a refusal.
-            self.sweep();
+            self.sweep_unless_paused(Instant::now);
             used = self.used.get();
         }
         if fits(used).is_none() && self.ask_short() {
@@ -826,6 +871,79 @@ mod tests {
         drop((third, fourth));
         storage.sweep();
         assert_eq!((storage.used(), storage.outlived()), (0, 0));
+    }
+
+    /// `count` memories of 8 bytes each let go of while a piece of each is held, and the
+    /// pieces.
+    fn waiting(storage: &Rc<Storage>, count: usize) -> Vec<Bytes> {
+        (0..count).map(|_| outlived(storage, 8)).collect()
+    }
+
+    /// A look before a refusal that frees next to nothing is not followed by another until it
+    /// has been paid for by a wait; then what was freed meanwhile is found.
+    #[test]
+    fn a_look_that_frees_next_to_nothing_is_not_repeated_at_once() {
+        let storage = Storage::new(1 << 20);
+        let mut pieces = waiting(&storage, 1_000);
+        let start = Instant::now();
+        // One in a hundred: not worth another look at once.
+        pieces.truncate(990);
+        storage.sweep_unless_paused(|| start);
+        assert_eq!(storage.outlived(), 990);
+        pieces.clear();
+        storage.sweep_unless_paused(|| start + PAUSE * 999);
+        assert_eq!(storage.outlived(), 990, "looked again before its time");
+        storage.sweep_unless_paused(|| start + PAUSE * 1_000);
+        assert_eq!((storage.outlived(), storage.used()), (0, 0));
+    }
+
+    /// A look that frees a good part of what waits may be followed by another at once, so
+    /// that a worker letting go of memory fast is refused nothing it has room for.
+    #[test]
+    fn a_look_that_pays_for_itself_may_be_repeated_at_once() {
+        let storage = Storage::new(1 << 20);
+        let mut pieces = waiting(&storage, 1_600);
+        let start = Instant::now();
+        pieces.truncate(1_500);
+        storage.sweep_unless_paused(|| start);
+        assert_eq!(storage.outlived(), 1_500);
+        pieces.truncate(1_400);
+        storage.sweep_unless_paused(|| start);
+        assert_eq!(storage.outlived(), 1_400);
+    }
+
+    /// A few memories are looked at before every refusal, whatever the last look found, and
+    /// with no clock read; so is a list that has shrunk to a few within a pause.
+    #[test]
+    fn a_few_memories_are_always_looked_at() {
+        let storage = Storage::new(1 << 20);
+        let mut pieces = waiting(&storage, FEW + 1);
+        let start = Instant::now();
+        storage.sweep_unless_paused(|| start);
+        assert!(storage.paused.get().is_some());
+        pieces.pop();
+        storage.sweep();
+        for left in (0..FEW).rev() {
+            pieces.truncate(left);
+            storage.sweep_unless_paused(|| unreachable!("a clock read for a few"));
+            assert_eq!(storage.outlived(), left);
+        }
+    }
+
+    /// A reservation that does not fit is refused without a look while one is not due, though
+    /// memory has been freed; once one is due it is made.
+    #[test]
+    fn a_reservation_is_refused_without_a_look_until_one_is_due() {
+        let storage = Storage::with_provision(800, 0);
+        let pieces = waiting(&storage, 100);
+        drop(pieces);
+        let later = Instant::now() + Duration::from_secs(3600);
+        storage.paused.set(Some(later));
+        assert!(storage.reserve(1).is_err());
+        assert_eq!(storage.outlived(), 100);
+        storage.paused.set(Some(Instant::now()));
+        assert!(storage.reserve(1).is_ok());
+        assert_eq!(storage.outlived(), 0);
     }
 
     /// Memory freed since the last sweep is not held against a reservation: one that would
