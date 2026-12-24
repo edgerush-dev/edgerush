@@ -268,7 +268,7 @@ impl Dropped {
 pub enum AcceptPause {
     /// It holds its fair share of the workers' room for connections, which is short.
     Share,
-    /// The worker holds as many connections as it may.
+    /// No worker has room for another connection: each is at its cap, by count or by memory.
     WorkerCap,
 }
 
@@ -1942,7 +1942,7 @@ impl Metrics {
         let name = "edgerush_listener_accept_paused_total";
         let help = "Times the listener stopped accepting, its next connections left in the \
                     kernel's backlog: for holding its fair share of the workers' room, or \
-                    for a worker at its cap.";
+                    for every worker being at its cap.";
         scrape.family(name, Kind::Counter, help);
         for (listener, series) in listeners() {
             for why in AcceptPause::ALL {

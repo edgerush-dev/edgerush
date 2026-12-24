@@ -14,11 +14,13 @@
 //! The same count bounds what a worker holds ([14 §8](../../../docs/14-downstream-server.md)),
 //! and so, where the pod has a memory limit, does a second count: the memory its
 //! connections are charged, each kind at what it was measured to cost ([`Kind::cost`]).
-//! A connection is taken only where it fits under both. A worker without room does not
-//! accept: what comes meanwhile waits in the kernel's backlog, as with HAProxy, and costs
-//! the worker nothing until one of its connections ends — lingering to its close included,
-//! since a connection counts until it is let go of. A TCP connection is placed only on a
-//! worker with memory to spare for it; the one that accepted it always has.
+//! A TCP connection is placed only on a worker where it fits under both. A worker without
+//! room of its own accepts all the same while another has some, and gives it what comes:
+//! the kernel deals connections out without looking at who has room, so a full worker's
+//! part of them would otherwise wait on it while the others stood idle. Once none has
+//! room, none accepts: what comes waits in the kernel's backlog, as past HAProxy's
+//! `maxconn`, which is one count for all its threads, until a connection ends — lingering
+//! to its close included, since a connection counts until it is let go of.
 //!
 //! And connections are counted by listener, so that one listener cannot take every
 //! connection there is room for: once seven eighths of all the workers' connections, or of
@@ -129,8 +131,9 @@ fn backlog(memory: usize, charged: usize, listeners: usize, reserved: usize) -> 
 
 /// The worker that a connection accepted by `own` goes to: the one with the fewest. `own`
 /// keeps it if none has fewer; among others that tie, the next one after `own` gets it, so
-/// that they are given to in turn and not the first of them every time. A worker that may
-/// not take it is given as `usize::MAX`, which is never fewer than what `own` holds.
+/// that they are given to in turn and not the first of them every time. A worker without
+/// room for it is given as `usize::MAX`, `own` among them: it goes to one with room, and
+/// stays with `own` where none has any.
 ///
 /// `own` must be a position in `loads`; one that is not keeps the connection.
 fn least_loaded(loads: &[usize], own: usize) -> usize {
@@ -161,11 +164,10 @@ pub struct Loads {
     /// How much memory a worker's connections may be charged, in bytes; none without a
     /// limit.
     memory: Option<usize>,
-    /// For every worker and listener, at `worker * listeners + listener`, what wakes the
-    /// worker's accepting on the listener when the worker has room again: one for each
-    /// listener, since each accepts on its own, and the one woken may have nothing to
-    /// accept while another has a backlog.
-    room: Vec<Notify>,
+    /// What wakes all accepting, every worker's on every listener, when a worker that had
+    /// no room has some: any worker may accept for it, and the one woken may have nothing
+    /// to accept while another has a backlog.
+    room: Notify,
     /// Connections held by every worker together.
     total: AtomicUsize,
     /// Memory charged to every worker together.
@@ -213,7 +215,7 @@ impl Loads {
             cap,
             charged: charged(workers),
             memory,
-            room: (0..workers * listeners).map(|_| Notify::new()).collect(),
+            room: Notify::new(),
             total: AtomicUsize::new(0),
             total_charged: AtomicUsize::new(0),
             by_listener: counted(listeners),
@@ -294,8 +296,9 @@ impl Loads {
         for changed in &self.backlog_changed {
             changed.notify_one();
         }
-        for room in self.room.iter().chain(&self.listener_room) {
-            room.notify_one();
+        self.room.notify_waiters();
+        for listener_room in &self.listener_room {
+            listener_room.notify_one();
         }
     }
 
@@ -428,15 +431,21 @@ impl Loads {
     }
 
     /// Whether `worker` has room for another TCP connection. One that is not there has room.
-    ///
-    /// A worker that accepts only while this holds stays within its cap, and so does every
-    /// worker it gives connections to, which hold no more than it does and have memory for
-    /// it — except that workers that look at the same moment may each place one on the same
-    /// worker, and a worker's listeners that are woken together may each accept one: a cap
-    /// is passed by at most that many.
     #[must_use]
     pub fn has_room(&self, worker: usize) -> bool {
         self.fits(worker, Kind::Tcp)
+    }
+
+    /// Whether any worker has room for another TCP connection.
+    ///
+    /// While workers accept only as this holds, and give what they accept to one with room
+    /// ([`Loads::place`]), each stays within its cap — except that those that look at the
+    /// same moment may each place one on the same worker, and every worker's accepting on
+    /// every listener, woken together, may each accept one: a cap is passed by at most that
+    /// many.
+    #[must_use]
+    pub fn any_has_room(&self) -> bool {
+        (0..self.held.len()).any(|worker| self.has_room(worker))
     }
 
     /// Whether `worker` has room for a connection of `kind`: among its connections, and in
@@ -459,20 +468,33 @@ impl Loads {
         }
     }
 
-    /// Waits until `worker` has room for a TCP connection, and `listener` has room for
-    /// another connection.
+    /// Waits, for `worker`'s accepting, until any worker has room for a TCP connection, and
+    /// `listener` has room for another connection.
     pub async fn room(&self, worker: usize, listener: usize) {
+        self.room_where(worker, listener, || self.any_has_room())
+            .await;
+    }
+
+    /// Waits until `worker` itself has room for a TCP connection, and `listener` has room
+    /// for another: for one that keeps every connection it accepts.
+    pub async fn own_room(&self, worker: usize, listener: usize) {
+        self.room_where(worker, listener, || self.has_room(worker))
+            .await;
+    }
+
+    /// Waits, for `worker`'s accepting, until `has_room` says there is room for a TCP
+    /// connection, and `listener` has room for another.
+    async fn room_where(&self, worker: usize, listener: usize, has_room: impl Fn() -> bool) {
         let at = worker * self.by_listener.len() + listener;
-        let (Some(room), Some(listener_room)) = (self.room.get(at), self.listener_room.get(at))
-        else {
+        let Some(listener_room) = self.listener_room.get(at) else {
             return;
         };
         loop {
             // Asked for before looking, so that a connection that ends between the look and
             // the wait still wakes it.
-            let woken = room.notified();
+            let woken = self.room.notified();
             let listener_woken = listener_room.notified();
-            if !self.has_room(worker) {
+            if !has_room() {
                 woken.await;
             } else if !self.listener_has_room(listener) {
                 listener_woken.await;
@@ -484,8 +506,9 @@ impl Loads {
 
     /// Finds the worker for a TCP connection that `own` has accepted on `listener`, and
     /// counts it as that worker's from now on — while it is still on its way, too, so that
-    /// the next connection does not follow it to the same place: of the workers with
-    /// memory for it, and `own` always, the one holding fewest connections.
+    /// the next connection does not follow it to the same place: of the workers with room
+    /// for it, the one holding fewest connections. `own` keeps it where none has room any
+    /// more, others having taken it since `own` looked.
     ///
     /// Two workers that look at the same moment may pick the same third. They are then one
     /// connection off, which the accepts after them put right.
@@ -496,7 +519,7 @@ impl Loads {
             .iter()
             .enumerate()
             .map(|(worker, held)| {
-                if worker == own || self.has_memory_for(worker, Kind::Tcp) {
+                if self.has_room(worker) {
                     held.load(Ordering::Relaxed)
                 } else {
                     usize::MAX
@@ -635,22 +658,15 @@ impl Drop for Held {
             return;
         };
         let before = held.fetch_sub(1, Ordering::Relaxed);
-        // Only a worker that had no room for another TCP connection can be waiting, so only
-        // then is there anyone to wake: every one of its listeners, as each may be waiting.
+        // Accepting waits only while no worker has room for another TCP connection, this
+        // one among them, so only then is there anyone to wake.
         let had_no_room = before >= loads.cap
             || loads
                 .connections_memory()
                 .zip(charged_before)
                 .is_some_and(|(memory, before)| before.saturating_add(Kind::Tcp.cost()) > memory);
-        let listeners = loads.by_listener.len();
-        if had_no_room
-            && let Some(rooms) = loads
-                .room
-                .get(self.worker * listeners..(self.worker + 1) * listeners)
-        {
-            for room in rooms {
-                room.notify_one();
-            }
+        if had_no_room {
+            loads.room.notify_waiters();
         }
     }
 }
@@ -802,11 +818,11 @@ mod tests {
             }
         }
 
-        /// A worker that accepts only while it has room never has a connection placed on it
-        /// past its cap, nor on any other: whatever balancing chooses holds no more than
-        /// the one that accepted, which was under it.
+        /// Workers that accept only while any of them has room never have a connection
+        /// placed on one past its cap, whichever accepts, a full one included; and nothing
+        /// waits before every one of them is full.
         #[test]
-        fn a_worker_that_accepts_only_with_room_keeps_every_worker_within_the_cap(
+        fn workers_that_accept_only_while_one_has_room_stay_within_the_cap(
             workers in 1_usize..9,
             cap in 1_usize..6,
             events in prop::collection::vec((any::<bool>(), 0_usize..64), 0..300),
@@ -816,8 +832,10 @@ mod tests {
             for (ends, which) in events {
                 if ends && !held.is_empty() {
                     held.swap_remove(which % held.len());
-                } else if loads.has_room(which % workers) {
+                } else if loads.any_has_room() {
                     held.push(loads.place(which % workers, 0));
+                } else {
+                    prop_assert_eq!(held.len(), workers * cap);
                 }
                 prop_assert!(loads.now().iter().all(|load| *load <= cap), "{:?}", loads.now());
             }
@@ -827,8 +845,8 @@ mod tests {
         /// memory limit: TCP accepted only with room and placed, the others taken; no worker
         /// ever holds more connections than its cap nor is charged more than its memory;
         /// what is charged is what is held, at each kind's cost; a TCP connection goes to the
-        /// worker holding fewest of those with memory for it, the one that accepted
-        /// included; and a listener's room is the fair share of both counts.
+        /// worker holding fewest of those with room for it, whichever accepted; and a
+        /// listener's room is the fair share of both counts.
         #[test]
         fn a_mix_of_kinds_keeps_within_both_counts_and_shares_them(
             workers in 1_usize..5,
@@ -849,11 +867,11 @@ mod tests {
                 if ends && !held.is_empty() {
                     held.swap_remove(which % held.len());
                 } else if kind == Kind::Tcp {
-                    if loads.has_room(worker) && loads.listener_has_room(listener) {
+                    if loads.any_has_room() && loads.listener_has_room(listener) {
                         let before = loads.now();
                         let charged = loads.charged();
                         let placed = loads.place(worker, listener);
-                        let qualifies = |at: usize| at == worker || charged[at] + TCP <= memory;
+                        let qualifies = |at: usize| before[at] < cap && charged[at] + TCP <= memory;
                         let fewest = (0..workers).filter(|at| qualifies(*at)).map(|at| before[at]).min();
                         prop_assert!(qualifies(placed.worker()));
                         prop_assert_eq!(Some(before[placed.worker()]), fewest);
@@ -1193,41 +1211,74 @@ mod tests {
             .unwrap();
     }
 
-    /// A worker at its cap has no room, and is woken when one of its connections ends; a
-    /// connection of another worker's that ends does not wake it.
+    /// A worker at its cap accepts while another has room, and places what it accepts
+    /// there: on the one holding fewest of those with room, by count and by memory.
     #[test]
-    fn a_worker_at_its_cap_waits_for_one_of_its_connections_to_end() {
+    fn a_worker_at_its_cap_accepts_for_one_with_room() {
+        let loads = Loads::new(3, 2, None, 1);
+        let _full = [loads.hold(0, 0), loads.hold(0, 0)];
+        let _half = loads.hold(1, 0);
+        assert!(!loads.has_room(0) && loads.any_has_room());
+        let placed: Vec<Held> = (0..3).map(|_| loads.place(0, 0)).collect();
+        let workers: Vec<usize> = placed.iter().map(Held::worker).collect();
+        assert_eq!(workers, [2, 1, 2]);
+        assert!(!loads.any_has_room());
+        // Looked for room before the last was taken: its own then.
+        assert_eq!(loads.place(1, 0).worker(), 1);
+
+        // One HTTP/3 connection, and no memory for a TCP one beside it: the other, though
+        // it holds more.
+        let memory = Loads::new(2, 100, Some(2 * TCP), 1);
+        let _quic = memory.take(0, 0, Kind::Quic).unwrap();
+        let _udp: Vec<Held> = (0..3)
+            .map(|_| memory.take(1, 0, Kind::Udp).unwrap())
+            .collect();
+        assert!(!memory.has_room(0) && memory.has_room(1));
+        assert_eq!(memory.place(0, 0).worker(), 1);
+    }
+
+    /// Accepting waits once no worker has room, and every worker's is woken when any
+    /// worker's connection ends; one that keeps what it accepts waits for its own.
+    #[test]
+    fn accepting_waits_until_any_worker_has_room() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(waits_for_one_of_its_connections_to_end());
+        runtime.block_on(waits_until_any_worker_has_room());
     }
 
-    async fn waits_for_one_of_its_connections_to_end() {
-        let loads = Loads::new(2, 2, None, 1);
+    async fn waits_until_any_worker_has_room() {
+        let loads = Loads::new(2, 1, None, 1);
         let first = loads.hold(0, 0);
-        let _second = loads.hold(0, 0);
         let other = loads.hold(1, 0);
-        assert!(!loads.has_room(0));
-        assert!(loads.has_room(1));
+        assert!(!loads.any_has_room());
 
-        let waiting = tokio::spawn({
+        let waiting: Vec<_> = (0..2)
+            .map(|worker| {
+                let loads = Arc::clone(&loads);
+                tokio::spawn(async move { loads.room(worker, 0).await })
+            })
+            .collect();
+        let own = tokio::spawn({
             let loads = Arc::clone(&loads);
-            async move { loads.room(0, 0).await }
+            async move { loads.own_room(0, 0).await }
         });
-        drop(other);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(
-            !waiting.is_finished(),
-            "woken by another worker's connection"
-        );
+        assert!(waiting.iter().all(|wait| !wait.is_finished()));
+        drop(other);
+        for (worker, wait) in waiting.into_iter().enumerate() {
+            tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+                .await
+                .unwrap_or_else(|_| panic!("worker {worker} not woken when another had room"))
+                .unwrap();
+        }
+        assert!(!own.is_finished(), "woken by another worker's connection");
         drop(first);
-        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+        tokio::time::timeout(std::time::Duration::from_secs(5), own)
             .await
             .expect("not woken when a connection of its own ended")
             .unwrap();
-        assert!(loads.has_room(0));
     }
 
     /// A worker at its cap that gets room again wakes every one of its listeners, not one

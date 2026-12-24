@@ -27,14 +27,13 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{self, Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::task::LocalSet;
 
-/// The most connections a worker holds before it stops accepting
-/// ([`edgerush_config::memory::CONNECTIONS_PER_WORKER`]). Past it, connections wait in the
-/// kernel's backlog. Fewer where the open files or the memory allow fewer
-/// ([`crate::limits`]).
+/// The most connections a worker holds ([`edgerush_config::memory::CONNECTIONS_PER_WORKER`]).
+/// Once every worker holds as many, connections wait in the kernel's backlog. Fewer where
+/// the open files or the memory allow fewer ([`crate::limits`]).
 pub(crate) const CONNECTIONS_PER_WORKER: usize = edgerush_config::memory::CONNECTIONS_PER_WORKER;
 
 /// How many connections can be on their way to a worker that is busy with something else.
-/// With more than that, a connection stays with the worker that accepted it.
+/// With more than that, a connection stays with the worker that accepted it, if it has room.
 const ON_THEIR_WAY: usize = 1024;
 
 /// Who decides which worker a connection belongs to.
@@ -621,6 +620,26 @@ pub(crate) enum NotStarted {
     Udp { listener: String, error: io::Error },
 }
 
+/// Hands `connection` over to the worker that `to` leads to, or gives it back, to be served
+/// by the one that accepted it: where the other has as many on their way to it as it may,
+/// and the one that accepted has room (`has_room`), or where the other has gone. Without
+/// room it waits for the other to take one on, and accepts nothing meanwhile: a worker that
+/// is busy with something else and holds the fewest connections would otherwise have a full
+/// one take on whatever comes, past its cap.
+async fn hand_over(
+    to: &Sender<HandedOver>,
+    connection: HandedOver,
+    has_room: impl Fn() -> bool,
+) -> Option<HandedOver> {
+    match to.try_send(connection) {
+        Ok(()) => None,
+        Err(TrySendError::Full(back)) if !has_room() => {
+            to.send(back).await.err().map(|gone| gone.0)
+        }
+        Err(TrySendError::Full(back) | TrySendError::Closed(back)) => Some(back),
+    }
+}
+
 impl Worker {
     /// Accepting on `socket` as the listener `name` whose slot is `slot`, watched, and
     /// counted among the slot's tasks.
@@ -727,11 +746,16 @@ impl Worker {
     /// it was taken away.
     async fn accept(self, listener: usize, socket: Rc<TcpListener>) -> bool {
         loop {
-            // A worker at its cap leaves what comes in the backlog until one of its
-            // connections ends, rather than take on what it has no room for; and a listener
-            // holding its share, while the workers' room is short (03 §9). Counted once a
-            // pause, so that a listener that is not accepting can be told from a slow one.
-            if !self.loads.has_room(self.position) {
+            // Workers all at their caps leave what comes in the backlog until a connection
+            // ends, rather than take on what they have no room for; and a listener holding
+            // its share, while the workers' room is short (03 §9). While another has room,
+            // one at its cap accepts for it. Counted once a pause, so that a listener that is
+            // not accepting can be told from a slow one.
+            let has_room = match self.accept {
+                Accept::Balanced => self.loads.any_has_room(),
+                Accept::Kernel => self.loads.has_room(self.position),
+            };
+            if !has_room {
                 self.plane
                     .proxy()
                     .accept_paused(listener, AcceptPause::WorkerCap);
@@ -742,7 +766,12 @@ impl Worker {
             }
             // Draining, or taken away, while it waits for room or for a connection: nothing
             // new is taken, and the socket goes with this.
-            let room = self.loads.room(self.position, listener);
+            let room = async {
+                match self.accept {
+                    Accept::Balanced => self.loads.room(self.position, listener).await,
+                    Accept::Kernel => self.loads.own_room(self.position, listener).await,
+                }
+            };
             if self.plane.while_listening(listener, room).await.is_none() {
                 return !self.plane.drains();
             }
@@ -750,7 +779,14 @@ impl Worker {
                 return !self.plane.drains();
             };
             match accepted {
-                Ok(stream) => self.place(listener, stream),
+                Ok(stream) => {
+                    // One that can be neither handed over nor served here waits, and ends
+                    // with the listener if that goes first.
+                    let placed = self.place(listener, stream);
+                    if self.plane.while_listening(listener, placed).await.is_none() {
+                        return !self.plane.drains();
+                    }
+                }
                 Err(error) => {
                     if let Some(pause) = self.plane.proxy().accept_failed(listener, &error) {
                         tokio::time::sleep(pause).await;
@@ -761,8 +797,8 @@ impl Worker {
     }
 
     /// Serves the connection here or hands it over. Whatever goes wrong with handing it
-    /// over, the connection is not lost to it: it is served here then.
-    fn place(&self, listener: usize, stream: TcpStream) {
+    /// over, the connection is not lost to it: it is served here then ([`hand_over`]).
+    async fn place(&self, listener: usize, stream: TcpStream) {
         let held = match self.accept {
             Accept::Balanced => self.loads.place(self.position, listener),
             Accept::Kernel => self.loads.hold(self.position, listener),
@@ -784,9 +820,8 @@ impl Worker {
             stream,
             held,
         };
-        let Err(TrySendError::Full(back) | TrySendError::Closed(back)) =
-            other.try_send(handed_over)
-        else {
+        let has_room = || self.loads.has_room(self.position);
+        let Some(back) = hand_over(other, handed_over, has_room).await else {
             return;
         };
         let HandedOver { stream, held, .. } = back;
@@ -1082,6 +1117,59 @@ upstreams:
             "{}",
             String::from_utf8_lossy(&answer)
         );
+    }
+
+    /// A worker at its cap accepts for one that has room: whichever of their sockets the
+    /// kernel gives a connection to, it is served, and by the one with room.
+    #[test]
+    fn a_worker_at_its_cap_hands_what_it_accepts_to_one_with_room() {
+        let (address, loads, _proxy, _told) = capped_workers(2, Accept::Balanced, 32);
+        let _full: Vec<Held> = (0..32).map(|_| loads.hold(0, 0)).collect();
+        assert!(!loads.has_room(0));
+        let mut connections: Vec<_> = (0..24)
+            .map(|_| std::net::TcpStream::connect(address).unwrap())
+            .collect();
+        for connection in &mut connections {
+            assert_eq!(request(connection), "HTTP/1.1 503 Service Unavailable");
+        }
+        assert_eq!(loads.now(), [32, 24]);
+    }
+
+    /// A connection for a worker with as many on their way as it may have is given back to
+    /// be served by the one that accepted it, if that has room; without room it waits until
+    /// the other takes one on, and is given back if the other goes.
+    #[test]
+    fn a_connection_for_a_busy_worker_waits_where_the_one_that_accepted_is_full() {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(waits_for_a_busy_worker());
+    }
+
+    async fn waits_for_a_busy_worker() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let loads = Loads::new(1, 8, None, 1);
+        let connection = || HandedOver {
+            listener: 0,
+            stream: std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap(),
+            held: loads.hold(0, 0),
+        };
+        let (to, mut taking) = mpsc::channel(1);
+        assert!(hand_over(&to, connection(), || true).await.is_none());
+        assert!(hand_over(&to, connection(), || true).await.is_some());
+
+        let mut waiting = std::pin::pin!(hand_over(&to, connection(), || false));
+        let soon = Duration::from_millis(50);
+        assert!(
+            tokio::time::timeout(soon, &mut waiting).await.is_err(),
+            "not waited"
+        );
+        assert!(taking.recv().await.is_some());
+        let handed = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        assert!(handed.expect("still waiting").is_none());
+
+        // Full again, and gone.
+        let waiting = hand_over(&to, connection(), || false);
+        drop(taking);
+        assert!(waiting.await.is_some(), "lost with the worker");
     }
 
     /// A worker gives its socket the backlog its room allows as it takes it on: opened with
