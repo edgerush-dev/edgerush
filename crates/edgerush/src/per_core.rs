@@ -104,7 +104,26 @@ struct Added {
     name: String,
     sockets: Posted,
     /// Where the worker says whether it serves them.
-    said: std::sync::mpsc::Sender<Result<(), String>>,
+    said: std::sync::mpsc::Sender<Result<(), Failed>>,
+}
+
+/// What a worker could not serve of a listener added, and why.
+#[derive(Debug)]
+enum Failed {
+    /// The listener.
+    Listener(String),
+    /// Its HTTP/3 alone.
+    Http3(String),
+}
+
+/// How a listener added was taken on ([`Workers::add`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TakenOn {
+    /// Whether any worker serves it: the sockets of those that do not are closed, and the
+    /// kernel deals its connections out among those that do.
+    pub(crate) served: bool,
+    /// What each worker could not do.
+    pub(crate) failed: Vec<String>,
 }
 
 /// A worker's sockets for a listener added, as [`Sockets`] are, with the worker's share of
@@ -133,9 +152,10 @@ pub(crate) struct Workers {
 impl Workers {
     /// Has every worker accept on its sockets of `sockets`, one entry a worker in their
     /// order, as the listener `name` whose slot is `slot`, and serve HTTP/3 on its UDP
-    /// socket where it has one. Returns once every worker has said whether it does: what
-    /// each could not do. The listener has its share of the workers' room from now on.
-    pub(crate) fn add(&self, slot: usize, name: &str, sockets: Vec<Sockets>) -> Vec<String> {
+    /// socket where it has one. Returns once every worker has said whether it does. The
+    /// listener has its share of the workers' room from now on, until it is stopped
+    /// ([`Workers::stop`]), served or not.
+    pub(crate) fn add(&self, slot: usize, name: &str, sockets: Vec<Sockets>) -> TakenOn {
         self.loads.listener_added();
         if matches!(sockets.first(), Some(Sockets::Stream(..))) {
             self.loads.tcp_listener_added(slot);
@@ -160,7 +180,22 @@ impl Workers {
                 Err(_) => failed.push(format!("worker {position} takes no listeners")),
             }
         }
-        answered(said, &saying, posted, failed)
+        // Every worker's answer, or none from one that went without giving it.
+        drop(said);
+        let mut served = false;
+        let answers = saying.iter().map(|answer| match answer {
+            Ok(()) => {
+                served = true;
+                Ok(())
+            }
+            Err(Failed::Http3(why)) => {
+                served = true;
+                Err(why)
+            }
+            Err(Failed::Listener(why)) => Err(why),
+        });
+        let failed = answered(answers, posted, failed);
+        TakenOn { served, failed }
     }
 
     /// Has every worker serve HTTP/3 on its socket of `sockets`, one a worker in their
@@ -190,7 +225,9 @@ impl Workers {
                 Err(_) => failed.push(format!("worker {position} takes no listeners")),
             }
         }
-        answered(said, &saying, posted, failed)
+        // As for a listener added.
+        drop(said);
+        answered(saying.iter(), posted, failed)
     }
 
     /// Has every worker stop serving HTTP/3 on the listener whose slot is `slot`, turned
@@ -226,17 +263,14 @@ impl Workers {
     }
 }
 
-/// What the workers answered, `posted` of them asked by `said`, with what `failed` of
-/// posting already: what each could not do.
+/// What the workers could not do, from the `answers` of the `posted` of them that were
+/// asked, with what `failed` of asking already.
 fn answered(
-    said: std::sync::mpsc::Sender<Result<(), String>>,
-    saying: &std::sync::mpsc::Receiver<Result<(), String>>,
+    answers: impl Iterator<Item = Result<(), String>>,
     posted: usize,
     mut failed: Vec<String>,
 ) -> Vec<String> {
-    // Every worker's answer, or none from one that went without giving it.
-    drop(said);
-    let answers: Vec<Result<(), String>> = saying.iter().collect();
+    let answers: Vec<Result<(), String>> = answers.collect();
     if answers.len() < posted {
         let unsaid = posted - answers.len();
         failed.push(format!("{unsaid} workers went without saying"));
@@ -800,10 +834,12 @@ impl Worker {
     /// already: accepting on a TCP socket, and serving HTTP/3 on its UDP one if there is
     /// one — the first even if the second cannot be, so that no connection the kernel gives
     /// this worker waits unaccepted — or a `udp` listener's datagrams.
-    fn listen(&self, slot: usize, name: &str, sockets: Posted) -> Result<(), String> {
+    fn listen(&self, slot: usize, name: &str, sockets: Posted) -> Result<(), Failed> {
         let position = self.position;
         let cannot = |what: &str, error: io::Error| {
-            format!("worker {position} cannot {what} listener \"{name}\": {error}")
+            Failed::Listener(format!(
+                "worker {position} cannot {what} listener \"{name}\": {error}"
+            ))
         };
         // The slot's own drain from now on: one a listener before it had was started.
         self.plane.open(slot);
@@ -821,7 +857,9 @@ impl Worker {
         let socket = TcpListener::from_std(tcp).map_err(|error| cannot("accept on", error))?;
         let _detached = tokio::task::spawn_local(self.accepting(slot, name, socket));
         match udp {
-            Some((udp, share)) => self.listen_http3(slot, name, udp, share),
+            Some((udp, share)) => self
+                .listen_http3(slot, name, udp, share)
+                .map_err(Failed::Http3),
             None => Ok(()),
         }
     }
@@ -1344,7 +1382,8 @@ upstreams:
         };
         let slotted = proxy.reload_with(config(api), &changes).unwrap();
         assert_eq!(slotted.opened, [1]);
-        assert_eq!(running.add(1, "api", sockets), [""; 0]);
+        let taken_on = running.add(1, "api", sockets);
+        assert_eq!((taken_on.served, taken_on.failed), (true, Vec::new()));
         (web, address, running, proxy, told)
     }
 

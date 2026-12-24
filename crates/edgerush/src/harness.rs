@@ -943,7 +943,7 @@ fn served(listeners: &Listeners) -> Served {
         listeners
             .bound
             .iter()
-            .any(|bound| bound.name == name && bound.draining.is_none())
+            .any(|bound| bound.name == name && bound.draining.is_none() && !bound.failed)
     };
     Served {
         unserved: listeners
@@ -1041,8 +1041,9 @@ impl Listening<'_> {
     /// away or moves, whose sockets close and whose connections drain (03 §10). A listener
     /// whose sockets cannot be opened is said not to be served, and tried again at the next
     /// config; one whose name or address a draining listener holds waits for that drain
-    /// ([`Listening::tend`]); one on an address a listener kept holds, or with no slot free,
-    /// is not served until a restart. A listener kept whose HTTP/3 it turns on has its UDP
+    /// ([`Listening::tend`]); one with no slot free, or that no worker could take on, is
+    /// tried again at the next config too, and one on an address a listener kept holds is
+    /// not served until a restart. A listener kept whose HTTP/3 it turns on has its UDP
     /// sockets opened, and one whose HTTP/3 it turns off has them closed once its QUIC
     /// connections have drained, `Alt-Svc` saying so at once. What it did, or why the config
     /// was refused.
@@ -1326,7 +1327,7 @@ impl Listening<'_> {
                 opening.refused.push((
                     listener.name.clone(),
                     format!(
-                        "listener \"{}\": every listener's slot is taken: it is not served until a restart",
+                        "listener \"{}\": every listener's slot is taken: it is not served, and is tried again at the next config",
                         listener.name
                     ),
                 ));
@@ -1361,14 +1362,24 @@ impl Listening<'_> {
         reloaded: &mut Reloaded,
     ) {
         for ((mut added, sockets), slot) in opening.into_iter().zip(slots) {
-            reloaded
-                .warnings
-                .extend(self.workers.add(*slot, &added.name, sockets));
-            reloaded
-                .opened
-                .push((added.name.clone(), added.listens_on, added.also()));
+            let taken_on = self.workers.add(*slot, &added.name, sockets);
             added.slot = *slot;
-            listeners.unserved.remove(&added.name);
+            added.failed = !taken_on.served;
+            if taken_on.served {
+                listeners.unserved.remove(&added.name);
+                reloaded
+                    .opened
+                    .push((added.name.clone(), added.listens_on, added.also()));
+                reloaded.warnings.extend(taken_on.failed);
+            } else {
+                let why = format!(
+                    "listener \"{}\" is not served, and is tried again at the next config: {}",
+                    added.name,
+                    taken_on.failed.join("; ")
+                );
+                reloaded.warnings.push(why.clone());
+                listeners.unserved.insert(added.name.clone(), why);
+            }
             listeners.bound.push(added);
         }
     }
@@ -1867,6 +1878,9 @@ struct Bound {
     draining: Option<usize>,
     /// Its HTTP/3 turned off and draining: how many workers have closed its UDP sockets.
     http3_draining: Option<usize>,
+    /// No worker could take its sockets on, which are closed: it holds its slot and is not
+    /// served, until the next config takes it away and has it opened again.
+    failed: bool,
     /// The address the config gave it then: what a later config's is compared with.
     address: SocketAddr,
     /// The address its socket has, which is another when the config left the port to the
@@ -1885,6 +1899,7 @@ impl From<&edgerush_config::CompiledListener> for Bound {
             slot: 0,
             draining: None,
             http3_draining: None,
+            failed: false,
             address: listener.address,
             listens_on: listener.address,
             http3: listener.http3.is_some(),
@@ -1896,9 +1911,10 @@ impl From<&edgerush_config::CompiledListener> for Bound {
 impl Bound {
     /// Whether `listener`, of its name in a new config, is served on its sockets: on the
     /// same address and the same transport. One moved, or turned between `udp` and a
-    /// TCP-based protocol, is one gone and one added (03 §10).
+    /// TCP-based protocol, is one gone and one added (03 §10), as is one that failed.
     fn keeps_its_sockets_as(&self, listener: &edgerush_config::CompiledListener) -> bool {
-        self.address == listener.address
+        !self.failed
+            && self.address == listener.address
             && self.udp == (listener.protocol == edgerush_config::Protocol::Udp)
     }
 
@@ -2560,6 +2576,7 @@ upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
             slot: 0,
             draining: None,
             http3_draining: None,
+            failed: false,
             address,
             listens_on: address,
             http3: true,
@@ -2773,6 +2790,95 @@ upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
                 "listener \"api\" is on {web}, which listener \"web\" keeps: it is not served until a restart"
             )]
         );
+    }
+
+    /// A listener whose sockets were opened and that no worker could take on is not said to
+    /// be served, on the stream or as opened, and is opened again at the next config, even
+    /// one that has it as it was (03 §10). A regular file stands for a socket the runtime
+    /// will not take: epoll refuses it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listener_no_worker_could_take_on_is_said_unserved_and_opened_at_the_next_config() {
+        let first = listeners(&[("web", "127.0.0.1:0")]);
+        let mut bound: Vec<Bound> = first.listeners().iter().map(Bound::from).collect();
+        let sockets = opened(&mut bound[0], NonZeroUsize::MIN, Port::Own).unwrap();
+        let proxy = Arc::new(Proxy::new(first, NonZeroUsize::MIN).unwrap());
+        let (tell, _told) = mpsc::channel();
+        let connections = crate::limits::Connections {
+            each: 64,
+            set_by: "the test",
+            memory: None,
+        };
+        let running = per_core::start(
+            &proxy,
+            vec![sockets],
+            Accept::Balanced,
+            H1Limits::default(),
+            connections,
+            &tell,
+        )
+        .unwrap();
+        let listening = Listening {
+            proxy: &proxy,
+            workers: &running,
+            count: NonZeroUsize::MIN,
+            port: Port::Own,
+            keys_fit: None,
+        };
+        let both = || listeners(&[("api", "127.0.0.2:0"), ("web", "127.0.0.1:0")]);
+        let wanted: Vec<Bound> = both().listeners().iter().map(Bound::from).collect();
+        let api = wanted.iter().find(|b| b.name == "api").unwrap().clone();
+        let mut state = Listeners {
+            bound,
+            wanted,
+            unserved: std::collections::BTreeMap::new(),
+        };
+
+        // As a reload does, but for the socket it opened.
+        let changes = Changes {
+            opened: vec![Opened {
+                name: "api".to_owned(),
+                quic: None,
+            }],
+            ..Changes::default()
+        };
+        let slotted = proxy.reload_with(both(), &changes).unwrap();
+        let file = std::fs::File::open("Cargo.toml").unwrap();
+        let refused = std::net::TcpListener::from(std::os::fd::OwnedFd::from(file));
+        refused.set_nonblocking(true).unwrap();
+        let mut reloaded = Reloaded::default();
+        listening.add(
+            &mut state,
+            vec![(api, vec![Sockets::Stream(refused, None)])],
+            &slotted.opened,
+            &mut reloaded,
+        );
+        assert!(reloaded.opened.is_empty(), "{:?}", reloaded.opened);
+        let [why] = &reloaded.warnings[..] else {
+            panic!("not said once: {:?}", reloaded.warnings);
+        };
+        assert!(why.contains("worker 0 cannot accept on"), "{why}");
+        let unserved = Unserved {
+            listener: "api".to_owned(),
+            why: why.clone(),
+        };
+        assert_eq!(served(&state).unserved, [unserved]);
+
+        // The same config again.
+        let again = listening.reloaded(&mut state, both()).unwrap();
+        assert_eq!(
+            again.warnings,
+            ["listener \"api\" waits for its earlier sockets to drain"]
+        );
+        let began = Instant::now();
+        let mut opened = Vec::new();
+        while opened.is_empty() && began.elapsed() < Duration::from_secs(10) {
+            opened = listening.tend(&mut state).opened;
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(opened.len(), 1, "not opened again");
+        assert_eq!(served(&state), Served::default());
+        std::net::TcpStream::connect(opened[0].1).unwrap();
     }
 
     /// What the stream is told the data plane serves: each listener of the config that runs
