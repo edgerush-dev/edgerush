@@ -303,6 +303,17 @@ fn the_data_planes_family_is_that_of_its_first_address() {
     }
 }
 
+#[test]
+fn a_service_is_reached_at_its_addresses_of_the_family_if_it_has_any() {
+    let all = |addresses: &[&str]| addresses.iter().map(|a| ip(a)).collect::<Vec<IpAddr>>();
+    let both = all(&["10.96.0.1", "10.96.0.2", "fd00::1"]);
+    assert_eq!(Family::V4.among(&both), all(&["10.96.0.1", "10.96.0.2"]));
+    assert_eq!(Family::V6.among(&both), all(&["fd00::1"]));
+    assert_eq!(Family::V6.among(&both[..2]), both[..2]);
+    assert_eq!(Family::V4.among(&both[2..]), both[2..]);
+    assert!(Family::V4.among(&[]).is_empty());
+}
+
 /// A pod of both families is one endpoint, at its address of the data plane's; one of a
 /// single family is at the address it has, and those that name no pod are each their own.
 #[test]

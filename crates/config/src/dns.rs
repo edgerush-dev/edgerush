@@ -6,6 +6,7 @@
 //! whose resolver tries five search domains before a name of fewer than five dots, a
 //! Service's own name would otherwise be asked for wrongly first, each time.
 
+use crate::kubernetes::ServiceName;
 use std::fmt;
 use std::net::IpAddr;
 use std::num::NonZeroU16;
@@ -58,6 +59,14 @@ impl DnsName {
         Ok(Self { host, port })
     }
 
+    /// Whether the name is a Kubernetes Service's own, `<service>.<namespace>.svc.<cluster
+    /// domain>`: its addresses are then one Service's, a cluster IP of each family it has,
+    /// where another name's may be of different hosts.
+    #[must_use]
+    pub fn is_a_service(&self) -> bool {
+        ServiceName::parse(&self.host).is_ok()
+    }
+
     /// Reads a name alone, without a port, in any case and with a trailing dot or without,
     /// into the spelling [`DnsName::host`] holds.
     ///
@@ -102,6 +111,26 @@ fn is_label(label: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_services_own_name_is_known_for_one() {
+        for (text, service) in [
+            ("web.shop.svc.cluster.local:80", true),
+            ("Web.Shop.svc.cluster.local.:80", true),
+            ("web.shop.svc.corp.example:80", true),
+            // A pod of a headless Service, a name without the cluster's domain, and others'.
+            ("web-0.web.shop.svc.cluster.local:80", false),
+            ("web.shop.svc:80", false),
+            ("web.shop:80", false),
+            ("svc.example.com:80", false),
+        ] {
+            assert_eq!(
+                DnsName::parse(text).unwrap().is_a_service(),
+                service,
+                "{text}"
+            );
+        }
+    }
 
     fn name(host: &str, port: u16) -> DnsName {
         DnsName {

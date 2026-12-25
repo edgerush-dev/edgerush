@@ -78,6 +78,18 @@ impl Family {
         }
     }
 
+    /// Which of a Service's addresses it is reached at: those of this family, or all where
+    /// it has none.
+    #[must_use]
+    pub fn among(self, addresses: &[IpAddr]) -> Vec<IpAddr> {
+        let is_of = |address: &&IpAddr| address.is_ipv6() == (self == Self::V6);
+        if addresses.iter().any(|address| is_of(&address)) {
+            addresses.iter().filter(is_of).copied().collect()
+        } else {
+            addresses.to_vec()
+        }
+    }
+
     /// Whether a slice of this type is of its addresses.
     fn is_of(self, address_type: &str) -> bool {
         address_type

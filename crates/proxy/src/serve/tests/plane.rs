@@ -294,12 +294,15 @@ fn refused_of(proxy: &Proxy, upstream: &str) -> Vec<String> {
 /// comes to be refused, and counted. Addresses the config lists are kept whatever they are.
 #[test]
 fn addresses_discovered_or_resolved_that_are_denied_are_left_out_told_once_and_counted() {
+    // Not a Service's name, of whose addresses those of one family are taken: this one's are
+    // each looked at.
+    const NAMED: &str = "web.example.com";
     let config: Config = serde_saphyr::from_str(
         "listeners: {}
 routes: []
 upstreams:
   listed: { load_balancer: p2c, endpoints: { listed: [\"127.0.0.1:1\"] } }
-  named: { load_balancer: p2c, endpoints: { dns: \"web.shop.svc.cluster.local:8080\" } }
+  named: { load_balancer: p2c, endpoints: { dns: \"web.example.com:8080\" } }
   web: { load_balancer: p2c, endpoints: { kubernetes: \"web.shop.svc.cluster.local:http\" } }
 ",
     )
@@ -329,7 +332,7 @@ upstreams:
     assert_eq!(addresses_of(&proxy, 2), ["10.0.0.1:8080"]);
     assert!(
         proxy
-            .reresolve([(WEB.to_owned(), at(&["10.0.0.2", "10.96.0.1", "::1"]))])
+            .reresolve([(NAMED.to_owned(), at(&["10.0.0.2", "10.96.0.1", "::1"]))])
             .unwrap()
     );
     assert_eq!(addresses_of(&proxy, 1), ["10.0.0.2:8080"]);
@@ -376,8 +379,8 @@ upstreams:
 routes: []
 upstreams:
   listed: { load_balancer: p2c, endpoints: { listed: [\"127.0.0.1:1\"] } }
-  more: { load_balancer: p2c, endpoints: { dns: \"web.shop.svc.cluster.local:9090\" } }
-  named: { load_balancer: p2c, endpoints: { dns: \"web.shop.svc.cluster.local:8080\" } }
+  more: { load_balancer: p2c, endpoints: { dns: \"web.example.com:9090\" } }
+  named: { load_balancer: p2c, endpoints: { dns: \"web.example.com:8080\" } }
   web: { load_balancer: p2c, endpoints: { kubernetes: \"web.shop.svc.cluster.local:http\" } }
 ",
     )

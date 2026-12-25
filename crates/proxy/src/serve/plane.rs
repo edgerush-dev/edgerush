@@ -220,7 +220,8 @@ fn by_service(slices: &[EndpointSlice]) -> ByService {
 /// A discovered upstream's endpoints hinted for the data plane's zone, if it has found its
 /// zone and they are to be preferred, come first; and last, where it has session persistence,
 /// its pods that drain beside others that are ready. A pod of a dual-stack Service is one of
-/// them, at its address of the data plane's own family.
+/// them, at its address of the data plane's own family; and so is such a Service itself,
+/// reached by its name, which resolves to a cluster IP of each.
 fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
     let Found {
         discovered,
@@ -280,9 +281,14 @@ fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
                 let addresses: Vec<SocketAddr> = named
                     .get(&name.host)
                     .map(|addresses| {
+                        let addresses = if name.is_a_service() {
+                            family.among(addresses)
+                        } else {
+                            addresses.to_vec()
+                        };
                         addresses
-                            .iter()
-                            .map(|address| SocketAddr::new(*address, name.port.get()))
+                            .into_iter()
+                            .map(|address| SocketAddr::new(address, name.port.get()))
                             .collect()
                     })
                     .unwrap_or_default();

@@ -24,7 +24,7 @@
 //! | The local zone full | `a_full_zone_spills_to_the_others_before_the_backend_refuses` |
 //! | A retry, every pod full | `a_retry_to_a_full_backend_is_not_sent` |
 //! | A mirror's backend full | `a_copy_to_a_full_mirror_is_not_sent` |
-//! | An upstream by the cluster IP | `an_upstream_by_the_cluster_ip_holds_the_whole_service_to_the_cap` |
+//! | An upstream by the cluster IP | `an_upstream_by_the_cluster_ip_holds_the_whole_service_to_the_cap`, `a_dual_stack_service_by_its_cluster_ips_is_held_to_the_cap_once` |
 //! | Several routes, Gateways or ports reaching one pod | `a_services_ports_share_each_pods_count` |
 //! | A pod of a dual-stack Service | `a_pod_of_two_families_takes_its_cap_once`, `a_pod_that_changes_address_keeps_its_count` |
 //! | Two DataPlanes fronting one Service | `each_data_plane_holds_each_pod_to_its_cap_for_itself` |
@@ -752,6 +752,69 @@ async fn an_upstream_by_the_cluster_ip_holds_the_whole_service_to_the_cap() {
                 status_of(front, "/ok").await,
                 StatusCode::SERVICE_UNAVAILABLE
             );
+        })
+        .await;
+}
+
+/// A dual-stack Service has a cluster IP of each family, and its name resolves to both: it
+/// is reached at the one of the data plane's own, and held to the cap once. One that has
+/// none of that family is reached at what it has; and another name's addresses, which may
+/// be of different hosts, are each an endpoint (03 §6, 25 §3).
+#[tokio::test]
+async fn a_dual_stack_service_by_its_cluster_ips_is_held_to_the_cap_once() {
+    const SERVICE: &str = "web.shop.svc.cluster.local";
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for (own, name, resolved, reached) in [
+                ("10.9.0.1", SERVICE, vec!["127.0.0.1", "::1"], vec![0]),
+                ("fd00::9", SERVICE, vec!["127.0.0.1", "::1"], vec![1]),
+                ("10.9.0.1", SERVICE, vec!["::1"], vec![1]),
+                (
+                    "10.9.0.1",
+                    "web.example.com",
+                    vec!["127.0.0.1", "::1"],
+                    vec![0, 1],
+                ),
+            ] {
+                let (port, held) = scripted_pods(&["127.0.0.1", "::1"]).await;
+                let nowhere = SocketAddr::from(([127, 0, 0, 1], port));
+                let mut config = protecting(everything_config(nowhere), 1);
+                config.upstreams.get_mut("up").unwrap().endpoints =
+                    edgerush_config::Endpoints::Dns(format!("{name}:{port}"));
+                config.data_plane.experimental_unrestricted_egress = Some(true);
+                let proxy =
+                    Arc::new(Proxy::new(compile(&config).unwrap(), NonZeroUsize::MIN).unwrap());
+                proxy.deny(
+                    crate::egress::Denied {
+                        own: vec![own.parse().unwrap()],
+                        ..crate::egress::Denied::default()
+                    },
+                    |_, _, _| {},
+                );
+                let addresses = resolved.iter().map(|ip| ip.parse().unwrap()).collect();
+                assert!(
+                    proxy
+                        .reresolve([(name.to_owned(), Some(addresses))])
+                        .unwrap()
+                );
+                let (front, _worker) = serving_from(&proxy).await;
+                let mut waiting = Vec::new();
+                for sent in 1..=reached.len() {
+                    waiting.push(silent(front).await);
+                    until(|| held.iter().map(|held| held.borrow().len()).sum::<usize>() == sent)
+                        .await;
+                }
+                for (at, held) in held.iter().enumerate() {
+                    let expected = usize::from(reached.contains(&at));
+                    assert_eq!(held.borrow().len(), expected, "{own}, {name}, {resolved:?}");
+                }
+                assert_eq!(
+                    status_of(front, "/ok").await,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{own}, {name}, {resolved:?}: past the cap"
+                );
+            }
         })
         .await;
 }
