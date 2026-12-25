@@ -119,8 +119,7 @@ change takes over without dropping a request.
   control plane gone and back (`kind/stream.sh`), and counts shared across data-plane pods
   through the rate-limiting service (`kind/ratelimit.sh`).
 
-**Not yet:** published images; `RateLimitPolicy` (being built); ingress-nginx's annotations;
-authentication.
+**Not yet:** published images; `RateLimitPolicy` (being built); authentication.
 
 ## Trying it
 
