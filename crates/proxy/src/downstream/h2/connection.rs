@@ -8,10 +8,12 @@
 //! is answered takes the stream's exchange with it: the future answering it is dropped where
 //! it stands, and with it whatever it held upstream.
 //!
-//! A connection with no stream open for its keep-alive time is told to go, with a graceful
-//! GOAWAY, and closed once it has finished or its closing time is up
-//! ([14 §8](../../../../../docs/14-downstream-server.md)). Its first request is the serving
-//! connection's to time, as for any protocol.
+//! A connection with no stream open for its keep-alive time, and no answer its client is still
+//! taking, is told to go, with a graceful GOAWAY. It is served on until it closes, since its
+//! client may have sent a request before it heard: h2 closes it once the client has, with
+//! every stream sent by then finished, and it is closed regardless once its closing time has
+//! passed with none open ([14 §8](../../../../../docs/14-downstream-server.md)). Its first
+//! request is the serving connection's to time, as for any protocol.
 
 use crate::downstream::h1::connection::{Answered, expects_continue};
 use crate::downstream::h1::date::HttpDate;
@@ -60,14 +62,16 @@ pub(crate) struct Settings {
     /// at 64 KiB, room is granted in smaller pieces and an 8 MiB answer took 17% more CPU
     /// (15 §3).
     pub(crate) send_buffer: usize,
-    /// How long a connection may stay with no stream open before it is told to go.
+    /// How long a connection may stay with no stream open, and its client taking nothing of
+    /// the answers it was sent, before it is told to go.
     pub(crate) keep_alive: Duration,
     /// How long a connection stays with no stream open before it gives back the buffers
     /// h2 reads, writes and decodes header blocks in, some 28 KiB, and its streams' places
     /// in its queue, to make them again when a stream comes (14 §3). Not at once: a client asking one request at a time would
     /// pay for three allocations a request, and a read more.
     pub(crate) release_after: Duration,
-    /// How long a connection told to go has to finish before it is closed regardless.
+    /// How long a connection told to go may stay so before it is closed regardless; and how
+    /// long one closed at once has to take the GOAWAY saying why.
     pub(crate) closing: Duration,
     /// How long a stream's body, or the room to send its answer, may be waited on with
     /// nothing coming.
@@ -271,13 +275,17 @@ async fn drive<S, R, F, B, D>(
     let account = received.open();
     // What pays for its answers, which count as the connection's until they are sent.
     let payer = Rc::new(account.payer());
-    // One timer for the two things a connection with no stream open waits for (`quiet`).
+    // One timer for the things a connection with no stream open waits for (`quiet`), set
+    // again only as it goes off: the clock may have started again since.
     let mut idle_since = Instant::now();
     let mut released = false;
+    let mut told = false;
     let mut idle = std::pin::pin!(tokio::time::sleep_until(
-        quiet(idle_since, released, &settings).1
+        quiet(idle_since, released, told, &settings).1
     ));
     let mut idle_from_now = false;
+    // What the client had yet to take of its answers when last looked at with no stream open.
+    let mut unsent = 0;
     let mut drain_heard = std::pin::pin!(drain.notified());
     // One timer for the two bounds a connection may be held to: until its client has
     // acknowledged its settings, the time it has to, set as it starts and renewed by nothing;
@@ -346,18 +354,24 @@ async fn drive<S, R, F, B, D>(
                     idle_since = Instant::now();
                     released = false;
                     idle.as_mut()
-                        .reset(quiet(idle_since, released, &settings).1);
+                        .reset(quiet(idle_since, released, told, &settings).1);
                     idle_from_now = false;
                 }
                 while idle.as_mut().poll(cx).is_ready() {
-                    match quiet(idle_since, released, &settings).0 {
+                    let (next, due) = quiet(idle_since, released, told, &settings);
+                    if due > Instant::now() {
+                        idle.as_mut().reset(due);
+                        continue;
+                    }
+                    match next {
+                        Quiet::Close if told => return Poll::Ready(Next::Unfinished),
                         Quiet::Close => return Poll::Ready(Next::Idle),
                         Quiet::Release => {
                             connection.release_buffers();
                             queue.release();
                             released = true;
                             idle.as_mut()
-                                .reset(quiet(idle_since, released, &settings).1);
+                                .reset(quiet(idle_since, released, told, &settings).1);
                         }
                     }
                 }
@@ -397,6 +411,15 @@ async fn drive<S, R, F, B, D>(
             let accepted = connection.poll_accept(cx);
             turn.work = connection.work_left();
             connection.set_grant(0);
+            // A stream's task ends once h2 has the last of its answer, which its client may
+            // be slow to take: as long as it takes any, the connection is not idle.
+            if streams.open.get() == 0 {
+                let left = account.unsent();
+                if left != unsent {
+                    unsent = left;
+                    idle_since = Instant::now();
+                }
+            }
             let wanted = connection.wanted();
             account.drive_with(cx.waker());
             // The grant joins the connection's charge, and a head h2 hands over leaves it for
@@ -459,13 +482,25 @@ async fn drive<S, R, F, B, D>(
             Next::Refusing => cut(Cut::TooManyRefused),
             Next::Unacknowledged => cut(Cut::SettingsTimeout),
             Next::Owing => cut(Cut::TooManyOwed),
-            Next::Accepted(_) | Next::Idle | Next::Draining => {}
+            Next::Accepted(_) | Next::Idle | Next::Unfinished | Next::Draining => {}
         }
         let (request, send) = match accepted {
             Next::Accepted(Some(Ok(stream))) => stream,
             // Closed, or failed: either way there is nothing left to serve.
             Next::Accepted(_) => break Closing::Closed,
-            Next::Idle => break Closing::Idle,
+            Next::Idle => {
+                // Told to go, gracefully, and served on: a request already on its way is
+                // answered as any other, for as long as that takes.
+                connection.graceful_shutdown();
+                told = true;
+                idle_since = Instant::now();
+                idle.as_mut()
+                    .reset(quiet(idle_since, released, told, &settings).1);
+                continue;
+            }
+            // Its client has not answered: gone regardless, with no stream open and nothing
+            // it was still taking.
+            Next::Unfinished => break Closing::Closed,
             Next::Draining => {
                 // Told to go, gracefully: what it has sent is still taken and answered, and
                 // the connection closes once the last stream ends — or when time is up.
@@ -511,17 +546,6 @@ async fn drive<S, R, F, B, D>(
     drop(queue);
     match closing {
         Closing::Closed => {}
-        // Idle for its keep-alive time: told to go, gracefully — a request already on its
-        // way is still taken — and given its closing time to finish before the socket goes
-        // regardless.
-        Closing::Idle => {
-            connection.graceful_shutdown();
-            if let Ok(Some(why)) =
-                tokio::time::timeout(settings.closing, closed(connection, &account)).await
-            {
-                cut(why);
-            }
-        }
         Closing::Abrupt(reason) => {
             connection.abrupt_shutdown(reason);
             if let Ok(Some(why)) =
@@ -554,11 +578,9 @@ fn give_back<T>(cx: &mut std::task::Context<'_>, turn: &mut Turn) -> Poll<T> {
     Poll::Pending
 }
 
-/// Polls a connection told to go until it has closed, a turn's decoding at a time: what its
-/// client still sends is read, as it may finish streams, but no more of it in one turn than
-/// in any other. It is charged what h2 holds as it goes, as it was while it served, and goes
-/// at once, saying why, if it is closed to make room or owes its client more replies than a
-/// healthy one leaves owed, for then its client is not reading (03 §9).
+/// Polls a connection closed at once until its socket has taken the GOAWAY saying why: h2
+/// reads nothing more of what its client sends. It is charged what h2 holds as it goes, as it
+/// was while it served, and goes without waiting, saying why, if it is closed to make room.
 async fn closed<S>(
     connection: &mut ::h2::server::Connection<S, Outgoing>,
     account: &Account,
@@ -575,13 +597,6 @@ where
         account.settle(connection.received_unreleased() + connection.held());
         if account.is_shed() {
             return Poll::Ready(Some(Cut::Exhausted));
-        }
-        if connection.owed() > crate::received::OWED {
-            return Poll::Ready(Some(Cut::TooManyOwed));
-        }
-        // Its decoding spent, h2 has woken the task for the next turn.
-        if connection.work_left() == 0 {
-            gate::defer();
         }
         Poll::Pending
     })
@@ -640,10 +655,8 @@ type Waiting = (
 
 /// How the accept loop ended, and so how the connection is closed.
 enum Closing {
-    /// It is closed already, or failed.
+    /// It is closed already, or failed, or was told to go and has not finished in time.
     Closed,
-    /// No stream open for its keep-alive time: told to go, gracefully.
-    Idle,
     /// Closed at once, with this reason: out of drain time, too many resets.
     Abrupt(::h2::Reason),
     /// Closed to make room in the worker: at once, waiting on nothing.
@@ -658,16 +671,22 @@ enum Closing {
 enum Quiet {
     /// To give back its buffers (14 §3).
     Release,
-    /// To be told to go.
+    /// To be told to go; told already, to be closed regardless.
     Close,
 }
 
 /// What a connection with no stream open since `since` waits for next, and when: its
 /// buffers go at its release time unless `released` already, and it at its keep-alive
-/// time. A release time no shorter than the keep-alive never comes.
-fn quiet(since: Instant, released: bool, settings: &Settings) -> (Quiet, Instant) {
-    if released || settings.release_after >= settings.keep_alive {
-        (Quiet::Close, since + settings.keep_alive)
+/// time, or at its closing time once `told` to go. A release time no shorter than that
+/// never comes.
+fn quiet(since: Instant, released: bool, told: bool, settings: &Settings) -> (Quiet, Instant) {
+    let close = if told {
+        settings.closing
+    } else {
+        settings.keep_alive
+    };
+    if released || settings.release_after >= close {
+        (Quiet::Close, since + close)
     } else {
         (Quiet::Release, since + settings.release_after)
     }
@@ -678,6 +697,8 @@ enum Next<T> {
     Accepted(T),
     /// No stream open for the keep-alive time.
     Idle,
+    /// Told to go when idle, and no stream open for the closing time since.
+    Unfinished,
     /// Too many of its streams reset before their answer.
     Resetting,
     /// Too many of its streams refused for its stream limit.
@@ -1346,12 +1367,17 @@ mod tests {
         };
         let since = Instant::now();
         assert_eq!(
-            quiet(since, false, &settings),
+            quiet(since, false, false, &settings),
             (Quiet::Release, since + Duration::from_secs(1))
         );
         assert_eq!(
-            quiet(since, true, &settings),
+            quiet(since, true, false, &settings),
             (Quiet::Close, since + Duration::from_secs(30))
+        );
+        // Told, it is closed at its closing time.
+        assert_eq!(
+            quiet(since, true, true, &settings),
+            (Quiet::Close, since + settings.closing)
         );
     }
 
@@ -1366,7 +1392,7 @@ mod tests {
                 ..Settings::default()
             };
             assert_eq!(
-                quiet(since, false, &settings),
+                quiet(since, false, false, &settings),
                 (Quiet::Close, since + Duration::from_secs(30))
             );
         }
@@ -1453,6 +1479,170 @@ mod tests {
                     assert!(held <= 16, "round {round}: {held} held after its time");
                 }
             }
+        });
+    }
+
+    /// A connection with no stream open told to go after two seconds, and closed a second
+    /// after that, for the tests of what crosses the two.
+    fn soon_told_to_go() -> Settings {
+        Settings {
+            keep_alive: Duration::from_secs(2),
+            closing: Duration::from_secs(1),
+            ..Settings::default()
+        }
+    }
+
+    /// A client's request sent before it heard its idle connection told to go is answered,
+    /// however long that takes: the closing time runs only while no stream is open. The
+    /// client's answer to the PING sent with the GOAWAY then has it told the last stream
+    /// taken, and the connection closed (RFC 9113 §6.8).
+    #[test]
+    fn a_request_crossing_an_idle_connections_goaway_is_answered() {
+        use crate::h2_peer::{self, Peer, code, flag, kind};
+        locally_paused(async {
+            let settings = soon_told_to_go();
+            let (near, far) = wire();
+            served(near, settings, move |_, _| async move {
+                tokio::time::sleep(settings.closing * 5).await;
+                Answered::Map(Response::new(Full::new(Bytes::from_static(b"late"))))
+            });
+            let mut peer = Peer::open_as_client(far, &[]).await;
+            peer.send(&h2_peer::settings_ack()).await;
+            let (told, _) = peer.until(|frame| frame.kind == kind::GOAWAY).await;
+            assert_eq!(told.goaway(), (0x7fff_ffff, code::NO_ERROR));
+            let (ping, _) = peer.until(|frame| frame.kind == kind::PING).await;
+
+            peer.send(&h2_peer::headers(1, h2_peer::request("GET", "/"), true))
+                .await;
+            let mut ack = ping;
+            ack.flags |= flag::ACK;
+            peer.send(&ack).await;
+            let rest = peer.rest().await;
+            let last = rest.iter().find(|frame| frame.kind == kind::GOAWAY);
+            assert_eq!(
+                last.map(h2_peer::Frame::goaway),
+                Some((1, code::NO_ERROR)),
+                "{rest:?}"
+            );
+            let answer: Vec<_> = rest
+                .iter()
+                .filter(|frame| frame.stream == 1 && frame.kind == kind::DATA)
+                .collect();
+            assert!(
+                answer.len() == 1
+                    && answer[0].payload == b"late"
+                    && answer[0].has(flag::END_STREAM),
+                "{rest:?}"
+            );
+        });
+    }
+
+    /// A client told to go that never answers the PING is closed once its closing time has
+    /// passed with no stream open: counted from the last one's end, if one came meanwhile.
+    #[test]
+    fn a_connection_told_to_go_is_closed_its_closing_time_after_its_last_stream() {
+        use crate::h2_peer::{self, Peer, flag, kind};
+        locally_paused(async {
+            let settings = soon_told_to_go();
+            for crossing in [false, true] {
+                let (near, far) = wire();
+                served(near, settings, move |_, _| async move {
+                    tokio::time::sleep(settings.closing * 5).await;
+                    Answered::Map(Response::new(Full::new(Bytes::new())))
+                });
+                let mut peer = Peer::open_as_client(far, &[]).await;
+                peer.send(&h2_peer::settings_ack()).await;
+                peer.until(|frame| frame.kind == kind::GOAWAY).await;
+                if crossing {
+                    peer.send(&h2_peer::headers(1, h2_peer::request("GET", "/"), true))
+                        .await;
+                    peer.until(|frame| frame.stream == 1 && frame.has(flag::END_STREAM))
+                        .await;
+                }
+                let quiet = Instant::now();
+                let _rest = peer.rest().await;
+                let took = quiet.elapsed();
+                assert!(
+                    took >= settings.closing && took < settings.closing * 2,
+                    "closed {took:?} after, a request crossing: {crossing}"
+                );
+            }
+        });
+    }
+
+    /// Serves one GET's answer of `ANSWER` bytes, whole in h2 at once and its stream's task
+    /// done, to a client that gives it all the room it wants, on a pipe of a frame or so.
+    async fn staged_answer(settings: Settings) -> crate::h2_peer::Peer<tokio::io::DuplexStream> {
+        use crate::h2_peer::{self, Peer, setting};
+        let (near, far) = tokio::io::duplex(16 * 1024);
+        served(near, settings, |_, _| async {
+            Answered::Map(Response::new(Full::new(Bytes::from(vec![0u8; ANSWER]))))
+        });
+        let mut peer = Peer::open_as_client(far, &[(setting::INITIAL_WINDOW_SIZE, 16 << 20)]).await;
+        peer.send(&h2_peer::settings_ack()).await;
+        peer.send(&h2_peer::window_update(0, 16 << 20)).await;
+        peer.send(&h2_peer::headers(1, h2_peer::request("GET", "/"), true))
+            .await;
+        peer
+    }
+
+    /// Within a stream's send buffer, so that its task ends with nearly all of it unsent.
+    const ANSWER: usize = 20 * 16 * 1024;
+
+    /// A connection is not idle while its client is still taking an answer, though the
+    /// stream's task ended when h2 took the last of it: a slow client gets its answer whole,
+    /// and the keep-alive clock starts once it has gone.
+    #[test]
+    fn an_answer_a_client_is_slow_to_take_keeps_its_connection() {
+        use crate::h2_peer::{flag, kind};
+        locally_paused(async {
+            let settings = soon_told_to_go();
+            let mut peer = staged_answer(settings).await;
+            let mut taken = 0;
+            let started = Instant::now();
+            loop {
+                let frame = peer.next().await;
+                assert_ne!(frame.kind, kind::GOAWAY, "told to go {taken} bytes in");
+                if frame.kind == kind::DATA {
+                    taken += frame.payload.len();
+                    if frame.has(flag::END_STREAM) {
+                        break;
+                    }
+                    tokio::time::sleep(settings.keep_alive / 2).await;
+                }
+            }
+            assert_eq!(taken, ANSWER);
+            assert!(started.elapsed() > settings.keep_alive * 5, "not slow");
+            // The last of it left for the pipe while the client waited to read what was before.
+            let ended = Instant::now();
+            peer.until(|frame| frame.kind == kind::GOAWAY).await;
+            let took = ended.elapsed();
+            assert!(
+                took >= settings.keep_alive / 4 && took <= settings.keep_alive,
+                "told to go {took:?} after the last of it"
+            );
+        });
+    }
+
+    /// A client that takes nothing more of its answer is told to go, and closed, as an idle
+    /// one is: what h2 holds for it is not kept for ever.
+    #[test]
+    fn a_client_that_stops_taking_its_answer_is_closed() {
+        use tokio::io::AsyncReadExt;
+        locally_paused(async {
+            let settings = soon_told_to_go();
+            let peer = staged_answer(settings).await;
+            tokio::time::sleep((settings.keep_alive + settings.closing) * 2).await;
+            // Cut wherever the socket was, so not read as frames.
+            let mut rest = Vec::new();
+            within(peer.into_inner().read_to_end(&mut rest))
+                .await
+                .unwrap();
+            assert!(
+                (1..ANSWER / 2).contains(&rest.len()),
+                "{} bytes came",
+                rest.len()
+            );
         });
     }
 
