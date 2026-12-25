@@ -1,0 +1,67 @@
+# An application that keeps its sessions in memory, each client kept on the pod that has
+# its session. kind/discovery.sh applies this file as it is, scales it up and rolls it out
+# while clients ask, and checks what the README says of it.
+#
+# agnhost stands in for the application: it answers /hostname with the name of its pod.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: cart, namespace: shop }
+spec:
+  replicas: 3
+  selector: { matchLabels: { app: cart } }
+  template:
+    metadata: { labels: { app: cart } }
+    spec:
+      # Longer than the preStop below and the application's own stopping, or it is killed.
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: cart
+          image: registry.k8s.io/e2e-test-images/agnhost:2.56@sha256:352a050380078cb2a1c246357a0dfa2fcf243ee416b92ff28b44a01d1b4b0294
+          args: ["netexec", "--http-port=8080"]
+          ports: [{ name: http, containerPort: 8080 }]
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - test ! -e /tmp/finishing && wget -q -O /dev/null http://127.0.0.1:8080/healthz
+            periodSeconds: 1
+            timeoutSeconds: 3
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              exec:
+                # A pod told to stop goes on serving the clients it has while they finish,
+                # here 20 seconds; then it says it is not ready, which sends them to other
+                # pods; and stops only once they have gone, a few seconds after.
+                command: ["sh", "-c", "sleep 20; touch /tmp/finishing; sleep 10"]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: cart, namespace: shop }
+spec:
+  selector: { app: cart }
+  ports: [{ name: http, port: 80, targetPort: http }]
+---
+# Every client kept on its pod, by a cookie of the Service's own until its browser's
+# session ends.
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: cart, namespace: shop }
+spec:
+  targetRefs: [{ group: "", kind: Service, name: cart }]
+  sessionPersistence:
+    cookie: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: cart, namespace: shop }
+spec:
+  ingressClassName: edge.web
+  rules:
+    - host: cart.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: cart, port: { name: http } } }
