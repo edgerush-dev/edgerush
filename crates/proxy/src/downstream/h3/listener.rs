@@ -246,8 +246,9 @@ pub(crate) struct Common {
     /// Connections not yet through their handshake, on any of them: what the Retry
     /// threshold is held to, a worker's (16 §6).
     pub(crate) handshakes: Cell<usize>,
-    /// A connection was closed to make room, and its driver has not yet ended: until it
-    /// has, nobody else is closed, and no Initial and no request is taken (16 §6).
+    /// A connection was closed to make room, and its driver has not yet ended, as it does
+    /// once its CONNECTION_CLOSE is sent: until it has, nobody else is closed, and no
+    /// Initial and no request is taken (16 §6).
     pub(crate) closing: Cell<bool>,
     /// What connections closed to make room are still charged once their drivers have
     /// ended, until the last thing holding each lets go of it: room to come, which a

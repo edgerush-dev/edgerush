@@ -1090,6 +1090,54 @@ fn a_shortage_while_one_is_closing_closes_nobody_else() {
     });
 }
 
+/// How long a connection closed to make room keeps the worker from taking anyone is not its
+/// client's to choose: it goes once its CONNECTION_CLOSE is sent, not after a closing period
+/// of three PTOs, which a client that is slow to acknowledge makes as long as it likes
+/// (16 §6).
+#[test]
+fn a_slow_client_closed_to_make_room_goes_at_once() {
+    use crate::downstream::h3::connection::short_by;
+    locally(async {
+        let storage = Storage::new(4 << 20);
+        let settings = Settings::default();
+        // An upload is never read, so that quiche holds it.
+        let server = serving_in(settings, storage, |request, interim| -> Answering {
+            if request.method() == http::Method::POST {
+                return Box::pin(std::future::pending());
+            }
+            Box::pin(echo(request, interim))
+        })
+        .await;
+        let mut slow = Client::new(server.address, "a.test").await;
+        // Two seconds to acknowledge the server's first flight: a PTO of some seconds.
+        slow.flush().await;
+        slow.hear_for(Duration::from_secs(2)).await;
+        let mut slow = slow.speaking_h3().await;
+        let id = slow.request(&post("/up"), false);
+        slow.body(id, &vec![1; 64 << 10], false).await;
+        slow.until(|_| server.conns().iter().any(|conn| conn.charged() > 0))
+            .await;
+        let rtt = server.connection(|state| state.quic.path_stats().next().unwrap().rtt);
+        assert!(rtt > Duration::from_millis(700), "not slow: {rtt:?}");
+
+        short_by(&server.shared, 1);
+        assert!(server.shared.common.closing.get(), "nobody was closed");
+        let closed = tokio::time::Instant::now();
+        while server.shared.common.closing.get() || !server.conns().is_empty() {
+            assert!(
+                closed.elapsed() < Duration::from_secs(1),
+                "still going, its client's round trip {rtt:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Told why all the same, and the worker takes the next.
+        slow.until(|slow| slow.closed_by_server().is_some()).await;
+        assert_eq!(slow.closed_by_server(), Some((true, code::EXCESSIVE_LOAD)));
+        let mut next = Client::connect(server.address, "a.test").await;
+        assert_eq!(next.get("a.test", "/").await.final_status(), Some("200"));
+    });
+}
+
 /// Where no connection's charge, with the room left, could make the room the worker is
 /// short of, the shortage is held elsewhere and nobody is closed; one that could is closed
 /// (16 §6).

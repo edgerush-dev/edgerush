@@ -274,6 +274,13 @@ pub(crate) async fn drive<R, F, B, D, G>(
                 if conn.with(|state| state.quic.is_closed()) {
                     return Poll::Ready(());
                 }
+                // One closed to make room goes as soon as its CONNECTION_CLOSE has: the
+                // worker takes nobody until it has gone. quiche's closing period, three
+                // PTOs, is as long as its client is slow to acknowledge, and nothing would
+                // come of it: quiche drops what comes in it and says no more (16 §6).
+                if conn.is_shed() && driving.unsent.is_empty() {
+                    return Poll::Ready(());
+                }
             }
             // What the socket had no room for goes once it has.
             if !driving.unsent.is_empty() && room.as_mut().poll(cx).is_ready() {

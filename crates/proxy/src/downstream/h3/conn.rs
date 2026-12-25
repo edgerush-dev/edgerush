@@ -295,7 +295,7 @@ impl Conn {
 
     /// Closes the connection so that the worker has room for the rest. It keeps its charge
     /// until it goes, for closing it frees nothing: what quiche holds for it goes only with
-    /// the connection, after its closing period.
+    /// the connection, whose driver ends once its CONNECTION_CLOSE is sent.
     pub(crate) fn shed(&self) {
         self.shed.set(true);
         self.with(|state| {
