@@ -1434,6 +1434,18 @@ async fn recording_udp(
     test: &str,
     yaml: impl FnOnce(&str) -> String,
 ) -> (Recording, tokio::task::JoinHandle<()>) {
+    recording_udp_on(test, yaml, |proxy, limits| {
+        Worker::with_deadlines(proxy, limits, SHORT)
+    })
+    .await
+}
+
+/// The same, on the worker `made` makes.
+async fn recording_udp_on(
+    test: &str,
+    yaml: impl FnOnce(&str) -> String,
+    made: impl FnOnce(Arc<Proxy>, H1Limits) -> Rc<Worker>,
+) -> (Recording, tokio::task::JoinHandle<()>) {
     let directory = scratch(test);
     let path = directory.join("access.log");
     let logs = format!(
@@ -1446,7 +1458,7 @@ async fn recording_udp(
         ..H1Limits::default()
     };
     let proxy = Proxy::new(compile(&config).unwrap(), NonZeroUsize::MIN).unwrap();
-    let worker = Worker::with_deadlines(Arc::new(proxy), limits, SHORT);
+    let worker = made(Arc::new(proxy), limits);
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let front = socket.local_addr().unwrap();
     let serving = tokio::task::spawn_local(Rc::clone(&worker).serve_udp(0, socket).unwrap());
@@ -1558,6 +1570,42 @@ async fn a_udp_session_ended_on_its_answer_is_logged_as_answered() {
             // Not kept for its idle bound of a second.
             let lasted = record["duration_ms"].as_f64().unwrap();
             assert!(lasted < 900.0, "{record}");
+        })
+        .await;
+}
+
+/// A session displaced by a new client writes no record, so that a flood does not flood the
+/// log: the metrics count it (24 §6). The one that took its place writes its own.
+#[tokio::test]
+async fn a_displaced_session_is_counted_and_not_logged() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let backend = silent.local_addr().unwrap();
+            let loads = Loads::new(1, 100, None, 1);
+            assert!(loads.bound_udp(1));
+            let (logged, _serving) = recording_udp_on(
+                "udp-displaced",
+                |logs| udp_logging("{ upstream: up, weight: 1 }", backend, logs),
+                |proxy, limits| Worker::at(proxy, limits, 0, loads),
+            )
+            .await;
+            let clients = [&b"displaced"[..], b"kept"];
+            let mut open = Vec::new();
+            for datagram in clients {
+                let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                client.send_to(datagram, logged.front).await.unwrap();
+                within(silent.recv_from(&mut [0; 16])).await.unwrap();
+                open.push(client);
+            }
+            let counted =
+                "edgerush_listener_udp_sessions_total{listener=\"dns\",outcome=\"displaced\"} 1\n";
+            assert!(logged.worker.proxy().metrics().contains(counted));
+            let records = logged.records(1).await;
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!(records[0]["reason"], "idle", "{}", records[0]);
+            assert_eq!(records[0]["bytes_in"], 4, "{}", records[0]);
         })
         .await;
 }

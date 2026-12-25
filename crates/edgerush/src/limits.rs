@@ -236,6 +236,61 @@ pub(crate) fn described_sockets(memory: Memory, stat: Option<&Path>) -> String {
     }
 }
 
+/// The local ports the kernel gives out in this network namespace, which UDP sessions hold
+/// one each of ([24 §7](../../../docs/24-udp-proxying.md)): its range, IPv4's and IPv6's
+/// alike, less those reserved within it. None where it cannot be read, as off Linux.
+pub(crate) fn local_ports() -> Option<usize> {
+    let read = |name| std::fs::read_to_string(Path::new("/proc/sys/net/ipv4").join(name)).ok();
+    // A kernel that does not say what is reserved is taken to reserve nothing.
+    let reserved = read("ip_local_reserved_ports").unwrap_or_default();
+    ports_of(&read("ip_local_port_range")?, &reserved)
+}
+
+/// How many ports `range`, as `ip_local_port_range` says it (two numbers, both within),
+/// leaves of what `reserved`, as `ip_local_reserved_ports` says it (numbers and ranges
+/// between commas), keeps out of it. None for a range that is not one.
+fn ports_of(range: &str, reserved: &str) -> Option<usize> {
+    let mut ends = range.split_whitespace().map(str::parse::<u16>);
+    let (Some(Ok(low)), Some(Ok(high)), None) = (ends.next(), ends.next(), ends.next()) else {
+        return None;
+    };
+    if low > high {
+        return None;
+    }
+    // The kernel says them in order, each once, joined where they touch.
+    let kept: usize = reserved
+        .trim()
+        .split(',')
+        .filter_map(|part| {
+            let (from, to) = part.split_once('-').unwrap_or((part, part));
+            let from = from.parse::<u16>().ok()?.max(low);
+            let to = to.parse::<u16>().ok()?.min(high);
+            (from <= to).then(|| usize::from(to - from) + 1)
+        })
+        .sum();
+    Some((usize::from(high - low) + 1).saturating_sub(kept))
+}
+
+/// How many UDP sessions the workers may hold together, of `ports` local ports: all but a
+/// sixteenth, and never none. The kernel looks for a free port by trying them, which costs
+/// a new session twice what it does in an empty range with fifteen sixteenths held, and two
+/// hundred times with every one; and what is left is what the resolver asks its questions
+/// from.
+pub(crate) fn udp_sessions(ports: usize) -> usize {
+    (ports - ports / 16).max(1)
+}
+
+/// What the start says of the UDP sessions there may be, of `ports` local ports.
+pub(crate) fn described_udp_sessions(ports: Option<usize>) -> String {
+    match ports {
+        Some(ports) => format!(
+            "UDP sessions: at most {} together, of {ports} local ports",
+            udp_sessions(ports)
+        ),
+        None => "UDP sessions: bounded as connections alone, the local ports not read".to_owned(),
+    }
+}
+
 /// How many connections a worker may hold, which limit set it, and how much memory they
 /// may be charged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,6 +484,49 @@ mod tests {
         let there =
             edgerush_control_service::memory_limit::memory_stat().filter(|stat| stat.exists());
         assert_eq!(pod_sockets(limited(512 * MIB)), there);
+    }
+
+    /// The local ports are the range's, both ends within, less those reserved in it.
+    #[test]
+    fn the_local_ports_are_the_range_less_those_reserved() {
+        assert_eq!(ports_of("32768\t60999\n", "\n"), Some(28_232));
+        assert_eq!(
+            ports_of("32768\t60999\n", "40000,50000-50009\n"),
+            Some(28_221)
+        );
+        assert_eq!(
+            ports_of("1000 1999", "80,990-1009,1990-2100,9000"),
+            Some(980),
+            "only what is reserved within it counts"
+        );
+        assert_eq!(ports_of("5000 5000", "5000"), Some(0));
+        for bad in ["", "32768", "60999 32768", "1 2 3", "a b", "1 70000"] {
+            assert_eq!(ports_of(bad, ""), None, "{bad:?}");
+        }
+    }
+
+    /// The sessions leave a sixteenth of the ports, and are never none.
+    #[test]
+    fn udp_sessions_leave_a_sixteenth_of_the_local_ports() {
+        assert_eq!(udp_sessions(28_232), 26_468);
+        assert_eq!(udp_sessions(16), 15);
+        assert_eq!(udp_sessions(1), 1);
+        assert_eq!(udp_sessions(0), 1);
+        assert_eq!(
+            described_udp_sessions(Some(28_232)),
+            "UDP sessions: at most 26468 together, of 28232 local ports"
+        );
+        assert_eq!(
+            described_udp_sessions(None),
+            "UDP sessions: bounded as connections alone, the local ports not read"
+        );
+    }
+
+    /// Linux says its range wherever this runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_local_ports_are_read_from_the_kernel() {
+        assert!(local_ports().is_some_and(|ports| ports > 0));
     }
 
     /// The pod's socket memory is read only under a memory limit, and the start says whether

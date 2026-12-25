@@ -9,7 +9,8 @@
 //! the two: a datagram either way that its socket has no room for is dropped (24 §4).
 //!
 //! A session ends idle, refused — its endpoint's ICMP port unreachable, seen on its
-//! socket's next send or read, which sets the endpoint aside — or drained; each end is
+//! socket's next send or read, which sets the endpoint aside — drained, or, never answered,
+//! displaced by a new client that found no room; each end is
 //! counted and, where the listener logs, writes the session's one record (24 §3, §6).
 //!
 //! A session is routed once, when it is made, by a key of its listener, route and upstream
@@ -337,16 +338,38 @@ impl Listening {
             let datagram = buffer.get(..len).unwrap_or_default();
             let mut sessions = self.sessions.borrow_mut();
             let opened = match route {
-                Some(route) => sessions
-                    .arrived(client, now, &route.backends, random, |backend| {
-                        self.open(worker, &snapshot, &route.name, backend, client)
-                    })
-                    .map_err(|unmade| match unmade {
-                        Unmade::NoBackend => Dropped::InvalidBackend,
-                        Unmade::NoRoom => Dropped::NoRoom,
-                        Unmade::Draining => Dropped::Draining,
-                        Unmade::Unopened(why) => why,
-                    }),
+                Some(route) => {
+                    let mut place = None;
+                    loop {
+                        let given = place.take();
+                        let unmade = match sessions.arrived_in(
+                            given,
+                            client,
+                            now,
+                            &route.backends,
+                            random,
+                            |backend| self.open(worker, &snapshot, &route.name, backend, client),
+                        ) {
+                            Ok(session) => break Ok(session),
+                            Err(unmade) => unmade,
+                        };
+                        break Err(match unmade {
+                            Unmade::NoBackend => Dropped::InvalidBackend,
+                            Unmade::NoRoom => {
+                                // The place of a session never answered, if there is one: with
+                                // it, this is not asked again.
+                                if let Some((displaced, held)) = sessions.displace() {
+                                    self.finish(worker, displaced, SessionEnd::Displaced);
+                                    place = held;
+                                    continue;
+                                }
+                                Dropped::NoRoom
+                            }
+                            Unmade::Draining => Dropped::Draining,
+                            Unmade::Unopened(why) => why,
+                        });
+                    }
+                }
                 // Nothing to make a session by: a client that has one is carried on, until
                 // the drain the reload that took its route away started ends it.
                 None => {
@@ -557,7 +580,7 @@ impl Listening {
                 // counts toward its end where its listener expects answers (24 §3), sent on
                 // to the client or not.
                 let mut sessions = self.sessions.borrow_mut();
-                let answered = sessions.heard(&client, now).is_some_and(|session| {
+                let answered = sessions.answer(&client, now).is_some_and(|session| {
                     if sent && let Some(record) = &mut session.value_mut().record {
                         record.passed(0, len);
                     }
@@ -706,13 +729,17 @@ impl Listening {
         session
     }
 
-    /// A session ended `how`: counted, and its record written. Dropped here, which closes
-    /// its socket, ends its task and gives its room back.
+    /// A session ended `how`: counted, and its record written, but for one displaced: a
+    /// flood displaces a session a datagram, and would have the log lose other listeners'
+    /// records with it (24 §6). Dropped here, which closes its socket, ends its task and
+    /// gives its room back.
     fn finish(&self, worker: &Worker, mut session: Session<Held>, how: SessionEnd) {
         if let Some(counters) = worker.proxy.metrics.listener(self.slot) {
             counters.session(how);
         }
-        if let Some(record) = session.value_mut().record.take() {
+        if how != SessionEnd::Displaced
+            && let Some(record) = session.value_mut().record.take()
+        {
             record.session_ended(worker, how);
         }
     }

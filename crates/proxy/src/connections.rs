@@ -39,6 +39,12 @@
 //! client, so neither is ever placed elsewhere; without room an Initial, or a new client's
 //! datagram, is dropped, and the client sends it again.
 //!
+//! A UDP session holds a local port of its own too, and the pod has only so many: so where
+//! the range they come from can be read, the sessions of every worker together are bounded
+//! under it ([`Loads::bound_udp`]), and shared between the `udp` listeners as connections
+//! are between all of them ([24 §7](../../../docs/24-udp-proxying.md)). Refused here, a new
+//! client costs next to nothing; refused by the kernel, a search of the whole range.
+//!
 //! What waits in the kernel's backlog is paid for from the same memory: a connection there
 //! holds its receive buffer, 32 KiB at first in a data plane's pod, as a connection costs.
 //! So each of a worker's TCP listening sockets is given a backlog that follows the room its
@@ -194,6 +200,70 @@ pub struct Loads {
     /// The pod's socket memory, where it is counted: under a memory limit, from the
     /// cgroup's `memory.stat` (03 §9).
     sockets: OnceLock<PodSockets>,
+    /// The UDP sessions, for the local ports they hold.
+    udp: UdpSessions,
+}
+
+/// The UDP sessions every worker holds, counted for the local ports they take (24 §7).
+#[derive(Debug)]
+struct UdpSessions {
+    /// How many there may be; no bound until one is given ([`Loads::bound_udp`]).
+    most: OnceLock<usize>,
+    held: AtomicUsize,
+    /// By listener's slot, how many it holds.
+    by_listener: Vec<AtomicUsize>,
+    /// How many listeners hold any.
+    holding: AtomicUsize,
+    /// By listener's slot, whether it is a `udp` listener, and how many are.
+    listeners: Vec<AtomicBool>,
+    listening: AtomicUsize,
+}
+
+impl UdpSessions {
+    fn new(listeners: usize) -> Self {
+        Self {
+            most: OnceLock::new(),
+            held: AtomicUsize::new(0),
+            by_listener: (0..listeners).map(|_| AtomicUsize::new(0)).collect(),
+            holding: AtomicUsize::new(0),
+            listeners: (0..listeners).map(|_| AtomicBool::new(false)).collect(),
+            listening: AtomicUsize::new(0),
+        }
+    }
+
+    /// Whether `listener` may hold another: none past the bound, nor past its fair share
+    /// once seven eighths of it are held.
+    fn has_room(&self, listener: usize) -> bool {
+        let Some(most) = self.most.get().copied() else {
+            return true;
+        };
+        let held = self.held.load(Ordering::Relaxed);
+        let holds = self
+            .by_listener
+            .get(listener)
+            .map_or(0, |holds| holds.load(Ordering::Relaxed));
+        let holding = self.holding.load(Ordering::Relaxed);
+        let alone = self.listening.load(Ordering::Relaxed) < 2;
+        held < most && !over_share(most, held, holds, holding, alone)
+    }
+
+    fn taken(&self, listener: usize) {
+        self.held.fetch_add(1, Ordering::Relaxed);
+        if let Some(own) = self.by_listener.get(listener)
+            && own.fetch_add(1, Ordering::Relaxed) == 0
+        {
+            self.holding.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn given_back(&self, listener: usize) {
+        self.held.fetch_sub(1, Ordering::Relaxed);
+        if let Some(own) = self.by_listener.get(listener)
+            && own.fetch_sub(1, Ordering::Relaxed) == 1
+        {
+            self.holding.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Loads {
@@ -228,7 +298,24 @@ impl Loads {
             backlogs: counted(workers),
             backlog_changed: (0..workers).map(|_| Notify::new()).collect(),
             sockets: OnceLock::new(),
+            udp: UdpSessions::new(listeners),
         })
+    }
+
+    /// Has the workers hold at most `sessions` UDP sessions together, for the local ports
+    /// there are (24 §7). Only once: says whether it is the bound from now on.
+    pub fn bound_udp(&self, sessions: usize) -> bool {
+        self.udp.most.set(sessions).is_ok()
+    }
+
+    /// The listener whose slot is `slot` is a `udp` listener from now on, and has a share
+    /// of the UDP sessions.
+    pub fn udp_listener_added(&self, slot: usize) {
+        if let Some(udp) = self.udp.listeners.get(slot)
+            && !udp.swap(true, Ordering::Relaxed)
+        {
+            self.udp.listening.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Has the workers count the pod's socket memory as the cgroup's `memory.stat`, `stat`,
@@ -275,6 +362,11 @@ impl Loads {
         let _was = self
             .listening
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        if let Some(udp) = self.udp.listeners.get(slot)
+            && udp.swap(false, Ordering::Relaxed)
+        {
+            self.udp.listening.fetch_sub(1, Ordering::Relaxed);
+        }
         if let Some(tcp) = self.tcp.get(slot)
             && tcp.swap(false, Ordering::Relaxed)
         {
@@ -532,11 +624,14 @@ impl Loads {
     /// Counts a connection of `kind` on `listener` as `worker`'s, if the worker has room for
     /// it and the listener is not at its share: for what is not accepted from a TCP
     /// listener — a WebSocket carried for an HTTP/2 or HTTP/3 client, an HTTP/3 connection,
-    /// a UDP session. None when there is no room, as there would be no accepting.
+    /// a UDP session, which needs room among those too. None when there is no room, as there
+    /// would be no accepting.
     #[must_use]
     pub fn take(self: &Arc<Self>, worker: usize, listener: usize, kind: Kind) -> Option<Held> {
-        (self.fits(worker, kind) && self.listener_has_room(listener))
-            .then(|| self.hold_kind(worker, listener, kind))
+        (self.fits(worker, kind)
+            && self.listener_has_room(listener)
+            && (kind != Kind::Udp || self.udp.has_room(listener)))
+        .then(|| self.hold_kind(worker, listener, kind))
     }
 
     /// Counts a TCP connection on `listener` as `worker`'s, without looking at the others.
@@ -547,11 +642,10 @@ impl Loads {
 
     /// Counts a connection of `kind` on `listener` as `worker`'s.
     fn hold_kind(self: &Arc<Self>, worker: usize, listener: usize, kind: Kind) -> Held {
-        let cost = if self.memory.is_some() {
-            kind.cost()
-        } else {
-            0
-        };
+        let cost = self.charged_for(kind);
+        if kind == Kind::Udp {
+            self.udp.taken(listener);
+        }
         if let Some(held) = self.held.get(worker) {
             held.fetch_add(1, Ordering::Relaxed);
         }
@@ -575,7 +669,17 @@ impl Loads {
             loads: Arc::clone(self),
             worker,
             listener,
-            cost,
+            kind,
+        }
+    }
+
+    /// What a connection of `kind` is charged of its worker's memory: nothing without a
+    /// limit.
+    fn charged_for(&self, kind: Kind) -> usize {
+        if self.memory.is_some() {
+            kind.cost()
+        } else {
+            0
         }
     }
 
@@ -606,8 +710,8 @@ pub struct Held {
     loads: Arc<Loads>,
     worker: usize,
     listener: usize,
-    /// What it is charged of its worker's memory: nothing without a limit.
-    cost: usize,
+    /// What it is, for what it is charged and counted as.
+    kind: Kind,
 }
 
 impl Held {
@@ -621,7 +725,10 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         let loads = &self.loads;
-        let cost = self.cost;
+        let cost = loads.charged_for(self.kind);
+        if self.kind == Kind::Udp {
+            loads.udp.given_back(self.listener);
+        }
         if let Some(own) = loads.by_listener.get(self.listener)
             && own.fetch_sub(1, Ordering::Relaxed) == 1
         {
@@ -703,6 +810,44 @@ mod tests {
     fn a_worker_that_is_not_there_keeps_what_it_accepts() {
         assert_eq!(least_loaded(&[], 0), 0);
         assert_eq!(least_loaded(&[1, 0], 7), 7);
+    }
+
+    /// UDP sessions are bounded over every worker together, whatever room there is for
+    /// connections, and nothing else is.
+    #[test]
+    fn udp_sessions_are_bounded_over_every_worker() {
+        let loads = Loads::new(2, usize::MAX, None, 1);
+        loads.udp_listener_added(0);
+        assert!(loads.bound_udp(3));
+        assert!(!loads.bound_udp(4), "bounded once");
+        let mut held: Vec<Held> = (0..3)
+            .map(|at| loads.take(at % 2, 0, Kind::Udp).unwrap())
+            .collect();
+        assert!(loads.take(0, 0, Kind::Udp).is_none());
+        assert!(loads.take(1, 0, Kind::Udp).is_none());
+        assert!(loads.take(0, 0, Kind::Tcp).is_some());
+        assert!(loads.take(0, 0, Kind::Quic).is_some());
+        held.pop();
+        assert!(loads.take(0, 0, Kind::Udp).is_some());
+    }
+
+    /// Once seven eighths of the UDP sessions are held, a `udp` listener holding its fair
+    /// share has no room while another has, until it is the only one left.
+    #[test]
+    fn udp_sessions_are_shared_between_udp_listeners() {
+        let loads = Loads::new(1, usize::MAX, None, 3);
+        loads.udp_listener_added(0);
+        loads.udp_listener_added(1);
+        loads.udp_listener_added(1);
+        loads.tcp_listener_added(2);
+        assert!(loads.bound_udp(16));
+        let _flooded: Vec<Held> = (0..14)
+            .map(|_| loads.take(0, 0, Kind::Udp).unwrap())
+            .collect();
+        assert!(loads.take(0, 0, Kind::Udp).is_none(), "past its share");
+        assert!(loads.take(0, 1, Kind::Udp).is_some());
+        loads.listener_removed(1);
+        assert!(loads.take(0, 0, Kind::Udp).is_some(), "the only one left");
     }
 
     #[test]

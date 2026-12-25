@@ -614,8 +614,19 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
             ),
         );
     }
+    // Read as the process starts, as the open files are: a pod's range is set with it.
+    let local_ports = crate::limits::local_ports();
+    let udp_sessions = local_ports.map(crate::limits::udp_sessions);
     // Every worker runs on a thread of its own, which stays for as long as the process.
-    let running = per_core::start(&proxy, sockets, accept, limits, connections, &stopping)?;
+    let running = per_core::start(
+        &proxy,
+        sockets,
+        accept,
+        limits,
+        connections,
+        udp_sessions,
+        &stopping,
+    )?;
     // What the pod's sockets hold past the workers' own charges, under a memory limit: taken
     // up by the workers at their next sweep (03 §9).
     let pod_sockets = crate::limits::pod_sockets(memory);
@@ -666,6 +677,10 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
             "{}",
             crate::limits::described_sockets(memory, pod_sockets.as_deref())
         ),
+    );
+    say(
+        stderr,
+        format_args!("{}", crate::limits::described_udp_sessions(local_ports)),
     );
     let receive_buffer = edgerush_proxy::sockets::receive_buffer();
     if let Some(said) = edgerush_proxy::sockets::described_receive_buffer(receive_buffer) {
@@ -2671,6 +2686,7 @@ upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
             Accept::Balanced,
             H1Limits::default(),
             connections,
+            None,
             &tell,
         )
         .unwrap();
@@ -2743,6 +2759,7 @@ upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
             Accept::Balanced,
             H1Limits::default(),
             connections,
+            None,
             &tell,
         )
         .unwrap();
@@ -2815,6 +2832,7 @@ upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
             Accept::Balanced,
             H1Limits::default(),
             connections,
+            None,
             &tell,
         )
         .unwrap();
