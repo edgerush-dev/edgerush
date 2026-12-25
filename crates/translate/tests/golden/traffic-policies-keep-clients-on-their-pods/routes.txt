@@ -1,0 +1,3 @@
+HTTPRoute shop/web, section http: attached to http (shop.example.com)
+GRPCRoute shop/cart, section http: attached to http (grpc.example.com)
+TCPRoute shop/raw, section tcp: attached to tcp (*)

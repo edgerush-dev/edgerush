@@ -318,6 +318,35 @@ impl fmt::Display for RoutePolicyStatus {
     }
 }
 
+/// What a TrafficPolicy's status is to say of one of its ancestors this data plane serves:
+/// its Gateway, where a route of it sends requests to a target of the policy, or its
+/// IngressClass, where an Ingress of it does ([04 §6](../../../docs/04-control-plane.md)).
+/// Each has conditions of its own, as which clients are kept is not the same of both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrafficPolicyStatus {
+    /// The policy.
+    pub policy: Object,
+    /// The generation it says of.
+    pub generation: i64,
+    /// Its ancestor: the Gateway, or the IngressClass, which has no namespace.
+    pub ancestor: Object,
+    /// Its conditions: `Accepted`.
+    pub conditions: Vec<Condition>,
+}
+
+impl fmt::Display for TrafficPolicyStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            policy,
+            generation,
+            ancestor,
+            conditions: said,
+        } = self;
+        write!(f, "{policy}, generation {generation}, of {ancestor}: ")?;
+        conditions(f, said)
+    }
+}
+
 /// `conditions`, said one after another.
 fn conditions(f: &mut fmt::Formatter<'_>, conditions: &[Condition]) -> fmt::Result {
     for (n, condition) in conditions.iter().enumerate() {

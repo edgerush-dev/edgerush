@@ -8,19 +8,21 @@
 //! DataPlane, and refused only where its limits do not compile; an AuthPolicy alike, but
 //! for what the platform's PlatformDefaults allows of the key sets fetched, and refused
 //! only where an issuer of it cannot be served or may not be fetched from where it says; and
-//! a RoutePolicy, where the data plane would refuse a setting of it. So nothing is said of what hangs on other objects, and nothing answered names one: anyone who can
-//! reach the webhook can send it a review, not only the API server. For the same reason
-//! what is read is untrusted. A review that is not one is an error, which the listener
-//! answers as a bad request; the API server, for its part, then admits the object as it
-//! would through an outage. An error never repeats what it was sent.
+//! a RoutePolicy or a TrafficPolicy, where the data plane would refuse a setting of it. So
+//! nothing is said of what hangs on other objects, and nothing answered names one: anyone who
+//! can reach the webhook can send it a review, not only the API server. For the same reason
+//! what is read is untrusted. A review that is not one is an error, which the listener answers
+//! as a bad request; the API server, for its part, then admits the object as it would through
+//! an outage. An error never repeats what it was sent.
 
 use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use edgerush_planes::route_policy::RoutePolicy;
+use edgerush_planes::traffic_policy::TrafficPolicy;
 use edgerush_translate::key_fetch::KeyFetch;
 use edgerush_translate::{
     Cluster, Plane, auth_policy_refused_alone, policy_refused_alone, route_policy_refused_alone,
-    translate,
+    traffic_policy_refused_alone, translate,
 };
 use k8s_openapi::Resource;
 use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
@@ -52,6 +54,8 @@ pub enum Asked {
     AuthPolicy(Box<AuthPolicy>),
     /// A RoutePolicy, as it is to be made or changed to.
     RoutePolicy(Box<RoutePolicy>),
+    /// A TrafficPolicy, as it is to be made or changed to.
+    TrafficPolicy(Box<TrafficPolicy>),
     /// Anything else, or nothing (a deletion carries no object): not the webhook's to judge.
     Other,
 }
@@ -118,7 +122,7 @@ impl GroupVersionKind {
 /// # Errors
 ///
 /// If it is not an `admission.k8s.io/v1` review with a request, or the Ingress,
-/// RateLimitPolicy, AuthPolicy or RoutePolicy it asks about is not one.
+/// RateLimitPolicy, AuthPolicy, RoutePolicy or TrafficPolicy it asks about is not one.
 pub fn read(body: &[u8]) -> Result<Review, ReviewError> {
     let received: Received = serde_json::from_slice(body)?;
     if received.api_version != API_VERSION || received.kind != KIND {
@@ -137,6 +141,9 @@ pub fn read(body: &[u8]) -> Result<Review, ReviewError> {
         }
         Some(object) if request.kind.is::<RoutePolicy>() => {
             Asked::RoutePolicy(Box::new(serde_json::from_value(object)?))
+        }
+        Some(object) if request.kind.is::<TrafficPolicy>() => {
+            Asked::TrafficPolicy(Box::new(serde_json::from_value(object)?))
         }
         _ => Asked::Other,
     };
@@ -195,6 +202,13 @@ pub fn judge_auth_policy(policy: &AuthPolicy, platform: &KeyFetch) -> Option<Str
 #[must_use]
 pub fn judge_route_policy(policy: &RoutePolicy) -> Option<String> {
     route_policy_refused_alone(&policy.spec)
+}
+
+/// Why `policy` is refused, if it is: alone, a setting of it is one the data plane would
+/// refuse. Its targets, and which policy holds each, are for its status to say.
+#[must_use]
+pub fn judge_traffic_policy(policy: &TrafficPolicy) -> Option<String> {
+    traffic_policy_refused_alone(&policy.spec)
 }
 
 /// The answer to the review `uid`: admitted, or refused for the reason given.
@@ -437,6 +451,36 @@ mod tests {
         assert_eq!(
             of(json!({ "contentTypes": ["text/html", "text/html"] })).as_deref(),
             Some("compression content type `text/html` is listed twice")
+        );
+    }
+
+    /// A TrafficPolicy is read, and admitted whatever of its targets is there; and refused,
+    /// with why, where the data plane would refuse its setting.
+    #[test]
+    fn a_traffic_policy_is_refused_only_for_what_the_data_plane_would_refuse() {
+        let kind = json!({ "group": "gateway.edgerush.dev", "version": "v1alpha1", "kind": "TrafficPolicy" });
+        let of = |cookie: Value| {
+            let policy = json!({
+                "apiVersion": "gateway.edgerush.dev/v1alpha1",
+                "kind": "TrafficPolicy",
+                "metadata": { "name": "shop", "namespace": "shop" },
+                "spec": {
+                    "targetRefs": [{
+                        "group": "", "kind": "Service", "name": "shop"
+                    }],
+                    "sessionPersistence": { "cookie": cookie }
+                }
+            });
+            let review = read(&bytes(&review_of(kind.clone(), policy))).unwrap();
+            let Asked::TrafficPolicy(policy) = review.asked else {
+                panic!("not read as a TrafficPolicy: {:?}", review.asked);
+            };
+            judge_traffic_policy(&policy)
+        };
+        assert_eq!(of(json!({ "name": "cart" })), None);
+        assert_eq!(
+            of(json!({ "lifetimeType": "Permanent" })).as_deref(),
+            Some("a Permanent cookie needs an absoluteTimeout")
         );
     }
 

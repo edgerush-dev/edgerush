@@ -149,6 +149,41 @@ fn every_policy_s_crd_says_it_is_inherited() {
     }
 }
 
+/// A TrafficPolicy's is labelled as GEP-713 has one that applies to its target alone; the
+/// control plane reads it and writes its status in its watch scope, where the Services it
+/// targets are, and has no right to it in its own namespace beyond that.
+#[test]
+fn a_traffic_policy_is_direct_and_read_where_services_are() {
+    let crd: CustomResourceDefinition =
+        serde_saphyr::from_str(&read("gateway.edgerush.dev_trafficpolicies.yaml")).unwrap();
+    let labels = crd.metadata.labels.unwrap_or_default();
+    let policy = labels.get("gateway.networking.k8s.io/policy");
+    assert_eq!(policy.map(String::as_str), Some("Direct"));
+    let roles: Vec<ClusterRole> = serde_saphyr::from_multiple(&read("roles.yaml")).unwrap();
+    let mut granted = Vec::new();
+    for role in roles {
+        for rule in role.rules.unwrap_or_default() {
+            for resource in rule.resources.unwrap_or_default() {
+                if resource.starts_with("trafficpolicies") {
+                    let name = role.metadata.name.clone().unwrap_or_default();
+                    granted.push((name, resource, rule.verbs.join(" ")));
+                }
+            }
+        }
+    }
+    let grant = |resource: &str, verbs: &str| {
+        let role = "edgerush-control-plane".to_owned();
+        (role, resource.to_owned(), verbs.to_owned())
+    };
+    assert_eq!(
+        granted,
+        [
+            grant("trafficpolicies", "list watch"),
+            grant("trafficpolicies/status", "update"),
+        ]
+    );
+}
+
 #[test]
 fn the_control_plane_reads_policies_and_writes_their_status_alone() {
     for kind in ["ratelimitpolicies", "authpolicies", "routepolicies"] {

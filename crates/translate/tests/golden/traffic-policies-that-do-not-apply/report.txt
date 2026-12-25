@@ -1,0 +1,10 @@
+TrafficPolicy shop/a: keeps no client of Ingress shop/by-address, which reaches Service shop/a by its cluster IP
+TrafficPolicy shop/a: keeps no client of Service shop/a on shop.example.com: its cookie `cart` is that of Service shop/b there too, and each overwrites the other's
+TrafficPolicy shop/b: keeps no client of Service shop/b on shop.example.com: its cookie `cart` is that of Service shop/a there too, and each overwrites the other's
+TrafficPolicy shop/full: the Services it targets have none of its settings: its status holds 16 ancestors already, none of them Gateway edge/web or IngressClass edge, so it cannot be implemented there
+TrafficPolicy shop/invalid: the Services it targets have none of its settings: `session_persistence.cookie` is `a b`: not a cookie's name
+TrafficPolicy shop/none-there: applies nothing to Service shop/gone: it is not there
+TrafficPolicy shop/none-there: none of its targets is there, so it applies nothing and has no status
+TrafficPolicy shop/some-there: applies nothing to Service shop/gone: it is not there
+TrafficPolicy shop/younger: its sessionPersistence applies nothing to Service shop/twice: TrafficPolicy shop/older states it there, and is older
+TrafficPolicy shop/after-invalid: its sessionPersistence applies nothing to Service shop/invalid: TrafficPolicy shop/invalid states it there, and is older

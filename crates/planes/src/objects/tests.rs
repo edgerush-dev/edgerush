@@ -466,7 +466,8 @@ fn a_webhook_is_registered_only_once_its_authority_s_bundle_is_published() {
             "payments.ingresses.gateway.edgerush.dev",
             "payments.ratelimitpolicies.gateway.edgerush.dev",
             "payments.authpolicies.gateway.edgerush.dev",
-            "payments.routepolicies.gateway.edgerush.dev"
+            "payments.routepolicies.gateway.edgerush.dev",
+            "payments.trafficpolicies.gateway.edgerush.dev"
         ]
     );
     for (webhook, (group, version, resource)) in webhooks.iter().zip([
@@ -474,6 +475,7 @@ fn a_webhook_is_registered_only_once_its_authority_s_bundle_is_published() {
         ("gateway.edgerush.dev", "v1alpha1", "ratelimitpolicies"),
         ("gateway.edgerush.dev", "v1alpha1", "authpolicies"),
         ("gateway.edgerush.dev", "v1alpha1", "routepolicies"),
+        ("gateway.edgerush.dev", "v1alpha1", "trafficpolicies"),
     ]) {
         a_webhook_reviewing(webhook, group, version, resource);
     }

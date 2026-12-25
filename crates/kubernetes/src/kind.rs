@@ -25,6 +25,7 @@ use edgerush_planes::data_plane::DataPlane;
 use edgerush_planes::platform_defaults::PlatformDefaults;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use edgerush_planes::route_policy::RoutePolicy;
+use edgerush_planes::traffic_policy::TrafficPolicy;
 use k8s_openapi::api::admissionregistration::v1::ValidatingWebhookConfiguration;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
@@ -222,6 +223,10 @@ impl Kind for AuthPolicy {
 }
 
 impl Kind for RoutePolicy {
+    const NAMESPACED: bool = true;
+}
+
+impl Kind for TrafficPolicy {
     const NAMESPACED: bool = true;
 }
 

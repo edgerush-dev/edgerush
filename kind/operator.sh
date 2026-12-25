@@ -81,8 +81,8 @@
 #     a webhook of its own, one whose limits do admitted; an AuthPolicy of an issuer that
 #     cannot be served refused with why by a webhook of its own, one whose can admitted,
 #     and one whose key set is fetched from a host PlatformDefaults `default` leaves off
-#     its list refused with why, one on it admitted; a RoutePolicy admitted, judged by a
-#     webhook of its own; the webhook turned
+#     its list refused with why, one on it admitted; a RoutePolicy and a TrafficPolicy
+#     admitted, each judged by a webhook of its own; the webhook turned
 #     off, the registration and the listener gone, that Ingress and that policy admitted,
 #     the Ingress judged by the control plane alone; on again and the ControlPlane deleted,
 #     the registration gone;
@@ -183,11 +183,13 @@ k apply --server-side -f "$install/gateway.edgerush.dev_controlplanes.yaml" \
     -f "$install/gateway.edgerush.dev_ratelimitpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_authpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_routepolicies.yaml" \
+    -f "$install/gateway.edgerush.dev_trafficpolicies.yaml" \
     -f "$install/roles.yaml" -f "$install/admission.yaml" >/dev/null
 k wait --for condition=Established --timeout=60s \
     crd/controlplanes.gateway.edgerush.dev crd/dataplanes.gateway.edgerush.dev \
     crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev \
-    crd/routepolicies.gateway.edgerush.dev >/dev/null
+    crd/routepolicies.gateway.edgerush.dev \
+    crd/trafficpolicies.gateway.edgerush.dev >/dev/null
 k apply --server-side -f "$install/operator.yaml" >/dev/null
 k -n edgerush-system rollout status deploy/edgerush-operator --timeout=120s >/dev/null ||
     fail "the operator never ran"
@@ -1233,6 +1235,20 @@ spec:
 EOF
 ) || fail "a RoutePolicy was refused: $admitted"
 pass "a RoutePolicy is admitted, a webhook of its own registered"
+
+# A TrafficPolicy likewise, as its CRD refuses all that its webhook would.
+[ "$(k get validatingwebhookconfiguration -o jsonpath='{.items[*].webhooks[?(@.name=="hooked.trafficpolicies.gateway.edgerush.dev")].rules[0].resources[0]}')" = trafficpolicies ] ||
+    fail "no webhook is registered for TrafficPolicies"
+admitted=$(k -n hooked apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: cart }
+spec:
+  targetRefs: [{ group: "", kind: Service, name: cart }]
+  sessionPersistence: { cookie: {} }
+EOF
+) || fail "a TrafficPolicy was refused: $admitted"
+pass "a TrafficPolicy is admitted, a webhook of its own registered"
 
 # An AuthPolicy whose issuer's key set is fetched from `$1`, judged by the platform's list.
 fetched_policy() {

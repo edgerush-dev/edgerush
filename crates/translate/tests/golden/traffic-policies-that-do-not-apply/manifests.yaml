@@ -1,0 +1,242 @@
+# TrafficPolicies that apply nothing, or keep not every client: of two on one Service, the
+# younger, its other target its own still; one the data plane would refuse, a younger one
+# on its Service in vain all the same; one whose status has no room for this data plane,
+# and one of as many ancestors, this IngressClass among them, which applies as ever; one
+# of a Service not there beside one that is; one of none there, with no status to say so;
+# and one no route reaches, of which nothing is said. Two Services of one cookie on one
+# hostname are both served, their policies saying that neither keeps its clients there,
+# but not one whose cookie is for another path; and an Ingress that reaches a Service by
+# its cluster IP has none of its clients kept.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: edgerush }
+spec:
+  controllerName: edgerush.dev/gateway-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: web, namespace: edge }
+spec:
+  gatewayClassName: edgerush
+  listeners:
+    - { name: http, port: 8080, protocol: HTTP, allowedRoutes: { namespaces: { from: All } } }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: web, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: http }]
+  hostnames: [shop.example.com]
+  rules:
+    - matches: [{ path: { value: /a } }]
+      backendRefs: [{ name: a, port: 80 }]
+    - matches: [{ path: { value: /apart } }]
+      backendRefs: [{ name: apart, port: 80 }]
+    - matches: [{ path: { value: /b } }]
+      backendRefs: [{ name: b, port: 80 }]
+    - matches: [{ path: { value: /full } }]
+      backendRefs: [{ name: full, port: 80 }]
+    - matches: [{ path: { value: /invalid } }]
+      backendRefs: [{ name: invalid, port: 80 }]
+    - matches: [{ path: { value: /room } }]
+      backendRefs: [{ name: room, port: 80 }]
+    - matches: [{ path: { value: /second } }]
+      backendRefs: [{ name: second, port: 80 }]
+    - matches: [{ path: { value: /third } }]
+      backendRefs: [{ name: third, port: 80 }]
+    - matches: [{ path: { value: /twice } }]
+      backendRefs: [{ name: twice, port: 80 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: by-address
+  namespace: shop
+  annotations: { gateway.edgerush.dev/service-upstream: "true" }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: address.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: a, port: { name: http } } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: a, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: apart, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: b, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: full, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: invalid, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: room, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: second, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: third, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: twice, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: unreached, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: a, namespace: shop, generation: 1, creationTimestamp: "2026-01-01T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: a }]
+  sessionPersistence: { cookie: { name: cart } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: apart, namespace: shop, generation: 1, creationTimestamp: "2026-01-02T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: apart }]
+  sessionPersistence: { cookie: { name: cart, path: /apart } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: b, namespace: shop, generation: 1, creationTimestamp: "2026-01-03T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: b }]
+  sessionPersistence: { cookie: { name: cart } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: full, namespace: shop, generation: 1, creationTimestamp: "2026-01-04T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: full }]
+  sessionPersistence: { cookie: {} }
+status:
+  ancestors:
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-0 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-1 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-2 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-3 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-4 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-5 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-6 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-7 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-8 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-9 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-10 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-11 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-12 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-13 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-14 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-15 }, controllerName: example.com/other, conditions: [] }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: invalid, namespace: shop, generation: 1, creationTimestamp: "2026-01-05T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: invalid }]
+  sessionPersistence: { cookie: { name: 'a b' } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: none-there, namespace: shop, generation: 1, creationTimestamp: "2026-01-06T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: gone }]
+  sessionPersistence: { cookie: {} }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: older, namespace: shop, generation: 1, creationTimestamp: "2026-01-07T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: twice }]
+  sessionPersistence: { cookie: { name: older } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: room, namespace: shop, generation: 1, creationTimestamp: "2026-01-08T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: room }]
+  sessionPersistence: { cookie: { name: room } }
+status:
+  ancestors:
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-0 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-1 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-2 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-3 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-4 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-5 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-6 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-7 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-8 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-9 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-10 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-11 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-12 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-13 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-14 }, controllerName: example.com/other, conditions: [] }
+    - { ancestorRef: { group: networking.k8s.io, kind: IngressClass, name: edge }, controllerName: edgerush.dev/gateway-controller, conditions: [] }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: some-there, namespace: shop, generation: 1, creationTimestamp: "2026-01-09T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: third }, { group: '', kind: Service, name: gone }]
+  sessionPersistence: { cookie: { name: third } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: unreached, namespace: shop, generation: 1, creationTimestamp: "2026-01-10T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: unreached }]
+  sessionPersistence: { cookie: {} }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: younger, namespace: shop, generation: 1, creationTimestamp: "2026-01-11T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: twice }, { group: '', kind: Service, name: second }]
+  sessionPersistence: { cookie: { name: younger } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: after-invalid, namespace: shop, generation: 1, creationTimestamp: "2026-01-12T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: invalid }]
+  sessionPersistence: { cookie: {} }
