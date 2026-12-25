@@ -2156,6 +2156,7 @@ fn what_is_said_of_a_status_names_the_ingress_and_its_addresses() {
     let refused = edgerush_kubernetes::ApiError::Answered {
         code: 403,
         message: "forbidden".to_owned(),
+        retry_after: None,
     };
     let not = said(&addresses[..1], Err(&refused));
     assert!(

@@ -49,9 +49,9 @@ pub trait Kind:
     /// Whether its objects are a namespace's, rather than the cluster's.
     const NAMESPACED: bool;
 
-    /// The most objects a list's page asks for: few enough that a page of the largest
-    /// objects of the kind there can be is no larger than
-    /// [`MOST_PAGE_BYTES`](crate::MOST_PAGE_BYTES).
+    /// The most objects a list's page asks for. A page that turns out larger than
+    /// [`MOST_PAGE_BYTES`](crate::MOST_PAGE_BYTES) has [`follow`](crate::follow()) ask for
+    /// fewer, so this need only suit the kind's usual objects.
     const PAGE: u32 = 500;
 
     /// The objects the API server is asked to send alone, as a field selector, if not all.

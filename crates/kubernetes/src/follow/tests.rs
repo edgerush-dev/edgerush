@@ -2,6 +2,7 @@ use super::*;
 use crate::Timing;
 use crate::testing::*;
 use bytes::Bytes;
+use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -251,4 +252,102 @@ fn waits_double_to_the_most_each_between_half_and_all() {
     }
     waits.failed = 0;
     assert!(waits.next() <= retry.first);
+}
+
+/// The limits lists asked `fake` for, in order, and whether each went on from a token.
+fn limits(fake: &Fake) -> Vec<(String, bool)> {
+    fake.seen()
+        .iter()
+        .filter_map(|seen| {
+            let (_, query) = seen.path.split_once("?limit=")?;
+            let limit = query.split('&').next().unwrap_or_default();
+            Some((limit.to_owned(), query.contains("&continue=")))
+        })
+        .collect()
+}
+
+/// A page larger than one may be.
+fn oversized() -> Answer {
+    Answer {
+        status: 200,
+        chunks: vec![Bytes::from(vec![b' '; 1 << 20]); (crate::MOST_PAGE_BYTES >> 20) + 1],
+        pause: Duration::ZERO,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_with_a_page_too_large_is_begun_again_in_smaller_ones() {
+    let fake = Fake::start(&["127.0.0.1"], |path| {
+        if path.contains("watch=true") {
+            open()
+        } else if !path.contains("&continue=") {
+            page("7", Some("more"), &[slice("web-1", 3)])
+        } else if path.contains("limit=500&") {
+            oversized()
+        } else {
+            page("7", None, &[slice("web-2", 4)])
+        }
+    })
+    .await;
+    let (mut published, failures, _task) = followed(&fake, "oversized");
+    let slices = next(&mut published).await;
+    assert_eq!(names(&slices), ["web-1", "web-2"]);
+    let asked = |limit: &str, on: bool| (limit.to_owned(), on);
+    assert_eq!(
+        limits(&fake),
+        [
+            asked("500", false),
+            asked("500", true),
+            asked("250", false),
+            asked("250", true)
+        ]
+    );
+    assert!(matches!(
+        failures.lock().unwrap()[..],
+        [Failure::Api(ApiError::TooLarge(..))]
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_of_one_object_is_the_smallest_asked_for() {
+    let fake = Fake::start(&["127.0.0.1"], |_| oversized()).await;
+    let api = fake.client(&token("smallest", "secret"), Timing::default());
+    let (out, _published) = watch::channel(Arc::new(Listed::<Secret>::default()));
+    let scope = Scope::Namespace("shop".to_owned());
+    let following = follow(&api, &scope, QUICK, out, |_| {});
+    let seen = async {
+        while limits(&fake).len() < 6 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            () = following => {}
+            () = seen => {}
+        }
+    })
+    .await
+    .expect("not asked again");
+    let limits: Vec<String> = limits(&fake).into_iter().map(|(limit, _)| limit).collect();
+    assert_eq!(limits[..6], ["12", "6", "3", "1", "1", "1"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_api_server_too_busy_is_left_as_long_as_it_asks() {
+    let lists = AtomicUsize::new(0);
+    let fake = Fake::start(&["127.0.0.1"], move |path| {
+        if path.contains("watch=true") {
+            open()
+        } else if lists.fetch_add(1, Ordering::SeqCst) == 0 {
+            status(429)
+        } else {
+            page("7", None, &[slice("web-1", 3)])
+        }
+    })
+    .await;
+    let begun = tokio::time::Instant::now();
+    let (mut published, _failures, _task) = followed(&fake, "busy");
+    next(&mut published).await;
+    // The second it asks for, where the follow's own wait is at most 10 ms.
+    assert!(begun.elapsed() >= Duration::from_secs(1));
 }

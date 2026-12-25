@@ -11,7 +11,7 @@ use boring::pkey::PKey;
 use boring::ssl::{AlpnError, SslAcceptor, SslMethod, select_next_proto};
 use boring::x509::X509;
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_TYPE};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -86,6 +86,15 @@ impl Fake {
         names: &[&str],
         answers: impl Fn(&str, &str) -> Answer + Send + Sync + 'static,
     ) -> Self {
+        Self::start_with_streams(names, 250, answers).await
+    }
+
+    /// As [`Fake::start_by_method`], each connection allowed `streams` streams open at once.
+    pub async fn start_with_streams(
+        names: &[&str],
+        streams: u32,
+        answers: impl Fn(&str, &str) -> Answer + Send + Sync + 'static,
+    ) -> Self {
         let certificate = edgerush_certificates::testing::certificate(names);
         let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
         acceptor
@@ -118,7 +127,11 @@ impl Fake {
                     let Ok(secured) = tokio_boring::accept(&acceptor, socket).await else {
                         return;
                     };
-                    let mut connection = h2::server::handshake(secured).await.unwrap();
+                    let mut connection = h2::server::Builder::new()
+                        .max_concurrent_streams(streams)
+                        .handshake::<_, Bytes>(secured)
+                        .await
+                        .unwrap();
                     while let Some(Ok((request, mut respond))) = connection.accept().await {
                         let path = request.uri().path_and_query().unwrap().to_string();
                         let header = |name| {
@@ -161,10 +174,12 @@ impl Fake {
                                 seen.body = String::from_utf8(written).unwrap();
                                 recorded.lock().unwrap().push(seen);
                             }
-                            let head = http::Response::builder()
-                                .status(answer.status)
-                                .body(())
-                                .unwrap();
+                            let mut head = http::Response::builder().status(answer.status);
+                            // As the API server says it while it is too busy.
+                            if answer.status == 429 {
+                                head = head.header(RETRY_AFTER, "1");
+                            }
+                            let head = head.body(()).unwrap();
                             let Ok(mut stream) = respond.send_response(head, false) else {
                                 return;
                             };
