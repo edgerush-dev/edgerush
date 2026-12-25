@@ -475,6 +475,9 @@ crates/memory      what data takes in memory (`edgerush-memory`), worked out fro
                    sizes, for counts that follow real memory; pure, no I/O
 crates/operator    the operator (`edgerush-operator`): ControlPlanes and DataPlanes turned into
                    what runs them, and kept so
+crates/otlp        OpenTelemetry's trace export over gRPC (`edgerush-otlp`): a sampled request's
+                   spans written as the bytes a collector is sent, and its answer read; pure, no
+                   I/O
 crates/planes      EdgeRush's own kinds (`edgerush-planes`), ControlPlane, DataPlane,
                    PlatformDefaults and the policies: the CRDs,
                    ClusterRoles and admission policy the install ships in its `install/`, the

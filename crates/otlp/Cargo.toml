@@ -1,0 +1,33 @@
+[package]
+name = "edgerush-otlp"
+description = "OpenTelemetry's trace export over gRPC: the spans a data plane sends a collector, and the collector's answer read"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The protocol's messages as prost has them, for the tests and the benchmark to hold what is
+# written by hand to. Never for the binary.
+reference = []
+
+[dependencies]
+# An IP address written as text without the formatting machinery, as an access-log record's.
+edgerush-telemetry.workspace = true
+# The collector's answer.
+prost.workspace = true
+
+[dev-dependencies]
+iai-callgrind.workspace = true
+# The benchmarks run on the binary's allocator, as a data plane does.
+mimalloc.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "span"
+harness = false
+required-features = ["reference"]
+
+[lints]
+workspace = true

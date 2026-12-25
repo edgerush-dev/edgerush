@@ -55,6 +55,7 @@ edgerush-gateway-api = { path = "crates/gateway-api" }
 edgerush-jwt = { path = "crates/jwt" }
 edgerush-key-fetch = { path = "crates/key-fetch" }
 edgerush-operator = { path = "crates/operator" }
+edgerush-otlp = { path = "crates/otlp" }
 edgerush-filters = { path = "crates/filters" }
 edgerush-planes = { path = "crates/planes" }
 edgerush-protection = { path = "crates/protection" }
@@ -153,8 +154,9 @@ base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 # rate-limiting service crate and the config stream's two (`edgerush-control-stream`,
 # whose messages are prost's, and `edgerush-control-service`) may depend on these three,
 # and on prost alone `edgerush-ext-authz`, the messages of Envoy's external authorization
-# protocol (03 §5), sent over the proxy's own HTTP/2 client (the proxy and the control
-# plane reach them through those crates); tower-service is the trait tonic serves through.
+# protocol (03 §5), and `edgerush-otlp`, a trace collector's answer (08 §3), both sent over
+# the proxy's own HTTP/2 client (the proxy and the control plane reach them through those
+# crates); tower-service is the trait tonic serves through.
 prost = "0.14"
 tonic = { version = "0.14", default-features = false, features = ["transport"] }
 tower-service = "0.3"

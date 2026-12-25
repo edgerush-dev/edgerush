@@ -51,12 +51,14 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    fn name(self) -> &'static [u8] {
+    /// Its number, as a record says it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
         match self {
-            Self::Http10 => b"1.0",
-            Self::Http11 => b"1.1",
-            Self::Http2 => b"2",
-            Self::Http3 => b"3",
+            Self::Http10 => "1.0",
+            Self::Http11 => "1.1",
+            Self::Http2 => "2",
+            Self::Http3 => "3",
         }
     }
 }
@@ -150,7 +152,7 @@ impl Record<'_> {
         string(out, self.listener);
         if let Some(client) = self.client {
             out.extend_from_slice(b",\"client\":\"");
-            ip(out, client);
+            address(out, client);
             out.push(b'"');
         }
         if let Some(peer) = self.peer {
@@ -160,7 +162,7 @@ impl Record<'_> {
         }
         if let Some(protocol) = self.protocol {
             out.extend_from_slice(b",\"protocol\":\"");
-            out.extend_from_slice(protocol.name());
+            out.extend_from_slice(protocol.name().as_bytes());
             out.push(b'"');
         }
         optional_string(out, b",\"method\":", self.method);
@@ -453,7 +455,7 @@ fn decimal(out: &mut Vec<u8>, value: u64) {
 }
 
 /// Appends an address as RFC 5952 writes IPv6, and as the standard library writes both.
-fn ip(out: &mut Vec<u8>, ip: IpAddr) {
+pub fn address(out: &mut Vec<u8>, ip: IpAddr) {
     match ip {
         IpAddr::V4(v4) => ipv4(out, v4),
         IpAddr::V6(v6) => ipv6(out, v6),
@@ -916,7 +918,7 @@ mod tests {
         ) {
             for address in [address, IpAddr::V6(Ipv6Addr::from(groups))] {
                 let mut out = Vec::new();
-                ip(&mut out, address);
+                super::address(&mut out, address);
                 prop_assert_eq!(String::from_utf8(out).unwrap(), address.to_string());
             }
         }
