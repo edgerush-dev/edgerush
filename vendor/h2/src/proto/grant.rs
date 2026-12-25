@@ -76,7 +76,7 @@ impl Grant {
 /// names cost nothing and are counted anyway, which errs towards refusing.
 pub(crate) mod held {
     use http::header::{HeaderMap, HeaderName, HeaderValue};
-    use http::{Request, Response, Uri};
+    use http::{Method, Request, Response, Uri};
 
     /// The allocator's own room for one allocation, and what it rounds a small one up by.
     pub(crate) const ALLOCATION: usize = 16;
@@ -103,7 +103,18 @@ pub(crate) mod held {
     }
 
     pub(crate) fn request<B>(request: &Request<B>) -> usize {
-        map(request.headers()) + uri(request.uri())
+        let protocol = request.extensions().get::<crate::ext::Protocol>();
+        map(request.headers())
+            + uri(request.uri())
+            + method(request.method())
+            + pseudo(protocol.map(|protocol| protocol.as_str()))
+    }
+
+    /// Nothing for a method no longer than the longest standard one, which is kept in place;
+    /// `http` keeps a few bytes more so before it allocates, counted here as allocated.
+    pub(crate) fn method(method: &Method) -> usize {
+        let name = method.as_str();
+        pseudo((name.len() > Method::OPTIONS.as_str().len()).then_some(name))
     }
 
     pub(crate) fn response(response: &Response<()>) -> usize {

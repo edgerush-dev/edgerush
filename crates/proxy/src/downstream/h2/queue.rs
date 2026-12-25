@@ -107,6 +107,11 @@ impl Wake for Told {
 }
 
 impl<W, F: Future<Output = ()>> Queue<W, F> {
+    /// What one place takes, whether or not a stream has it: its entry, and room for its
+    /// index among the free ones and in line.
+    const PLACE: usize =
+        std::mem::size_of::<Option<Entry<W, F>>>() + 2 * std::mem::size_of::<usize>();
+
     pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
@@ -189,6 +194,27 @@ impl<W, F: Future<Output = ()>> Queue<W, F> {
             }
         }
         polled
+    }
+
+    /// What the queue holds beside what its streams do: places for as many as it has had at
+    /// once, kept as they leave until it is [released](Self::release).
+    pub(crate) fn held(&self) -> usize {
+        self.entries.capacity() * Self::PLACE
+    }
+
+    /// Gives back its places, if no stream is in it. A waker a stream left behind finds
+    /// nothing at its place, as it may already.
+    pub(crate) fn release(&mut self) {
+        if self.free.len() < self.entries.len() {
+            return;
+        }
+        self.entries = Vec::new();
+        self.free = Vec::new();
+        *self
+            .ready
+            .list
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = VecDeque::new();
     }
 
     fn leave(&mut self, index: usize) {
@@ -382,6 +408,48 @@ mod tests {
         wakers.borrow()[0].wake_by_ref();
         assert_eq!(queue.run(Waker::noop(), 10, &mut make), 1);
         assert_eq!(*polled.borrow(), [0, 1, 1]);
+    }
+
+    /// A queue holds places for the streams it has had, and gives them back only once none is
+    /// in it; a waker left behind by one of them then wakes nothing, and the next stream is
+    /// run as ever.
+    #[test]
+    fn an_empty_queue_gives_its_places_back() {
+        let open = Rc::new(Cell::new(false));
+        let wakers: Rc<RefCell<Vec<Waker>>> = Rc::default();
+        let (opened, keeping) = (Rc::clone(&open), Rc::clone(&wakers));
+        let mut make = move |_: usize| {
+            let (opened, keeping) = (Rc::clone(&opened), Rc::clone(&keeping));
+            Some(std::future::poll_fn(move |cx| {
+                keeping.borrow_mut().push(cx.waker().clone());
+                if opened.get() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }))
+        };
+        let mut queue = Queue::new();
+        assert_eq!(queue.held(), 0);
+        for name in 0..10 {
+            queue.push(name);
+        }
+        queue.run(Waker::noop(), 10, &mut make);
+        let held = queue.held();
+        assert!(held >= 10 * std::mem::size_of::<usize>(), "{held} held");
+        queue.release();
+        assert_eq!(queue.held(), held, "places given back under their streams");
+        open.set(true);
+        let woken: Vec<Waker> = wakers.borrow().clone();
+        woken.iter().for_each(Waker::wake_by_ref);
+        assert_eq!(queue.run(Waker::noop(), 20, &mut make), 10);
+        assert_eq!(queue.held(), held, "places given back unasked");
+        queue.release();
+        assert_eq!(queue.held(), 0);
+        woken.iter().for_each(Waker::wake_by_ref);
+        assert_eq!(queue.run(Waker::noop(), 20, &mut make), 0);
+        queue.push(10);
+        assert_eq!(queue.run(Waker::noop(), 20, &mut make), 1);
     }
 
     /// A stream answered without a future — refused for want of storage — leaves at once,

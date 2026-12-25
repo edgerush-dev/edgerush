@@ -94,6 +94,10 @@ struct HeaderBlock {
     /// Precomputed size of all of our header fields, for perf reasons
     field_size: usize,
 
+    /// EdgeRush: the size of what was decoded past the limit and not kept, so that the list
+    /// measures the same however its block is cut into frames (15 §3).
+    discarded_size: usize,
+
     /// Set to true if decoding went over the max header list size.
     is_over_size: bool,
 
@@ -128,6 +132,7 @@ impl Headers {
             stream_dep: None,
             header_block: HeaderBlock {
                 field_size: calculate_headermap_size(&fields),
+                discarded_size: 0,
                 fields,
                 is_over_size: false,
                 is_over_grant: false,
@@ -146,6 +151,7 @@ impl Headers {
             stream_dep: None,
             header_block: HeaderBlock {
                 field_size: calculate_headermap_size(&fields),
+                discarded_size: 0,
                 fields,
                 is_over_size: false,
                 is_over_grant: false,
@@ -213,6 +219,7 @@ impl Headers {
             header_block: HeaderBlock {
                 fields: HeaderMap::new(),
                 field_size: 0,
+                discarded_size: 0,
                 is_over_size: false,
                 is_over_grant: false,
                 pseudo: Pseudo::default(),
@@ -390,6 +397,7 @@ impl PushPromise {
             flags: PushPromiseFlag::default(),
             header_block: HeaderBlock {
                 field_size: calculate_headermap_size(&fields),
+                discarded_size: 0,
                 fields,
                 is_over_size: false,
                 is_over_grant: false,
@@ -483,6 +491,7 @@ impl PushPromise {
             header_block: HeaderBlock {
                 fields: HeaderMap::new(),
                 field_size: 0,
+                discarded_size: 0,
                 is_over_size: false,
                 is_over_grant: false,
                 pseudo: Pseudo::default(),
@@ -908,6 +917,7 @@ impl HeaderBlock {
         use crate::proto::grant::held;
         let pseudo = &self.pseudo;
         held::map(&self.fields)
+            + pseudo.method.as_ref().map_or(0, held::method)
             + held::pseudo(pseudo.scheme.as_deref())
             + held::pseudo(pseudo.authority.as_deref())
             + held::pseudo(pseudo.path.as_deref())
@@ -955,13 +965,16 @@ impl HeaderBlock {
                     malformed = true;
                 } else {
                     let __val = $val;
-                    headers_size +=
+                    let header_size =
                         decoded_header_size(stringify!($field).len() + 1, __val.as_str().len());
+                    headers_size += header_size;
                     if check_size!().is_break() {
                         return ControlFlow::Break(());
                     }
                     if !self.is_over_size {
                         self.pseudo.$field = Some(__val);
+                    } else {
+                        self.discarded_size += header_size;
                     }
                 }
             }};
@@ -1018,6 +1031,8 @@ impl HeaderBlock {
                                 // instead of panicking on the 24,577th unique header.
                                 self.is_over_size = true;
                             }
+                        } else {
+                            self.discarded_size += header_size;
                         }
                     }
                 }
@@ -1068,6 +1083,8 @@ impl HeaderBlock {
 
     /// Calculates the size of the currently decoded header list.
     ///
+    /// EdgeRush: `:protocol` and what was not kept included.
+    ///
     /// According to http://httpwg.org/specs/rfc7540.html#SETTINGS_MAX_HEADER_LIST_SIZE
     ///
     /// > The value is based on the uncompressed size of header fields,
@@ -1089,7 +1106,9 @@ impl HeaderBlock {
             + pseudo_size!(status)
             + pseudo_size!(authority)
             + pseudo_size!(path)
+            + pseudo_size!(protocol)
             + self.field_size
+            + self.discarded_size
     }
 }
 

@@ -63,8 +63,8 @@ pub(crate) struct Settings {
     /// How long a connection may stay with no stream open before it is told to go.
     pub(crate) keep_alive: Duration,
     /// How long a connection stays with no stream open before it gives back the buffers
-    /// h2 reads, writes and decodes header blocks in, some 28 KiB, to make them again when
-    /// a stream comes (14 §3). Not at once: a client asking one request at a time would
+    /// h2 reads, writes and decodes header blocks in, some 28 KiB, and its streams' places
+    /// in its queue, to make them again when a stream comes (14 §3). Not at once: a client asking one request at a time would
     /// pay for three allocations a request, and a read more.
     pub(crate) release_after: Duration,
     /// How long a connection told to go has to finish before it is closed regardless.
@@ -352,6 +352,7 @@ async fn drive<S, R, F, B, D>(
                         Quiet::Close => return Poll::Ready(Next::Idle),
                         Quiet::Release => {
                             connection.release_buffers();
+                            queue.release();
                             released = true;
                             idle.as_mut()
                                 .reset(quiet(idle_since, released, &settings).1);
@@ -371,7 +372,7 @@ async fn drive<S, R, F, B, D>(
                 && let Some(stream) = connection.accept_decoded()
             {
                 handed = account.split(::h2::server::head_held(&stream.0));
-                account.settle(connection.received_unreleased() + connection.held());
+                account.settle(connection.received_unreleased() + connection.held() + queue.held());
                 turn.accepts -= 1;
                 return Poll::Ready(Next::Accepted(Some(Ok(stream))));
             }
@@ -399,15 +400,15 @@ async fn drive<S, R, F, B, D>(
             // The grant joins the connection's charge, and a head h2 hands over leaves it for
             // its stream's, never let go of between the two; then the connection is charged
             // what h2 holds — uploads not yet read, its streams' places, heads waiting to be
-            // taken, a header block half put together — and what the grant did not pay for
-            // goes back. A connection closed to make room for others goes now.
+            // taken, a header block half put together — and what its queue does, and what the
+            // grant did not pay for goes back. A connection closed to make room for others goes now.
             if let Some(grant) = grant {
                 account.absorb(grant);
             }
             if let Poll::Ready(Some(Ok((request, _)))) = &accepted {
                 handed = account.split(::h2::server::head_held(request));
             }
-            account.settle(connection.received_unreleased() + connection.held());
+            account.settle(connection.received_unreleased() + connection.held() + queue.held());
             // Something refused for want of room the worker did not have — not for want of
             // what a full grant gives a poll, which the next poll gets afresh — makes the
             // worker short by what it wanted.
@@ -491,7 +492,14 @@ async fn drive<S, R, F, B, D>(
             Ok(charge) => {
                 #[cfg(test)]
                 TAKEN.set(TAKEN.get() + 1);
+                let places = queue.held();
                 queue.push((request, send, Open::new(&streams), charge));
+                // The room it added is charged before the stream's first turn asks for more.
+                if queue.held() > places {
+                    account.settle(
+                        connection.received_unreleased() + connection.held() + queue.held(),
+                    );
+                }
             }
             Err(_) => refuse(request, send, &storage, &*date, &refused),
         }
@@ -713,9 +721,9 @@ fn send_interim(responder: &mut Responder, interim: &Interim) {
     }
 }
 
-/// What a stream costs the worker besides its future and its head: its place in the
-/// connection's queue and the box its future is made in — some 130 bytes on x86-64 — rounded
-/// up, with the allocator's own room.
+/// What a stream costs the worker besides its future, its head and its place in the
+/// connection's queue, which the connection is charged for: the waker that puts it back in
+/// line and the box its future is made in, rounded up, with the allocator's own room.
 const TASK: usize = 256;
 
 /// What an answer allocates beside its future and the request's head, and nothing else
@@ -1370,6 +1378,53 @@ mod tests {
                     assert!(held <= 16, "round {round}: {held} held after its time");
                 }
             }
+        });
+    }
+
+    /// The places a burst of streams took in the connection's queue are charged to it for as
+    /// long as they are kept, after the streams have gone, and given back with its buffers
+    /// once it is quiet.
+    #[test]
+    fn a_quiet_connection_gives_its_queues_places_back() {
+        locally_paused(async {
+            let storage = Storage::new(crate::storage::LIMIT);
+            let settings = Settings {
+                release_after: Duration::from_secs(10),
+                keep_alive: LONG,
+                ..Settings::default()
+            };
+            let gate = Rc::new(tokio::sync::Semaphore::new(0));
+            let asked = Rc::new(Cell::new(0));
+            let (opening, asking) = (Rc::clone(&gate), Rc::clone(&asked));
+            let (mut send, _told) = charged_with(settings, &storage, move |_, _| {
+                let opening = Rc::clone(&opening);
+                asking.set(asking.get() + 1);
+                async move {
+                    opening.acquire().await.unwrap().forget();
+                    Answered::Map(Response::new(Full::new(Bytes::new())))
+                }
+            })
+            .await;
+            let mut answers = Vec::new();
+            for _ in 0..100 {
+                send = within(send.ready()).await.unwrap();
+                answers.push(send.send_request(get(), true).unwrap().0);
+            }
+            // All in the queue at once, before any is answered.
+            until_held(&storage, |_| asked.get() == 100).await;
+            gate.add_permits(100);
+            for answer in answers {
+                assert_eq!(within(answer).await.unwrap().status(), StatusCode::OK);
+            }
+            let kept = settled(&storage).await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let released = settled(&storage).await;
+            let places = 100 * std::mem::size_of::<Waiting>();
+            assert!(
+                kept >= released + places,
+                "{kept} charged after a hundred streams, {released} once quiet: \
+                 their places are {places}"
+            );
         });
     }
 

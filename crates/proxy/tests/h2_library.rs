@@ -976,6 +976,49 @@ async fn a_header_list_past_its_limit_is_answered_431_and_far_past_it_closes() {
     assert_eq!(goaway.goaway().1, code::ENHANCE_YOUR_CALM);
 }
 
+/// A header list is measured whole, however its block is cut into frames: h2 as published
+/// measured again from the fields it had kept as each CONTINUATION came, forgetting those past
+/// the limit, so that a list closed for its size in one frame was answered 431 in several.
+#[tokio::test]
+async fn a_header_list_is_measured_the_same_in_one_frame_or_several() {
+    // By RFC 9113's measure, 58 bytes a field, against a limit of 4,096: 100 fields are past
+    // it and 400 past four times it.
+    for (fields, closes) in [(100, false), (400, true)] {
+        let names: Vec<String> = (0..fields).map(|n| format!("x-{n:04}")).collect();
+        let many: Vec<(&str, &str)> = names
+            .iter()
+            .map(|name| (name.as_str(), "vvvvvvvvvvvvvvvvvvvv"))
+            .collect();
+        let block = request_then(&h2_peer::block(&many));
+        for frames in [1, 4] {
+            let mut builder = server::Builder::new();
+            builder.max_header_list_size(4096);
+            let (connection, mut peer, _) = server_with(&builder, true).await;
+            let _server = serve(connection, Serve::Hold);
+            let pieces: Vec<&[u8]> = block.chunks(block.len().div_ceil(frames)).collect();
+            for (at, piece) in pieces.iter().enumerate() {
+                let (kind, first) = match at {
+                    0 => (kind::HEADERS, flag::END_STREAM),
+                    _ => (kind::CONTINUATION, 0),
+                };
+                let last = if at + 1 == pieces.len() {
+                    flag::END_HEADERS
+                } else {
+                    0
+                };
+                peer.send_if_open(&Frame::new(kind, first | last, 1, piece.to_vec()))
+                    .await;
+            }
+            let sent = peer.settled().await;
+            assert_eq!(
+                goaway_in(&sent).map(|(_, code)| code),
+                closes.then_some(code::ENHANCE_YOUR_CALM),
+                "{fields} fields in {frames} frames"
+            );
+        }
+    }
+}
+
 /// CONTINUATION without end: the count of frames in one header block is bounded — here
 /// five, the floor, since the list limit is under one frame — and one more closes the
 /// connection. The frames go back to back: nothing, not even a PING, may come between the
@@ -1965,6 +2008,60 @@ async fn a_requests_trailers_with_a_pseudo_field_are_reset() {
     );
 }
 
+/// Trailers past the header list limit are refused whole: h2 as published kept the fields it
+/// had room for and handed those over as if they were all, so that a `grpc-status` after them
+/// was lost with nothing to say so. An answer's fail its body.
+#[tokio::test]
+async fn an_answers_trailers_past_the_header_list_limit_are_refused() {
+    let mut builder = client::Builder::new();
+    builder.max_header_list_size(4096);
+    let (mut client, mut peer, _) = client_with(&builder, &[]).await;
+    let answered = open(&mut client.send);
+    opened(&mut peer, 1).await;
+    peer.send(&h2_peer::headers(1, h2_peer::response(200), false))
+        .await;
+    let large = "a".repeat(5000);
+    peer.send(&h2_peer::headers(
+        1,
+        h2_peer::block(&[("x-first", "1"), ("x-large", &large), ("grpc-status", "13")]),
+        true,
+    ))
+    .await;
+    let mut body = within(answered).await.unwrap().into_body();
+    let read = within(body.trailers()).await;
+    assert_eq!(
+        read.map_err(|error| error.reason()).err(),
+        Some(Some(Reason::PROTOCOL_ERROR))
+    );
+}
+
+/// The same for a request's: its stream is reset, and the connection goes on.
+#[tokio::test]
+async fn a_requests_trailers_past_the_header_list_limit_are_reset() {
+    let mut builder = server::Builder::new();
+    builder.max_header_list_size(4096);
+    let (connection, mut peer, _) = server_with(&builder, true).await;
+    let mut server = serve(connection, Serve::Hold);
+    request(&mut peer, 1, false).await;
+    let (first, _respond) = server.next().await;
+    let large = "a".repeat(5000);
+    peer.send(&h2_peer::headers(
+        1,
+        h2_peer::block(&[("x-first", "1"), ("x-large", &large)]),
+        true,
+    ))
+    .await;
+    assert_eq!(reset_of(&mut peer, 1).await, code::PROTOCOL_ERROR);
+    let read = within(first.into_body().trailers()).await;
+    assert_eq!(
+        read.map_err(|error| error.reason()).err(),
+        Some(Some(Reason::PROTOCOL_ERROR))
+    );
+    request(&mut peer, 3, true).await;
+    let (next, _) = server.next().await;
+    assert_eq!(next.uri().path(), "/", "the next request is handed over");
+}
+
 /// RFC 9113 §6.8: a GOAWAY applies to the connection, and one with a stream identifier
 /// other than 0 is a connection error PROTOCOL_ERROR. h2 as published took it for a
 /// graceful GOAWAY and answered GOAWAY(NO_ERROR); this copy refuses it (h2's own fix,
@@ -2150,6 +2247,58 @@ async fn a_head_waiting_to_be_accepted_is_held_and_handed_over_with_its_count() 
     let handed = h2::server::head_held(&request);
     assert!(handed >= 20 * 100, "the head said it held {handed}");
     assert_eq!(connection.held(), waiting - handed);
+}
+
+/// A method that is not a standard one, and an extended CONNECT's `:protocol`, are kept as
+/// they came for as long as the request is, up to the header list's limit: both are counted
+/// in what a head holds, as it waits and as it is handed over.
+#[tokio::test]
+async fn a_heads_method_and_protocol_are_held_and_handed_over_with_it() {
+    /// What a head of `fields` holds as it waits to be accepted, and as it is handed over.
+    async fn held(fields: &[(&str, &str)]) -> (usize, usize) {
+        let mut builder = server::Builder::new();
+        builder.enable_connect_protocol();
+        let (mut connection, mut peer, _) = server_with(&builder, true).await;
+        processed(&mut connection, &mut peer).await;
+        let idle = connection.held();
+        peer.send(&h2_peer::headers(1, h2_peer::block(fields), false))
+            .await;
+        processed(&mut connection, &mut peer).await;
+        let waiting = connection.held();
+        let (request, _respond) = within(poll_fn(|cx| connection.poll_accept(cx)))
+            .await
+            .unwrap()
+            .unwrap();
+        let handed = h2::server::head_held(&request);
+        assert_eq!(connection.held(), waiting - handed);
+        (waiting - idle, handed)
+    }
+    let (short, long) = ("M".repeat(100), "M".repeat(5100));
+    let head = |method, protocol| {
+        let mut fields = vec![
+            (":method", method),
+            (":scheme", "http"),
+            (":authority", "example.com"),
+            (":path", "/"),
+        ];
+        fields.extend(protocol);
+        fields
+    };
+    for (what, small, large) in [
+        ("method", head(&short, None), head(&long, None)),
+        (
+            "protocol",
+            head("CONNECT", Some((":protocol", short.as_str()))),
+            head("CONNECT", Some((":protocol", long.as_str()))),
+        ),
+    ] {
+        let (small, large) = (held(&small).await, held(&large).await);
+        assert_eq!(
+            (large.0 - small.0, large.1 - small.1),
+            (5000, 5000),
+            "a {what} 5,000 bytes longer"
+        );
+    }
 }
 
 /// A stream whose head there is no grant to decode is refused with REFUSED_STREAM and

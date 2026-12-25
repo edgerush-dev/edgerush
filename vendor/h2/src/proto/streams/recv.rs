@@ -539,9 +539,16 @@ impl Recv {
             return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
         }
 
+        // EdgeRush: trailers past the header list limit are refused whole. Only those fields
+        // that came before it were kept, and handed over they would pass for all there were.
+        let over_grant = frame.is_over_grant();
+        if frame.is_over_size() && !over_grant {
+            proto_err!(stream: "recv_trailers: trailers are over size; stream={:?};", stream.id);
+            return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
+        }
+
         // EdgeRush: trailers the connection's owner has not reserved for reset their stream
         // rather than be kept (15 §3).
-        let over_grant = frame.is_over_grant();
         let trailers = frame.into_fields();
         let cost = crate::proto::grant::held::map(&trailers) + self.buffer.growth();
         if over_grant || !self.grant.take(cost) {

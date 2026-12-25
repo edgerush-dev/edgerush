@@ -96,7 +96,8 @@ while replies are owed (03 §9), and one allowance, for fuzz builds:
   one write rather than one each.
 - **What an accepted head held can be asked.** `server::head_held` measures a request's
   head as `held` counted it, so that as `accept` hands it over and the count falls by that
-  much, the owner passes that much of its charge on with it.
+  much, the owner passes that much of its charge on with it. Both count a method longer than
+  any standard one and an extended CONNECT's `:protocol`, which the request keeps as they came.
 - **Nothing decoded pins a buffer.** The pseudo-field values kept as they came —
   `:authority`, `:path`, `:protocol`, and a `:scheme` other than `http` or `https`, which
   are static — are copied out of the buffer they were decoded in (`hpack/header.rs`), and
@@ -119,6 +120,14 @@ while replies are owed (03 §9), and one allowance, for fuzz builds:
 - **Trailers with a pseudo-field are malformed** (§8.1). Published h2 dropped them and passed
   the rest of the section on. `recv_trailers` (`proto/streams/recv.rs`) resets the stream,
   on a client and a server alike; a server's reset counts as any malformed request's.
+- **Trailers past the header list limit are refused whole.** Published h2 kept the fields that
+  came before the limit and handed them over as if they were all, so that a `grpc-status`
+  after them was lost unsaid. `recv_trailers` resets the stream with PROTOCOL_ERROR, on a
+  client and a server alike; a server's reset counts as any malformed request's.
+- **A header list is measured whole.** Published h2 measured it again from the fields it had
+  kept as each CONTINUATION came, leaving out `:protocol` and what it had decoded past the
+  limit, so that a list four times the limit closed the connection in one frame and drew a
+  431 in several. `HeaderBlock` (`frame/headers.rs`) keeps the size of what it did not keep.
 - **A connection can read on while it owes its peer replies.** Published h2 wrote a PING's
   ack, a SETTINGS ack and a stream's refusal each before it read another frame, holding
   one of each, and read nothing more while its socket took none; so a peer that stopped
