@@ -1109,9 +1109,12 @@ fn a_slow_client_closed_to_make_room_goes_at_once() {
         })
         .await;
         let mut slow = Client::new(server.address, "a.test").await;
-        // Two seconds to acknowledge the server's first flight: a PTO of some seconds.
+        // A second and a half to acknowledge the server's first flight: a PTO of some
+        // seconds. Not two: the server sends its handshake again at two PTOs of its first
+        // guess, 1.998 s, and an acknowledgement just after that is of the new packet, a
+        // round trip of milliseconds.
         slow.flush().await;
-        slow.hear_for(Duration::from_secs(2)).await;
+        slow.hear_for(Duration::from_millis(1_500)).await;
         let mut slow = slow.speaking_h3().await;
         let id = slow.request(&post("/up"), false);
         slow.body(id, &vec![1; 64 << 10], false).await;
