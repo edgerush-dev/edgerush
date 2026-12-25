@@ -1,0 +1,7 @@
+TrafficPolicy shop/rooms: keeps no client, and hashes no request, of Ingress shop/by-address, which reaches Service shop/rooms by its cluster IP
+TrafficPolicy shop/both-keep: keeps no client of Ingress shop/by-address, which reaches Service shop/both by its cluster IP
+TrafficPolicy shop/both-hash: its sessionPersistence applies nothing to Service shop/both: TrafficPolicy shop/both-keep states it there, and is older
+TrafficPolicy shop/both-hash: hashes no request of Ingress shop/by-address, which reaches Service shop/both by its cluster IP
+TrafficPolicy shop/wrong: the Services it targets have none of its settings: a consistentHash of type Header states what that type reads, and nothing else
+TrafficPolicy shop/wrong-after: its loadBalancing applies nothing to Service shop/wrong: TrafficPolicy shop/wrong states it there, and is older
+TrafficPolicy shop/both-late: its loadBalancing applies nothing to Service shop/both: TrafficPolicy shop/both-hash states it there, and is older

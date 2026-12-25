@@ -1,0 +1,17 @@
+Gateway, generation 0: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener http: HTTPRoute, GRPCRoute, attached 1: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener tcp: TCPRoute, attached 1: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/web, generation 0, parent web section http: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+TCPRoute shop/raw, generation 0, parent web section tcp: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+TrafficPolicy shop/search, generation 1, of Gateway edge/web: Accepted=True/Accepted
+TrafficPolicy shop/search, generation 1, of IngressClass edge: Accepted=True/Accepted
+TrafficPolicy shop/rooms, generation 1, of Gateway edge/web: Accepted=True/Accepted
+TrafficPolicy shop/rooms, generation 1, of IngressClass edge: Accepted=True/Accepted (keeps no client, and hashes no request, of Ingress shop/by-address, which reaches Service shop/rooms by its cluster IP)
+TrafficPolicy shop/both-keep, generation 1, of Gateway edge/web: Accepted=True/Accepted
+TrafficPolicy shop/both-keep, generation 1, of IngressClass edge: Accepted=True/Accepted (keeps no client of Ingress shop/by-address, which reaches Service shop/both by its cluster IP)
+TrafficPolicy shop/both-hash, generation 1, of Gateway edge/web: Accepted=False/Conflicted (its sessionPersistence applies nothing to Service shop/both: TrafficPolicy shop/both-keep states it there, and is older)
+TrafficPolicy shop/both-hash, generation 1, of IngressClass edge: Accepted=False/Conflicted (its sessionPersistence applies nothing to Service shop/both: TrafficPolicy shop/both-keep states it there, and is older; hashes no request of Ingress shop/by-address, which reaches Service shop/both by its cluster IP)
+TrafficPolicy shop/wrong, generation 1, of Gateway edge/web: Accepted=False/Invalid (a consistentHash of type Header states what that type reads, and nothing else)
+TrafficPolicy shop/wrong-after, generation 1, of Gateway edge/web: Accepted=False/Conflicted (its loadBalancing applies nothing to Service shop/wrong: TrafficPolicy shop/wrong states it there, and is older)
+TrafficPolicy shop/both-late, generation 1, of Gateway edge/web: Accepted=False/Conflicted (its loadBalancing applies nothing to Service shop/both: TrafficPolicy shop/both-hash states it there, and is older)
+TrafficPolicy shop/both-late, generation 1, of IngressClass edge: Accepted=False/Conflicted (its loadBalancing applies nothing to Service shop/both: TrafficPolicy shop/both-hash states it there, and is older)

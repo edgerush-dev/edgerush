@@ -22,6 +22,10 @@
 #     reach all six; rolled out, every client stays on its old pod while that finishes, and
 #     moves once, to a new pod, before it stops, no new client is sent to a pod told to
 #     stop, and no request fails (kind/discovery/sessions.py);
+#   - Service `web` under a TrafficPolicy that hashes a header: each of 60 keys is answered by
+#     one pod whenever it asks, the keys by every pod; scaled from three pods to four, a key
+#     stays on its pod or goes to the new one, and some do; and a data plane started afresh
+#     sends each where the one before it did;
 #   - with the operator stopped and the data plane's binding in `shop` deleted, a data
 #     plane just started waits 15 s for its first list, says it serves without it, and the
 #     403, and answers 503; the operator back puts the binding back, and it serves.
@@ -289,6 +293,75 @@ kept=$(python3 kind/discovery/sessions.py judge "$asked" "$pods" "$grown" "$roll
     fail "clients were not kept as the example says: $kept"
 pass "through a scale-up and a rollout, clients kept on their pods: $kept"
 k delete -f examples/kubernetes/session-persistence/manifests.yaml --wait=false >/dev/null
+
+echo "== requests of one key sent to one pod"
+k -n shop scale deploy/web --replicas=3 >/dev/null
+k -n shop rollout status deploy/web --timeout=120s >/dev/null
+k apply -f - >/dev/null <<EOF
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: web, namespace: shop }
+spec:
+  targetRefs: [{ group: "", kind: Service, name: web }]
+  loadBalancing:
+    consistentHash:
+      type: Header
+      header: { name: x-tenant-id }
+EOF
+# The pod that answers each of 60 keys, a line each: `<key> <pod>`.
+keyed() {
+    local key
+    for key in $(seq 1 60); do
+        echo "$key $(curl -s -H "x-tenant-id: tenant-$key" "http://127.0.0.1:$port/hostname")"
+    done
+}
+answering() { cut -d' ' -f2 "$1" | sort -u | grep -c .; }
+three="target/kind/$name-keys-three.log"
+again="target/kind/$name-keys-again.log"
+# Until the policy is served, a key goes to any pod: two rounds alike are its hash's, as 60
+# keys balanced between three pods would never be.
+for _ in $(seq 1 30); do
+    keyed >"$three"
+    keyed >"$again"
+    cmp -s "$three" "$again" && [ "$(answering "$three")" = 3 ] && break
+    sleep 0.5
+done
+cmp -s "$three" "$again" || fail "a key is not answered by one pod: $(diff "$three" "$again" | head -4)"
+[ "$(answering "$three")" = 3 ] || fail "60 keys are answered by $(answering "$three") pods of three"
+pass "each of 60 keys is answered by one pod, and the keys by all three"
+
+k -n shop scale deploy/web --replicas=4 >/dev/null
+k -n shop rollout status deploy/web --timeout=120s >/dev/null
+four="target/kind/$name-keys-four.log"
+# Two rounds alike again: the first may be asked as the data plane hears of the new pod.
+for _ in $(seq 1 60); do
+    keyed >"$four"
+    keyed >"$again"
+    cmp -s "$four" "$again" && [ "$(answering "$four")" = 4 ] && break
+    sleep 0.5
+done
+cmp -s "$four" "$again" || fail "scaled to four, a key is not answered by one pod"
+[ "$(answering "$four")" = 4 ] || fail "60 keys are answered by $(answering "$four") pods of four"
+new=$(comm -13 <(cut -d' ' -f2 "$three" | sort -u) <(cut -d' ' -f2 "$four" | sort -u))
+moved=$(diff "$three" "$four" | grep '^>' || true)
+elsewhere=$(grep -v " $new\$" <<<"$moved" || true)
+[ -z "$elsewhere" ] || fail "keys moved between pods that stayed: $elsewhere"
+pass "scaled to four, $(grep -c . <<<"$moved") of 60 keys moved, each to the new pod"
+
+k -n edge rollout restart deploy/edgerush-proxy-web >/dev/null
+k -n edge rollout status deploy/edgerush-proxy-web --timeout=120s >/dev/null
+for _ in $(seq 1 300); do
+    [ "$(k -n edge get pod -l "$PROXY" -o name | grep -c .)" = 1 ] && break
+    sleep 0.2
+done
+forward
+answers 200 30 || fail "the data plane started afresh answers $(status)"
+keyed >"$again"
+cmp -s "$four" "$again" || fail "a data plane started afresh sends keys elsewhere: $(diff "$four" "$again" | head -4)"
+pass "a data plane started afresh sends every key where the one before it did"
+k -n shop delete trafficpolicy web >/dev/null
+k -n shop scale deploy/web --replicas=1 >/dev/null
+k -n shop rollout status deploy/web --timeout=120s >/dev/null
 
 echo "== a data plane started without permission to list"
 # The operator stopped first, as it would put the binding straight back.

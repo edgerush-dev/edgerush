@@ -27,6 +27,11 @@ pub struct TrafficPolicy {
 /// Spec is the Services the policy applies to and what it states of them, at least one setting.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct TrafficPolicySpec {
+    /// LoadBalancing is which pod of a Service each request is sent to. Left out, two
+    /// pods are drawn at random and the one with fewer requests under way is taken.
+    #[serde(rename = "loadBalancing")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_balancing: Option<TrafficPolicyLoadBalancing>,
     /// SessionPersistence keeps each client on the pod that answered it first, by a
     /// cookie that names the pod, given with that answer; its fields are Gateway
     /// API's of the same name (GEP-1619). A client is moved to another pod, and kept
@@ -46,6 +51,77 @@ pub struct TrafficPolicySpec {
     #[serde(rename = "targetRefs")]
     #[serde(default)]
     pub target_refs: Vec<TrafficPolicyTargetRefs>,
+}
+
+/// LoadBalancing is which pod of a Service each request is sent to. Left out, two
+/// pods are drawn at random and the one with fewer requests under way is taken.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct TrafficPolicyLoadBalancing {
+    /// ConsistentHash sends requests of one key to one pod, whichever pod of the
+    /// gateway they come by: a cache kept warm, or a tenant's or a room's state
+    /// in one place. Nothing is kept of a key: as pods come and go some keys move
+    /// to another, which sessionPersistence avoids for clients that keep a
+    /// cookie; with both, a client's cookie comes first and the key chooses the
+    /// pod it is first given. While a key's pod fails its checks or is at its
+    /// `max-in-flight-per-pod`, its requests go to another, always the same one.
+    /// One far busier than the rest is spread by that limit alone. A key has one
+    /// pod among every zone's, whatever the Service's `trafficDistribution`. A
+    /// request without the key, or with an empty one, is balanced as any other.
+    #[serde(rename = "consistentHash")]
+    #[serde(default)]
+    pub consistent_hash: TrafficPolicyLoadBalancingConsistentHash,
+}
+
+/// ConsistentHash sends requests of one key to one pod, whichever pod of the
+/// gateway they come by: a cache kept warm, or a tenant's or a room's state
+/// in one place. Nothing is kept of a key: as pods come and go some keys move
+/// to another, which sessionPersistence avoids for clients that keep a
+/// cookie; with both, a client's cookie comes first and the key chooses the
+/// pod it is first given. While a key's pod fails its checks or is at its
+/// `max-in-flight-per-pod`, its requests go to another, always the same one.
+/// One far busier than the rest is spread by that limit alone. A key has one
+/// pod among every zone's, whatever the Service's `trafficDistribution`. A
+/// request without the key, or with an empty one, is balanced as any other.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct TrafficPolicyLoadBalancingConsistentHash {
+    /// Header is the request header whose value is the key, with type Header,
+    /// as the pod is sent it: after the route's changes, and with what an
+    /// external authorization service has added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<TrafficPolicyLoadBalancingConsistentHashHeader>,
+    /// QueryParameter is the query parameter whose value is the key, with
+    /// type QueryParameter, decoded: of several, the first. A browser can
+    /// give one with a WebSocket, which it can give no header.
+    #[serde(rename = "queryParameter")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_parameter: Option<TrafficPolicyLoadBalancingConsistentHashQueryParameter>,
+    /// Type is what the key is: a Header's value, a QueryParameter's, or
+    /// Client, the client's address as the gateway works it out, which many
+    /// clients may share.
+    ///
+    /// The schema's values: `Header`, `QueryParameter`, `Client`. Another is read as it is.
+    #[serde(default)]
+    pub r#type: String,
+}
+
+/// Header is the request header whose value is the key, with type Header,
+/// as the pod is sent it: after the route's changes, and with what an
+/// external authorization service has added.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct TrafficPolicyLoadBalancingConsistentHashHeader {
+    /// Name is the header's name, in any case.
+    #[serde(default)]
+    pub name: String,
+}
+
+/// QueryParameter is the query parameter whose value is the key, with
+/// type QueryParameter, decoded: of several, the first. A browser can
+/// give one with a WebSocket, which it can give no header.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct TrafficPolicyLoadBalancingConsistentHashQueryParameter {
+    /// Name is the parameter's name, decoded, in its own case.
+    #[serde(default)]
+    pub name: String,
 }
 
 /// SessionPersistence keeps each client on the pod that answered it first, by a

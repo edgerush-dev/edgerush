@@ -1,0 +1,56 @@
+listeners:
+  port-80:
+    address: "0.0.0.0:80"
+    protocol: http
+    proxy_protocol: off
+    forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }
+    request_id: generate
+  port-8080:
+    address: "0.0.0.0:8080"
+    protocol: http
+    proxy_protocol: off
+    forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }
+    request_id: generate
+  port-9000:
+    address: "0.0.0.0:9000"
+    protocol: tcp
+    proxy_protocol: off
+routes:
+  - name: ingress/shop/by-address/address.example.com
+    listeners: [port-80]
+    hostnames: [{ name: address.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /rooms } }]
+        forward: { backends: [{ upstream: shop/rooms/http/service, weight: 1 }] }
+      - matches: [{ path: { prefix: /both } }]
+        forward: { backends: [{ upstream: shop/both/http/service, weight: 1 }] }
+  - name: ingress/shop/find/find.example.com
+    listeners: [port-80]
+    hostnames: [{ name: find.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/search/http, weight: 1 }] }
+  - name: httproute/shop/web/http
+    listeners: [port-8080]
+    hostnames: [{ name: shop.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /search } }]
+        forward: { backends: [{ upstream: shop/search/http, weight: 1 }] }
+      - matches: [{ path: { prefix: /rooms } }]
+        forward: { backends: [{ upstream: shop/rooms/http, weight: 1 }] }
+      - matches: [{ path: { prefix: /both } }]
+        forward: { backends: [{ upstream: shop/both/http, weight: 1 }] }
+      - matches: [{ path: { prefix: /wrong } }]
+        forward: { backends: [{ upstream: shop/wrong/http, weight: 1 }] }
+tcp_routes:
+  - name: tcproute/shop/raw/tcp
+    listeners: [port-9000]
+    backends: [{ upstream: shop/search/http/tcp, weight: 1 }]
+upstreams:
+  shop/search/http: { load_balancer: p2c, endpoints: { kubernetes: "search.shop.svc.cluster.local:http" }, consistent_hash: { header: X-Tenant-Id } }
+  shop/search/http/tcp: { load_balancer: p2c, endpoints: { kubernetes: "search.shop.svc.cluster.local:http" } }
+  shop/rooms/http: { load_balancer: p2c, endpoints: { kubernetes: "rooms.shop.svc.cluster.local:http" }, consistent_hash: { query_parameter: room }, session_persistence: { cookie: rooms, path: / } }
+  shop/both/http: { load_balancer: p2c, endpoints: { kubernetes: "both.shop.svc.cluster.local:http" }, consistent_hash: client, session_persistence: { cookie: both, path: / } }
+  shop/wrong/http: { load_balancer: p2c, endpoints: { kubernetes: "wrong.shop.svc.cluster.local:http" } }
+  shop/rooms/http/service: { load_balancer: p2c, endpoints: { dns: "rooms.shop.svc.cluster.local:80" } }
+  shop/both/http/service: { load_balancer: p2c, endpoints: { dns: "both.shop.svc.cluster.local:80" } }
