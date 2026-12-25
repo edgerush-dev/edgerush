@@ -794,8 +794,14 @@ pub(crate) fn full_elsewhere<'a>(
     let ours = held.any(|(controller, (kind, namespace, name))| {
         controller == GATEWAY_CONTROLLER
             && ancestors.iter().any(|reached| {
+                // An IngressClass is of no namespace, so its entry names none.
+                let is_in = if reached.namespace.is_empty() {
+                    namespace.unwrap_or_default()
+                } else {
+                    namespace.unwrap_or(in_namespace)
+                };
                 kind.unwrap_or("Gateway") == reached.kind
-                    && namespace.unwrap_or(in_namespace) == reached.namespace
+                    && is_in == reached.namespace
                     && name == reached.name
             })
     });

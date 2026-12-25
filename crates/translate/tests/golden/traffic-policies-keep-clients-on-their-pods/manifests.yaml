@@ -1,0 +1,116 @@
+# TrafficPolicies that keep clients on their pods: every upstream by which an HTTPRoute, a
+# GRPCRoute or an Ingress reaches the Service has the cookie its policy asks for, whichever
+# port, by the Service's own name where it states none; a Service sharing a rule with it has
+# none of its own. A TCPRoute's upstream of the same port is named apart, with none. The
+# status says of the Gateway where a route sends requests to a target, and of the
+# IngressClass where an Ingress does. A policy is of its own namespace's Services, and two
+# Services' cookies of one name are no matter on hostnames of their own.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: edgerush }
+spec:
+  controllerName: edgerush.dev/gateway-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: web, namespace: edge }
+spec:
+  gatewayClassName: edgerush
+  listeners:
+    - { name: http, port: 8080, protocol: HTTP, allowedRoutes: { namespaces: { from: All } } }
+    - { name: tcp, port: 9000, protocol: TCP, allowedRoutes: { namespaces: { from: All } } }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: web, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: http }]
+  hostnames: [shop.example.com]
+  rules:
+    - backendRefs: [{ name: cart, port: 80, weight: 9 }, { name: blog, port: 80, weight: 1 }]
+    - matches: [{ path: { value: /orders } }]
+      backendRefs: [{ name: orders, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata: { name: cart, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: http }]
+  hostnames: [grpc.example.com]
+  rules:
+    - backendRefs: [{ name: cart, port: 9090 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TCPRoute
+metadata: { name: raw, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: tcp }]
+  rules:
+    - backendRefs: [{ name: cart, port: 80 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: pay, namespace: shop }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: pay.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: cart, port: { name: http } } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: cart, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }, { name: grpc, port: 9090, appProtocol: kubernetes.io/h2c }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: posts, namespace: blog }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: blog.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: cart, port: { name: http } } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: cart, namespace: blog }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: cart, namespace: blog, generation: 1, creationTimestamp: "2026-01-03T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: cart }]
+  sessionPersistence: { cookie: { name: orders, path: /orders } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: blog, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: orders, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: cart, namespace: shop, generation: 1, creationTimestamp: "2026-01-01T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: cart }]
+  sessionPersistence: { cookie: {} }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: orders, namespace: shop, generation: 1, creationTimestamp: "2026-01-02T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: orders }]
+  sessionPersistence: { type: Cookie, absoluteTimeout: 24h, cookie: { name: orders, path: /orders, lifetimeType: Permanent } }

@@ -52,7 +52,7 @@ pub use compile::{
     MOST_ATTEMPTS, MOST_LIMITS, MOST_LISTENERS, MatchId, Matches, NamedCertificate, Object,
     Outcome, Place, PodsOf, PresentedCertificate, Problem, RuleId, SharedListeners, SniRouter,
     Step, Timeout, asynchronous_most_burst, compile, compile_with_matches, is_dns_name,
-    is_host_name, is_spiffe_id, is_uri,
+    is_host_name, is_spiffe_id, is_uri, session_persistence_problems,
 };
 pub use config::{
     AccessLog, Certificate, ClientValidation, ClientValidationMode, Config, DataPlane, Endpoints,

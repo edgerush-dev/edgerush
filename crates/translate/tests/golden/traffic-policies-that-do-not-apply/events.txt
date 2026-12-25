@@ -1,0 +1,1 @@
+Warning TrafficPolicy shop/none-there TrafficTargetsNoneThere: none of its targets is there, so it applies nothing and has no status

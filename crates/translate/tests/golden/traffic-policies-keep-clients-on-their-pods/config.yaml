@@ -1,0 +1,58 @@
+listeners:
+  port-80:
+    address: "0.0.0.0:80"
+    protocol: http
+    proxy_protocol: off
+    forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }
+    request_id: generate
+  port-8080:
+    address: "0.0.0.0:8080"
+    protocol: http
+    proxy_protocol: off
+    forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }
+    request_id: generate
+  port-9000:
+    address: "0.0.0.0:9000"
+    protocol: tcp
+    proxy_protocol: off
+routes:
+  - name: ingress/blog/posts/blog.example.com
+    listeners: [port-80]
+    hostnames: [{ name: blog.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: blog/cart/http, weight: 1 }] }
+  - name: grpcroute/shop/cart/http
+    listeners: [port-8080]
+    hostnames: [{ name: grpc.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/cart/grpc, weight: 1 }] }
+  - name: ingress/shop/pay/pay.example.com
+    listeners: [port-80]
+    hostnames: [{ name: pay.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/cart/http, weight: 1 }] }
+  - name: httproute/shop/web/http
+    listeners: [port-8080]
+    hostnames: [{ name: shop.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/cart/http, weight: 9 }, { upstream: shop/blog/http, weight: 1 }] }
+      - matches: [{ path: { prefix: /orders } }]
+        forward: { backends: [{ upstream: shop/orders/http, weight: 1 }] }
+tcp_routes:
+  - name: tcproute/shop/raw/tcp
+    listeners: [port-9000]
+    backends: [{ upstream: shop/cart/http/tcp, weight: 1 }]
+upstreams:
+  shop/cart/http: { load_balancer: p2c, endpoints: { kubernetes: "cart.shop.svc.cluster.local:http" }, session_persistence: { cookie: edgerush-5f34a271, path: / } }
+  shop/cart/grpc: { load_balancer: p2c, protocol: http2, endpoints: { kubernetes: "cart.shop.svc.cluster.local:grpc" }, session_persistence: { cookie: edgerush-5f34a271, path: / } }
+  shop/cart/http/tcp: { load_balancer: p2c, endpoints: { kubernetes: "cart.shop.svc.cluster.local:http" } }
+  shop/blog/http: { load_balancer: p2c, endpoints: { kubernetes: "blog.shop.svc.cluster.local:http" } }
+  shop/orders/http: { load_balancer: p2c, endpoints: { kubernetes: "orders.shop.svc.cluster.local:http" }, session_persistence: { cookie: orders, path: /orders, max_age_seconds: 86400 } }
+  blog/cart/http:
+    load_balancer: p2c
+    endpoints: { kubernetes: "cart.blog.svc.cluster.local:http" }
+    session_persistence: { cookie: orders, path: /orders }

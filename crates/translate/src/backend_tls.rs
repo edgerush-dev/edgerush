@@ -14,6 +14,7 @@
 //! there, and fails closed (04 §2).
 
 use crate::status::{Condition, PolicyStatus};
+use crate::traffic_policy::TrafficPolicies;
 use crate::{Cluster, GATEWAY_CONTROLLER, Object, Plane, namespace};
 use edgerush_config::{
     UpstreamTls, VerifiedName, WellKnownAuthorities, is_dns_name, is_host_name, is_uri,
@@ -40,6 +41,9 @@ pub(crate) struct Policies<'a> {
     covering: BTreeMap<(&'a str, &'a str, Option<&'a str>), usize>,
     /// What each policy came to, oldest first, then by namespace and name.
     pub(crate) outcomes: Vec<Outcome<'a>>,
+    /// The other policies on Services, the TrafficPolicies, which reach every backend by
+    /// the way these do.
+    pub(crate) traffic: TrafficPolicies,
     /// The Service ports the data plane's Gateway's routes reach, by namespace, Service and
     /// the port's name, as they are translated: those whose policies' status says of it.
     reached: RefCell<BTreeSet<(String, String, Option<String>)>>,

@@ -1644,19 +1644,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
             errors.push(Place::upstream(name).problem(Problem::SlowStartNever));
         }
         if let Some(persistence) = &upstream.session_persistence {
-            // A header's name and a cookie's are the same token.
-            if http::HeaderName::from_bytes(persistence.cookie.as_bytes()).is_err() {
-                let problem = Problem::CookieName(persistence.cookie.clone());
-                errors.push(Place::upstream(name).problem(problem));
-            }
-            if !is_cookie_path(&persistence.path) {
-                let problem = Problem::CookiePath(persistence.path.clone());
-                errors.push(Place::upstream(name).problem(problem));
-            }
-            if let Some(problem) = persistence
-                .max_age_seconds
-                .and_then(|seconds| too_long("session_persistence.max_age_seconds", seconds.get()))
-            {
+            for problem in session_persistence_problems(persistence) {
                 errors.push(Place::upstream(name).problem(problem));
             }
         }
@@ -2728,6 +2716,28 @@ fn l4_backends(
         resolved.push((Ok(id), backend.weight));
     }
     WeightedBackends::with_invalid(resolved)
+}
+
+/// What is wrong with `persistence`, as compiling an upstream that has it finds.
+#[must_use]
+pub fn session_persistence_problems(persistence: &SessionPersistence) -> Vec<Problem> {
+    let SessionPersistence {
+        cookie,
+        path,
+        max_age_seconds,
+    } = persistence;
+    let mut problems = Vec::new();
+    // A header's name and a cookie's are the same token.
+    if http::HeaderName::from_bytes(cookie.as_bytes()).is_err() {
+        problems.push(Problem::CookieName(cookie.clone()));
+    }
+    if !is_cookie_path(path) {
+        problems.push(Problem::CookiePath(path.clone()));
+    }
+    let age = max_age_seconds.map(NonZeroU64::get);
+    problems
+        .extend(age.and_then(|seconds| too_long("session_persistence.max_age_seconds", seconds)));
+    problems
 }
 
 /// Whether `path` can be a cookie's `Path`: absolute, and visible ASCII without the `;` that

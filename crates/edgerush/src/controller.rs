@@ -2367,10 +2367,10 @@ fn hook(
 
 /// The webhook's answer to the review `body`: an Ingress of the data plane `plane`
 /// describes judged alone, as `classes` say which is its, 503 until there are settings and
-/// the classes are listed, as there is nothing to say which is; a RateLimitPolicy or a
-/// RoutePolicy judged alone, which needs neither; an AuthPolicy judged alone but for what the platform's
-/// PlatformDefaults, of `defaults`, allows of the key sets fetched, 503 until they are
-/// listed; 400 for what is not a review.
+/// the classes are listed, as there is nothing to say which is; a RateLimitPolicy, a
+/// RoutePolicy or a TrafficPolicy judged alone, which needs neither; an AuthPolicy judged
+/// alone but for what the platform's PlatformDefaults, of `defaults`, allows of the key sets
+/// fetched, 503 until they are listed; 400 for what is not a review.
 fn review(
     planes: &Planes,
     classes: &Listed<IngressClass>,
@@ -2409,6 +2409,7 @@ fn review(
             admission::judge_auth_policy(policy, &KeyFetch::of(said))
         }
         Asked::RoutePolicy(policy) => admission::judge_route_policy(policy),
+        Asked::TrafficPolicy(policy) => admission::judge_traffic_policy(policy),
         Asked::Other => None,
     };
     answer(

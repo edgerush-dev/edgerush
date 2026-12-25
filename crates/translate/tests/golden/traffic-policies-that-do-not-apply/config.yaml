@@ -1,0 +1,53 @@
+listeners:
+  port-80:
+    address: "0.0.0.0:80"
+    protocol: http
+    proxy_protocol: off
+    forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }
+    request_id: generate
+  port-8080:
+    address: "0.0.0.0:8080"
+    protocol: http
+    proxy_protocol: off
+    forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }
+    request_id: generate
+routes:
+  - name: ingress/shop/by-address/address.example.com
+    listeners: [port-80]
+    hostnames: [{ name: address.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/a/http/service, weight: 1 }] }
+  - name: httproute/shop/web/http
+    listeners: [port-8080]
+    hostnames: [{ name: shop.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /a } }]
+        forward: { backends: [{ upstream: shop/a/http, weight: 1 }] }
+      - matches: [{ path: { prefix: /apart } }]
+        forward: { backends: [{ upstream: shop/apart/http, weight: 1 }] }
+      - matches: [{ path: { prefix: /b } }]
+        forward: { backends: [{ upstream: shop/b/http, weight: 1 }] }
+      - matches: [{ path: { prefix: /full } }]
+        forward: { backends: [{ upstream: shop/full/http, weight: 1 }] }
+      - matches: [{ path: { prefix: /invalid } }]
+        forward: { backends: [{ upstream: shop/invalid/http, weight: 1 }] }
+      - matches: [{ path: { prefix: /room } }]
+        forward: { backends: [{ upstream: shop/room/http, weight: 1 }] }
+      - matches: [{ path: { prefix: /second } }]
+        forward: { backends: [{ upstream: shop/second/http, weight: 1 }] }
+      - matches: [{ path: { prefix: /third } }]
+        forward: { backends: [{ upstream: shop/third/http, weight: 1 }] }
+      - matches: [{ path: { prefix: /twice } }]
+        forward: { backends: [{ upstream: shop/twice/http, weight: 1 }] }
+upstreams:
+  shop/a/http: { load_balancer: p2c, endpoints: { kubernetes: "a.shop.svc.cluster.local:http" }, session_persistence: { cookie: cart, path: / } }
+  shop/apart/http: { load_balancer: p2c, endpoints: { kubernetes: "apart.shop.svc.cluster.local:http" }, session_persistence: { cookie: cart, path: /apart } }
+  shop/b/http: { load_balancer: p2c, endpoints: { kubernetes: "b.shop.svc.cluster.local:http" }, session_persistence: { cookie: cart, path: / } }
+  shop/full/http: { load_balancer: p2c, endpoints: { kubernetes: "full.shop.svc.cluster.local:http" } }
+  shop/invalid/http: { load_balancer: p2c, endpoints: { kubernetes: "invalid.shop.svc.cluster.local:http" } }
+  shop/room/http: { load_balancer: p2c, endpoints: { kubernetes: "room.shop.svc.cluster.local:http" }, session_persistence: { cookie: room, path: / } }
+  shop/second/http: { load_balancer: p2c, endpoints: { kubernetes: "second.shop.svc.cluster.local:http" }, session_persistence: { cookie: younger, path: / } }
+  shop/third/http: { load_balancer: p2c, endpoints: { kubernetes: "third.shop.svc.cluster.local:http" }, session_persistence: { cookie: third, path: / } }
+  shop/twice/http: { load_balancer: p2c, endpoints: { kubernetes: "twice.shop.svc.cluster.local:http" }, session_persistence: { cookie: older, path: / } }
+  shop/a/http/service: { load_balancer: p2c, endpoints: { dns: "a.shop.svc.cluster.local:80" } }

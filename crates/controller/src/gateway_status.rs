@@ -49,6 +49,9 @@ use edgerush_planes::rate_limit_policy::{
 use edgerush_planes::route_policy::{
     RoutePolicyStatus, RoutePolicyStatusAncestors, RoutePolicyStatusAncestorsAncestorRef,
 };
+use edgerush_planes::traffic_policy::{
+    TrafficPolicyStatus, TrafficPolicyStatusAncestors, TrafficPolicyStatusAncestorsAncestorRef,
+};
 use edgerush_translate::{self as translate, GATEWAY_CONTROLLER, Object};
 use k8s_openapi::api::networking::v1::IngressLoadBalancerIngress;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
@@ -179,6 +182,8 @@ pub(crate) const LIMIT_ANCESTOR_TYPES: [&str; 1] = ["Accepted"];
 pub(crate) const AUTH_ANCESTOR_TYPES: [&str; 3] = ["Accepted", "ResolvedRefs", "Overridden"];
 /// On a RoutePolicy's ancestor: `Overridden` as an AuthPolicy's.
 pub(crate) const ROUTE_ANCESTOR_TYPES: [&str; 2] = ["Accepted", "Overridden"];
+/// On a TrafficPolicy's ancestor.
+pub(crate) const TRAFFIC_ANCESTOR_TYPES: [&str; 1] = ["Accepted"];
 
 /// A condition to write.
 struct Wanted {
@@ -803,9 +808,15 @@ impl<'a> From<&'a translate::PolicyStatus> for OfAncestor<'a> {
     }
 }
 
-/// The API group of an ancestor of `kind`: an Ingress's, or the Gateway API's.
+/// The namespace of an ancestor of `kind` whose reference names `written`, of a policy of
+/// `of`: none of an IngressClass, which is the cluster's.
+fn namespace_of<'a>(kind: &str, written: Option<&'a str>, of: &'a str) -> &'a str {
+    written.unwrap_or(if kind == "IngressClass" { "" } else { of })
+}
+
+/// The API group of an ancestor of `kind`: an Ingress's or its class's, or the Gateway API's.
 fn group_of(kind: &str) -> &'static str {
-    if kind == "Ingress" {
+    if matches!(kind, "Ingress" | "IngressClass") {
         INGRESS_GROUP
     } else {
         GROUP
@@ -814,21 +825,21 @@ fn group_of(kind: &str) -> &'static str {
 
 /// What the status of a policy of `namespace`, a BackendTLSPolicy or a RateLimitPolicy, is
 /// to say, as `wanted` has it of each ancestor a data plane served may write of, its
-/// conditions of the types `ours`: a Gateway, or an Ingress; merged with `live`: nothing of
-/// an ancestor where it does not reach the policy. Every ancestor that is not this
-/// controller's of one of those, other controllers' and this controller's of other control
-/// planes' Gateways, is kept whole where it is, but for this controller's of a Gateway that
-/// `gateways` says is gone, or of an Ingress of `namespace` not among `ingresses`, where
-/// they are known, which is taken away. This controller's of each ancestor is written in
-/// the place of the first the status holds for it, any others taken away, or after the
-/// rest where the status holds none and has room for it; it stays where it is, so that
+/// conditions of the types `ours`: a Gateway, an IngressClass or an Ingress; merged with
+/// `live`: nothing of an ancestor where it does not reach the policy. Every ancestor that is
+/// not this controller's of one of those, other controllers' and this controller's of other
+/// control planes' Gateways, is kept whole where it is, but for this controller's of a Gateway
+/// that `gateways` says is gone, or of an IngressClass or an Ingress of `namespace` not among
+/// `there`, where they are known, which is taken away. This controller's of each ancestor is
+/// written in the place of the first the status holds for it, any others taken away, or after
+/// the rest where the status holds none and has room for it; it stays where it is, so that
 /// another writer doing likewise never finds it moved.
 pub(crate) fn policy_status(
     live: Option<&BackendTLSPolicyStatus>,
     namespace: &str,
     wanted: &[(&Object, Option<OfAncestor<'_>>)],
     ours: &[&str],
-    (gateways, ingresses): (Gateways<'_>, Option<&BTreeSet<Object>>),
+    (gateways, there): (Gateways<'_>, Option<&BTreeSet<Object>>),
     now: Timestamp,
 ) -> BackendTLSPolicyStatus {
     let live_ancestors = live
@@ -843,7 +854,7 @@ pub(crate) fn policy_status(
         .then(|| {
             wanted.iter().position(|(object, _)| {
                 object.kind == kind
-                    && to.namespace.as_deref().unwrap_or(namespace) == object.namespace
+                    && namespace_of(kind, to.namespace.as_deref(), namespace) == object.namespace
                     && to.name == object.name
             })
         })
@@ -851,14 +862,19 @@ pub(crate) fn policy_status(
     };
     let stale = |ancestor: &BackendTLSPolicyStatusAncestors| {
         let to = &ancestor.ancestor_ref;
-        let ingress_gone = ingresses.is_some_and(|there| {
+        // An Ingress of the policy's own namespace, or a class, which is of none.
+        let known = match to.kind.as_deref() {
+            Some("Ingress") => Some(("Ingress", namespace)),
+            Some("IngressClass") => Some(("IngressClass", "")),
+            _ => None,
+        };
+        let ingress_gone = there.zip(known).is_some_and(|(there, (kind, known_in))| {
             ancestor.controller_name == GATEWAY_CONTROLLER
                 && to.group.as_deref() == Some(INGRESS_GROUP)
-                && to.kind.as_deref() == Some("Ingress")
-                && to.namespace.as_deref().unwrap_or(namespace) == namespace
+                && namespace_of(kind, to.namespace.as_deref(), namespace) == known_in
                 && !there.contains(&Object {
-                    kind: "Ingress",
-                    namespace: namespace.to_owned(),
+                    kind,
+                    namespace: known_in.to_owned(),
                     name: to.name.clone(),
                 })
         });
@@ -880,7 +896,8 @@ pub(crate) fn policy_status(
                 group: Some(group_of(object.kind).to_owned()),
                 kind: Some(object.kind.to_owned()),
                 name: object.name.clone(),
-                namespace: Some(object.namespace.clone()),
+                // An IngressClass has none to state.
+                namespace: Some(object.namespace.clone()).filter(|of| !of.is_empty()),
                 port: None,
                 section_name: None,
             },
@@ -1033,6 +1050,44 @@ pub(crate) fn route_as_tls(status: &RoutePolicyStatus) -> BackendTLSPolicyStatus
                     controller_name,
                 } = ancestor;
                 let RoutePolicyStatusAncestorsAncestorRef {
+                    group,
+                    kind,
+                    name,
+                    namespace,
+                    port,
+                    section_name,
+                } = ancestor_ref;
+                BackendTLSPolicyStatusAncestors {
+                    ancestor_ref: BackendTLSPolicyStatusAncestorsAncestorRef {
+                        group: group.clone(),
+                        kind: kind.clone(),
+                        name: name.clone(),
+                        namespace: namespace.clone(),
+                        port: *port,
+                        section_name: section_name.clone(),
+                    },
+                    conditions: conditions.clone(),
+                    controller_name: controller_name.clone(),
+                }
+            })
+            .collect(),
+    }
+}
+
+/// A TrafficPolicy's status as a BackendTLSPolicy's, as [`limits_as_tls`] has a
+/// RateLimitPolicy's.
+pub(crate) fn traffic_as_tls(status: &TrafficPolicyStatus) -> BackendTLSPolicyStatus {
+    let TrafficPolicyStatus { ancestors } = status;
+    BackendTLSPolicyStatus {
+        ancestors: ancestors
+            .iter()
+            .map(|ancestor| {
+                let TrafficPolicyStatusAncestors {
+                    ancestor_ref,
+                    conditions,
+                    controller_name,
+                } = ancestor;
+                let TrafficPolicyStatusAncestorsAncestorRef {
                     group,
                     kind,
                     name,

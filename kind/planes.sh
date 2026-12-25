@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # What the install ships, judged by a real API server in a kind cluster (docs/05 §1, §2;
-# docs/10): the ControlPlane, DataPlane, PlatformDefaults, RateLimitPolicy, AuthPolicy and
-# RoutePolicy CRDs, the five ClusterRoles and the admission policies, on a control plane's Services, on what it writes beyond its own
+# docs/10): the ControlPlane, DataPlane, PlatformDefaults, RateLimitPolicy, AuthPolicy,
+# RoutePolicy and TrafficPolicy CRDs, the five ClusterRoles and the admission policies, on a control plane's Services, on what it writes beyond its own
 # namespace, on generated DataPlanes, on a DataPlane's, a Gateway-first entry's and a rate-limiting
 # service's key cap and on requests above their limits, applied as a user would; beside Gateway API's CRDs, which the golden cases' Gateways need.
 #
@@ -91,6 +91,13 @@
 #     of a section on some alone or of an Ingress, or stating nothing is refused, and so is
 #     its compression disabled beside another field, of no type, of more than 64, of one
 #     that is no type in lower case, of gRPC's, of one twice, or of a length below 0;
+#   - a TrafficPolicy on one Service and on 16, its cookie of every default, of its own name
+#     and path, for the browser's session, and Permanent with how long it lasts, is admitted;
+#     one of no target or of more than 16, of a kind that is no Service, of a target named
+#     twice, or stating nothing is refused, and so is its persistence of no cookie, by a
+#     header, of a cookie whose name or path no cookie can have, Permanent with no time, of a
+#     time and not Permanent, and of a time that is none, zero, in parts of a second or too
+#     long;
 #   - a naming of the rate-limiting service's pods in a ControlPlane's status is read back
 #     as it was written, a member id of 64 bits among it, and is refused of no generation,
 #     of a member id that is no number or begins with a zero, or of no table;
@@ -146,11 +153,13 @@ k apply --server-side -f "$install/gateway.edgerush.dev_controlplanes.yaml" \
     -f "$install/gateway.edgerush.dev_ratelimitpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_authpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_routepolicies.yaml" \
+    -f "$install/gateway.edgerush.dev_trafficpolicies.yaml" \
     -f "$install/roles.yaml" -f "$install/admission.yaml" >/dev/null
 k wait --for condition=Established --timeout=60s \
     crd/controlplanes.gateway.edgerush.dev crd/dataplanes.gateway.edgerush.dev \
     crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev \
     crd/routepolicies.gateway.edgerush.dev \
+    crd/trafficpolicies.gateway.edgerush.dev \
     crd/gateways.gateway.networking.k8s.io >/dev/null
 k create namespace edge >/dev/null
 
@@ -938,6 +947,53 @@ refused "a RoutePolicy's compression of a length below 0" "spec.compression.minL
   compression: { minLength: -1 }")"
 refused "a RoutePolicy's compression holding a field it does not know" "unknown field" "$(routed "  targetRefs: [$(target Gateway web)]
   compression: { level: 9 }")"
+
+# What a TrafficPolicy's rules admit and refuse: `sent <spec>`, a policy of `spec`'s fields,
+# each line indented as spec's; `kept <persistence>`, one on Service shop of that
+# sessionPersistence.
+sent() {
+    printf 'apiVersion: gateway.edgerush.dev/v1alpha1\nkind: TrafficPolicy\nmetadata: { name: shop, namespace: edge }\nspec:\n%s\n' "$1"
+}
+kept() { sent "  targetRefs: [$(whole shop)]
+  sessionPersistence: $1"; }
+whole() { printf "{ group: '', kind: Service, name: %s }" "$1"; }
+# `services <n>`: `n` Services, no two alike.
+services() { local n; for n in $(seq "$1"); do printf '%s, ' "$(whole "s$n")"; done; }
+admitted "a TrafficPolicy on a Service, of every default" "$(kept '{ cookie: {} }')"
+admitted "a TrafficPolicy of 16 targets" "$(sent "  targetRefs: [$(services 16)]
+  sessionPersistence: { cookie: {} }")"
+admitted "a TrafficPolicy's cookie of its own name and path" "$(kept '{ type: Cookie, cookie: { name: cart, path: /cart } }')"
+admitted "a TrafficPolicy's cookie for the browser's session" "$(kept '{ cookie: { lifetimeType: Session } }')"
+admitted "a TrafficPolicy's Permanent cookie" "$(kept '{ absoluteTimeout: 1h30m, cookie: { lifetimeType: Permanent } }')"
+admitted "a TrafficPolicy's Permanent cookie of the longest time" "$(kept '{ absoluteTimeout: 99999h, cookie: { lifetimeType: Permanent } }')"
+refused "a TrafficPolicy of no target" "spec.targetRefs" "$(sent "  targetRefs: []
+  sessionPersistence: { cookie: {} }")"
+refused "a TrafficPolicy naming no targets" "spec.targetRefs" "$(sent "  sessionPersistence: { cookie: {} }")"
+refused "a TrafficPolicy of 17 targets" "spec.targetRefs" "$(sent "  targetRefs: [$(services 17)]
+  sessionPersistence: { cookie: {} }")"
+refused "a TrafficPolicy on an HTTPRoute" "a target is a Service" "$(sent "  targetRefs: [$(target HTTPRoute shop)]
+  sessionPersistence: { cookie: {} }")"
+refused "a TrafficPolicy on a Service of another group" "a target is a Service" "$(sent "  targetRefs: [{ group: example.com, kind: Service, name: shop }]
+  sessionPersistence: { cookie: {} }")"
+refused "a TrafficPolicy naming a Service's port" "unknown field" "$(sent "  targetRefs: [{ group: '', kind: Service, name: shop, sectionName: http }]
+  sessionPersistence: { cookie: {} }")"
+refused "a TrafficPolicy naming a target twice" "named once" "$(sent "  targetRefs: [$(whole shop), $(whole shop)]
+  sessionPersistence: { cookie: {} }")"
+refused "a TrafficPolicy stating nothing" "at least one setting" "$(sent "  targetRefs: [$(whole shop)]")"
+refused "a TrafficPolicy's persistence of no cookie" "spec.sessionPersistence.cookie" "$(kept '{}')"
+refused "a TrafficPolicy's persistence by a header" "spec.sessionPersistence.type" "$(kept '{ type: Header, cookie: {} }')"
+refused "a TrafficPolicy's cookie of a name with a space" "spec.sessionPersistence.cookie.name" "$(kept '{ cookie: { name: "a b" } }')"
+refused "a TrafficPolicy's cookie of no name" "spec.sessionPersistence.cookie.name" "$(kept '{ cookie: { name: "" } }')"
+refused "a TrafficPolicy's cookie of a path that is none" "spec.sessionPersistence.cookie.path" "$(kept '{ cookie: { path: cart } }')"
+refused "a TrafficPolicy's cookie of a path with an attribute" "spec.sessionPersistence.cookie.path" "$(kept '{ cookie: { path: "/; Domain=example.com" } }')"
+refused "a TrafficPolicy's Permanent cookie of no time" "needs an absoluteTimeout" "$(kept '{ cookie: { lifetimeType: Permanent } }')"
+refused "a TrafficPolicy's time of a cookie of no lifetime stated" "a Permanent cookie's alone" "$(kept '{ absoluteTimeout: 1h, cookie: {} }')"
+refused "a TrafficPolicy's time of a Session cookie" "a Permanent cookie's alone" "$(kept '{ absoluteTimeout: 1h, cookie: { lifetimeType: Session } }')"
+refused "a TrafficPolicy's time that is none" "spec.sessionPersistence.absoluteTimeout" "$(kept '{ absoluteTimeout: soon, cookie: { lifetimeType: Permanent } }')"
+refused "a TrafficPolicy's time in parts of a second" "spec.sessionPersistence.absoluteTimeout" "$(kept '{ absoluteTimeout: 1500ms, cookie: { lifetimeType: Permanent } }')"
+refused "a TrafficPolicy's time of zero" "longer than zero" "$(kept '{ absoluteTimeout: 0s, cookie: { lifetimeType: Permanent } }')"
+refused "a TrafficPolicy's time too long" "at most 99999h" "$(kept '{ absoluteTimeout: 99999h1s, cookie: { lifetimeType: Permanent } }')"
+refused "a TrafficPolicy's persistence holding a field it does not know" "unknown field" "$(kept '{ sessionName: cart, cookie: {} }')"
 
 # A rule on a change: made, then changed.
 k apply -f - <<<"$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }

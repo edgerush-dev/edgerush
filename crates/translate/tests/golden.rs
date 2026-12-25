@@ -19,20 +19,19 @@
 //! `status.txt`, what the
 //! status of that Gateway, each of its listeners, each route's parent of it and each
 //! BackendTLSPolicy of it as an ancestor is to say, then each RateLimitPolicy's of the
-//! ancestors it reaches, then each AuthPolicy's, then each RoutePolicy's, a line each; and, where the case says,
-//! `accepted.txt`, the version of each RateLimitPolicy that applies, a line each. The
-//! report's last lines are the hosts a claim of one API takes from the other's. And
-//! `events.txt`, what the control plane tells in Events of the objects with no status to
-//! say it in, a line each (none otherwise).
-//! The data plane's settings are `tests/golden/plane.yaml`, unless the case has its own, and
-//! the control plane's system trusts no authority, unless the case has `system.pem`, the
-//! certificates it does; the objects of `tests/golden/shared.yaml` go with every case's. Every namespace is
-//! watched, unless the case lists those that are in `watched.txt`, a line each. No
-//! RateLimitPolicy was accepted before, unless the case has `accepted.yaml`, the versions
-//! that were, written as their manifests are.
-//! Every config translated must also pass the data plane's own `compile`, and, written as
-//! YAML as the control plane writes it, read back the same; and the Ingresses it says it
-//! served must be those its config's routes are of.
+//! ancestors it reaches, then each AuthPolicy's, each RoutePolicy's and each TrafficPolicy's,
+//! a line each; and, where the case says, `accepted.txt`, the version of each RateLimitPolicy
+//! that applies, a line each. The report's last lines are the hosts a claim of one API takes
+//! from the other's. And `events.txt`, what the control plane tells in Events of the objects
+//! with no status to say it in, a line each (none otherwise). The data plane's settings are
+//! `tests/golden/plane.yaml`, unless the case has its own, and the control plane's system
+//! trusts no authority, unless the case has `system.pem`, the certificates it does; the
+//! objects of `tests/golden/shared.yaml` go with every case's. Every namespace is watched,
+//! unless the case lists those that are in `watched.txt`, a line each. No RateLimitPolicy was
+//! accepted before, unless the case has `accepted.yaml`, the versions that were, written as
+//! their manifests are. Every config translated must also pass the data plane's own `compile`,
+//! and, written as YAML as the control plane writes it, read back the same; and the Ingresses
+//! it says it served must be those its config's routes are of.
 
 use edgerush_config::{Config, compile};
 use edgerush_gateway_api::backend_tls_policy::BackendTLSPolicy;
@@ -48,6 +47,7 @@ use edgerush_gateway_api::udp_route::UDPRoute;
 use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use edgerush_planes::route_policy::RoutePolicy;
+use edgerush_planes::traffic_policy::TrafficPolicy;
 use edgerush_translate::{AcceptedPolicy, Cluster, Plane, translate_from};
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service};
 use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
@@ -76,6 +76,7 @@ enum Manifest {
     RateLimitPolicy(Box<RateLimitPolicy>),
     AuthPolicy(Box<AuthPolicy>),
     RoutePolicy(Box<RoutePolicy>),
+    TrafficPolicy(Box<TrafficPolicy>),
     ConfigMap(Box<ConfigMap>),
     Namespace(Box<Namespace>),
 }
@@ -108,6 +109,7 @@ fn every_case_translates_to_its_config_and_report() {
                 Manifest::RateLimitPolicy(policy) => cluster.rate_limit_policies.push(*policy),
                 Manifest::AuthPolicy(policy) => cluster.auth_policies.push(*policy),
                 Manifest::RoutePolicy(policy) => cluster.route_policies.push(*policy),
+                Manifest::TrafficPolicy(policy) => cluster.traffic_policies.push(*policy),
                 Manifest::ConfigMap(map) => cluster.config_maps.push(*map),
                 Manifest::Namespace(namespace) => cluster.namespaces.push(*namespace),
             }
@@ -309,6 +311,12 @@ fn every_case_translates_to_its_config_and_report() {
                 .chain(
                     translation
                         .route_policy_statuses
+                        .iter()
+                        .map(ToString::to_string),
+                )
+                .chain(
+                    translation
+                        .traffic_policy_statuses
                         .iter()
                         .map(ToString::to_string),
                 )

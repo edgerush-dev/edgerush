@@ -57,6 +57,7 @@ use edgerush_gateway_api::udp_route::UDPRoute;
 use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use edgerush_planes::route_policy::RoutePolicy;
+use edgerush_planes::traffic_policy::TrafficPolicy;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service};
 use k8s_openapi::api::networking::v1::{
     Ingress, IngressBackend, IngressClass, IngressServiceBackend,
@@ -82,6 +83,7 @@ mod route_policy;
 pub mod status;
 mod tcp_route;
 mod tls_route;
+mod traffic_policy;
 mod udp_route;
 
 pub use auth::{AUTH_AFFECTED, Failing, FetchedKeys, auth_policy_refused_alone, fetched_urls};
@@ -102,7 +104,9 @@ pub use route_policy::{ROUTE_AFFECTED, route_policy_refused_alone};
 pub use status::{
     AuthPolicyStatus, Condition, GatewayStatus, LimitPolicyStatus, ListenerSetStatus,
     ListenerStatus, ParentStatus, PolicyStatus, RoutePolicyStatus, RouteStatus,
+    TrafficPolicyStatus,
 };
+pub use traffic_policy::traffic_policy_refused_alone;
 
 /// The controller an IngressClass names to be served by EdgeRush (02 §2).
 pub const CONTROLLER: &str = "edgerush.dev/ingress-controller";
@@ -442,6 +446,9 @@ pub struct Cluster {
     /// Every RoutePolicy seen: a rule has each setting from the most specific of those on its
     /// objects that states it, on Gateway API's objects and on Ingresses alike (04 §4).
     pub route_policies: Vec<RoutePolicy>,
+    /// Every TrafficPolicy seen: a Service has each setting from the oldest that states it on
+    /// it ([04 §4](../../../docs/04-control-plane.md)).
+    pub traffic_policies: Vec<TrafficPolicy>,
     /// What the control plane holds of each key set an AuthPolicy's issuer is fetched from,
     /// by its URL (04 §4): an issuer whose URL is not here was never fetched.
     pub fetched: BTreeMap<String, FetchedKeys>,
@@ -520,6 +527,10 @@ pub struct Translation {
     /// data plane serves: its Gateway, or Ingresses of its class; oldest first, then by
     /// namespace and name (04 §6).
     pub route_policy_statuses: Vec<RoutePolicyStatus>,
+    /// What each TrafficPolicy's status is to say of each ancestor requests are sent to its
+    /// targets for that this data plane serves, its Gateway and its IngressClass, as this
+    /// config serves them, oldest first, then by namespace and name.
+    pub traffic_policy_statuses: Vec<TrafficPolicyStatus>,
     /// The hosts a claim of one API takes from a claim of the other, which no longer serves
     /// them: said, so that a move from one API to the other meets no surprise (04).
     pub taken: Vec<Taken>,
@@ -561,6 +572,7 @@ impl Problem {
                 | Self::AuthSetAside(_)
                 | Self::RouteTargetNotFound { .. }
                 | Self::RouteNotForwarding(_)
+                | Self::TrafficTargetNotFound { .. }
         )
     }
 }
@@ -1261,6 +1273,39 @@ pub enum Problem {
     /// less specific policy's settings in its place (04 §4).
     #[error("what it targets has none of its settings: {0}")]
     RoutePolicyUnserved(String),
+    /// A TrafficPolicy's target that is not there: the policy is kept, and applies to it once
+    /// it is (04 §4).
+    #[error("applies nothing to {target}: {why}")]
+    TrafficTargetNotFound {
+        /// The target, as it is written.
+        target: String,
+        /// Why.
+        why: String,
+    },
+    /// A TrafficPolicy none of whose targets is there: likely a mistake, and reached by
+    /// nothing, the policy has no status to say so, as a RateLimitPolicy's (04 §4).
+    #[error("none of its targets is there, so it applies nothing and has no status")]
+    TrafficTargetsNoneThere,
+    /// A setting of a TrafficPolicy that an older one states on the same Service: the older
+    /// holds it there, and this one's applies to its other targets alone (04 §4).
+    #[error("its {setting} applies nothing to {target}: {by} states it there, and is older")]
+    TrafficConflicted {
+        /// The target, as it is written.
+        target: String,
+        /// The setting, as the policy writes it.
+        setting: &'static str,
+        /// The policy that holds it.
+        by: Object,
+    },
+    /// A TrafficPolicy that cannot be served, or cannot be implemented here as its status
+    /// holds as many ancestors as it can (GEP-713): it applies nothing (04 §4).
+    #[error("the Services it targets have none of its settings: {0}")]
+    TrafficPolicyUnserved(String),
+    /// Clients a TrafficPolicy that applies does not keep on their pods, and why: another
+    /// Service's cookie is the same on a hostname, or an Ingress reaches the Service by its
+    /// cluster IP (04 §4).
+    #[error("{0}")]
+    TrafficNotKept(String),
     /// A TLSRoute's hostname on a data-plane listener that an earlier TLSRoute has there
     /// too: the earlier serves it, as the one rule ranks them (04 §2).
     #[error("{hostname} on {listener} is served by {by}, which comes first")]
@@ -1463,7 +1508,7 @@ fn translated(
     }
     // Each BackendTLSPolicy chosen where it covers, before any backend is translated; what
     // keeps one from covering, or what it asks from being had, is said.
-    let policies = Policies::of(plane, cluster);
+    let mut policies = Policies::of(plane, cluster);
     let unprotected = Unprotected::default();
     for outcome in &policies.outcomes {
         let object = Object::of("BackendTLSPolicy", &outcome.policy.metadata);
@@ -1504,6 +1549,18 @@ fn translated(
     // IngressClass of that name names this controller; one of no class is when that class
     // is the cluster's default.
     let claim = class_claim(plane, cluster, &mut report);
+    // Each TrafficPolicy likewise, and which holds each Service, before any backend is
+    // translated: its status is said of the Gateway and of the class, those of the two the
+    // data plane has (04 §6).
+    policies.traffic = {
+        let class = claim.and(plane.ingress_class.clone()).map(|name| Object {
+            kind: "IngressClass",
+            namespace: String::new(),
+            name,
+        });
+        let gateway = gateway.as_ref().map(|gateway| gateway.gateway.clone());
+        traffic_policy::TrafficPolicies::of(cluster, gateway.into_iter().chain(class).collect())
+    };
     let ours = |ingress: &&Ingress| match (claim, class_of(ingress)) {
         (None, _) => false,
         (Some(_), Some(class)) => plane.ingress_class.as_deref() == Some(class),
@@ -2506,6 +2563,8 @@ fn translated(
         rate_limits.statuses(gateway.as_ref(), &routes, &of_the_class, &report);
     let auth_policy_statuses = auth.statuses();
     let route_policy_statuses = route_policies.statuses(&rate_limits);
+    // Of what the config sends, once it is whole.
+    let traffic_policy_statuses = policies.traffic.statuses(&config, &mut report);
     Translation {
         config,
         report,
@@ -2527,6 +2586,7 @@ fn translated(
         limit_policy_statuses,
         auth_policy_statuses,
         route_policy_statuses,
+        traffic_policy_statuses,
         taken,
         global_on_no_route: rate_limits.global_on_no_route(),
         rate_limit_policies: rate_limits.accepted,
@@ -3715,10 +3775,12 @@ fn backend_upstream(
         (Calls::Datagrams, _) => (UpstreamProtocol::Udp, None),
         // Named apart from the HTTP upstream of the same port wherever that one speaks
         // HTTP/2 or TLS, or the port says a protocol HTTP routes cannot reach it by: a
-        // policy's TLS among them. And wherever the HTTP one is protected, which a tunnel's
-        // never is (25 §1).
+        // policy's TLS among them. And wherever the HTTP one is protected, or keeps clients on
+        // their pods, which a tunnel's never does (25 §1, 04 §4).
         (Calls::Tunnel, None | Some("kubernetes.io/ws"))
-            if policy.is_some() || matches!(protection::asked(found), Ok(Some(_))) =>
+            if policy.is_some()
+                || matches!(protection::asked(found), Ok(Some(_)))
+                || policies.traffic.persistence(namespace, service).is_some() =>
         {
             tunnel_apart = true;
             (UpstreamProtocol::Http1, None)
@@ -3844,7 +3906,14 @@ fn backend_upstream(
         health_check: None,
         load_balancer: LoadBalancer::P2c,
         slow_start: None,
-        session_persistence: None,
+        // Behind the cluster IP the gateway chooses no pod to keep a client on, and a tunnel
+        // or datagrams bring no cookie.
+        session_persistence: match calls {
+            Calls::Http | Calls::Grpc if !by_address => {
+                policies.traffic.persistence(namespace, service)
+            }
+            _ => None,
+        },
         proxy_protocol: None,
         // Requests are counted, which a tunnel's bytes and datagrams are not (25 §1): their
         // upstreams, named apart, take none, whatever the Service asks.

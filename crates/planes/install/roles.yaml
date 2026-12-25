@@ -50,10 +50,14 @@ rules:
     verbs: [list, watch]
   # Rate limits and auth on its objects, and their status (04 §4, §6).
   - apiGroups: [gateway.edgerush.dev]
-    resources: [ratelimitpolicies, authpolicies, routepolicies]
+    resources: [ratelimitpolicies, authpolicies, routepolicies, trafficpolicies]
     verbs: [list, watch]
   - apiGroups: [gateway.edgerush.dev]
-    resources: [ratelimitpolicies/status, authpolicies/status, routepolicies/status]
+    resources:
+      - ratelimitpolicies/status
+      - authpolicies/status
+      - routepolicies/status
+      - trafficpolicies/status
     verbs: [update]
   # Events on its objects with no status to say what translation finds in them: created,
   # and their series refreshed by a merge patch (04 §6).

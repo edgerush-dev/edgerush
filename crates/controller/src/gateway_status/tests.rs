@@ -1554,6 +1554,27 @@ fn a_route_policys_status_is_merged_as_it_is_written() {
     );
 }
 
+/// A TrafficPolicy's status, merged as a BackendTLSPolicy's, is written as the same JSON.
+#[test]
+fn a_traffic_policys_status_is_merged_as_it_is_written() {
+    let status: TrafficPolicyStatus = serde_json::from_value(serde_json::json!({
+        "ancestors": [{
+            "ancestorRef": { "group": "gateway.networking.k8s.io", "kind": "Gateway",
+                             "name": "web", "namespace": "edge", "port": 80,
+                             "sectionName": "http" },
+            "conditions": [{ "type": "Overridden", "status": "True", "reason": "Overridden",
+                             "message": "replaced", "observedGeneration": 2,
+                             "lastTransitionTime": "2026-01-01T00:00:00Z" }],
+            "controllerName": GATEWAY_CONTROLLER
+        }]
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(traffic_as_tls(&status)).unwrap(),
+        serde_json::to_value(&status).unwrap()
+    );
+}
+
 /// An AuthPolicy's ancestor of ours keeps only the conditions its translation wants: an
 /// `Overridden` once nothing replaces it, and a `ResolvedRefs` once it asks no token, are
 /// taken away; another controller's condition type is kept.

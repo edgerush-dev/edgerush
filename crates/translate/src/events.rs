@@ -70,8 +70,8 @@ impl Translation {
     }
 }
 
-/// Whether `finding` is told: of an Ingress or a Service, or a RateLimitPolicy's or an
-/// AuthPolicy's or RoutePolicy's of none of its targets there.
+/// Whether `finding` is told: of an Ingress or a Service, or a RateLimitPolicy's, an
+/// AuthPolicy's, a RoutePolicy's or a TrafficPolicy's of none of its targets there.
 fn told_of(finding: &Finding) -> bool {
     matches!(finding.object.kind, "Ingress" | "Service")
         || matches!(
@@ -79,6 +79,7 @@ fn told_of(finding: &Finding) -> bool {
             Problem::LimitTargetsNoneThere
                 | Problem::AuthTargetsNoneThere
                 | Problem::RouteTargetsNoneThere
+                | Problem::TrafficTargetsNoneThere
         )
 }
 
@@ -102,7 +103,7 @@ fn fault(object: &Object, reason: &'static str, said: &dyn fmt::Display) -> Told
 
 /// The Ingress a config route is of, by its name (`ingress/<namespace>/<name>/…`); none for
 /// a route of the Gateway API.
-fn ingress_of(route: &str) -> Option<Object> {
+pub(crate) fn ingress_of(route: &str) -> Option<Object> {
     let mut parts = route.splitn(4, '/');
     match (parts.next(), parts.next(), parts.next()) {
         (Some("ingress"), Some(namespace), Some(name)) => Some(Object {
@@ -169,6 +170,11 @@ impl Problem {
             Self::RouteConflicted { .. } => "RouteConflicted",
             Self::RouteNotForwarding(_) => "RouteNotForwarding",
             Self::RoutePolicyUnserved(_) => "RoutePolicyUnserved",
+            Self::TrafficTargetNotFound { .. } => "TrafficTargetNotFound",
+            Self::TrafficTargetsNoneThere => "TrafficTargetsNoneThere",
+            Self::TrafficConflicted { .. } => "TrafficConflicted",
+            Self::TrafficPolicyUnserved(_) => "TrafficPolicyUnserved",
+            Self::TrafficNotKept(_) => "TrafficNotKept",
             Self::HostnameTaken { .. } => "HostnameTaken",
             Self::ListenerTaken { .. } => "ListenerTaken",
             Self::MirrorLeftOff { .. } => "MirrorLeftOff",

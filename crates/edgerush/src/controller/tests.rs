@@ -294,6 +294,9 @@ fn cluster_answer(path: &str) -> Answer {
         "/apis/gateway.edgerush.dev/v1alpha1/routepolicies" => {
             list("RoutePolicy", "gateway.edgerush.dev/v1alpha1", "")
         }
+        "/apis/gateway.edgerush.dev/v1alpha1/trafficpolicies" => {
+            list("TrafficPolicy", "gateway.edgerush.dev/v1alpha1", "")
+        }
         "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults" => {
             list("PlatformDefaults", "gateway.edgerush.dev/v1alpha1", "")
         }
@@ -416,7 +419,7 @@ async fn each_translation_is_said_and_written_as_a_harness_file() {
         "waiting to have listed ingressclasses in the cluster, ingresses in the cluster, \
          services in the cluster, secrets in the cluster, ratelimitpolicies in the cluster, \
          authpolicies in the cluster, routepolicies in the cluster, \
-         platformdefaults in the cluster"
+         trafficpolicies in the cluster, platformdefaults in the cluster"
     );
     assert!(
         lines.iter().any(|line| line.starts_with(
@@ -1033,6 +1036,32 @@ fn a_route_policy_is_judged_without_waiting_on_anything() {
         refused["response"]["status"]["message"],
         "compression content type `text/*`: `type/subtype` in lower case, with no parameters \
          and no `*`"
+    );
+}
+
+/// A TrafficPolicy is judged alone, with nothing waited on: admitted where the data plane
+/// would take its setting, refused with why where it would not.
+#[test]
+fn a_traffic_policy_is_judged_without_waiting_on_anything() {
+    let answered = |name: &str| {
+        let body = format!(
+            r#"{{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{{"uid":"u-1","kind":{{"group":"gateway.edgerush.dev","version":"v1alpha1","kind":"TrafficPolicy"}},"operation":"CREATE","object":{{"metadata":{{"name":"shop","namespace":"shop"}},"spec":{{"targetRefs":[{{"group":"","kind":"Service","name":"shop"}}],"sessionPersistence":{{"cookie":{{"name":"{name}"}}}}}}}}}}}}"#
+        );
+        let answer = review(
+            &Planes::new(),
+            &classes(false),
+            &defaults(false, "{}"),
+            body.as_bytes(),
+        );
+        assert_eq!(answer.status, StatusCode::OK);
+        serde_json::from_slice::<serde_json::Value>(&answer.body).unwrap()
+    };
+    assert_eq!(answered("cart")["response"]["allowed"], true);
+    let refused = answered("a b");
+    assert_eq!(refused["response"]["allowed"], false);
+    assert_eq!(
+        refused["response"]["status"]["message"],
+        "`session_persistence.cookie` is `a b`: not a cookie's name"
     );
 }
 
@@ -2284,6 +2313,9 @@ async fn secured_cluster(certificate: &Certificate) -> Fake {
             }
             "/apis/gateway.edgerush.dev/v1alpha1/routepolicies" => {
                 list("RoutePolicy", "gateway.edgerush.dev/v1alpha1", "")
+            }
+            "/apis/gateway.edgerush.dev/v1alpha1/trafficpolicies" => {
+                list("TrafficPolicy", "gateway.edgerush.dev/v1alpha1", "")
             }
             "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults" => {
                 list("PlatformDefaults", "gateway.edgerush.dev/v1alpha1", "")
