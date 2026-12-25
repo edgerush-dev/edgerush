@@ -8,7 +8,11 @@
 //! listed afresh at once, and a watch it ended is begun again at once. Any other failure is
 //! said, and waited out before asking again: from [`Retry::first`], doubling each time to
 //! [`Retry::most`], each wait between half and all of that, so that data planes started
-//! together do not ask together; back to the first once an answer is read.
+//! together do not ask together; back to the first once an answer is read. An API server that
+//! says how long to leave it is left that long besides.
+//!
+//! A page of a list larger than one may be is not asked for again as it was, which would be
+//! as large: the list is begun again at once in pages of half as many objects, down to one.
 
 use crate::{ApiError, ApiServer, Kind, Request, Scope, Watch, WatchError};
 use std::future::{Future, poll_fn};
@@ -83,6 +87,9 @@ pub async fn follow<K: Kind>(
         failed: 0,
         random: RandomState::new(),
     };
+    // Kept for as long as the kind is followed: a list that needed smaller pages would need
+    // them again.
+    let mut page = K::PAGE;
     let mut published = false;
     let publish = |watch: &Watch<K>| {
         out.send_replace(Arc::new(Listed {
@@ -94,7 +101,7 @@ pub async fn follow<K: Kind>(
         let failure: Option<Failure> = match watch.request() {
             Request::List { continue_from } => {
                 let Some(answer) =
-                    unless_closed(&out, api.list(scope, continue_from.as_deref())).await
+                    unless_closed(&out, api.list(scope, page, continue_from.as_deref())).await
                 else {
                     return;
                 };
@@ -155,7 +162,24 @@ pub async fn follow<K: Kind>(
             watch.gone();
             continue;
         }
-        if unless_closed(&out, tokio::time::sleep(waits.next()))
+        if let Failure::Api(ApiError::TooLarge(..)) = &failure
+            && matches!(watch.request(), Request::List { .. })
+            && page > 1
+        {
+            page /= 2;
+            // From its first page: Kubernetes takes a list's token only with the limit it was
+            // given for.
+            watch.gone();
+            continue;
+        }
+        let asked = match &failure {
+            Failure::Api(error) => error.retry_after(),
+            Failure::Watch(_) => None,
+        };
+        // Added to the wait, not in place of it: every follow is asked for the same, and they
+        // would all come back together.
+        let wait = waits.next().saturating_add(asked.unwrap_or_default());
+        if unless_closed(&out, tokio::time::sleep(wait))
             .await
             .is_none()
         {

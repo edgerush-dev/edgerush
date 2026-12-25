@@ -18,8 +18,9 @@
 //! service account's token, read again a minute after it was last read, as the kubelet
 //! replaces it before it expires. A token that cannot be read again keeps the last one.
 //!
-//! Every list and watch goes over one HTTP/2 connection, opened when first needed and again
-//! once it has failed, as Kubernetes' own clients share theirs. Every answer is bounded: a
+//! Lists, watches and writes share one HTTP/2 connection, opened when first needed and again
+//! once it has failed, and another beside it once each has as many streams open as the API
+//! server allows, as Kubernetes' own clients do. Every answer is bounded: a
 //! list's page in size and time, a watch's event in size, a watch in how long it may go
 //! without a byte.
 
@@ -27,10 +28,10 @@ use boring::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
 use boring::x509::X509;
 use boring::x509::store::X509StoreBuilder;
 use bytes::{Bytes, BytesMut};
-use h2::RecvStream;
+use connections::{Body, Connections};
 use h2::client::SendRequest;
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
-use http::{Method, StatusCode};
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, USER_AGENT};
+use http::{HeaderMap, Method, StatusCode};
 use k8s_openapi::List;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Status, WatchEvent};
 use std::marker::PhantomData;
@@ -74,14 +75,22 @@ pub struct Timing {
     pub quiet: Duration,
     /// How long a token read is used before it is read again.
     pub token_reread: Duration,
+    /// How often a connection is sent a PING, and so asked whether it still lives.
+    pub ping: Duration,
+    /// The most a PING may go unanswered before its connection is taken to have gone
+    /// silent, and closed.
+    pub pong: Duration,
 }
 
 impl Default for Timing {
+    /// The PINGs as Kubernetes' own clients send them: every 30 s, 15 s to answer.
     fn default() -> Self {
         Self {
             answer: Duration::from_secs(30),
             quiet: Duration::from_secs(360),
             token_reread: Duration::from_secs(60),
+            ping: Duration::from_secs(30),
+            pong: Duration::from_secs(15),
         }
     }
 }
@@ -135,6 +144,9 @@ pub enum ApiError {
         code: u16,
         /// What it said, if anything.
         message: String,
+        /// How long it asks to be left before it is asked again (`Retry-After`), if it is
+        /// too busy (429) or failing (5xx) and says so.
+        retry_after: Option<Duration>,
     },
     /// An answer larger than it may be.
     #[error("{0} larger than {1} bytes")]
@@ -154,6 +166,15 @@ impl ApiError {
     #[must_use]
     pub fn is_gone(&self) -> bool {
         matches!(self, Self::Answered { code: 410, .. })
+    }
+
+    /// How long the API server asks to be left before it is asked again, if it does.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Answered { retry_after, .. } => *retry_after,
+            _ => None,
+        }
     }
 
     /// Whether this is the API server's 409: an object written as of a version it has
@@ -195,8 +216,7 @@ pub struct ApiServer {
     connector: SslConnector,
     token: Token,
     timing: Timing,
-    /// The connection, while it lasts.
-    connection: Mutex<Option<SendRequest<Bytes>>>,
+    connections: Connections,
 }
 
 impl std::fmt::Debug for ApiServer {
@@ -285,22 +305,24 @@ impl ApiServer {
                 held: Mutex::new(None),
             },
             timing,
-            connection: Mutex::new(None),
+            connections: Connections::default(),
         })
     }
 
-    /// A page of `K`'s objects in `scope`: the first, or the one `continue_from` continues
-    /// to, each object trimmed as [`Kind::trim`] keeps it.
+    /// A page of `K`'s objects in `scope`, of at most `limit`: the first, or the one
+    /// `continue_from` continues to, each object trimmed as [`Kind::trim`] keeps it.
     ///
     /// # Errors
     ///
-    /// An [`ApiError`]: [`ApiError::is_gone`] when the token is too old.
+    /// An [`ApiError`]: [`ApiError::is_gone`] when the token is too old,
+    /// [`ApiError::TooLarge`] for a page larger than [`MOST_PAGE_BYTES`].
     pub async fn list<K: Kind>(
         &self,
         scope: &Scope,
+        limit: u32,
         continue_from: Option<&str>,
     ) -> Result<List<K>, ApiError> {
-        let mut path = format!("{}?limit={}", kind::collection::<K>(scope)?, K::PAGE);
+        let mut path = format!("{}?limit={limit}", kind::collection::<K>(scope)?);
         fields_into::<K>(scope, &mut path);
         labels_into(scope, &mut path);
         if let Some(token) = continue_from {
@@ -656,11 +678,7 @@ impl ApiServer {
     }
 
     /// The object `body` holds, trimmed as [`Kind::trim`] keeps it.
-    async fn read_object<K: Kind>(
-        &self,
-        body: RecvStream,
-        deadline: Instant,
-    ) -> Result<K, ApiError> {
+    async fn read_object<K: Kind>(&self, body: Body, deadline: Instant) -> Result<K, ApiError> {
         let read = read_whole(body, MOST_PAGE_BYTES, "an object", deadline).await?;
         let mut object: K = serde_json::from_slice(&read)
             .map_err(|error| ApiError::Unreadable(error.to_string()))?;
@@ -670,7 +688,7 @@ impl ApiServer {
 
     /// The body of what `path` answers with 200, its head by `deadline`; or what it
     /// answered instead.
-    async fn get(&self, path: &str, deadline: Instant) -> Result<RecvStream, ApiError> {
+    async fn get(&self, path: &str, deadline: Instant) -> Result<Body, ApiError> {
         self.send(Method::GET, path, None, deadline).await
     }
 
@@ -682,7 +700,7 @@ impl ApiServer {
         path: &str,
         body: Option<(&'static str, Bytes)>,
         deadline: Instant,
-    ) -> Result<RecvStream, ApiError> {
+    ) -> Result<Body, ApiError> {
         let token = self.token.read(self.timing.token_reread).await?;
         let mut request = http::Request::builder()
             .method(method)
@@ -696,9 +714,12 @@ impl ApiServer {
         let request = request
             .body(())
             .map_err(|error| ApiError::Http(error.to_string()))?;
+        let place = tokio::time::timeout_at(deadline, self.connections.place(|| self.connect()))
+            .await
+            .map_err(|_| ApiError::TimedOut)??;
         let answered = async {
-            let mut send = self.sender().await?;
-            let (answer, mut stream) = send
+            let (answer, mut stream) = place
+                .sender()
                 .send_request(request, body.is_none())
                 .map_err(|error| ApiError::Http(error.to_string()))?;
             if let Some((_, body)) = body {
@@ -712,8 +733,12 @@ impl ApiServer {
         };
         let answer = tokio::time::timeout_at(deadline, answered)
             .await
-            .map_err(|_| ApiError::TimedOut)??;
+            .map_err(|_| {
+                place.leave();
+                ApiError::TimedOut
+            })??;
         let (head, body) = answer.into_parts();
+        let body = Body::new(body, place);
         // A create is answered 201, and a delete whose finalizers have yet to run may be
         // answered 202: successes as 200 is.
         if matches!(
@@ -732,25 +757,11 @@ impl ApiServer {
         Err(ApiError::Answered {
             code: head.status.as_u16(),
             message,
+            retry_after: retry_after(head.status, &head.headers),
         })
     }
 
-    /// The connection's sender, ready for a stream: the one held, or a new connection's if
-    /// it has failed or there is none.
-    async fn sender(&self) -> Result<SendRequest<Bytes>, ApiError> {
-        let mut held = self.connection.lock().await;
-        if let Some(send) = held.clone()
-            && let Ok(ready) = send.ready().await
-        {
-            return Ok(ready);
-        }
-        *held = None;
-        let send = self.connect().await?;
-        *held = Some(send.clone());
-        Ok(send)
-    }
-
-    /// A new connection, driven by a task of its own until it ends.
+    /// A new connection.
     async fn connect(&self) -> Result<SendRequest<Bytes>, ApiError> {
         let connect = |error: String| ApiError::Connect(error);
         let socket = TcpStream::connect((self.host.as_str(), self.port))
@@ -768,29 +779,7 @@ impl ApiServer {
         if secured.ssl().selected_alpn_protocol() != Some(&b"h2"[..]) {
             return Err(connect("the API server did not agree on HTTP/2".to_owned()));
         }
-        let (send, connection) = h2::client::Builder::new()
-            .enable_push(false)
-            .max_concurrent_streams(0)
-            .initial_max_send_streams(1)
-            .initial_window_size(1 << 20)
-            .initial_connection_window_size(4 << 20)
-            .max_header_list_size(64 << 10)
-            .header_table_size(4096)
-            .max_frame_size(16_384)
-            .max_send_buffer_size(64 << 10)
-            .max_concurrent_reset_streams(50)
-            .reset_stream_duration(Duration::from_secs(1))
-            .handshake::<_, Bytes>(secured)
-            .await
-            .map_err(|error| ApiError::Http(error.to_string()))?;
-        tokio::spawn(async move {
-            // It ends when the API server closes it, or when every sender is gone; how is
-            // seen by the next request, which opens another.
-            let _ended = connection.await;
-        });
-        send.ready()
-            .await
-            .map_err(|error| ApiError::Http(error.to_string()))
+        connections::open(secured, self.timing.ping, self.timing.pong).await
     }
 }
 
@@ -849,7 +838,7 @@ fn object_path<K: Kind>(namespace: &str, name: &str) -> Result<String, ApiError>
 /// A watch's events, as the API server sends them.
 #[derive(Debug)]
 pub struct Events<K> {
-    body: RecvStream,
+    body: Body,
     /// What has come of an event not yet whole.
     pending: BytesMut,
     quiet: Duration,
@@ -868,6 +857,9 @@ impl<K: Kind> Events<K> {
         loop {
             // One event a line.
             while let Some(end) = self.pending.iter().position(|b| *b == b'\n') {
+                if end > MOST_EVENT_BYTES {
+                    return Some(Err(ApiError::TooLarge("a watch's event", MOST_EVENT_BYTES)));
+                }
                 let line = self.pending.split_to(end + 1);
                 if line.iter().all(u8::is_ascii_whitespace) {
                     continue;
@@ -890,13 +882,13 @@ impl<K: Kind> Events<K> {
                 return Some(Err(ApiError::TooLarge("a watch's event", MOST_EVENT_BYTES)));
             }
             match timeout(self.quiet, self.body.data()).await {
-                Err(_) => return Some(Err(ApiError::TimedOut)),
-                Ok(None) => return None,
-                Ok(Some(Err(error))) => return Some(Err(ApiError::Http(error.to_string()))),
-                Ok(Some(Ok(chunk))) => {
-                    let _released = self.body.flow_control().release_capacity(chunk.len());
-                    self.pending.extend_from_slice(&chunk);
+                Err(_) => {
+                    self.body.leave();
+                    return Some(Err(ApiError::TimedOut));
                 }
+                Ok(None) => return None,
+                Ok(Some(Err(error))) => return Some(Err(error)),
+                Ok(Some(Ok(chunk))) => self.pending.extend_from_slice(&chunk),
             }
         }
     }
@@ -986,7 +978,7 @@ fn encode_into(query: &mut String, value: &str) {
 
 /// A body whole, if it is no larger than `most` and comes by `deadline`.
 async fn read_whole(
-    mut body: RecvStream,
+    mut body: Body,
     most: usize,
     what: &'static str,
     deadline: Instant,
@@ -994,8 +986,7 @@ async fn read_whole(
     let mut whole = BytesMut::new();
     let read = async {
         while let Some(chunk) = body.data().await {
-            let chunk = chunk.map_err(|error| ApiError::Http(error.to_string()))?;
-            let _released = body.flow_control().release_capacity(chunk.len());
+            let chunk = chunk?;
             if whole.len() + chunk.len() > most {
                 return Err(ApiError::TooLarge(what, most));
             }
@@ -1003,12 +994,33 @@ async fn read_whole(
         }
         Ok(())
     };
-    tokio::time::timeout_at(deadline, read)
-        .await
-        .map_err(|_| ApiError::TimedOut)??;
+    let read = tokio::time::timeout_at(deadline, read).await;
+    let Ok(read) = read else {
+        body.leave();
+        return Err(ApiError::TimedOut);
+    };
+    read?;
     Ok(whole.freeze())
 }
 
+/// How long an answer of `status` with these headers asks to be left before it is asked
+/// again: its `Retry-After`, in seconds as the API server writes it, of a 429 or a 5xx, those
+/// Kubernetes' own clients heed it of.
+fn retry_after(status: StatusCode, headers: &HeaderMap) -> Option<Duration> {
+    if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
+        return None;
+    }
+    let seconds = headers
+        .get(RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_secs(seconds))
+}
+
+mod connections;
 mod follow;
 pub mod gateway_api;
 mod kind;

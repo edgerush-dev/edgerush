@@ -272,6 +272,7 @@ fn events_written_are_counted_by_outcome() {
     let refusal = ApiError::Answered {
         code: 403,
         message: "forbidden".to_owned(),
+        retry_after: None,
     };
     let mut counted = EventsWritten::new();
     for written in [

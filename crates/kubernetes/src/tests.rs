@@ -28,7 +28,7 @@ async fn a_list_is_asked_for_with_the_token_and_read() {
     let fake = Fake::start(&["127.0.0.1"], |_| answer(200, &list("5", Some("a/b=")))).await;
     let client = fake.client(&token("list", "secret\n"), Timing::default());
     let page = client
-        .list::<EndpointSlice>(&namespace("shop"), None)
+        .list::<EndpointSlice>(&namespace("shop"), EndpointSlice::PAGE, None)
         .await
         .unwrap();
     assert_eq!(page.items.len(), 1);
@@ -36,7 +36,7 @@ async fn a_list_is_asked_for_with_the_token_and_read() {
     assert_eq!(page.metadata.resource_version.as_deref(), Some("5"));
     assert_eq!(page.metadata.continue_.as_deref(), Some("a/b="));
     client
-        .list::<EndpointSlice>(&namespace("shop"), Some("a/b="))
+        .list::<EndpointSlice>(&namespace("shop"), EndpointSlice::PAGE, Some("a/b="))
         .await
         .unwrap();
 
@@ -72,9 +72,12 @@ async fn a_labelled_scope_is_listed_and_watched_over_the_cluster_by_its_labels()
         ),
     ]);
     let managed = Scope::labelled(&labels).unwrap();
-    client.list::<EndpointSlice>(&managed, None).await.unwrap();
     client
-        .list::<EndpointSlice>(&managed, Some("a"))
+        .list::<EndpointSlice>(&managed, EndpointSlice::PAGE, None)
+        .await
+        .unwrap();
+    client
+        .list::<EndpointSlice>(&managed, EndpointSlice::PAGE, Some("a"))
         .await
         .unwrap();
     // The watch's answer is not read: what was asked is.
@@ -114,7 +117,7 @@ async fn a_namespace_labelled_scope_is_asked_for_there_by_its_labels() {
         ),
     ]);
     let pods = Scope::labelled_in("edge", &labels).unwrap();
-    client.list::<Pod>(&pods, None).await.unwrap();
+    client.list::<Pod>(&pods, Pod::PAGE, None).await.unwrap();
     drop(client.watch::<Pod>(&pods, "5").await);
     let paths: Vec<String> = fake.seen().into_iter().map(|seen| seen.path).collect();
     let selector = "labelSelector=app.kubernetes.io%2Fcomponent%3Dratelimit%2Cgateway.edgerush.dev%2Fcontrol-plane%3Dedge";
@@ -143,11 +146,14 @@ async fn a_selected_scope_is_asked_for_by_its_selector_as_written() {
     let fake = Fake::start(&["127.0.0.1"], move |_| answer(200, none)).await;
     let client = fake.client(&token("selected", "secret"), Timing::default());
     let selected = Scope::selected("team=payments,env in (canary,prod),!legacy");
-    client.list::<Namespace>(&selected, None).await.unwrap();
+    client
+        .list::<Namespace>(&selected, Namespace::PAGE, None)
+        .await
+        .unwrap();
     drop(client.watch::<Namespace>(&selected, "5").await);
     // No requirement is every Namespace.
     client
-        .list::<Namespace>(&Scope::selected(""), None)
+        .list::<Namespace>(&Scope::selected(""), Namespace::PAGE, None)
         .await
         .unwrap();
     let paths: Vec<String> = fake.seen().into_iter().map(|seen| seen.path).collect();
@@ -225,19 +231,21 @@ async fn another_status_is_said_with_its_message_and_410_is_gone() {
         gone,
         ApiError::Answered {
             code: 410,
-            message: "too old resource version: 7 (12)".to_owned()
+            message: "too old resource version: 7 (12)".to_owned(),
+            retry_after: None,
         }
     );
     assert!(gone.is_gone());
     let refused = client
-        .list::<EndpointSlice>(&namespace("shop"), None)
+        .list::<EndpointSlice>(&namespace("shop"), EndpointSlice::PAGE, None)
         .await
         .unwrap_err();
     assert_eq!(
         refused,
         ApiError::Answered {
             code: 403,
-            message: String::new()
+            message: String::new(),
+            retry_after: None,
         }
     );
     assert!(!refused.is_gone());
@@ -252,7 +260,9 @@ async fn a_certificate_not_for_the_address_or_not_trusted_is_refused() {
     let client = elsewhere.client(&token("elsewhere", "secret"), Timing::default());
     assert!(
         matches!(
-            client.list::<EndpointSlice>(&namespace("shop"), None).await,
+            client
+                .list::<EndpointSlice>(&namespace("shop"), EndpointSlice::PAGE, None)
+                .await,
             Err(ApiError::Connect(_))
         ),
         "a certificate for another address"
@@ -271,7 +281,7 @@ async fn a_certificate_not_for_the_address_or_not_trusted_is_refused() {
     assert!(
         matches!(
             untrusting
-                .list::<EndpointSlice>(&namespace("shop"), None)
+                .list::<EndpointSlice>(&namespace("shop"), EndpointSlice::PAGE, None)
                 .await,
             Err(ApiError::Connect(_))
         ),
@@ -307,27 +317,27 @@ async fn the_token_is_read_again_once_it_is_old_and_kept_if_it_cannot_be() {
     };
     let client = fake.client(&path, every_time);
     client
-        .list::<EndpointSlice>(&namespace("shop"), None)
+        .list::<EndpointSlice>(&namespace("shop"), EndpointSlice::PAGE, None)
         .await
         .unwrap();
     std::fs::write(&path, "second").unwrap();
     client
-        .list::<EndpointSlice>(&namespace("shop"), None)
+        .list::<EndpointSlice>(&namespace("shop"), EndpointSlice::PAGE, None)
         .await
         .unwrap();
     std::fs::remove_file(&path).unwrap();
     client
-        .list::<EndpointSlice>(&namespace("shop"), None)
+        .list::<EndpointSlice>(&namespace("shop"), EndpointSlice::PAGE, None)
         .await
         .unwrap();
 
     let held_path = token("held", "first");
     let held = fake.client(&held_path, Timing::default());
-    held.list::<EndpointSlice>(&namespace("shop"), None)
+    held.list::<EndpointSlice>(&namespace("shop"), EndpointSlice::PAGE, None)
         .await
         .unwrap();
     std::fs::write(&held_path, "second").unwrap();
-    held.list::<EndpointSlice>(&namespace("shop"), None)
+    held.list::<EndpointSlice>(&namespace("shop"), EndpointSlice::PAGE, None)
         .await
         .unwrap();
 
@@ -346,7 +356,8 @@ async fn the_token_is_read_again_once_it_is_old_and_kept_if_it_cannot_be() {
 
     let none = fake.client(&token("none", "  \n"), Timing::default());
     assert!(matches!(
-        none.list::<EndpointSlice>(&namespace("shop"), None).await,
+        none.list::<EndpointSlice>(&namespace("shop"), EndpointSlice::PAGE, None)
+            .await,
         Err(ApiError::Token(_))
     ));
 }
@@ -388,7 +399,7 @@ async fn answers_are_bounded_in_size_and_time() {
     let client = fake.client(&token("bounded", "secret"), roomy);
     assert_eq!(
         client
-            .list::<EndpointSlice>(&namespace("large"), None)
+            .list::<EndpointSlice>(&namespace("large"), EndpointSlice::PAGE, None)
             .await
             .unwrap_err(),
         ApiError::TooLarge("a list's page", MOST_PAGE_BYTES)
@@ -409,7 +420,7 @@ async fn answers_are_bounded_in_size_and_time() {
     let client = fake.client(&token("bounded", "secret"), quick);
     assert_eq!(
         client
-            .list::<EndpointSlice>(&namespace("slow"), None)
+            .list::<EndpointSlice>(&namespace("slow"), EndpointSlice::PAGE, None)
             .await
             .unwrap_err(),
         ApiError::TimedOut
@@ -609,7 +620,7 @@ async fn a_crd_is_asked_for_by_its_name_and_kept_without_its_schemas() {
     let client = fake.client(&token("crds", "secret"), Timing::default());
     let named = Scope::named("httproutes.gateway.networking.k8s.io").unwrap();
     let page = client
-        .list::<CustomResourceDefinition>(&named, None)
+        .list::<CustomResourceDefinition>(&named, CustomResourceDefinition::PAGE, None)
         .await
         .unwrap();
     let mut events = client
@@ -773,7 +784,10 @@ async fn secrets_are_asked_for_without_helms_and_tokens_and_kept_as_certificates
     })
     .await;
     let client = fake.client(&token("secrets", "secret"), Timing::default());
-    let page = client.list::<Secret>(&Scope::Cluster, None).await.unwrap();
+    let page = client
+        .list::<Secret>(&Scope::Cluster, Secret::PAGE, None)
+        .await
+        .unwrap();
     assert_eq!(page.items, [trimmed_secret()]);
     let mut events = client.watch::<Secret>(&Scope::Cluster, "3").await.unwrap();
     assert_eq!(
@@ -804,7 +818,7 @@ async fn a_namespace_is_kept_for_its_labels_alone() {
     .await;
     let client = fake.client(&token("namespaces", "secret"), Timing::default());
     let page = client
-        .list::<k8s_openapi::api::core::v1::Namespace>(&Scope::Cluster, None)
+        .list::<k8s_openapi::api::core::v1::Namespace>(&Scope::Cluster, 500, None)
         .await
         .unwrap();
     let kept = &page.items[0];
@@ -829,7 +843,10 @@ async fn a_kind_is_kept_without_its_managed_fields() {
     })
     .await;
     let client = fake.client(&token("managed", "secret"), Timing::default());
-    let page = client.list::<Ingress>(&Scope::Cluster, None).await.unwrap();
+    let page = client
+        .list::<Ingress>(&Scope::Cluster, Ingress::PAGE, None)
+        .await
+        .unwrap();
     let metadata = &page.items[0].metadata;
     assert_eq!(metadata.managed_fields, None);
     // An Ingress's annotations are read: they stay.
@@ -923,7 +940,8 @@ async fn a_status_is_merged_into_its_objects_and_a_refusal_said() {
             .unwrap_err(),
         ApiError::Answered {
             code: 404,
-            message: "ingresses.networking.k8s.io \"gone\" not found".to_owned()
+            message: "ingresses.networking.k8s.io \"gone\" not found".to_owned(),
+            retry_after: None,
         }
     );
     // A namespace that cannot be one, or a kind that is in none, is refused unasked.
@@ -1040,7 +1058,8 @@ async fn an_object_is_read_created_and_replaced_as_of_its_version() {
     assert!(
         !ApiError::Answered {
             code: 404,
-            message: String::new()
+            message: String::new(),
+            retry_after: None,
         }
         .is_conflict()
     );
@@ -1235,7 +1254,8 @@ async fn an_object_is_applied_by_its_manager_with_force_and_read_back() {
         invalid,
         ApiError::Answered {
             code: 422,
-            message: "spec.ports: Required value".to_owned()
+            message: "spec.ports: Required value".to_owned(),
+            retry_after: None,
         }
     );
     let forbidden = client
@@ -1606,4 +1626,221 @@ async fn a_replica_makes_the_lease_leads_renews_and_stops_when_it_cannot() {
         .unwrap();
     let created: Lease = serde_json::from_str(&created.body).unwrap();
     assert_eq!(created.spec.unwrap().holder_identity.as_deref(), Some("me"));
+}
+
+/// A watch held open, saying nothing.
+fn held_open() -> Answer {
+    Answer {
+        status: 200,
+        chunks: vec![Bytes::from_static(b"\n")],
+        pause: Duration::from_secs(60),
+    }
+}
+
+/// `api`'s first page of slices in `shop`.
+async fn listed(api: &ApiServer) -> Result<List<EndpointSlice>, ApiError> {
+    api.list(&namespace("shop"), EndpointSlice::PAGE, None)
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_connection_is_opened_once_each_is_at_its_stream_limit() {
+    let fake = Fake::start_with_streams(&["127.0.0.1"], 10, |_, path| {
+        if path.contains("watch=true") {
+            held_open()
+        } else {
+            answer(200, &list("7", None))
+        }
+    })
+    .await;
+    let api = fake.client(&token("streams", "secret"), Timing::default());
+    let opened = || fake.connections.load(Ordering::SeqCst);
+    let watch = || async {
+        api.watch::<EndpointSlice>(&namespace("shop"), "7")
+            .await
+            .unwrap()
+    };
+    // Asked for together, before there is a connection: one is opened for them all.
+    let together = tokio::join!(watch(), watch(), watch(), watch(), watch());
+    assert_eq!(opened(), 1);
+    let mut watches = Vec::from(<[_; 5]>::from(together));
+    for _ in 0..5 {
+        watches.push(watch().await);
+    }
+    assert_eq!(opened(), 1, "opened another while the first had room");
+    // The first is full: a list, a write's kind of request, opens another, and the watches
+    // after it share that one.
+    listed(&api).await.unwrap();
+    assert_eq!(opened(), 2);
+    for _ in 0..10 {
+        watches.push(watch().await);
+    }
+    assert_eq!(opened(), 2);
+    // A stream ended leaves its place to the next.
+    watches.remove(0);
+    listed(&api).await.unwrap();
+    watches.push(watch().await);
+    assert_eq!(opened(), 2);
+    listed(&api).await.unwrap();
+    assert_eq!(opened(), 3);
+}
+
+/// The port of a path to `to` that carries connections until it is told to go silent: those
+/// on it then carry nothing more, and are not closed, as through a node that is lost; those
+/// made after are carried.
+async fn path_that_goes_silent(to: std::net::SocketAddr) -> (u16, tokio::sync::watch::Sender<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (silence, silent) = tokio::sync::watch::channel(());
+    tokio::spawn(async move {
+        loop {
+            let (mut near, _) = listener.accept().await.unwrap();
+            let mut far = tokio::net::TcpStream::connect(to).await.unwrap();
+            let mut silent = silent.clone();
+            silent.borrow_and_update();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                    _ = silent.changed() => std::future::pending::<()>().await,
+                }
+            });
+        }
+    });
+    (port, silence)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_a_request_took_too_long_on_takes_no_more() {
+    let fake = Fake::start(&["127.0.0.1"], |_| answer(200, &list("7", None))).await;
+    let (port, silence) = path_that_goes_silent(fake.address).await;
+    // The PINGs too far apart to find it first.
+    let timing = Timing {
+        answer: Duration::from_secs(2),
+        ..Timing::default()
+    };
+    let token = token("silent", "secret");
+    let api = ApiServer::new("127.0.0.1", port, &fake.authority, token, timing).unwrap();
+    listed(&api).await.unwrap();
+    silence.send_replace(());
+    assert_eq!(listed(&api).await.unwrap_err(), ApiError::TimedOut);
+    listed(&api).await.unwrap();
+    assert_eq!(fake.connections.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_on_a_connection_left_goes_on() {
+    let fake = Fake::start(&["127.0.0.1"], |path| {
+        if path.contains("watch=true") {
+            Answer {
+                status: 200,
+                chunks: vec![Bytes::from(format!(
+                    "{{\"type\":\"ADDED\",\"object\":{SLICE}}}\n"
+                ))],
+                pause: Duration::from_secs(3),
+            }
+        } else {
+            held_open()
+        }
+    })
+    .await;
+    let timing = Timing {
+        answer: Duration::from_secs(1),
+        ..Timing::default()
+    };
+    let api = fake.client(&token("left", "secret"), timing);
+    let mut events = api
+        .watch::<EndpointSlice>(&namespace("shop"), "3")
+        .await
+        .unwrap();
+    // Its head comes, and its body never does.
+    assert_eq!(listed(&api).await.unwrap_err(), ApiError::TimedOut);
+    assert!(matches!(
+        events.next().await,
+        Some(Ok(WatchEvent::Added(_)))
+    ));
+    let _another = api
+        .watch::<EndpointSlice>(&namespace("shop"), "3")
+        .await
+        .unwrap();
+    assert_eq!(fake.connections.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_connection_is_found_by_its_ping_and_what_is_on_it_fails() {
+    let fake = Fake::start(&["127.0.0.1"], |path| {
+        if path.contains("watch=true") {
+            held_open()
+        } else {
+            answer(200, &list("7", None))
+        }
+    })
+    .await;
+    let (port, silence) = path_that_goes_silent(fake.address).await;
+    let timing = Timing {
+        ping: Duration::from_millis(100),
+        pong: Duration::from_secs(2),
+        ..Timing::default()
+    };
+    let token = token("ping", "secret");
+    let api = ApiServer::new("127.0.0.1", port, &fake.authority, token, timing).unwrap();
+    let mut events = api
+        .watch::<EndpointSlice>(&namespace("shop"), "7")
+        .await
+        .unwrap();
+    // Answered, PINGs leave it be.
+    timeout(Duration::from_secs(1), events.next())
+        .await
+        .unwrap_err();
+    silence.send_replace(());
+    let failed = timeout(Duration::from_secs(20), events.next())
+        .await
+        .expect("a watch on a silent connection went on");
+    assert!(matches!(failed, Some(Err(ApiError::Http(_)))), "{failed:?}");
+    listed(&api).await.unwrap();
+    assert_eq!(fake.connections.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_is_bounded_wherever_its_line_ends() {
+    // One byte more than an event may be, its line's end with the last of it or after.
+    let whole = [vec![b' '; MOST_EVENT_BYTES + 1], b"\n".to_vec()].concat();
+    for at in [MOST_EVENT_BYTES, MOST_EVENT_BYTES + 1] {
+        let (first, rest) = whole.split_at(at);
+        let chunks = vec![Bytes::copy_from_slice(first), Bytes::copy_from_slice(rest)];
+        let fake = Fake::start(&["127.0.0.1"], move |_| Answer {
+            status: 200,
+            chunks: chunks.clone(),
+            pause: Duration::from_millis(100),
+        })
+        .await;
+        let api = fake.client(&token("line", "secret"), Timing::default());
+        let mut events = api
+            .watch::<EndpointSlice>(&namespace("shop"), "1")
+            .await
+            .unwrap();
+        assert!(matches!(
+            events.next().await,
+            Some(Err(ApiError::TooLarge("a watch's event", MOST_EVENT_BYTES)))
+        ));
+    }
+}
+
+#[test]
+fn retry_after_is_read_in_seconds_of_a_busy_or_failing_answer() {
+    let said = |status: u16, value: &'static str| {
+        let headers = [(RETRY_AFTER, http::HeaderValue::from_static(value))]
+            .into_iter()
+            .collect();
+        retry_after(StatusCode::from_u16(status).unwrap(), &headers)
+    };
+    assert_eq!(said(429, "1"), Some(Duration::from_secs(1)));
+    assert_eq!(said(503, "30"), Some(Duration::from_secs(30)));
+    assert_eq!(said(403, "30"), None);
+    // A date, which the API server never writes, or anything else.
+    assert_eq!(said(429, "Fri, 25 Dec 2026 00:00:00 GMT"), None);
+    assert_eq!(said(429, "-1"), None);
+    assert_eq!(
+        retry_after(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new()),
+        None
+    );
 }
