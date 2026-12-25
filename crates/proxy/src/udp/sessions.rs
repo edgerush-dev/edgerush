@@ -8,8 +8,13 @@
 //! later datagram of the client's goes where the first went. A session counts as one of its
 //! worker's connections, on its listener, and is charged a UDP session's cost of their
 //! memory, from when it is made until it ends ([`Loads::take`]): a new client that finds no
-//! room has no session, and its datagram is dropped. A session picked for an invalid backend counts as any other, though it holds
-//! no socket, so that sessions nothing can serve are bounded as the others are (24 §4).
+//! room has no session, and its datagram is dropped. A session picked for an invalid
+//! backend counts as any other, though it holds no socket, so that sessions nothing can
+//! serve are bounded as the others are (24 §4).
+//!
+//! Short of room, a new client may be given the place of a session that has never had an
+//! answer, the one longest quiet ([`Sessions::displace`]): what a flood of datagrams from
+//! made-up addresses holds, where one answered even once is somebody's (24 §3).
 //!
 //! The idle bound is a deadline in a [`Heap`] that moves later with every datagram either
 //! way. Moving later touches the session's slot alone, so a datagram costs a lookup and a
@@ -31,6 +36,7 @@
 
 use crate::connections::{Held, Kind, Loads};
 use crate::timers::heap::{Heap, Key};
+use crate::udp::unanswered::{Order, Place};
 use edgerush_config::{Destination, WeightedBackends};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -80,8 +86,11 @@ pub struct Session<T> {
     idle: u32,
     /// What it counts toward ending on its answers.
     answers: Answers,
-    /// The connection it counts as, given back when it ends: held for its drop alone.
-    _held: Held,
+    /// Where it is among those that have had no answer; none once it has had one.
+    unanswered: Option<Place>,
+    /// The connection it counts as, given back when it ends, unless a new client was given
+    /// its place.
+    held: Option<Held>,
     value: T,
 }
 
@@ -167,6 +176,8 @@ pub struct Sessions<T> {
     /// them choose which ones collide.
     by_client: HashMap<Client, Session<T>>,
     deadlines: Heap<Client>,
+    /// The sessions that have had no answer.
+    unanswered: Order<Client>,
     /// The idle bound of the sessions made from now on, in seconds.
     idle: u32,
     /// The answers they expect for each datagram, if their listener says.
@@ -189,6 +200,7 @@ impl<T> Sessions<T> {
         Self {
             by_client: HashMap::new(),
             deadlines: Heap::default(),
+            unanswered: Order::default(),
             idle,
             answers: None,
             draining: false,
@@ -205,11 +217,15 @@ impl<T> Sessions<T> {
     /// asked only for a new session, and in that order: what is not needed is not drawn,
     /// taken or opened. Without a session, the datagram is dropped, for the reason given.
     ///
+    /// A new session given another's `place` ([`Sessions::displace`]) has that, and takes no
+    /// room of its own.
+    ///
     /// [`Sessions::expire`] is asked for `now` first: until then, a session past its bound
     /// is carried on. Once every session drains ([`Sessions::drain_every`]), a new client
     /// is given none.
-    pub fn arrived<E>(
+    pub fn arrived_in<E>(
         &mut self,
+        place: Option<Held>,
         client: Client,
         now: Instant,
         backends: &WeightedBackends,
@@ -220,14 +236,16 @@ impl<T> Sessions<T> {
             Entry::Occupied(found) => {
                 let session = found.into_mut();
                 touch(&mut self.deadlines, session, now);
+                if let Some(place) = session.unanswered {
+                    self.unanswered.heard(place);
+                }
                 Ok(session)
             }
             Entry::Vacant(_) if self.draining => Err(Dropped::Draining),
             Entry::Vacant(vacant) => {
                 let backend = backends.pick(random()).ok_or(Dropped::NoBackend)?;
-                let held = self
-                    .loads
-                    .take(self.worker, self.listener, Kind::Udp)
+                let held = place
+                    .or_else(|| self.loads.take(self.worker, self.listener, Kind::Udp))
                     .ok_or(Dropped::NoRoom)?;
                 // Dropping `held` with the error gives the room back.
                 let value = open(backend).map_err(Dropped::Unopened)?;
@@ -241,7 +259,8 @@ impl<T> Sessions<T> {
                         sent: 0,
                         read: 0,
                     },
-                    _held: held,
+                    unanswered: self.unanswered.add(client),
+                    held: Some(held),
                     value,
                 });
                 touch(&mut self.deadlines, session, now);
@@ -250,13 +269,53 @@ impl<T> Sessions<T> {
         }
     }
 
-    /// Something passed on `client`'s session at `now`: its backend's answer, or a datagram
-    /// from the client where no session is to be made for it: the session, if it has one,
-    /// which this keeps from its idle bound.
+    /// The same, given no other session's place.
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub fn arrived<E>(
+        &mut self,
+        client: Client,
+        now: Instant,
+        backends: &WeightedBackends,
+        random: impl FnOnce() -> u64,
+        open: impl FnOnce(Destination) -> Result<T, E>,
+    ) -> Result<&mut Session<T>, Dropped<E>> {
+        self.arrived_in(None, client, now, backends, random, open)
+    }
+
+    /// A datagram from `client` came at `now`, where no session is to be made for it: the
+    /// session, if it has one, which this keeps from its idle bound.
     pub fn heard(&mut self, client: &Client, now: Instant) -> Option<&mut Session<T>> {
         let session = self.by_client.get_mut(client)?;
         touch(&mut self.deadlines, session, now);
+        if let Some(place) = session.unanswered {
+            self.unanswered.heard(place);
+        }
         Some(session)
+    }
+
+    /// An answer was read at `now` for `client`'s session: the session, if it has one, which
+    /// this keeps from its idle bound, and from being displaced ([`Sessions::displace`])
+    /// from now on.
+    pub fn answer(&mut self, client: &Client, now: Instant) -> Option<&mut Session<T>> {
+        let session = self.by_client.get_mut(client)?;
+        touch(&mut self.deadlines, session, now);
+        if let Some(place) = session.unanswered.take() {
+            self.unanswered.remove(place);
+        }
+        Some(session)
+    }
+
+    /// Ends the session longest quiet of those that have never had an answer, for a new
+    /// client that found no room: handed back as [`Sessions::end`] does, with its place,
+    /// which is given back unless the new client is given it ([`Sessions::arrived_in`]).
+    /// None where every session has been answered. The place goes from one to the other
+    /// without being given back between, when another worker, or what waits for room, could
+    /// take it.
+    pub fn displace(&mut self) -> Option<(Session<T>, Option<Held>)> {
+        let client = self.unanswered.first()?;
+        let mut session = self.end(&client)?;
+        let held = session.held.take();
+        Some((session, held))
     }
 
     /// The idle bound of the sessions made from now on, in seconds; those there are keep
@@ -308,6 +367,9 @@ impl<T> Sessions<T> {
     ) {
         for (client, session) in self.by_client.extract_if(|_, session| which(session)) {
             self.deadlines.remove(session.deadline);
+            if let Some(place) = session.unanswered {
+                self.unanswered.remove(place);
+            }
             each(client, session);
         }
     }
@@ -318,6 +380,9 @@ impl<T> Sessions<T> {
     pub fn end(&mut self, client: &Client) -> Option<Session<T>> {
         let session = self.by_client.remove(client)?;
         self.deadlines.remove(session.deadline);
+        if let Some(place) = session.unanswered {
+            self.unanswered.remove(place);
+        }
         Some(session)
     }
 
@@ -334,12 +399,16 @@ impl<T> Sessions<T> {
         let Self {
             by_client,
             deadlines,
+            unanswered,
             ended,
             ..
         } = self;
         deadlines.expire(now, |client| {
             if let Some(session) = by_client.remove(client) {
                 ended.push(session.deadline);
+                if let Some(place) = session.unanswered {
+                    unanswered.remove(place);
+                }
                 let how = if session.drain_by.is_some_and(|by| by <= now) {
                     Ended::Drained
                 } else {
@@ -582,6 +651,42 @@ mod tests {
         assert!(datagram(&mut sessions, client(2), start, &backends, 0).is_ok());
     }
 
+    /// A new client given the place of a session never answered: the one longest quiet goes,
+    /// never one that was answered, and its place is not given back between.
+    #[test]
+    fn the_longest_quiet_of_those_never_answered_gives_its_place() {
+        let (mut sessions, loads) = sessions(3);
+        let backends = backends(&[1]);
+        let start = Instant::now();
+        for port in 1..=3 {
+            assert!(datagram(&mut sessions, client(port), start, &backends, 0).is_ok());
+        }
+        // The first answered; the second heard from again, so that the third is quietest.
+        assert!(sessions.answer(&client(1), start).is_some());
+        assert!(datagram(&mut sessions, client(2), start, &backends, 0).is_ok());
+        for (quietest, new) in [(3, 4), (2, 5), (4, 6)] {
+            let new = client(new);
+            assert_eq!(
+                datagram(&mut sessions, new, start, &backends, 0),
+                Err(Dropped::NoRoom)
+            );
+            let (_, place) = sessions.displace().unwrap();
+            assert_eq!(loads.now(), [3], "its place is held for the new client");
+            assert!(sessions.heard(&client(quietest), start).is_none());
+            assert!(
+                sessions
+                    .arrived_in(place, new, start, &backends, || 0, opened)
+                    .is_ok()
+            );
+            assert_eq!(loads.now(), [3]);
+        }
+        for port in [5, 6] {
+            assert!(sessions.answer(&client(port), start).is_some());
+        }
+        assert!(sessions.displace().is_none(), "every one was answered");
+        assert_eq!(sessions.len(), 3);
+    }
+
     /// Under a memory limit a session is charged a UDP session's cost, so a new client finds
     /// no room once the worker's memory has none, with its connections cap far off.
     #[test]
@@ -722,6 +827,7 @@ mod tests {
         let before = size_of::<Destination>()
             + size_of::<Key>()
             + size_of::<Duration>()
+            + size_of::<Option<Place>>()
             + size_of::<Option<Instant>>()
             + size_of::<Held>();
         assert_eq!(size_of::<Session<()>>(), before);
@@ -913,6 +1019,12 @@ mod tests {
             client: u8,
             after: u64,
         },
+        /// The session longest quiet of those never answered gives its place to `client`,
+        /// if it has no session.
+        Displace {
+            client: u8,
+            after: u64,
+        },
         /// The idle bound of the sessions made from then.
         Idle {
             idle: u64,
@@ -945,6 +1057,7 @@ mod tests {
             }),
             (0_u8..8, 0_u64..1500).prop_map(|(client, after)| Op::Answered { client, after }),
             (0_u8..8, 0_u64..1500).prop_map(|(client, after)| Op::End { client, after }),
+            (0_u8..8, 0_u64..1500).prop_map(|(client, after)| Op::Displace { client, after }),
             (1_u64..3000, 0_u64..1500).prop_map(|(idle, after)| Op::Idle { idle, after }),
             (any::<u8>(), 0_u64..3000, 0_u64..1500).prop_map(|(which, within, after)| Op::Drain {
                 which,
@@ -962,6 +1075,8 @@ mod tests {
     struct Modelled {
         backend: usize,
         last: u64,
+        /// When its client was last heard from, by count, until it is answered.
+        unanswered: Option<usize>,
         idle: u64,
         drain_by: Option<u64>,
     }
@@ -1022,10 +1137,11 @@ mod tests {
             let mut idle_s = u64::from(idle_s);
             let mut draining = false;
             let mut now_s = 0;
-            for op in ops {
+            for (at, op) in ops.into_iter().enumerate() {
                 let (Op::Datagram { after, .. }
                 | Op::Answered { after, .. }
                 | Op::End { after, .. }
+                | Op::Displace { after, .. }
                 | Op::Idle { after, .. }
                 | Op::Drain { after, .. }
                 | Op::DrainEvery { after, .. }
@@ -1053,6 +1169,7 @@ mod tests {
                             .map(|session| (session.backend(), *session.value_mut()));
                         let expected = if let Some(modelled) = model.get_mut(&client) {
                             modelled.last = now_s;
+                            modelled.unanswered = modelled.unanswered.map(|_| at);
                             Ok(modelled.backend)
                         } else if draining {
                             Err(Dropped::Draining)
@@ -1061,7 +1178,7 @@ mod tests {
                                 None => Err(Dropped::NoBackend),
                                 Some(_) if model.len() == cap => Err(Dropped::NoRoom),
                                 Some(backend) => {
-                                    model.insert(client, Modelled { backend, last: now_s, idle: idle_s, drain_by: None });
+                                    model.insert(client, Modelled { backend, last: now_s, unanswered: Some(at), idle: idle_s, drain_by: None });
                                     Ok(backend)
                                 }
                             }
@@ -1071,9 +1188,10 @@ mod tests {
                         prop_assert_eq!(found, expected);
                     }
                     Op::Answered { client, .. } => {
-                        let found = sessions.heard(&numbered(client), now).map(|session| session.backend());
+                        let found = sessions.answer(&numbered(client), now).map(|session| session.backend());
                         let expected = model.get_mut(&client).map(|modelled| {
                             modelled.last = now_s;
+                            modelled.unanswered = None;
                             Destination::Upstream(UpstreamId(modelled.backend))
                         });
                         prop_assert_eq!(found, expected);
@@ -1084,6 +1202,28 @@ mod tests {
                             .remove(&client)
                             .map(|modelled| Destination::Upstream(UpstreamId(modelled.backend)));
                         prop_assert_eq!(found, expected);
+                    }
+                    Op::Displace { client, .. } => {
+                        if draining || model.contains_key(&client) {
+                            continue;
+                        }
+                        let quietest = model
+                            .iter()
+                            .filter_map(|(client, modelled)| Some((modelled.unanswered?, *client)))
+                            .min();
+                        let displaced = sessions.displace();
+                        prop_assert_eq!(displaced.as_ref().map(|(session, _)| *session.value()), quietest.map(|(_, client)| client));
+                        if let (Some((_, place)), Some((_, quietest))) = (displaced, quietest) {
+                            prop_assert_eq!(loads.now(), vec![model.len()], "its place is not given back");
+                            model.remove(&quietest);
+                            let made = sessions
+                                .arrived_in(place, numbered(client), now, &backends, || 0, |_| Ok::<_, ()>(client))
+                                .map(|session| *session.value());
+                            // It was made, so some backend has a share.
+                            prop_assert_eq!(made, Ok(client));
+                            let backend = naive_pick(&weights, 0).unwrap();
+                            model.insert(client, Modelled { backend, last: now_s, unanswered: Some(at), idle: idle_s, drain_by: None });
+                        }
                     }
                     Op::Idle { idle, .. } => {
                         sessions.set_idle(u32::try_from(idle).unwrap());
@@ -1120,6 +1260,8 @@ mod tests {
                 prop_assert_eq!(sessions.draining(), draining);
                 prop_assert_eq!(loads.now(), vec![model.len()]);
                 prop_assert_eq!(sessions.deadlines.taken(), model.len(), "an ended session's slot is given up");
+                let unanswered = model.values().filter(|modelled| modelled.unanswered.is_some()).count();
+                prop_assert_eq!(sessions.unanswered.all().len(), unanswered, "an ended or answered session is let go of");
                 let first_due = model.values().map(Modelled::due).min();
                 match (sessions.soonest(), first_due) {
                     (None, None) => {}

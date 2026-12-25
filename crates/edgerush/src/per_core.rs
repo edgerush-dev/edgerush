@@ -156,8 +156,10 @@ impl Workers {
     /// ([`Workers::stop`]), served or not.
     pub(crate) fn add(&self, slot: usize, name: &str, sockets: Vec<Sockets>) -> TakenOn {
         self.loads.listener_added();
-        if matches!(sockets.first(), Some(Sockets::Stream(..))) {
-            self.loads.tcp_listener_added(slot);
+        match sockets.first() {
+            Some(Sockets::Stream(..)) => self.loads.tcp_listener_added(slot),
+            Some(Sockets::Datagrams(_)) => self.loads.udp_listener_added(slot),
+            None => {}
         }
         let (said, saying) = std::sync::mpsc::channel();
         let mut forwarding = Forwarding::group(sockets.len()).into_iter();
@@ -429,7 +431,8 @@ pub(crate) enum Sockets {
 /// Starts a worker on a thread of its own for every entry of `sockets` — the sockets of
 /// every listener, in the order of the listeners — all serving the one `proxy`, each
 /// accepting only while it holds fewer than `connections` allows, an HTTP/3 connection
-/// counting as it says. Returns the workers once every one has set up what it serves. What
+/// counting as it says, and all together holding at most `udp_sessions` UDP sessions, where
+/// that is known. Returns the workers once every one has set up what it serves. What
 /// a worker cannot do without, and the worker itself, tell `tell` when they end
 /// ([`crate::essential`]).
 ///
@@ -443,6 +446,7 @@ pub(crate) fn start(
     accept: Accept,
     limits: H1Limits,
     connections: Connections,
+    udp_sessions: Option<usize>,
     tell: &std::sync::mpsc::Sender<Told>,
 ) -> Result<Workers, NotStarted> {
     let started = sockets.len();
@@ -460,9 +464,13 @@ pub(crate) fn start(
     );
     loads.listening(listeners);
     for (slot, socket) in sockets.first().into_iter().flatten().enumerate() {
-        if matches!(socket, Sockets::Stream(..)) {
-            loads.tcp_listener_added(slot);
+        match socket {
+            Sockets::Stream(..) => loads.tcp_listener_added(slot),
+            Sockets::Datagrams(_) => loads.udp_listener_added(slot),
         }
+    }
+    if let Some(sessions) = udp_sessions {
+        loads.bound_udp(sessions);
     }
     let (workers, handed_over): (Vec<_>, Vec<_>) = sockets
         .iter()
@@ -1028,6 +1036,7 @@ upstreams:
             accept,
             H1Limits::default(),
             connections,
+            None,
             &tell,
         )
         .unwrap()
@@ -1263,11 +1272,71 @@ upstreams:
             Accept::Balanced,
             H1Limits::default(),
             capped(connections),
+            None,
             &tell,
         )
         .unwrap()
         .loads;
         (addresses["a"], addresses["b"], loads, proxy)
+    }
+
+    /// The workers hold as many UDP sessions as they are started with, however much room
+    /// they have for connections (24 §7).
+    #[test]
+    fn udp_sessions_are_bounded_as_the_workers_are_started() {
+        let backend = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let echo = backend.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buffer = [0; 64];
+            while let Ok((len, from)) = backend.recv_from(&mut buffer) {
+                let _sent = backend.send_to(&buffer[..len], from);
+            }
+        });
+        let yaml = format!(
+            "routes: []\n\
+             listeners: {{ dns: {{ address: \"127.0.0.1:0\", protocol: udp }} }}\n\
+             udp_routes: [{{ name: dns, listeners: [dns], backends: [{{ upstream: up, weight: 1 }}] }}]\n\
+             upstreams: {{ up: {{ protocol: udp, load_balancer: p2c, endpoints: {{ listed: [\"{echo}\"] }} }} }}\n"
+        );
+        let config: Config = serde_saphyr::from_str(&yaml).unwrap();
+        let proxy = Arc::new(Proxy::new(compile(&config).unwrap(), NonZeroUsize::MIN).unwrap());
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let front = socket.local_addr().unwrap();
+        let (tell, _told) = std::sync::mpsc::channel();
+        let _running = start(
+            &proxy,
+            vec![vec![Sockets::Datagrams(socket)]],
+            Accept::Balanced,
+            H1Limits::default(),
+            capped(64),
+            Some(1),
+            &tell,
+        )
+        .unwrap();
+        let client = || {
+            let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            client.connect(front).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            client.send(b"?").unwrap();
+            client
+        };
+        let first = client();
+        // Answered, so that nobody is given its place.
+        assert_eq!(first.recv(&mut [0; 64]).unwrap(), 1);
+        let _second = client();
+        let dropped = "edgerush_listener_udp_datagrams_dropped_total{listener=\"dns\",reason=\"no_room\"} 1\n";
+        let began = Instant::now();
+        while !proxy.metrics().contains(dropped) {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "{}",
+                proxy.metrics()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Whether a request on `connection` is answered within half a second.
@@ -1447,6 +1516,7 @@ upstreams:
             Accept::Balanced,
             H1Limits::default(),
             connections,
+            None,
             &tell,
         )
         .unwrap();

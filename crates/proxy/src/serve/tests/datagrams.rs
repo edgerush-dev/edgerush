@@ -420,6 +420,55 @@ async fn a_new_client_finds_no_room_until_a_session_ends() {
         .await;
 }
 
+/// Short of local ports, a new client is given the place of the session longest quiet of
+/// those never answered, which ends, counted; once every session there is has been answered
+/// it is dropped, and they are carried on (24 §3).
+#[tokio::test]
+async fn a_new_client_takes_the_place_of_one_never_answered() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (backend, socket) = silent_backend().await;
+            let proxy = Proxy::new(udp_to(&[backend], ""), NonZeroUsize::MIN).unwrap();
+            let loads = Loads::new(1, 100, None, 1);
+            assert!(loads.bound_udp(2));
+            let worker = Worker::at(Arc::new(proxy), H1Limits::default(), 0, Arc::clone(&loads));
+            let front_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let front = front_socket.local_addr().unwrap();
+            let _serving =
+                tokio::task::spawn_local(Rc::clone(&worker).serve_udp(0, front_socket).unwrap());
+            // Sends `client`'s datagram, and answers it from the backend if it is to be.
+            let sends = async |client: &UdpSocket, answered: bool| {
+                client.send(b"?").await.unwrap();
+                let mut buffer = [0; 16];
+                let (_, session) = within(socket.recv_from(&mut buffer)).await.unwrap();
+                if answered {
+                    socket.send_to(b"!", session).await.unwrap();
+                    assert_eq!(answer(client).await, b"!");
+                }
+                session
+            };
+            let game = client_of(front).await;
+            let carried = sends(&game, true).await;
+            let flood = client_of(front).await;
+            sends(&flood, false).await;
+            assert_eq!(loads.now(), [2]);
+
+            let new = client_of(front).await;
+            sends(&new, true).await;
+            counted(&worker, &sessions_ended("displaced", 1)).await;
+            counted(&worker, &accepted(3)).await;
+            counted(&worker, &active(2)).await;
+            assert_eq!(loads.now(), [2]);
+
+            flood.send(b"?").await.unwrap();
+            counted(&worker, &dropped("no_room", 1)).await;
+            counted(&worker, &sessions_ended("displaced", 1)).await;
+            assert_eq!(sends(&game, true).await, carried, "its session is kept");
+        })
+        .await;
+}
+
 /// A new client whose session the worker has no file for is dropped: the worker's own
 /// shortage, which sets no endpoint aside.
 #[tokio::test]

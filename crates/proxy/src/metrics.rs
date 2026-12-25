@@ -194,6 +194,9 @@ pub(crate) enum SessionEnd {
     Refused,
     /// Its listener was taken away, or the worker drained.
     Drained,
+    /// Never answered, and the longest quiet of those as a new client found no room: its
+    /// place went to the new one.
+    Displaced,
 }
 
 impl SessionEnd {
@@ -204,11 +207,18 @@ impl SessionEnd {
             Self::Answered => "answered",
             Self::Refused => "refused",
             Self::Drained => "drained",
+            Self::Displaced => "displaced",
         }
     }
 
     /// Every one of them, for a scrape that shows a series whether it has happened or not.
-    const ALL: [Self; 4] = [Self::Idle, Self::Answered, Self::Refused, Self::Drained];
+    const ALL: [Self; 5] = [
+        Self::Idle,
+        Self::Answered,
+        Self::Refused,
+        Self::Drained,
+        Self::Displaced,
+    ];
 }
 
 /// Why a `udp` listener dropped a datagram, nothing sent to its client
@@ -2231,8 +2241,9 @@ impl Metrics {
             }
         }
         let name = "edgerush_listener_udp_sessions_total";
-        let help = "Sessions of udp listeners, by how they ended: idle, refused by their \
-                    endpoint, or drained.";
+        let help = "Sessions of udp listeners, by how they ended: idle, answered, refused \
+                    by their endpoint, drained, or displaced by a new client for want of \
+                    room.";
         scrape.family(name, Kind::Counter, help);
         for (listener, series) in listeners() {
             for ended in SessionEnd::ALL {
@@ -2834,6 +2845,7 @@ mod tests {
             "edgerush_listener_udp_sessions_total{listener=\"web\",outcome=\"answered\"} 1\n",
             "edgerush_listener_udp_sessions_total{listener=\"admin\",outcome=\"refused\"} 0\n",
             "edgerush_listener_udp_sessions_total{listener=\"web\",outcome=\"drained\"} 0\n",
+            "edgerush_listener_udp_sessions_total{listener=\"web\",outcome=\"displaced\"} 0\n",
             "edgerush_listener_udp_datagrams_dropped_total{listener=\"web\",reason=\"send_full\"} 2\n",
             "edgerush_listener_udp_datagrams_dropped_total{listener=\"web\",reason=\"no_route\"} 0\n",
             "edgerush_listener_udp_datagrams_dropped_total{listener=\"admin\",reason=\"unreachable\"} 0\n",
