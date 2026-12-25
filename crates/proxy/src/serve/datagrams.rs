@@ -83,7 +83,7 @@ impl Worker {
     ) -> io::Result<impl Future<Output = ()> + use<>> {
         let local = socket.local_addr()?;
         let wildcard = local.ip().is_unspecified();
-        // As HTTP/3's (16 §3): on a wildcard bind, each datagram's destination is asked for,
+        // As HTTP/3's (16 §4): on a wildcard bind, each datagram's destination is asked for,
         // so that its answers go from it. Linux only, as HTTP/3 has it.
         #[cfg(target_os = "linux")]
         if wildcard {
@@ -589,14 +589,10 @@ impl Listening {
             return match crate::downstream::h3::pktinfo::recv(&self.socket, buffer, &mut control) {
                 Ok(Some((len, _, _))) if len >= full => Some(Read::Truncated),
                 Ok(Some((len, peer, dst))) => {
-                    // As HTTP/3's (16 §3): an IPv4 client of a dual-stack `[::]` bind, and a
-                    // datagram whose destination went unread, are answered from the bound
-                    // address, the source left to the kernel's routing.
-                    let mapped = self.local.is_ipv6() && peer.ip().to_canonical().is_ipv4();
-                    let local = match dst {
-                        Some(dst) if !mapped => SocketAddr::new(dst, self.local.port()),
-                        _ => self.local,
-                    };
+                    // As HTTP/3's (16 §4): the bound address for one whose destination the
+                    // kernel did not say, its answers' source then the kernel's to choose.
+                    let local =
+                        dst.map_or(self.local, |dst| SocketAddr::new(dst, self.local.port()));
                     Some(Read::Datagram(len, Client { peer, local }))
                 }
                 Ok(None) | Err(_) => None,

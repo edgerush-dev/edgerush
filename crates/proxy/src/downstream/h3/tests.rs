@@ -227,6 +227,27 @@ where
     B: Body<Data = Bytes> + crate::unread::HeldBack + 'static,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    serving_from(
+        socket, settings, respond, secrets, forwarding, storage, common,
+    )
+}
+
+/// The same on `socket`.
+fn serving_from<F, B>(
+    socket: UdpSocket,
+    settings: Settings,
+    respond: impl Fn(Request<RequestBody>, Interim) -> F + 'static,
+    secrets: &Secrets,
+    forwarding: Forwarding,
+    storage: Rc<Storage>,
+    common: Rc<Common>,
+) -> Server
+where
+    F: Future<Output = Answered<B>> + 'static,
+    B: Body<Data = Bytes> + crate::unread::HeldBack + 'static,
+    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+{
     let tls = Arc::new(
         Tls::new(&edgerush_config::CompiledTls {
             certificates: vec![presented("a", certificate(&["a.test"]))],
@@ -238,7 +259,6 @@ where
         })
         .unwrap(),
     );
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = socket.local_addr().unwrap();
     let timers = Timers::new();
     let running = Rc::clone(&timers);
@@ -2419,6 +2439,16 @@ fn a_draining_listener_reads_what_comes_at_once() {
     });
 }
 
+/// A client's first datagram, of a version the server does not speak.
+fn unknown_version() -> Vec<u8> {
+    let mut datagram = vec![0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8];
+    datagram.extend([0xd1; 8]);
+    datagram.push(8);
+    datagram.extend([0x51; 8]);
+    datagram.resize(1_200, 0);
+    datagram
+}
+
 /// A client that speaks a version the server does not is told which it does, and one whose
 /// first datagram is smaller than QUIC allows is not answered at all.
 #[test]
@@ -2426,12 +2456,7 @@ fn an_unknown_version_is_negotiated_and_a_short_initial_ignored() {
     locally(async {
         let server = serving(short(), echo).await;
         let mut client = Client::new(server.address, "a.test").await;
-        let mut datagram = vec![0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8];
-        datagram.extend([0xd1; 8]);
-        datagram.push(8);
-        datagram.extend([0x51; 8]);
-        datagram.resize(1_200, 0);
-        client.send_raw(&datagram, server.address).await;
+        client.send_raw(&unknown_version(), server.address).await;
         let answered = client.read_raw(Duration::from_millis(300)).await;
         assert_eq!(answered.len(), 1, "one version negotiation");
         let negotiation = &answered[0];
@@ -2623,6 +2648,95 @@ fn past_the_threshold_a_client_proves_its_address_first() {
         assert_eq!(first[0] & 0xf0, 0xf0, "{:#x}", first[0]);
         let answer = client.get("a.test", "/retried").await;
         assert_eq!(body_of(&answer), "GET /retried 0 None");
+    });
+}
+
+/// A server on every address of the host, IPv4's alone or both families', and its address as
+/// a client that reaches it on 127.0.0.2 knows it: not the one the kernel answers such a
+/// client from unless told. The whole of 127.0.0.0/8 is loopback on Linux.
+#[cfg(target_os = "linux")]
+async fn serving_everywhere(bind: &str, settings: Settings) -> (Server, SocketAddr) {
+    let server = serving_from(
+        UdpSocket::bind(bind).await.unwrap(),
+        settings,
+        echo,
+        &Secrets::new().unwrap(),
+        Forwarding::group(1).remove(0),
+        Storage::new(LIMIT),
+        Rc::default(),
+    );
+    let reached = SocketAddr::from(([127, 0, 0, 2], server.address.port()));
+    (server, reached)
+}
+
+/// The wildcard addresses a listener may be bound to.
+#[cfg(target_os = "linux")]
+const EVERYWHERE: [&str; 2] = ["0.0.0.0:0", "[::]:0"];
+
+/// On a wildcard bind a client is served from the address it reached, over IPv4 on a
+/// dual-stack one too, and whether or not it is sent a Retry first (16 §4): the Retry of a
+/// connection that does not exist yet goes from there as the connection's datagrams do.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wildcard_listener_serves_from_the_address_a_client_reached() {
+    locally(async {
+        for bind in EVERYWHERE {
+            for retry_above in [Settings::default().retry_above, 0] {
+                let settings = Settings {
+                    retry_above,
+                    ..short()
+                };
+                let (_server, reached) = serving_everywhere(bind, settings).await;
+                let mut client = Client::new(reached, "a.test").await;
+                client.take_only_from(reached).await;
+                client
+                    .until(|client| {
+                        assert!(
+                            !client.quic.is_closed(),
+                            "{bind}, Retry above {retry_above}"
+                        );
+                        client.quic.is_established()
+                    })
+                    .await;
+                let retried = client.received[0][0] & 0xf0 == 0xf0;
+                assert_eq!(retried, retry_above == 0, "{bind}");
+                let mut client = client.speaking_h3().await;
+                let answer = client.get("a.test", "/reached").await;
+                assert_eq!(body_of(&answer), "GET /reached 0 None", "{bind}");
+            }
+        }
+    });
+}
+
+/// So do the other answers no connection stands behind: a version negotiation, and the
+/// refusal of a Retry token that no longer holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wildcard_listener_refuses_from_the_address_a_client_reached() {
+    locally(async {
+        for bind in EVERYWHERE {
+            let settings = Settings {
+                retry_above: 0,
+                ..short()
+            };
+            let (_server, reached) = serving_everywhere(bind, settings).await;
+            let mut client = Client::new(reached, "a.test").await;
+            client.take_only_from(reached).await;
+            client.send_raw(&unknown_version(), reached).await;
+            let answered = client.read_raw(Duration::from_millis(300)).await;
+            assert_eq!(answered.len(), 1, "{bind}: one version negotiation");
+            assert_eq!(&answered[0][1..5], &[0, 0, 0, 0], "{bind}: version 0");
+
+            client.flush().await;
+            client.hear_for(Duration::from_millis(300)).await;
+            client.rebind().await;
+            client.take_only_from(reached).await;
+            client
+                .until(|client| client.quic.peer_error().is_some())
+                .await;
+            let error = client.quic.peer_error().unwrap();
+            assert_eq!((error.is_app, error.error_code), (false, 0xb), "{bind}");
+        }
     });
 }
 

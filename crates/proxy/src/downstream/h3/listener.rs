@@ -22,7 +22,7 @@ use crate::downstream::h1::date::HttpDate;
 use crate::downstream::h3::Settings;
 use crate::downstream::h3::conn::Conn;
 use crate::downstream::h3::connection::drive;
-use crate::downstream::h3::send::Sending;
+use crate::downstream::h3::send::{Path, Sending, send_alone};
 use crate::drain::Drain;
 use crate::forwarding::{Client, Cut};
 use crate::interim::Interim;
@@ -69,7 +69,7 @@ pub(crate) struct Forwarded {
     datagram: Box<[u8]>,
     from: SocketAddr,
     /// The address it arrived on, for the owning worker to give quiche as the local one: a
-    /// wildcard bind's real destination, which only the receiving worker learned (16 §3).
+    /// wildcard bind's real destination, which only the receiving worker learned (16 §4).
     to: SocketAddr,
 }
 
@@ -261,7 +261,7 @@ pub(crate) struct Shared {
     pub(crate) local: SocketAddr,
     /// Whether the socket is bound to a wildcard address (`0.0.0.0` or `[::]`), where the
     /// datagram's real destination must be read and set back as the reply's source
-    /// (16 §3): the plain path otherwise. Read only where that is done, on Linux.
+    /// (16 §4): the plain path otherwise. Read only where that is done, on Linux.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) wildcard: bool,
     pub(crate) settings: Settings,
@@ -353,7 +353,7 @@ impl Shared {
         let local = socket.local_addr()?;
         let wildcard = local.ip().is_unspecified();
         // On a wildcard bind, have the kernel report each datagram's destination, so a reply
-        // can go from it (16 §3). Only on Linux; elsewhere a wildcard bind keeps the plain
+        // can go from it (16 §4). Only on Linux; elsewhere a wildcard bind keeps the plain
         // path and the reply's source is the kernel's to choose.
         #[cfg(target_os = "linux")]
         if wildcard {
@@ -427,7 +427,7 @@ pub(crate) async fn serve<T, R, F, B, D, O, G>(
 {
     let mut buffer = vec![0; DATAGRAM];
     // Reused room for the control message that carries a datagram's destination on a
-    // wildcard bind (16 §3); empty and untouched otherwise.
+    // wildcard bind (16 §4); empty and untouched otherwise.
     let mut control: Vec<u8> = Vec::new();
     #[cfg(target_os = "linux")]
     if shared.wildcard {
@@ -477,7 +477,7 @@ pub(crate) async fn serve<T, R, F, B, D, O, G>(
             taken += 1;
             forwarding.taken(&forwarded);
             // Forwarded once and no more: here it is found, admitted or dropped. Its
-            // destination was read by the worker that received it (16 §3).
+            // destination was read by the worker that received it (16 §4).
             let (from, to) = (forwarded.from, forwarded.to);
             serving.datagram(&mut forwarded.datagram, from, to, None);
         }
@@ -510,7 +510,7 @@ pub(crate) async fn serve<T, R, F, B, D, O, G>(
 
 /// One datagram from the socket, with the address it arrived from and the one it arrived on
 /// (`to`): the bound address, except on a wildcard bind, where the kernel reports the real
-/// destination (16 §3). `None` once the socket has nothing more ready.
+/// destination (16 §4). `None` once the socket has nothing more ready.
 #[allow(
     clippy::ptr_arg,
     reason = "the control buffer is an owned Vec that nix's recvmsg fills (pktinfo::recv)"
@@ -524,16 +524,11 @@ fn recv_datagram(
     if shared.wildcard {
         return match super::pktinfo::recv(&shared.socket, buffer, control) {
             Ok(Some((len, from, dst))) => {
-                // An IPv4 peer on a dual-stack `[::]` socket is IPv4-mapped, and its IPv4
-                // destination cannot be set back as an IPv6 source; so for it, and for any
-                // datagram whose destination went unread, the reply is left to the kernel's
-                // routing, the bound address given as before pktinfo (16 §3). A pure-family
-                // wildcard (IPv4 on 0.0.0.0, IPv6 on `[::]`) uses the real destination.
-                let mapped = shared.local.is_ipv6() && from.ip().to_canonical().is_ipv4();
-                let to = match dst {
-                    Some(dst) if !mapped => SocketAddr::new(dst, shared.local.port()),
-                    _ => shared.local,
-                };
+                // The bound address for one whose destination the kernel did not say: its
+                // reply's source is then the kernel's to choose (16 §4).
+                let to = dst.map_or(shared.local, |dst| {
+                    SocketAddr::new(dst, shared.local.port())
+                });
                 Some((len, from, to))
             }
             // Nothing ready, or a read error: the batch stops here.
@@ -683,6 +678,11 @@ fn admit<T: Fn() -> Option<InForce>>(
     from: SocketAddr,
     to: SocketAddr,
 ) -> Option<Rc<Conn>> {
+    // What is sent back without a connection goes the way the datagram came.
+    let back = Path {
+        local: to,
+        peer: from,
+    };
     let Header::Long(long) = header::read(datagram, id::LEN)? else {
         // A short header for no connection of ours: one that is gone, or never was.
         return None;
@@ -691,7 +691,7 @@ fn admit<T: Fn() -> Option<InForce>>(
         // A version negotiation is never answered, and a small datagram not either, so
         // that nothing sent back is larger than what came (RFC 9000 §6.1).
         if long.version != 0 && datagram.len() >= INITIAL_DATAGRAM {
-            negotiate(shared, long.scid, long.dcid, from);
+            negotiate(shared, long.scid, long.dcid, back);
         }
         return None;
     }
@@ -738,7 +738,7 @@ fn admit<T: Fn() -> Option<InForce>>(
             // once: its client will take no other Retry (RFC 9000 §8.1.3), and a handshake
             // without the Retry's parameters is one it must refuse.
             None if token::is_retry(&token) => {
-                invalid_token(shared, &scid_of_client, &dcid, from);
+                invalid_token(shared, &scid_of_client, &dcid, back);
                 return None;
             }
             // A token of another kind: as if there were none.
@@ -746,7 +746,7 @@ fn admit<T: Fn() -> Option<InForce>>(
         }
     }
     if retried.is_none() && must_prove {
-        retry(shared, &scid_of_client, &dcid, now, from);
+        retry(shared, &scid_of_client, &dcid, now, back);
         return None;
     }
 
@@ -813,7 +813,7 @@ fn accepting_for<'a>(
 }
 
 /// Sends a version negotiation to a client whose Initial spoke a version not ours.
-fn negotiate(shared: &Shared, scid: &[u8], dcid: &[u8], to: SocketAddr) {
+fn negotiate(shared: &Shared, scid: &[u8], dcid: &[u8], back: Path) {
     let mut out = [0; INITIAL_DATAGRAM];
     let written = quiche::negotiate_version(
         &quiche::ConnectionId::from_ref(scid),
@@ -821,16 +821,15 @@ fn negotiate(shared: &Shared, scid: &[u8], dcid: &[u8], to: SocketAddr) {
         &mut out,
     );
     if let Ok(written) = written {
-        // Lost, the client sends its Initial again.
-        let _sent = shared.socket.try_send_to(&out[..written], to);
+        send_alone(shared, &out[..written], back);
         (shared.count)(Quic::Negotiation);
     }
 }
 
 /// Sends a Retry: the client is to send its Initial again, to a new ID of this worker's,
 /// with a token that proves it received this at its address.
-fn retry(shared: &Shared, scid: &[u8], odcid: &[u8], now: u64, to: SocketAddr) {
-    let Some(minted) = token::mint(&shared.retry_key, now, to, odcid) else {
+fn retry(shared: &Shared, scid: &[u8], odcid: &[u8], now: u64, back: Path) {
+    let Some(minted) = token::mint(&shared.retry_key, now, back.peer, odcid) else {
         return;
     };
     let Ok((retry_id, _)) = shared.issuer.borrow_mut().issue() else {
@@ -846,14 +845,14 @@ fn retry(shared: &Shared, scid: &[u8], odcid: &[u8], now: u64, to: SocketAddr) {
         &mut out,
     );
     if let Ok(written) = written {
-        let _sent = shared.socket.try_send_to(&out[..written], to);
+        send_alone(shared, &out[..written], back);
         (shared.count)(Quic::Retry);
     }
 }
 
 /// Tells a client whose Retry token failed, with a CONNECTION_CLOSE carrying INVALID_TOKEN in
 /// an Initial made without a connection: smaller than the Initial it answers.
-fn invalid_token(shared: &Shared, scid: &[u8], dcid: &[u8], to: SocketAddr) {
+fn invalid_token(shared: &Shared, scid: &[u8], dcid: &[u8], back: Path) {
     let mut out = [0; INITIAL_DATAGRAM];
     let written = quiche::invalid_token_close(
         &quiche::ConnectionId::from_ref(scid),
@@ -862,7 +861,7 @@ fn invalid_token(shared: &Shared, scid: &[u8], dcid: &[u8], to: SocketAddr) {
         &mut out,
     );
     if let Ok(written) = written {
-        let _sent = shared.socket.try_send_to(&out[..written], to);
+        send_alone(shared, &out[..written], back);
         (shared.count)(Quic::InvalidToken);
     }
 }

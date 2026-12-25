@@ -198,7 +198,7 @@ impl Client {
     }
 
     /// This client, once its handshake is done, speaking HTTP/3.
-    async fn speaking_h3(mut self) -> Self {
+    pub(crate) async fn speaking_h3(mut self) -> Self {
         self.until(|client| client.quic.is_established()).await;
         let config = quiche::h3::Config::new().unwrap();
         self.h3 = Some(quiche::h3::Connection::with_transport(&mut self.quic, &config).unwrap());
@@ -304,6 +304,13 @@ impl Client {
     /// side does not know, and the server sees a new address.
     pub(crate) async fn rebind(&mut self) {
         self.socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    }
+
+    /// Takes datagrams from `server` alone from now on, as a client whose socket is connected
+    /// does: one that comes from another of the server's addresses is lost.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn take_only_from(&self, server: SocketAddr) {
+        self.socket.connect(server).await.unwrap();
     }
 
     /// Goes on from `socket`, quiche on this side none the wiser, and hands back the socket it
