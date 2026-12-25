@@ -1301,9 +1301,9 @@ pub enum Problem {
     /// holds as many ancestors as it can (GEP-713): it applies nothing (04 §4).
     #[error("the Services it targets have none of its settings: {0}")]
     TrafficPolicyUnserved(String),
-    /// Clients a TrafficPolicy that applies does not keep on their pods, and why: another
-    /// Service's cookie is the same on a hostname, or an Ingress reaches the Service by its
-    /// cluster IP (04 §4).
+    /// What a TrafficPolicy that applies does not do, for whom and why: clients it does not
+    /// keep on their pods, as another Service's cookie is the same on a hostname, or neither
+    /// that nor hashing, as an Ingress reaches the Service by its cluster IP (04 §4).
     #[error("{0}")]
     TrafficNotKept(String),
     /// A TLSRoute's hostname on a data-plane listener that an earlier TLSRoute has there
@@ -3780,7 +3780,11 @@ fn backend_upstream(
         (Calls::Tunnel, None | Some("kubernetes.io/ws"))
             if policy.is_some()
                 || matches!(protection::asked(found), Ok(Some(_)))
-                || policies.traffic.persistence(namespace, service).is_some() =>
+                || policies.traffic.persistence(namespace, service).is_some()
+                || policies
+                    .traffic
+                    .consistent_hash(namespace, service)
+                    .is_some() =>
         {
             tunnel_apart = true;
             (UpstreamProtocol::Http1, None)
@@ -3914,8 +3918,13 @@ fn backend_upstream(
             }
             _ => None,
         },
-        // Nothing in Kubernetes states one yet.
-        consistent_hash: None,
+        // As for persistence: a tunnel or datagrams bring no key either.
+        consistent_hash: match calls {
+            Calls::Http | Calls::Grpc if !by_address => {
+                policies.traffic.consistent_hash(namespace, service)
+            }
+            _ => None,
+        },
         proxy_protocol: None,
         // Requests are counted, which a tunnel's bytes and datagrams are not (25 §1): their
         // upstreams, named apart, take none, whatever the Service asks.

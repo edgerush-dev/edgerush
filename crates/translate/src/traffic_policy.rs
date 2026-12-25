@@ -1,22 +1,28 @@
 //! TrafficPolicies ([04 §4](../../../docs/04-control-plane.md)): how requests are sent to the
-//! pods of the Services they target, `sessionPersistence` the one setting there is.
+//! pods of the Services they target, by `sessionPersistence` and `loadBalancing`.
 //!
-//! **It is the Service's own**: every upstream an HTTPRoute, a GRPCRoute or an Ingress reaches
-//! the Service by has it, whichever port. Not one reached by the Service's cluster IP, behind
-//! which the gateway chooses no pod, nor a TLS, TCP or UDP route's, which sees no cookies.
+//! **A setting is the Service's own**: every upstream an HTTPRoute, a GRPCRoute or an Ingress
+//! reaches the Service by has it, whichever port. Not one reached by the Service's cluster IP,
+//! behind which the gateway chooses no pod, nor a TLS, TCP or UDP route's, which sees no
+//! cookies and no keys.
 //!
-//! **Of two stating one setting on one Service, the older holds it there**, then the first by
-//! name; the other's other Services are its own still.
+//! **Each setting is held by itself.** Of two policies stating one setting on one Service the
+//! older holds it there, then the first by name; the other's other settings and Services are
+//! its own still.
 //!
-//! **One that cannot be served applies nothing**, and holds its Services all the same, as a
-//! RoutePolicy does: its status says why.
+//! **One that cannot be served applies nothing**, neither of its settings, and holds them on
+//! its Services all the same, as a RoutePolicy does: its status says why.
 
 use crate::auth::full_elsewhere;
 use crate::http_route::milliseconds;
 use crate::status::{Condition, TrafficPolicyStatus};
 use crate::{Cluster, Finding, Object, Problem, namespace};
-use edgerush_config::{Config, Endpoints, SessionPersistence, session_persistence_problems};
-use edgerush_planes::traffic_policy::{TrafficPolicy, TrafficPolicySpec};
+use edgerush_config::{
+    Config, ConsistentHash, Endpoints, HashKey, SessionPersistence, session_persistence_problems,
+};
+use edgerush_planes::traffic_policy::{
+    TrafficPolicy, TrafficPolicyLoadBalancing, TrafficPolicySessionPersistence, TrafficPolicySpec,
+};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -24,16 +30,50 @@ use std::num::NonZeroU64;
 /// How many hostnames, Services or Ingresses a message names before it counts the rest.
 const MOST_NAMED: usize = 5;
 
-/// What a policy asks of `sessionPersistence`.
+/// A setting a policy may state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Setting {
+    LoadBalancing,
+    SessionPersistence,
+}
+
+impl Setting {
+    const ALL: [Self; 2] = [Self::LoadBalancing, Self::SessionPersistence];
+
+    /// As a policy writes it.
+    fn written(self) -> &'static str {
+        match self {
+            Self::LoadBalancing => "loadBalancing",
+            Self::SessionPersistence => "sessionPersistence",
+        }
+    }
+
+    /// Whether `spec` states it, whether or not it can be served.
+    fn stated_in(self, spec: &TrafficPolicySpec) -> bool {
+        match self {
+            Self::LoadBalancing => spec.load_balancing.is_some(),
+            Self::SessionPersistence => spec.session_persistence.is_some(),
+        }
+    }
+}
+
+/// What a policy asks: each setting it states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Asked {
+    persistence: Option<Persistence>,
+    hash: Option<ConsistentHash>,
+}
+
+/// What a policy asks of `sessionPersistence`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Persistence {
     /// The cookie's name: none for one of each Service's own.
     cookie: Option<String>,
     path: String,
     max_age_seconds: Option<NonZeroU64>,
 }
 
-impl Asked {
+impl Persistence {
     /// It, of the Service `service` of `namespace`.
     fn of(&self, namespace: &str, service: &str) -> SessionPersistence {
         SessionPersistence {
@@ -63,9 +103,57 @@ fn own_cookie(namespace: &str, service: &str) -> String {
 /// Why it cannot be served: what its CRD refuses first, and what the data plane would, by
 /// the code it checks its config with.
 fn asked(spec: &TrafficPolicySpec) -> Result<Asked, String> {
-    let Some(persistence) = &spec.session_persistence else {
+    if !Setting::ALL.iter().any(|setting| setting.stated_in(spec)) {
         return Err("it states no setting".to_owned());
+    }
+    Ok(Asked {
+        persistence: spec
+            .session_persistence
+            .as_ref()
+            .map(asked_persistence)
+            .transpose()?,
+        hash: spec.load_balancing.as_ref().map(asked_hash).transpose()?,
+    })
+}
+
+/// What `balancing` asks.
+///
+/// # Errors
+///
+/// As [`asked`].
+fn asked_hash(balancing: &TrafficPolicyLoadBalancing) -> Result<ConsistentHash, String> {
+    let hash = &balancing.consistent_hash;
+    let (header, parameter) = (hash.header.as_ref(), hash.query_parameter.as_ref());
+    let asked = match (hash.r#type.as_str(), header, parameter) {
+        ("Header", Some(header), None) => ConsistentHash::Header(header.name.clone()),
+        ("QueryParameter", None, Some(parameter)) => {
+            ConsistentHash::QueryParameter(parameter.name.clone())
+        }
+        ("Client", None, None) => ConsistentHash::Client,
+        ("Header" | "QueryParameter" | "Client", _, _) => {
+            return Err(format!(
+                "a consistentHash of type {} states what that type reads, and nothing else",
+                hash.r#type
+            ));
+        }
+        (other, _, _) => {
+            return Err(format!(
+                "its consistentHash's type is {other}: Header, QueryParameter or Client"
+            ));
+        }
     };
+    match HashKey::of(&asked) {
+        Ok(_) => Ok(asked),
+        Err(problem) => Err(problem.to_string()),
+    }
+}
+
+/// What `persistence` asks.
+///
+/// # Errors
+///
+/// As [`asked`].
+fn asked_persistence(persistence: &TrafficPolicySessionPersistence) -> Result<Persistence, String> {
     if let Some(other) = persistence
         .r#type
         .as_deref()
@@ -97,7 +185,7 @@ fn asked(spec: &TrafficPolicySpec) -> Result<Asked, String> {
             })?)
         }
     };
-    let asked = Asked {
+    let asked = Persistence {
         cookie: cookie.name.clone(),
         path: cookie.path.clone().unwrap_or_else(|| "/".to_owned()),
         max_age_seconds,
@@ -119,10 +207,9 @@ pub fn traffic_policy_refused_alone(spec: &TrafficPolicySpec) -> Option<String> 
 /// What became of one of a policy's targets.
 #[derive(Debug)]
 enum CameTo {
-    /// The policy holds it.
-    Holds,
-    /// An older policy states `sessionPersistence` on it too, and holds it there.
-    Conflicted(Object),
+    /// It is there: the settings of the policy's that an older one states on it too, and holds
+    /// there, with that policy. The policy holds its others.
+    There(Vec<(Setting, Object)>),
     /// It is not there, and why.
     NotFound(String),
 }
@@ -156,9 +243,9 @@ pub(crate) struct TrafficPolicies {
     ancestors: Vec<Object>,
     /// Every policy, oldest first, then by namespace and name.
     judged: Vec<Judged>,
-    /// The policy whose `sessionPersistence` each Service there has, by its position in
-    /// `judged`: by namespace, then name.
-    holding: BTreeMap<(String, String), usize>,
+    /// The policy whose settings each Service there has, by its position in `judged`: by the
+    /// Service's namespace, then name, and the setting.
+    holding: BTreeMap<(String, String), BTreeMap<Setting, usize>>,
 }
 
 /// A Service requests are sent to, by namespace and name.
@@ -209,21 +296,29 @@ impl TrafficPolicies {
                                 && namespace(&service.metadata) == object.namespace
                         });
                     let came_to = if there {
-                        match all
+                        let holding = all
                             .holding
                             .entry((object.namespace.clone(), target.name.clone()))
-                        {
-                            Entry::Vacant(free) => {
-                                free.insert(at);
-                                CameTo::Holds
-                            }
-                            Entry::Occupied(held) => {
-                                // Named twice by one policy, which its CRD refuses.
-                                all.judged.get(*held.get()).map_or(CameTo::Holds, |by| {
-                                    CameTo::Conflicted(by.object.clone())
-                                })
+                            .or_default();
+                        let stated = Setting::ALL
+                            .into_iter()
+                            .filter(|setting| setting.stated_in(&policy.spec));
+                        let mut conflicted = Vec::new();
+                        for setting in stated {
+                            match holding.entry(setting) {
+                                Entry::Vacant(free) => {
+                                    free.insert(at);
+                                }
+                                // Not found where one policy names it twice, which its CRD
+                                // refuses.
+                                Entry::Occupied(held) => conflicted.extend(
+                                    all.judged
+                                        .get(*held.get())
+                                        .map(|by| (setting, by.object.clone())),
+                                ),
                             }
                         }
+                        CameTo::There(conflicted)
                     } else if is_service {
                         CameTo::NotFound("it is not there".to_owned())
                     } else {
@@ -264,21 +359,35 @@ impl TrafficPolicies {
 
     /// The `session_persistence` of an upstream that reaches the Service `service` of
     /// `namespace` by its endpoints for an HTTP or gRPC route: none without a policy that
-    /// holds it and can be served.
+    /// holds it there and can be served.
     pub(crate) fn persistence(&self, namespace: &str, service: &str) -> Option<SessionPersistence> {
+        let asked = self.asked(Setting::SessionPersistence, namespace, service)?;
+        Some(asked.persistence.as_ref()?.of(namespace, service))
+    }
+
+    /// The `consistent_hash` of such an upstream, likewise.
+    pub(crate) fn consistent_hash(&self, namespace: &str, service: &str) -> Option<ConsistentHash> {
+        self.asked(Setting::LoadBalancing, namespace, service)?
+            .hash
+            .clone()
+    }
+
+    /// What is asked by the policy that holds `setting` on the Service `service` of
+    /// `namespace`, if one does and can be served.
+    fn asked(&self, setting: Setting, namespace: &str, service: &str) -> Option<&Asked> {
         // No policy at all is the common case.
         if self.holding.is_empty() {
             return None;
         }
         let holder = self
             .holding
-            .get(&(namespace.to_owned(), service.to_owned()))?;
+            .get(&(namespace.to_owned(), service.to_owned()))?
+            .get(&setting)?;
         let judged = &self.judged[*holder];
         if judged.unimplementable.is_some() {
             return None;
         }
-        let asked = judged.asked.as_ref().ok()?;
-        Some(asked.of(namespace, service))
+        judged.asked.as_ref().ok()
     }
 
     /// Says in `report` what keeps each policy from applying, and what it cannot do where it
@@ -309,7 +418,7 @@ impl TrafficPolicies {
                 });
             };
             for target in &judged.targets {
-                if let Some(problem) = target.problem() {
+                for problem in target.problems() {
                     say(problem);
                 }
             }
@@ -447,28 +556,37 @@ fn some(names: &BTreeSet<String>) -> String {
 }
 
 impl Target {
-    /// Why the policy applies nothing to it, if it does not.
-    fn problem(&self) -> Option<Problem> {
-        let target = self.written.clone();
+    /// Why the policy, or a setting of it, applies nothing to it, if it does not.
+    fn problems(&self) -> Vec<Problem> {
         match &self.came_to {
-            CameTo::Holds => None,
-            CameTo::Conflicted(by) => Some(Problem::TrafficConflicted {
-                target,
-                setting: "sessionPersistence",
-                by: by.clone(),
-            }),
-            CameTo::NotFound(why) => Some(Problem::TrafficTargetNotFound {
-                target,
+            CameTo::There(conflicted) => conflicted
+                .iter()
+                .map(|(setting, by)| Problem::TrafficConflicted {
+                    target: self.written.clone(),
+                    setting: setting.written(),
+                    by: by.clone(),
+                })
+                .collect(),
+            CameTo::NotFound(why) => vec![Problem::TrafficTargetNotFound {
+                target: self.written.clone(),
                 why: why.clone(),
-            }),
+            }],
+        }
+    }
+
+    /// Whether the policy, which states `setting`, holds it here.
+    fn holds(&self, setting: Setting) -> bool {
+        match &self.came_to {
+            CameTo::There(conflicted) => conflicted.iter().all(|(held, _)| *held != setting),
+            CameTo::NotFound(_) => false,
         }
     }
 }
 
 impl Judged {
-    /// Which clients it does not keep of those `sends` sends to the Services it holds: an
-    /// Ingress's that reaches one by its cluster IP, and those of one whose cookie, as
-    /// `given` has them, is another Service's too.
+    /// What it does not do for some of what `sends` sends to the Services it holds: nothing
+    /// for an Ingress that reaches one by its cluster IP; and keep no client of one whose
+    /// cookie, as `given` has them, is another Service's too.
     fn notes(
         &self,
         sends: &Sends<'_>,
@@ -480,18 +598,29 @@ impl Judged {
         let namespace = self.object.namespace.as_str();
         let mut notes = Vec::new();
         for target in &self.targets {
-            if !matches!(target.came_to, CameTo::Holds) {
-                continue;
-            }
             let service = (namespace, target.service.as_str());
+            let hashes = asked.hash.is_some() && target.holds(Setting::LoadBalancing);
+            let persistence = asked
+                .persistence
+                .as_ref()
+                .filter(|_| target.holds(Setting::SessionPersistence));
             if let Some(by) = sends.by_address.get(&service) {
+                let done = match (persistence.is_some(), hashes) {
+                    (true, true) => "keeps no client, and hashes no request,",
+                    (true, false) => "keeps no client",
+                    (false, true) => "hashes no request",
+                    (false, false) => continue,
+                };
                 notes.push(format!(
-                    "keeps no client of {}, which reaches {} by its cluster IP",
+                    "{done} of {}, which reaches {} by its cluster IP",
                     some(by),
                     target.written
                 ));
             }
-            let persistence = asked.of(namespace, &target.service);
+            let Some(persistence) = persistence else {
+                continue;
+            };
+            let persistence = persistence.of(namespace, &target.service);
             let mut others = BTreeSet::new();
             let mut shared = BTreeSet::new();
             for host in sends.hosts.get(&service).into_iter().flatten() {
@@ -522,8 +651,8 @@ impl Judged {
     }
 
     /// Its `Accepted`: false `Invalid` where it cannot be served, else `Conflicted`, naming
-    /// each Service an older policy holds and that policy, of its own namespace, else
-    /// `TargetNotFound`, else true; `notes`, which clients it does not keep, said with it.
+    /// each setting an older policy states on a Service of its, and that policy, of its own
+    /// namespace, else `TargetNotFound`, else true; `notes`, what it does not do, said with it.
     fn accepted(&self, notes: &[String]) -> Condition {
         if let Err(why) = &self.asked {
             return Condition::new("Accepted", false, "Invalid", why.clone());
@@ -532,11 +661,12 @@ impl Judged {
             self.targets
                 .iter()
                 .filter(|target| wanted(&target.came_to))
-                .filter_map(Target::problem)
+                .flat_map(Target::problems)
                 .map(|problem| problem.to_string())
                 .collect()
         };
-        let conflicted = of(|came_to| matches!(came_to, CameTo::Conflicted(_)));
+        let conflicted =
+            of(|came_to| matches!(came_to, CameTo::There(conflicted) if !conflicted.is_empty()));
         let not_found = of(|came_to| matches!(came_to, CameTo::NotFound(_)));
         let (accepted, reason, mut whys) = if !conflicted.is_empty() {
             (false, "Conflicted", conflicted)
@@ -563,14 +693,17 @@ mod tests {
     /// ends, unless it says otherwise.
     #[test]
     fn a_policy_asks_for_what_the_data_plane_is_given() {
-        let of = |persistence: &str| asked(&spec(persistence)).unwrap().of("shop", "cart");
+        let of = |persistence: &str| {
+            let asked = asked(&spec(persistence)).unwrap();
+            asked.persistence.unwrap().of("shop", "cart")
+        };
         let plain = of("sessionPersistence: { cookie: {} }");
         // Clients hold it: a change of it moves every one of them.
         assert_eq!(plain.cookie, "edgerush-5f34a271");
         assert_eq!((plain.path.as_str(), plain.max_age_seconds), ("/", None));
         let of_each = |namespace, service| {
             let asked = asked(&spec("sessionPersistence: { cookie: {} }")).unwrap();
-            asked.of(namespace, service).cookie
+            asked.persistence.unwrap().of(namespace, service).cookie
         };
         assert_ne!(of_each("shop", "orders"), plain.cookie);
         assert_ne!(of_each("blog", "cart"), plain.cookie);
@@ -584,6 +717,51 @@ mod tests {
                 max_age_seconds: NonZeroU64::new(5_400),
             }
         );
+    }
+
+    /// A consistent hash is by the one key its type names.
+    #[test]
+    fn a_hash_is_by_the_key_its_type_names() {
+        let of = |hash: &str| {
+            let spec = spec(&format!("loadBalancing: {{ consistentHash: {hash} }}"));
+            asked(&spec).map(|asked| {
+                assert_eq!(asked.persistence, None);
+                asked.hash.unwrap()
+            })
+        };
+        assert_eq!(
+            of("{ type: Header, header: { name: X-Tenant } }"),
+            Ok(ConsistentHash::Header("X-Tenant".to_owned()))
+        );
+        assert_eq!(
+            of("{ type: QueryParameter, queryParameter: { name: room } }"),
+            Ok(ConsistentHash::QueryParameter("room".to_owned()))
+        );
+        assert_eq!(of("{ type: Client }"), Ok(ConsistentHash::Client));
+        for (refused, why) in [
+            (
+                "{ type: Header }",
+                "a consistentHash of type Header states what that type reads, and nothing else",
+            ),
+            (
+                "{ type: Client, header: { name: a } }",
+                "a consistentHash of type Client states what that type reads, and nothing else",
+            ),
+            (
+                "{ type: Cookie }",
+                "its consistentHash's type is Cookie: Header, QueryParameter or Client",
+            ),
+            (
+                "{ type: Header, header: { name: a b } }",
+                "`consistent_hash.header` is `a b`: not a header's name",
+            ),
+            (
+                "{ type: QueryParameter, queryParameter: { name: '' } }",
+                "`consistent_hash.query_parameter` is empty: the parameter's name",
+            ),
+        ] {
+            assert_eq!(of(refused), Err(why.to_owned()), "{refused}");
+        }
     }
 
     /// A policy judged alone is refused for what the data plane would refuse, as its status

@@ -1,0 +1,147 @@
+# TrafficPolicies that send requests of one key to one pod: every upstream by which an
+# HTTPRoute or an Ingress reaches the Service has the hash its policy asks for, a TCPRoute's
+# of the same port named apart with none, and an Ingress's that reaches it by its cluster IP
+# none, as the status says. Each setting is held by itself: of two policies on Service `both`
+# the older's persistence stands beside the younger's hash, the younger's own persistence
+# refused. One invalid by a setting applies neither, and a younger one's hash there is in vain;
+# and one whose only setting another holds says nothing of what it would not have done.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: edgerush }
+spec:
+  controllerName: edgerush.dev/gateway-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: web, namespace: edge }
+spec:
+  gatewayClassName: edgerush
+  listeners:
+    - { name: http, port: 8080, protocol: HTTP, allowedRoutes: { namespaces: { from: All } } }
+    - { name: tcp, port: 9000, protocol: TCP, allowedRoutes: { namespaces: { from: All } } }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: web, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: http }]
+  hostnames: [shop.example.com]
+  rules:
+    - matches: [{ path: { value: /search } }]
+      backendRefs: [{ name: search, port: 80 }]
+    - matches: [{ path: { value: /rooms } }]
+      backendRefs: [{ name: rooms, port: 80 }]
+    - matches: [{ path: { value: /both } }]
+      backendRefs: [{ name: both, port: 80 }]
+    - matches: [{ path: { value: /wrong } }]
+      backendRefs: [{ name: wrong, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TCPRoute
+metadata: { name: raw, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: tcp }]
+  rules:
+    - backendRefs: [{ name: search, port: 80 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: find, namespace: shop }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: find.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: search, port: { name: http } } } }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: by-address
+  namespace: shop
+  annotations: { gateway.edgerush.dev/service-upstream: "true" }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: address.example.com
+      http:
+        paths:
+          - { path: /rooms, pathType: Prefix, backend: { service: { name: rooms, port: { name: http } } } }
+          - { path: /both, pathType: Prefix, backend: { service: { name: both, port: { name: http } } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: search, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: rooms, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: both, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: wrong, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: search, namespace: shop, generation: 1, creationTimestamp: "2026-01-01T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: search }]
+  loadBalancing: { consistentHash: { type: Header, header: { name: X-Tenant-Id } } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: rooms, namespace: shop, generation: 1, creationTimestamp: "2026-01-02T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: rooms }]
+  loadBalancing: { consistentHash: { type: QueryParameter, queryParameter: { name: room } } }
+  sessionPersistence: { cookie: { name: rooms } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: both-keep, namespace: shop, generation: 1, creationTimestamp: "2026-01-03T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: both }]
+  sessionPersistence: { cookie: { name: both } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: both-hash, namespace: shop, generation: 1, creationTimestamp: "2026-01-04T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: both }]
+  loadBalancing: { consistentHash: { type: Client } }
+  sessionPersistence: { cookie: { name: younger } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: wrong, namespace: shop, generation: 1, creationTimestamp: "2026-01-05T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: wrong }]
+  loadBalancing: { consistentHash: { type: Header } }
+  sessionPersistence: { cookie: {} }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: wrong-after, namespace: shop, generation: 1, creationTimestamp: "2026-01-06T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: wrong }]
+  loadBalancing: { consistentHash: { type: Client } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: both-late, namespace: shop, generation: 1, creationTimestamp: "2026-01-07T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: both }]
+  loadBalancing: { consistentHash: { type: Header, header: { name: late } } }

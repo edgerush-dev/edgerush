@@ -97,7 +97,9 @@
 #     twice, or stating nothing is refused, and so is its persistence of no cookie, by a
 #     header, of a cookie whose name or path no cookie can have, Permanent with no time, of a
 #     time and not Permanent, and of a time that is none, zero, in parts of a second or too
-#     long;
+#     long; one of a hash by a header, a query parameter or the client, alone or beside
+#     persistence, is admitted, and refused of no type or one it does not know, of a type
+#     without what it reads or beside what another reads, and of a name none can have;
 #   - a naming of the rate-limiting service's pods in a ControlPlane's status is read back
 #     as it was written, a member id of 64 bits among it, and is refused of no generation,
 #     of a member id that is no number or begins with a zero, or of no table;
@@ -993,6 +995,23 @@ refused "a TrafficPolicy's time that is none" "spec.sessionPersistence.absoluteT
 refused "a TrafficPolicy's time in parts of a second" "spec.sessionPersistence.absoluteTimeout" "$(kept '{ absoluteTimeout: 1500ms, cookie: { lifetimeType: Permanent } }')"
 refused "a TrafficPolicy's time of zero" "longer than zero" "$(kept '{ absoluteTimeout: 0s, cookie: { lifetimeType: Permanent } }')"
 refused "a TrafficPolicy's time too long" "at most 99999h" "$(kept '{ absoluteTimeout: 99999h1s, cookie: { lifetimeType: Permanent } }')"
+hashed() { sent "  targetRefs: [$(whole shop)]
+  loadBalancing: { consistentHash: $1 }"; }
+admitted "a TrafficPolicy's hash by a header" "$(hashed '{ type: Header, header: { name: X-Tenant-Id } }')"
+admitted "a TrafficPolicy's hash by a query parameter" "$(hashed '{ type: QueryParameter, queryParameter: { name: "room id" } }')"
+admitted "a TrafficPolicy's hash by the client" "$(hashed '{ type: Client }')"
+admitted "a TrafficPolicy of a hash and persistence" "$(hashed '{ type: Client }')
+  sessionPersistence: { cookie: {} }"
+refused "a TrafficPolicy's load balancing of nothing" "spec.loadBalancing.consistentHash" "$(sent "  targetRefs: [$(whole shop)]
+  loadBalancing: {}")"
+refused "a TrafficPolicy's hash of no type" "spec.loadBalancing.consistentHash.type" "$(hashed '{ header: { name: a } }')"
+refused "a TrafficPolicy's hash by a cookie" "spec.loadBalancing.consistentHash.type" "$(hashed '{ type: Cookie }')"
+refused "a TrafficPolicy's hash by a header not named" "header must be stated with type Header" "$(hashed '{ type: Header }')"
+refused "a TrafficPolicy's hash by the client and a header" "header must be stated with type Header" "$(hashed '{ type: Client, header: { name: a } }')"
+refused "a TrafficPolicy's hash by a query parameter not named" "queryParameter must be stated with type QueryParameter" "$(hashed '{ type: QueryParameter }')"
+refused "a TrafficPolicy's hash by a header and a query parameter" "queryParameter must be stated with type QueryParameter" "$(hashed '{ type: Header, header: { name: a }, queryParameter: { name: a } }')"
+refused "a TrafficPolicy's hash by a header no request can have" "spec.loadBalancing.consistentHash.header.name" "$(hashed '{ type: Header, header: { name: "a b" } }')"
+refused "a TrafficPolicy's hash by a query parameter of no name" "spec.loadBalancing.consistentHash.queryParameter.name" "$(hashed '{ type: QueryParameter, queryParameter: { name: "" } }')"
 refused "a TrafficPolicy's persistence holding a field it does not know" "unknown field" "$(kept '{ sessionName: cart, cookie: {} }')"
 
 # A rule on a change: made, then changed.

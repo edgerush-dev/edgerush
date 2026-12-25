@@ -52,6 +52,74 @@ spec:
           spec:
             description: Spec is the Services the policy applies to and what it states of them, at least one setting.
             properties:
+              loadBalancing:
+                description: |-
+                  LoadBalancing is which pod of a Service each request is sent to. Left out, two
+                  pods are drawn at random and the one with fewer requests under way is taken.
+                properties:
+                  consistentHash:
+                    description: |-
+                      ConsistentHash sends requests of one key to one pod, whichever pod of the
+                      gateway they come by: a cache kept warm, or a tenant's or a room's state
+                      in one place. Nothing is kept of a key: as pods come and go some keys move
+                      to another, which sessionPersistence avoids for clients that keep a
+                      cookie; with both, a client's cookie comes first and the key chooses the
+                      pod it is first given. While a key's pod fails its checks or is at its
+                      `max-in-flight-per-pod`, its requests go to another, always the same one.
+                      One far busier than the rest is spread by that limit alone. A key has one
+                      pod among every zone's, whatever the Service's `trafficDistribution`. A
+                      request without the key, or with an empty one, is balanced as any other.
+                    properties:
+                      header:
+                        description: |-
+                          Header is the request header whose value is the key, with type Header,
+                          as the pod is sent it: after the route's changes, and with what an
+                          external authorization service has added.
+                        properties:
+                          name:
+                            description: Name is the header's name, in any case.
+                            maxLength: 256
+                            minLength: 1
+                            pattern: ^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      queryParameter:
+                        description: |-
+                          QueryParameter is the query parameter whose value is the key, with
+                          type QueryParameter, decoded: of several, the first. A browser can
+                          give one with a WebSocket, which it can give no header.
+                        properties:
+                          name:
+                            description: Name is the parameter's name, decoded, in its own case.
+                            maxLength: 256
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      type:
+                        description: |-
+                          Type is what the key is: a Header's value, a QueryParameter's, or
+                          Client, the client's address as the gateway works it out, which many
+                          clients may share.
+                        enum:
+                        - Header
+                        - QueryParameter
+                        - Client
+                        type: string
+                    required:
+                    - type
+                    type: object
+                    x-kubernetes-validations:
+                    - message: header must be stated with type Header, and with no other
+                      rule: has(self.header) == (self.type == 'Header')
+                    - message: queryParameter must be stated with type QueryParameter, and with no other
+                      rule: has(self.queryParameter) == (self.type == 'QueryParameter')
+                required:
+                - consistentHash
+                type: object
               sessionPersistence:
                 description: |-
                   SessionPersistence keeps each client on the pod that answered it first, by a
@@ -167,7 +235,7 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: a policy states at least one setting
-              rule: has(self.sessionPersistence)
+              rule: has(self.loadBalancing) || has(self.sessionPersistence)
           status:
             description: |-
               Status is what each controller reports of the policy, by ancestor, as Gateway
