@@ -11,12 +11,12 @@ use std::time::Duration;
 
 /// How the fixture service answers a check: after a wait, these bytes, its connection
 /// closed after them.
-type Answering = Rc<dyn Fn(&str) -> (Duration, Vec<u8>)>;
+pub(super) type Answering = Rc<dyn Fn(&str) -> (Duration, Vec<u8>)>;
 
 /// An HTTP/1 authorization service answering each check as `answer` says of it, in lower
 /// case, one check to a connection; and every check it was sent, its head and the body its
 /// length says.
-fn auth_service(answer: Answering) -> (SocketAddr, Rc<RefCell<Vec<String>>>) {
+pub(super) fn auth_service(answer: Answering) -> (SocketAddr, Rc<RefCell<Vec<String>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     socket.set_nonblocking(true).unwrap();
@@ -156,13 +156,18 @@ pub(super) fn post_in_chunks(chunks: &[&str]) -> Vec<u8> {
 }
 
 /// A service answering every check at once with `answer`, which closes its connection.
-fn answering(answer: &'static str) -> Answering {
+pub(super) fn answering(answer: &'static str) -> Answering {
     Rc::new(move |_| (Duration::ZERO, answer.as_bytes().to_vec()))
 }
 
 /// A config whose one rule asks `service` of every request to `upstream`, as `external`
 /// says beside `upstream` and `protocol`, and is under the rate limits `limits`, if any.
-fn asking(upstream: SocketAddr, service: SocketAddr, external: &str, more: &str) -> Config {
+pub(super) fn asking(
+    upstream: SocketAddr,
+    service: SocketAddr,
+    external: &str,
+    more: &str,
+) -> Config {
     let yaml = format!(
         r#"
 listeners:

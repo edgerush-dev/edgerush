@@ -770,6 +770,35 @@ pub struct Upstream {
     /// routes do not have.
     #[serde(default)]
     pub session_persistence: Option<SessionPersistence>,
+    /// Requests of one key sent to one endpoint, whichever data plane they come by
+    /// ([03 §6](../../../docs/03-data-plane.md)); none is `load_balancer` alone, which also
+    /// takes a request without the key. Not beside `slow_start`, which thins out a random
+    /// draw. For an upstream of HTTP routes only: the key is read from a request, which TCP,
+    /// TLS and UDP routes do not have.
+    #[serde(default)]
+    pub consistent_hash: Option<ConsistentHash>,
+}
+
+/// What of a request chooses its endpoint by a consistent hash
+/// ([03 §6](../../../docs/03-data-plane.md)): requests in which it is the same go to the same
+/// endpoint while that serves with room. A header or a query parameter is read as the
+/// endpoint is sent it, after the rule's changes; one absent or empty is no key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ConsistentHash {
+    /// The value of the header of this name: of several fields, all of them, as one list.
+    Header(
+        #[cfg_attr(
+            feature = "schema",
+            schemars(regex(pattern = "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"))
+        )]
+        String,
+    ),
+    /// The value of the query parameter of this name, both decoded: of several, the first.
+    QueryParameter(#[cfg_attr(feature = "schema", schemars(length(min = 1)))] String),
+    /// The client's address, as the listener's `forwarding` works it out.
+    Client,
 }
 
 /// Session persistence ([03 §6](../../../docs/03-data-plane.md)): an answer to a client not

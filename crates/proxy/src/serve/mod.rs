@@ -46,6 +46,7 @@ use crate::forwarding::{Asked, Client, Cut};
 use crate::gathered::Gathered;
 use crate::grpc::answer::{Answered as GrpcAnswered, Count};
 use crate::grpc::call::Call;
+use crate::hashing::{Hashing, Keyed};
 use crate::interim::Interim;
 use crate::linger::Lent;
 use crate::metrics::{Answer, Metrics, Stopped};
@@ -964,6 +965,8 @@ struct Snapshot {
     protected: Vec<Option<Arc<balancing::Protected>>>,
     /// By position of the upstream: its session persistence, if it has any (03 §6).
     persisting: Vec<Option<Arc<Persisting>>>,
+    /// By position of the upstream: its consistent hash, if it has one (03 §6).
+    hashing: Vec<Option<Arc<Hashing>>>,
     /// Every pod's count and backend's queue still held, for the next snapshot to find
     /// again (25 §3, §7).
     pods: crate::upstream::protected::Backends,
@@ -1010,6 +1013,11 @@ impl Snapshot {
     /// The session persistence of the upstream at `upstream`, if it has any.
     fn persisting(&self, upstream: usize) -> Option<&Arc<Persisting>> {
         self.persisting.get(upstream)?.as_ref()
+    }
+
+    /// The consistent hash of the upstream at `upstream`, if it has one.
+    fn hashing(&self, upstream: usize) -> Option<&Arc<Hashing>> {
+        self.hashing.get(upstream)?.as_ref()
     }
 }
 
@@ -1115,6 +1123,9 @@ struct Directed {
     /// For a request to an upstream with session persistence, where its client is pinned
     /// (03 §6). Boxed: only such a request has it.
     pinning: Option<Box<Pinning>>,
+    /// For a request to an upstream with a consistent hash, its key (03 §6). Boxed: only
+    /// such a request has it.
+    keyed: Option<Box<Keyed>>,
     /// Every endpoint of the upstream, for a request its rule may send again. Boxed: only
     /// such a request has it.
     others: Option<Box<Others>>,
@@ -1155,6 +1166,7 @@ impl Directed {
             counted: None,
             pending: None,
             pinning: None,
+            keyed: None,
             others: None,
             mirrors: Vec::new(),
             websocket: None,
@@ -1313,6 +1325,8 @@ struct Mirrored {
     counted: Option<InFlight>,
     /// As for its request's: the endpoint a look chose, until it is taken.
     looked: Option<Looking>,
+    /// The copy's key, for an upstream with a consistent hash.
+    keyed: Option<Box<Keyed>>,
     target: Uri,
     /// The fields as they stood at the mirror's place, before a change after it; none for
     /// a copy of the request as it goes upstream.
@@ -1330,9 +1344,12 @@ impl Directed {
         tried: &Tried,
     ) -> Result<(Uri, Arc<ReuseIdentity>, Picked), Unpicked> {
         let others = self.others.as_deref().ok_or(Unpicked::Nowhere)?;
-        let picked = self
-            .upstream
-            .pick(&others.destinations, others.zoned, tried)?;
+        let picked = self.upstream.pick_for(
+            self.keyed.as_deref(),
+            &others.destinations,
+            others.zoned,
+            tried,
+        )?;
         let authority = others.authorities.get(picked.at);
         let destination = others.destinations.get(picked.at);
         let (Some(target), Some(destination)) = (

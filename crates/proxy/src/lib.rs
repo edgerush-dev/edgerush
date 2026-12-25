@@ -82,6 +82,11 @@ mod stall;
 pub mod l4;
 #[cfg(not(feature = "fuzzing"))]
 mod l4;
+// Private, save when the fuzz targets and benchmarks are being built.
+#[cfg(feature = "fuzzing")]
+pub mod hashing;
+#[cfg(not(feature = "fuzzing"))]
+mod hashing;
 mod linger;
 // Private, save when the fuzz targets are being built.
 #[cfg(feature = "fuzzing")]

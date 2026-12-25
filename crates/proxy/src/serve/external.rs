@@ -340,13 +340,14 @@ impl Worker {
         let balance = balance_of(&self.balancing, snapshot, upstream).ok_or(unavailable)?;
         let destinations = snapshot.destinations.of(upstream);
         let zoned = snapshot.zoned(upstream);
-        let (at, counted) = match self
-            .proxy
-            .chosen(&balance, destinations, zoned, false, None)
-        {
-            Ok(chosen) => chosen,
-            Err(Unpicked::Full | Unpicked::Nowhere) => return Err(unavailable),
-        };
+        let (at, counted) =
+            match self
+                .proxy
+                .chosen(&balance, destinations, zoned, false, None, None)
+            {
+                Ok(chosen) => chosen,
+                Err(Unpicked::Full | Unpicked::Nowhere) => return Err(unavailable),
+            };
         let authority = snapshot
             .endpoints
             .get(upstream)

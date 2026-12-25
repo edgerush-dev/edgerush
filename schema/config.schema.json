@@ -507,6 +507,44 @@
       },
       "additionalProperties": false
     },
+    "ConsistentHash": {
+      "description": "What of a request chooses its endpoint by a consistent hash: requests in which it is the same go to the same\nendpoint while that serves with room. A header or a query parameter is read as the\nendpoint is sent it, after the rule's changes; one absent or empty is no key.",
+      "oneOf": [
+        {
+          "description": "The value of the header of this name: of several fields, all of them, as one list.",
+          "type": "object",
+          "properties": {
+            "header": {
+              "type": "string",
+              "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "header"
+          ]
+        },
+        {
+          "description": "The value of the query parameter of this name, both decoded: of several, the first.",
+          "type": "object",
+          "properties": {
+            "query_parameter": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "query_parameter"
+          ]
+        },
+        {
+          "description": "The client's address, as the listener's `forwarding` works it out.",
+          "type": "string",
+          "const": "client"
+        }
+      ]
+    },
     "Cors": {
       "description": "Which origins' pages may read a rule's answers (Gateway API's `CORS` filter). The rule\nanswers a browser's preflight itself — an `OPTIONS` with an `Origin` and an\n`Access-Control-Request-Method` — before its `auth`, and sends none to its backends. It\nrefuses no other request: one from an origin not allowed goes on as it would without\nthis, and its answer carries no `Access-Control-…` header, so that the browser keeps it\nfrom the page. Every `Access-Control-…` header of the rule's answers is made from what\nis said here: its backends' own are taken off, and a `response_header_modifier` beside\nit may not name one.",
       "type": "object",
@@ -2747,6 +2785,18 @@
       "description": "A set of endpoints that serve the same thing.",
       "type": "object",
       "properties": {
+        "consistent_hash": {
+          "description": "Requests of one key sent to one endpoint, whichever data plane they come by; none is `load_balancer` alone, which also\ntakes a request without the key. Not beside `slow_start`, which thins out a random\ndraw. For an upstream of HTTP routes only: the key is read from a request, which TCP,\nTLS and UDP routes do not have.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConsistentHash"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "endpoints": {
           "description": "Where its endpoints come from.",
           "$ref": "#/$defs/Endpoints"

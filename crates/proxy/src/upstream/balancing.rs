@@ -23,6 +23,7 @@
 //! which saw no request in between, makes its state again from what it had, by name.
 
 use crate::balance::{self, Candidates, RoundRobin, Share, Tried, Unkept};
+use crate::hashing::Keyed;
 use crate::random::random;
 use crate::retry::budget::Budget;
 use crate::upstream::destination::{Destinations, ReuseIdentity};
@@ -463,9 +464,21 @@ impl Upstream {
         zoned: usize,
         tried: &Tried,
     ) -> Result<Picked, Unpicked> {
+        self.pick_for(None, destinations, zoned, tried)
+    }
+
+    /// [`Self::pick`], for `keyed`, a request to an upstream with a consistent hash: the
+    /// endpoint its key has, if it has one, whatever its zone.
+    pub(crate) fn pick_for(
+        &self,
+        keyed: Option<&Keyed>,
+        destinations: &[Arc<ReuseIdentity>],
+        zoned: usize,
+        tried: &Tried,
+    ) -> Result<Picked, Unpicked> {
         match self.protected.as_deref() {
-            None => self.pick_as(Unprotected, destinations, zoned, tried),
-            Some(protected) => self.pick_as(protected, destinations, zoned, tried),
+            None => self.pick_as(Unprotected, keyed, destinations, zoned, tried),
+            Some(protected) => self.pick_as(protected, keyed, destinations, zoned, tried),
         }
     }
 
@@ -473,6 +486,7 @@ impl Upstream {
     fn pick_as<'a, P: Protection<'a>>(
         &'a self,
         protection: P,
+        keyed: Option<&Keyed>,
         destinations: &'a [Arc<ReuseIdentity>],
         zoned: usize,
         tried: &Tried,
@@ -482,7 +496,7 @@ impl Upstream {
             return Err(Unpicked::Nowhere);
         }
         let (at, counted) = looked(
-            || self.chosen(&seen, zoned, tried),
+            || self.chosen(&seen, keyed, zoned, tried),
             |at| self.take(protection.protected(), at, seen.share(at)),
         )?;
         Ok(Picked {
@@ -495,8 +509,22 @@ impl Upstream {
     /// The endpoint [`Self::pick`] would take, chosen as it chooses, without taking it: a
     /// read of the counts every worker shares, for a request on a protected upstream whose
     /// rate limits are yet to be charged (25 §5). Refused as full as the pick would be.
+    #[cfg(test)]
     pub(crate) fn look(
         &self,
+        destinations: &[Arc<ReuseIdentity>],
+        zoned: usize,
+        tried: &Tried,
+    ) -> Result<Looked, Unpicked> {
+        self.look_for(None, destinations, zoned, tried)
+    }
+
+    /// The endpoint [`Self::pick_for`] would take, chosen as it chooses, without taking it: a
+    /// read of the counts every worker shares, for a request on a protected upstream whose
+    /// rate limits are yet to be charged (25 §5). Refused as full as the pick would be.
+    pub(crate) fn look_for(
+        &self,
+        keyed: Option<&Keyed>,
         destinations: &[Arc<ReuseIdentity>],
         zoned: usize,
         tried: &Tried,
@@ -504,15 +532,16 @@ impl Upstream {
         // Only a protected upstream is looked at before it is charged, but an unprotected
         // one's look is as its pick would be.
         match self.protected.as_deref() {
-            None => self.look_as(Unprotected, destinations, zoned, tried),
-            Some(protected) => self.look_as(protected, destinations, zoned, tried),
+            None => self.look_as(Unprotected, keyed, destinations, zoned, tried),
+            Some(protected) => self.look_as(protected, keyed, destinations, zoned, tried),
         }
     }
 
-    /// [`Self::look`], made apart for each [`Protection`].
+    /// [`Self::look_for`], made apart for each [`Protection`].
     fn look_as<'a, P: Protection<'a>>(
         &'a self,
         protection: P,
+        keyed: Option<&Keyed>,
         destinations: &'a [Arc<ReuseIdentity>],
         zoned: usize,
         tried: &Tried,
@@ -521,7 +550,9 @@ impl Upstream {
         if seen.count() == 0 {
             return Err(Unpicked::Nowhere);
         }
-        let at = self.chosen(&seen, zoned, tried).ok_or(Unpicked::Full)?;
+        let at = self
+            .chosen(&seen, keyed, zoned, tried)
+            .ok_or(Unpicked::Full)?;
         Ok(Looked {
             at,
             passed_over: seen.passed.get(),
@@ -593,9 +624,25 @@ impl Upstream {
         }
     }
 
+    /// The endpoint a request goes to: its key's, if it is `keyed` and has one, or the
+    /// balancer's choice (03 §6).
+    fn chosen<'a, P: Protection<'a>>(
+        &self,
+        seen: &Seen<'a, P>,
+        keyed: Option<&Keyed>,
+        zoned: usize,
+        tried: &Tried,
+    ) -> Option<usize> {
+        let balanced = || self.balanced(seen, zoned, tried);
+        match keyed {
+            None => balanced(),
+            Some(keyed) => keyed.pick(seen, tried, balanced),
+        }
+    }
+
     /// The endpoint the balancer chooses: the zone's alone while the pick keeps to them
     /// (03 §6).
-    fn chosen<'a, P: Protection<'a>>(
+    fn balanced<'a, P: Protection<'a>>(
         &self,
         seen: &Seen<'a, P>,
         zoned: usize,
@@ -803,6 +850,64 @@ mod tests {
                 drop((held, also));
             }
         }
+    }
+
+    /// A key's endpoint is taken whatever its zone, where a request without one keeps to the
+    /// zone's; and while another worker's exchange fills it, the next in line is.
+    #[test]
+    fn a_key_goes_to_its_own_endpoint_whatever_its_zone() {
+        use crate::hashing::{Hashed, Hashing};
+        use crate::persistence::Pin;
+        let addresses = ["10.0.0.1:80", "10.0.0.2:80"];
+        let config = compiled(&[("u", "p2c", &addresses)]);
+        let keys = Keys::default();
+        let destinations =
+            Destinations::reconcile(&config, &Destinations::default(), &keys, &[None]);
+        let (protected, pods) = two_protected(1);
+        let mut balancing = Balancing::default();
+        balancing.refresh(0, &config, &destinations, &[], &protected, &[]);
+        let upstream = balancing.upstream(0).unwrap();
+        let pins = addresses.map(|address| Pin::of_address(address.parse().unwrap()));
+        let source = edgerush_config::HashKey::Header(http::header::USER_AGENT);
+        let hashing = Arc::new(Hashing::new(source, pins.to_vec()));
+        let keyed = |agent: Option<String>| {
+            let mut fields = http::HeaderMap::new();
+            if let Some(agent) = agent {
+                fields.insert(http::header::USER_AGENT, agent.parse().unwrap());
+            }
+            Keyed::of(&hashing, &fields, None, [10, 0, 0, 9].into())
+        };
+        let pick = |keyed: &Keyed| {
+            upstream
+                .pick_for(Some(keyed), destinations.of(0), 1, &Tried::default())
+                .unwrap()
+                .pair()
+        };
+        let mut far = 0;
+        for n in 0..40 {
+            let (at, held) = pick(&keyed(Some(n.to_string())));
+            far += at;
+            drop(held);
+            assert_eq!(pick(&keyed(None)).0, 0, "the zone's");
+        }
+        assert!(
+            (5..35).contains(&far),
+            "{far} of 40 keys are the other zone's"
+        );
+
+        let request = (0..)
+            .map(|n: u32| keyed(Some(n.to_string())))
+            .find(|keyed| pick(keyed).0 == 1)
+            .unwrap();
+        assert_eq!(request.went(), Hashed::Own);
+        let full = PodCount::take(&pods[1], NonZeroU32::MIN).unwrap();
+        assert_eq!(pick(&request).0, 0);
+        assert_eq!(request.went(), Hashed::Full);
+        drop(full);
+        let looked = upstream
+            .look_for(Some(&request), destinations.of(0), 1, &Tried::default())
+            .unwrap();
+        assert_eq!((looked.at, request.went()), (1, Hashed::Own));
     }
 
     /// A look chooses as a pick does and takes nothing: it passes over a full endpoint, is

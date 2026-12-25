@@ -52,6 +52,7 @@ mod drain;
 mod external_auth;
 mod external_grpc;
 mod grpc;
+mod hashing;
 mod headers;
 mod health;
 mod http2;

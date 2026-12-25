@@ -295,6 +295,9 @@ upstreams:
   canary:
     endpoints: { listed: ["127.0.0.1:9002"] }
     load_balancer: round_robin
+    # Requests of one tenant sent to one endpoint; one without the header is balanced. By a
+    # `query_parameter`, or `client` for the client's address, just as well.
+    consistent_hash: { header: x-tenant-id }
 
   # An external authorization service, asked as any upstream is.
   authz:

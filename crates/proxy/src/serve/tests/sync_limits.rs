@@ -1804,6 +1804,68 @@ async fn a_client_whose_pod_fills_while_its_owner_decides_is_pinned_to_another()
         .await;
 }
 
+/// A key whose pod fills while its limits decide goes to the next in line for it, as it would
+/// have had the pod been full from the start (03 §6).
+#[tokio::test]
+async fn a_key_whose_pod_fills_while_its_owner_decides_goes_to_the_next_in_line() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (_store, relay) = behind_a_relay(None).await;
+            let mut pods = Vec::new();
+            for _ in 0..4 {
+                pods.push(counting_upstream().await);
+            }
+            let mut config = synchronous_in(
+                everything_config(pods[0].0),
+                &[("per-client", 10)],
+                std::slice::from_ref(&relay.address),
+                10_000,
+                "deny",
+            );
+            let up = config.upstreams.get_mut("up").unwrap();
+            up.endpoints =
+                edgerush_config::Endpoints::Listed(pods.iter().map(|(pod, _)| *pod).collect());
+            up.protection = Some(edgerush_config::Protection {
+                max_in_flight: std::num::NonZeroU32::MIN,
+                queue: None,
+            });
+            up.consistent_hash = Some(edgerush_config::ConsistentHash::Header("x-tenant".into()));
+            let (proxy, mut sends) = serving(&config, 1).await;
+            let snapshot = proxy.current.load_full();
+            let key = crate::hashing::Key::of(b"acme");
+            let scores: Vec<u64> = snapshot.hashing(0).unwrap().scores(key).collect();
+            let mut line = [0, 1, 2, 3];
+            line.sort_by_key(|at| std::cmp::Reverse(scores[*at]));
+            let protected = snapshot.protected[0].as_ref().unwrap();
+
+            let send = sends.remove(0);
+            for n in 1..=4 {
+                relay.shut_all();
+                let mut send = within(send.clone().ready()).await.unwrap();
+                let request = Request::get("http://example.test/")
+                    .version(Version::HTTP_2)
+                    .header("x-tenant", "acme")
+                    .body(())
+                    .unwrap();
+                let (response, _) = send.send_request(request, true).unwrap();
+                // Long past its routing, and well short of its owner's 10 s.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let own = &protected.counts[line[0]];
+                let _full = edgerush_protection::PodCount::take(own, protected.cap).unwrap();
+                relay.open_all();
+                assert_eq!(within(response).await.unwrap().status(), StatusCode::OK);
+                let counted =
+                    r#"edgerush_upstream_consistent_hash_total{upstream="up",outcome="full"}"#;
+                assert_eq!(metric(&proxy.metrics(), counted), Some(n));
+            }
+            // Each counts its connections, which carry one request after another.
+            let opened = line.map(|at| pods[at].1.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(opened, [0, 1, 0, 0], "each to the next in line");
+        })
+        .await;
+}
+
 /// `config` with its first route's first rule under one limit, the dry run `trial`: a bucket
 /// of a thousand keyed by the client.
 fn under_a_dry_run(mut config: Config) -> Config {

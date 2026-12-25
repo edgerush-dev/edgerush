@@ -16,11 +16,12 @@ use crate::route::{
     ValueMatch, ValuePredicate, Wildcard,
 };
 use crate::{
-    AccessLog, Backend, Certificate, ClientValidation, Config, DnsName, DnsNameError, Endpoints,
-    Forwarding, HealthCheck, Http3, Keepalive, KubernetesService, Listener, ListenerProxyProtocol,
-    LoadBalancer, PathParameters, Probe, ProtectionQueue, Protocol, ProxyProtocolVersion,
-    RateLimitMode, RequestId, Rule, ServiceName, ServiceNameError, SessionPersistence,
-    SharingListener, SlowStart, UpstreamProtocol, VerifiedName, WellKnownAuthorities,
+    AccessLog, Backend, Certificate, ClientValidation, Config, ConsistentHash, DnsName,
+    DnsNameError, Endpoints, Forwarding, HealthCheck, Http3, Keepalive, KubernetesService,
+    Listener, ListenerProxyProtocol, LoadBalancer, PathParameters, Probe, ProtectionQueue,
+    Protocol, ProxyProtocolVersion, RateLimitMode, RequestId, Rule, ServiceName, ServiceNameError,
+    SessionPersistence, SharingListener, SlowStart, UpstreamProtocol, VerifiedName,
+    WellKnownAuthorities,
 };
 use edgerush_filters::forwarding::{ForwardingError, HeaderNames, TrustedProxies};
 use edgerush_filters::{
@@ -32,7 +33,7 @@ use edgerush_router::{
     HostPatternError, PathPattern, PathPatternError, QueryPredicate, QueryPredicateError,
     QueryPredicates, RouteMatch, Router, WildcardLabels,
 };
-use http::Method;
+use http::{HeaderName, Method};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
@@ -1299,6 +1300,37 @@ pub struct CompiledUpstream {
     pub protection: Option<CompiledProtection>,
     /// The cookie that keeps each client on one endpoint, if one does.
     pub session_persistence: Option<SessionPersistence>,
+    /// What of a request chooses its endpoint, if anything does.
+    pub consistent_hash: Option<HashKey>,
+}
+
+/// What of a request chooses its endpoint by a consistent hash ([`ConsistentHash`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HashKey {
+    /// A header, as the endpoint is sent it.
+    Header(HeaderName),
+    /// A query parameter, by its decoded name.
+    QueryParameter(String),
+    /// The client's address.
+    Client,
+}
+
+impl HashKey {
+    /// `stated`, read.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with it, as compiling an upstream that has it finds.
+    pub fn of(stated: &ConsistentHash) -> Result<Self, Problem> {
+        match stated {
+            ConsistentHash::Header(name) => HeaderName::from_bytes(name.as_bytes())
+                .map(Self::Header)
+                .map_err(|_| Problem::HashHeader(name.clone())),
+            ConsistentHash::QueryParameter(name) if name.is_empty() => Err(Problem::HashParameter),
+            ConsistentHash::QueryParameter(name) => Ok(Self::QueryParameter(name.clone())),
+            ConsistentHash::Client => Ok(Self::Client),
+        }
+    }
 }
 
 /// An upstream's backend protection ([25](../../../docs/25-backend-protection.md)): the
@@ -1586,6 +1618,11 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 },
             }),
             session_persistence: upstream.session_persistence.clone(),
+            // One that cannot be read is refused below, and nothing is compiled.
+            consistent_hash: upstream
+                .consistent_hash
+                .as_ref()
+                .and_then(|stated| HashKey::of(stated).ok()),
         })
         .collect();
     let data_plane = CompiledDataPlane {
@@ -1648,6 +1685,14 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 errors.push(Place::upstream(name).problem(problem));
             }
         }
+        if let Some(stated) = &upstream.consistent_hash {
+            if let Err(problem) = HashKey::of(stated) {
+                errors.push(Place::upstream(name).problem(problem));
+            }
+            if upstream.slow_start.is_some() {
+                errors.push(Place::upstream(name).problem(Problem::HashedSlowStart));
+            }
+        }
         if let Some(check) = &upstream.health_check {
             let problem = if check.interval_seconds == 0
                 || check.timeout_seconds == 0
@@ -1704,6 +1749,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                     "session_persistence",
                     upstream.session_persistence.is_some(),
                 ),
+                ("consistent_hash", upstream.consistent_hash.is_some()),
             ];
             for (field, _) in stated.into_iter().filter(|(_, stated)| *stated) {
                 errors.push(Place::upstream(name).problem(Problem::NotForUdp(field)));
@@ -2706,6 +2752,9 @@ fn l4_backends(
                 }
                 _ if upstream.session_persistence.is_some() => {
                     Some(Problem::PersistentTunnel(name.to_owned()))
+                }
+                _ if upstream.consistent_hash.is_some() => {
+                    Some(Problem::HashedTunnel(name.to_owned()))
                 }
                 _ => None,
             };
@@ -3782,6 +3831,13 @@ pub enum Problem {
          has none"
     )]
     PersistentTunnel(String),
+    /// A TCP or TLS route's backend with a consistent hash, whose key such a route does not
+    /// read ([03 §6](../../../docs/03-data-plane.md)).
+    #[error(
+        "upstream `{0}` has a consistent hash, whose key is read from a request: a TCP or TLS \
+         route has none"
+    )]
+    HashedTunnel(String),
     /// TLS to an upstream that trusts nobody.
     #[error("`tls` needs an authority to trust")]
     NoAuthority,
@@ -3820,6 +3876,16 @@ pub enum Problem {
     /// A slow start over no time at all, which is none: left out is how none is said.
     #[error("`slow_start.window_ms` is 0: at least 1, or no `slow_start`")]
     SlowStartNever,
+    /// A consistent hash of a header no request can have.
+    #[error("`consistent_hash.header` is `{0}`: not a header's name")]
+    HashHeader(String),
+    /// A consistent hash of a query parameter without a name.
+    #[error("`consistent_hash.query_parameter` is empty: the parameter's name")]
+    HashParameter,
+    /// A consistent hash beside slow start, which gives a new endpoint its part of a random
+    /// draw, where a key's endpoint is not drawn.
+    #[error("`consistent_hash` is not taken beside `slow_start`, which thins out a random draw")]
+    HashedSlowStart,
     /// A persistence cookie named by something that is not a cookie's name.
     #[error("`session_persistence.cookie` is `{0}`: not a cookie's name")]
     CookieName(String),
@@ -6757,6 +6823,85 @@ upstreams: {{ up: {{ load_balancer: p2c, endpoints: {{ listed: [] }}, protection
         }
     }
 
+    /// A consistent hash is by one of three keys, for an HTTP route's upstream alone, and
+    /// not beside slow start.
+    #[test]
+    fn a_consistent_hash_is_for_http_routes_and_names_its_key() {
+        let compiled = |more: &str| -> Result<Option<HashKey>, Vec<String>> {
+            let yaml = format!(
+                "listeners: {{}}
+routes: []
+upstreams: {{ up: {{ load_balancer: p2c, endpoints: {{ listed: [] }}, {more} }} }}
+"
+            );
+            compile(&config(&yaml))
+                .map(|compiled| compiled.upstreams()[0].consistent_hash.clone())
+                .map_err(|errors| errors.iter().map(ToString::to_string).collect())
+        };
+        let by = |key: &str| compiled(&format!("consistent_hash: {key}"));
+        assert_eq!(
+            by("{ header: X-Tenant }"),
+            Ok(Some(HashKey::Header(HeaderName::from_static("x-tenant"))))
+        );
+        assert_eq!(
+            by("{ query_parameter: room id }"),
+            Ok(Some(HashKey::QueryParameter("room id".to_owned())))
+        );
+        assert_eq!(by("client"), Ok(Some(HashKey::Client)));
+        assert_eq!(by("null"), Ok(None));
+        for name in ["", "a b", "x:y"] {
+            assert_eq!(
+                by(&format!("{{ header: \"{name}\" }}")),
+                Err(vec![format!(
+                    "upstream `up`: `consistent_hash.header` is `{name}`: not a header's name"
+                )])
+            );
+        }
+        assert_eq!(
+            by("{ query_parameter: \"\" }"),
+            Err(vec![
+                "upstream `up`: `consistent_hash.query_parameter` is empty: the parameter's name"
+                    .to_owned()
+            ])
+        );
+        assert_eq!(
+            compiled("consistent_hash: client, slow_start: { window_ms: 1000 }"),
+            Err(vec![
+                "upstream `up`: `consistent_hash` is not taken beside `slow_start`, which thins out a random draw"
+                    .to_owned()
+            ])
+        );
+        for (listener, routes) in [
+            (
+                r#"l: { address: "[::]:1", protocol: tcp, proxy_protocol: off }"#,
+                "tcp_routes: [{ name: db, listeners: [l], backends: [{ upstream: up, weight: 1 }] }]",
+            ),
+            (
+                r#"l: { address: "[::]:2", protocol: tls, proxy_protocol: off }"#,
+                "tls_routes: [{ name: db, listeners: [l], hostnames: [{ name: a.test, falls_through: true }], backends: [{ upstream: up, weight: 1 }] }]",
+            ),
+        ] {
+            let yaml = format!(
+                "listeners: {{ {listener} }}
+routes: []
+{routes}
+upstreams: {{ up: {{ load_balancer: p2c, endpoints: {{ listed: [] }}, consistent_hash: client }} }}
+"
+            );
+            let errors: Vec<String> = compile(&config(&yaml))
+                .unwrap_err()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(
+                errors,
+                [
+                    "route `db`, backends[0]: upstream `up` has a consistent hash, whose key is read from a request: a TCP or TLS route has none"
+                ]
+            );
+        }
+    }
+
     /// Session persistence goes by a cookie: an HTTP route's upstream takes it as stated, a
     /// TCP or TLS route's refuses it, and so is a name, path or age no cookie could have.
     #[test]
@@ -7343,6 +7488,10 @@ udp_routes:
             (
                 ", session_persistence: { cookie: cart, path: / }",
                 "`session_persistence` is not for protocol `udp`, whose datagrams are sent as they come",
+            ),
+            (
+                ", consistent_hash: client",
+                "`consistent_hash` is not for protocol `udp`, whose datagrams are sent as they come",
             ),
             (
                 ", keepalive: { interval_seconds: 300, timeout_seconds: 20, without_calls: false }",

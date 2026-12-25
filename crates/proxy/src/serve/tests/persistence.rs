@@ -4,16 +4,16 @@
 use super::*;
 
 /// What a pod was sent: each request's head.
-type Asked = Rc<RefCell<Vec<String>>>;
+pub(super) type Asked = Rc<RefCell<Vec<String>>>;
 
 /// An HTTP/1.1 pod that answers every request with `status` and `fields`, one request to a
 /// connection.
-async fn pod(status: u16, fields: &'static str) -> (SocketAddr, Asked) {
+pub(super) async fn pod(status: u16, fields: &'static str) -> (SocketAddr, Asked) {
     pod_at([127, 0, 0, 1], status, fields).await
 }
 
 /// [`pod`], at `ip`.
-async fn pod_at(ip: [u8; 4], status: u16, fields: &'static str) -> (SocketAddr, Asked) {
+pub(super) async fn pod_at(ip: [u8; 4], status: u16, fields: &'static str) -> (SocketAddr, Asked) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let socket = TcpListener::bind(SocketAddr::from((ip, 0))).await.unwrap();
     let address = socket.local_addr().unwrap();
@@ -39,7 +39,7 @@ async fn pod_at(ip: [u8; 4], status: u16, fields: &'static str) -> (SocketAddr, 
 }
 
 /// `up` at `endpoints`, each in turn, its clients kept by the cookie `pin`.
-fn persisting(endpoints: &[SocketAddr]) -> Config {
+pub(super) fn persisting(endpoints: &[SocketAddr]) -> Config {
     let mut config = everything_config("127.0.0.1:1".parse().unwrap());
     let up = config.upstreams.get_mut("up").unwrap();
     up.endpoints = edgerush_config::Endpoints::Listed(endpoints.to_vec());
@@ -54,7 +54,7 @@ fn persisting(endpoints: &[SocketAddr]) -> Config {
 
 /// `config` with `up` protected to one request a pod, a request waiting for one if
 /// `queued`.
-fn one_each(mut config: Config, queued: bool) -> Config {
+pub(super) fn one_each(mut config: Config, queued: bool) -> Config {
     config.upstreams.get_mut("up").unwrap().protection = Some(edgerush_config::Protection {
         max_in_flight: std::num::NonZeroU32::MIN,
         queue: queued.then_some(edgerush_config::ProtectionQueue {
@@ -66,7 +66,7 @@ fn one_each(mut config: Config, queued: bool) -> Config {
 }
 
 /// The slot of `up`'s pod at `at`, held as an exchange would hold it.
-fn hold(proxy: &Proxy, at: usize) -> edgerush_protection::Slot {
+pub(super) fn hold(proxy: &Proxy, at: usize) -> edgerush_protection::Slot {
     let snapshot = proxy.current.load();
     let protected = snapshot.protected[0].as_ref().unwrap();
     edgerush_protection::PodCount::take(&protected.counts[at], protected.cap).unwrap()
@@ -84,7 +84,7 @@ async fn asks(front: SocketAddr, cookies: &[&str]) -> String {
 }
 
 /// The values of the `name` fields of `answer`'s head.
-fn fields<'a>(answer: &'a str, name: &str) -> Vec<&'a str> {
+pub(super) fn fields<'a>(answer: &'a str, name: &str) -> Vec<&'a str> {
     answer
         .lines()
         .filter_map(|line| line.split_once(": "))
@@ -103,7 +103,7 @@ fn given(answer: &str) -> Option<String> {
 }
 
 /// The cookie that names `address`.
-fn naming(address: SocketAddr) -> String {
+pub(super) fn naming(address: SocketAddr) -> String {
     let config: Config = persisting(&[address]);
     let persistence = config.upstreams["up"].session_persistence.as_ref().unwrap();
     let pin = crate::persistence::Pin::of_address(address);
@@ -577,17 +577,17 @@ async fn a_mirrors_copy_pins_no_one() {
 }
 
 /// What an endpoint's slice says of a pod that drains and still serves.
-const DRAINING: &str = "conditions: { ready: false, serving: true, terminating: true }";
+pub(super) const DRAINING: &str = "conditions: { ready: false, serving: true, terminating: true }";
 
 /// `config`, whose `up` follows Service `up` of `shop`.
-fn followed(mut config: Config) -> Config {
+pub(super) fn followed(mut config: Config) -> Config {
     discovering_up(&mut config);
     config
 }
 
 /// Tells `proxy` that Service `up`'s pods are `pods`, each by its address, its UID and what
 /// else its slice says of it.
-fn found(proxy: &Proxy, pods: &[(SocketAddr, &str, &str)]) {
+pub(super) fn found(proxy: &Proxy, pods: &[(SocketAddr, &str, &str)]) {
     // A slice for each, since a slice's endpoints share a port.
     let slices: Vec<k8s_openapi::api::discovery::v1::EndpointSlice> = pods
         .iter()
@@ -813,7 +813,10 @@ fn draining_pods_are_kept_last_and_only_for_an_upstream_with_persistence() {
         let mut config = followed(persisting(&[]));
         config.data_plane.experimental_unrestricted_egress = None;
         if !persists {
-            config.upstreams.get_mut("up").unwrap().session_persistence = None;
+            let up = config.upstreams.get_mut("up").unwrap();
+            up.session_persistence = None;
+            // Its pods are named for its keys, and one that drains is no key's.
+            up.consistent_hash = Some(edgerush_config::ConsistentHash::Client);
         }
         let proxy = Proxy::new(compile(&config).unwrap(), NonZeroUsize::MIN).unwrap();
         proxy.deny(

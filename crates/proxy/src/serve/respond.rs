@@ -15,6 +15,7 @@ use crate::downstream::h1::connection::{self as h1, Answered};
 use crate::forwarding::{Client, Requester, Shown};
 use crate::grpc::answer::{Answered as GrpcAnswered, is_grpc_answer};
 use crate::grpc::call::Call;
+use crate::hashing::Keyed;
 use crate::head::Forwarded;
 use crate::interim::Interim;
 use crate::map_head::MapHead;
@@ -839,6 +840,9 @@ impl Worker {
             if let Some(pinning) = &directed.pinning {
                 pinning.count(counters);
             }
+            if let Some(keyed) = &directed.keyed {
+                counters.hashed(keyed.went());
+            }
         }
         let admitted = admitted.counting(directed.counted.take());
         let body = if directed.mirrors.is_empty() {
@@ -975,7 +979,8 @@ impl Worker {
         let was = Rc::clone(&directed.upstream);
         let retries = directed.others.is_some();
         let pinning = directed.pinning.as_deref();
-        let waiting = in_line.wait(|| self.take_in_line(&queued, &was, retries, pinning));
+        let keyed = directed.keyed.as_deref();
+        let waiting = in_line.wait(|| self.take_in_line(&queued, &was, retries, pinning, keyed));
         let outcome = match until {
             Some(until) => tokio::time::timeout_at(until, waiting).await.ok(),
             None => Some(waiting.await),
@@ -1007,6 +1012,7 @@ impl Worker {
         directed.endpoint = taken.destination;
         directed.counted = Some(taken.counted);
         directed.pinning = taken.pinning;
+        directed.keyed = taken.keyed;
         match taken.others {
             Some(others) => directed.others = Some(others),
             None => {
@@ -1022,14 +1028,15 @@ impl Worker {
     /// picked by this worker's balancer on the snapshot current now: after a reload the
     /// upstream of `was`'s name, and with it, for a request that may be sent again
     /// (`retries`), where else it may go. The one its client is pinned to, `pinning`, first,
-    /// if it has room. None while every endpoint is full, to wait again;
-    /// refused if the upstream has gone, or has no endpoint.
+    /// if it has room, then its key's, if it is `keyed`. None while every endpoint is full, to
+    /// wait again; refused if the upstream has gone, or has no endpoint.
     fn take_in_line(
         &self,
         queued: &Queued,
         was: &balancing::Upstream,
         retries: bool,
         pinning: Option<&Pinning>,
+        keyed: Option<&Keyed>,
     ) -> Option<Result<Taken, Answer>> {
         let snapshot = self.proxy.current.load();
         let reloaded = snapshot.generation != queued.generation;
@@ -1051,9 +1058,18 @@ impl Worker {
         let destinations = snapshot.destinations.of(position);
         let zoned = snapshot.zoned(position);
         let mut pinning = pinning.and_then(|pinning| pinning.on(&snapshot, position));
-        let chosen =
-            self.proxy
-                .chosen(&balance, destinations, zoned, false, pinning.as_deref_mut());
+        let keyed = keyed
+            .zip(snapshot.hashing(position))
+            .and_then(|(keyed, hashing)| keyed.on(hashing))
+            .map(Box::new);
+        let chosen = self.proxy.chosen(
+            &balance,
+            destinations,
+            zoned,
+            false,
+            pinning.as_deref_mut(),
+            keyed.as_deref(),
+        );
         let (at, counted) = match chosen {
             Ok((at, Some(counted))) => (at, counted),
             Err(Unpicked::Full) => return None,
@@ -1082,6 +1098,7 @@ impl Worker {
             at,
             counted,
             pinning,
+            keyed,
             others,
         }))
     }
@@ -1138,6 +1155,7 @@ struct Taken {
     at: usize,
     counted: InFlight,
     pinning: Option<Box<Pinning>>,
+    keyed: Option<Box<Keyed>>,
     others: Option<Box<Others>>,
 }
 
@@ -1440,10 +1458,22 @@ impl Proxy {
         let mut pinning = forward
             .pins
             .and_then(|pins| Pinning::of(snapshot, upstream, came_on, *pins));
+        // Read once the rule has made its changes, as the endpoint is sent it.
+        let keyed = snapshot.hashing(upstream).map(|hashing| {
+            let query = head.uri().query();
+            Box::new(Keyed::of(hashing, &head.outgoing(), query, forward.client))
+        });
         let chosen = if behind {
             Err(Unpicked::Full)
         } else {
-            self.chosen(&balance, destinations, zoned, later, pinning.as_deref_mut())
+            self.chosen(
+                &balance,
+                destinations,
+                zoned,
+                later,
+                pinning.as_deref_mut(),
+                keyed.as_deref(),
+            )
         };
         let (at, counted, queued) = match chosen {
             Ok((at, counted)) => (at, counted, None),
@@ -1559,7 +1589,16 @@ impl Proxy {
             // full is not sent, never queued (25 §5).
             let later = (forward.limited != 0 || queued.is_some()) && balance.is_protected();
             let zoned = snapshot.zoned(upstream);
-            let (at, counted) = match self.chosen(&balance, destinations, zoned, later, None) {
+            // As its own backend is sent it, which may be before a change its request had.
+            let keyed = snapshot.hashing(upstream).map(|hashing| {
+                let query = target.query();
+                Box::new(match &fields {
+                    Some(own) => Keyed::of(hashing, own, query, forward.client),
+                    None => Keyed::of(hashing, &head.outgoing(), query, forward.client),
+                })
+            });
+            let chosen = self.chosen(&balance, destinations, zoned, later, None, keyed.as_deref());
+            let (at, counted) = match chosen {
                 Ok(chosen) => chosen,
                 Err(Unpicked::Full) => {
                     if let Some(counters) = counters {
@@ -1591,6 +1630,7 @@ impl Proxy {
                     upstream,
                     at,
                 }),
+                keyed,
                 target,
                 fields,
             });
@@ -1630,6 +1670,7 @@ impl Proxy {
             counted,
             pending: queued.map(Pending::Line).or(looked.map(Pending::Look)),
             pinning,
+            keyed,
             others,
             mirrors,
             websocket,
@@ -1642,8 +1683,8 @@ impl Proxy {
     /// The endpoint `balance` takes among `destinations`, the first `zoned` of them its
     /// zone's, and its count; or, `later`, the one a look chose, its count taken once the
     /// request's rate limits admit it ([`Self::aim`], 25 §5). The one its client is pinned
-    /// to, `pinning`, while it is kept there. Counted as passing over a full endpoint where
-    /// it did.
+    /// to, `pinning`, while it is kept there, and otherwise its key's, if it is `keyed`.
+    /// Counted as passing over a full endpoint where it did.
     pub(super) fn chosen(
         &self,
         balance: &balancing::Upstream,
@@ -1651,9 +1692,10 @@ impl Proxy {
         zoned: usize,
         later: bool,
         pinning: Option<&mut Pinning>,
+        keyed: Option<&Keyed>,
     ) -> Result<(usize, Option<InFlight>), Unpicked> {
         let (at, counted, passed_over) =
-            pinned::choose(balance, destinations, zoned, later, pinning)?;
+            pinned::choose(balance, destinations, zoned, later, pinning, keyed)?;
         if passed_over && let Some(counters) = self.metrics.upstream(balance.slot()) {
             counters.passed_over.inc();
         }
@@ -1670,9 +1712,9 @@ impl Proxy {
         head: &mut H,
     ) -> Result<(), Answer> {
         if let Some(looking) = directed.take_look() {
-            let Some((moved, counted)) =
-                self.taken(&directed.upstream, looking, &directed.endpoint)
-            else {
+            let keyed = directed.keyed.as_deref();
+            let taken = self.taken(&directed.upstream, looking, &directed.endpoint, keyed);
+            let Some((moved, counted)) = taken else {
                 if let Some(counters) = self.metrics.upstream(directed.upstream.slot()) {
                     counters.full.inc();
                 }
@@ -1696,8 +1738,9 @@ impl Proxy {
                 return true;
             };
             let counters = self.metrics.upstream(mirror.upstream.slot());
-            let Some((moved, counted)) = self.taken(&mirror.upstream, looking, &mirror.endpoint)
-            else {
+            let keyed = mirror.keyed.as_deref();
+            let taken = self.taken(&mirror.upstream, looking, &mirror.endpoint, keyed);
+            let Some((moved, counted)) = taken else {
                 if let Some(counters) = counters {
                     counters.mirrors_full.inc();
                 }
@@ -1721,14 +1764,15 @@ impl Proxy {
 
     /// The count at the endpoint `looking` chose of `upstream`, whose destination is
     /// `destination`. If it filled since the look, one at another, picked as the look would
-    /// have chosen, with where that is — on the snapshot looked on, and only while it is
-    /// still the current one, whose destinations the worker's state for `upstream` is of.
-    /// None if every endpoint is full, or the snapshot has gone.
+    /// have chosen, by its key too if it is `keyed`, with where that is — on the snapshot
+    /// looked on, and only while it is still the current one, whose destinations the worker's
+    /// state for `upstream` is of. None if every endpoint is full, or the snapshot has gone.
     fn taken(
         &self,
         upstream: &balancing::Upstream,
         looking: Looking,
         destination: &ReuseIdentity,
+        keyed: Option<&Keyed>,
     ) -> Option<(Option<Moved>, InFlight)> {
         if let Some(counted) = upstream.take_looked(looking.at, destination) {
             return Some((None, counted));
@@ -1738,7 +1782,8 @@ impl Proxy {
             return None;
         }
         let picked = upstream
-            .pick(
+            .pick_for(
+                keyed,
                 snapshot.destinations.of(looking.upstream),
                 snapshot.zoned(looking.upstream),
                 &Tried::default(),
