@@ -240,6 +240,9 @@ pub(crate) struct Room {
     pub(crate) listener: usize,
 }
 
+/// The shortest destination ID a client's first Initial may name (RFC 9000 §7.2).
+const LEAST_CHOSEN: usize = 8;
+
 /// What a worker's HTTP/3 listeners share.
 #[derive(Debug, Default)]
 pub(crate) struct Common {
@@ -698,8 +701,10 @@ fn admit<T: Fn() -> Option<InForce>>(
     }
     // A worker whose storage is full takes no one, as at its bound, nor one with a
     // connection closed to make room not yet gone (16 §6). An Initial too small to start one
-    // never came this far (`destination`).
+    // never came this far (`destination`). One that names too short an ID is no client's
+    // first, and after a Retry it names one of ours.
     if !long.is_initial()
+        || long.dcid.len() < LEAST_CHOSEN
         || shared.drain.is_on()
         || shared.connections.get() >= shared.settings.connections
         || shared.common.closing.get()
@@ -733,9 +738,9 @@ fn admit<T: Fn() -> Option<InForce>>(
         in_force.force_retry || shared.common.handshakes.get() >= shared.settings.retry_above;
     let mut retried = None;
     if !token.is_empty() {
-        match token::validate(&shared.retry_key, now, from, &token) {
+        match token::validate(&shared.retry_key, now, from, &dcid, &token) {
             Some(original) => retried = Some(original.to_vec()),
-            // A Retry token that fails — another address, too old, not ours — is told so at
+            // A Retry token that fails — another address or ID, too old, not ours — is told so at
             // once: its client will take no other Retry (RFC 9000 §8.1.3), and a handshake
             // without the Retry's parameters is one it must refuse.
             None if token::is_retry(&token) => {
@@ -830,10 +835,10 @@ fn negotiate(shared: &Shared, scid: &[u8], dcid: &[u8], back: Path) {
 /// Sends a Retry: the client is to send its Initial again, to a new ID of this worker's,
 /// with a token that proves it received this at its address.
 fn retry(shared: &Shared, scid: &[u8], odcid: &[u8], now: u64, back: Path) {
-    let Some(minted) = token::mint(&shared.retry_key, now, back.peer, odcid) else {
+    let Ok((retry_id, _)) = shared.issuer.borrow_mut().issue() else {
         return;
     };
-    let Ok((retry_id, _)) = shared.issuer.borrow_mut().issue() else {
+    let Some(minted) = token::mint(&shared.retry_key, now, back.peer, odcid, &retry_id) else {
         return;
     };
     let mut out = [0; INITIAL_DATAGRAM];

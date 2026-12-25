@@ -2699,6 +2699,96 @@ fn past_the_threshold_a_client_proves_its_address_first() {
     });
 }
 
+/// Where a long header's destination ID starts: past its first byte, its version and the
+/// ID's length.
+const LONG_DCID: usize = 6;
+
+/// A Retry token is good for the ID its Retry gave the client and no other (16 §4): sent
+/// again under IDs of the client's own making, each would be a handshake more from one
+/// proof of its address. Sent again as it was, it finds the handshake it began.
+#[test]
+fn a_retry_token_starts_one_handshake_at_a_time() {
+    locally(async {
+        let settings = Settings {
+            retry_above: 0,
+            ..short()
+        };
+        let server = serving(settings, echo).await;
+        let mut client = Client::new(server.address, "a.test").await;
+        client.flush().await;
+        client.hear_for(Duration::from_millis(300)).await;
+        let mut out = vec![0; 1_500];
+        let (len, _) = client.quic.send(&mut out).unwrap();
+        let proved = &out[..len];
+        for made_up in 0..3 {
+            let mut replayed = proved.to_vec();
+            // Not of the form of the worker's IDs, so it is not another worker's.
+            replayed[LONG_DCID] = 0xa0 | made_up;
+            client.send_raw(&replayed, server.address).await;
+        }
+        let refused = client.read_raw(Duration::from_millis(300)).await;
+        assert_eq!(refused.len(), 3, "each is told INVALID_TOKEN");
+        assert_eq!(server.shared.connections.get(), 0);
+
+        for _ in 0..3 {
+            client.send_raw(proved, server.address).await;
+        }
+        client.until(|client| client.quic.is_established()).await;
+        assert_eq!(server.shared.connections.get(), 1);
+    });
+}
+
+/// An Initial sent again once its handshake is done begins another under the same ID, which
+/// the first connection's end leaves alone: the ID went on finding the first only until its
+/// handshake was done (16 §4). Taken away with it, one Initial would begin a handshake each
+/// time it came.
+#[test]
+fn a_connection_s_end_leaves_a_later_handshake_its_id() {
+    locally(async {
+        let server = serving(Settings::default(), echo).await;
+        let mut client = Client::new(server.address, "a.test").await;
+        let mut out = vec![0; 1_500];
+        let (len, _) = client.quic.send(&mut out).unwrap();
+        let first = &out[..len];
+        client.send_raw(first, server.address).await;
+        client.until(|client| client.quic.is_established()).await;
+        client.for_a_while(Duration::from_millis(100)).await;
+        assert_eq!(server.shared.common.handshakes.get(), 0);
+
+        client.send_raw(first, server.address).await;
+        client.until(|_| server.shared.connections.get() == 2).await;
+        client.quic.close(true, code::NO_ERROR, b"").unwrap();
+        client.until(|_| server.shared.connections.get() == 1).await;
+        client.send_raw(first, server.address).await;
+        client.for_a_while(Duration::from_millis(200)).await;
+        assert_eq!(server.shared.connections.get(), 1, "begun a second time");
+    });
+}
+
+/// A client's first Initial names a destination ID of 8 bytes at the least (RFC 9000 §7.2):
+/// one that names less begins nothing, not even a Retry.
+#[test]
+fn an_initial_with_too_short_an_id_is_not_answered() {
+    locally(async {
+        let settings = Settings {
+            retry_above: 0,
+            ..short()
+        };
+        let server = serving(settings, echo).await;
+        let mut client = Client::new(server.address, "a.test").await;
+        for (len, answers) in [(0, 0), (7, 0), (8, 1)] {
+            let mut initial = vec![0xc0, 0, 0, 0, 1, len];
+            initial.extend(vec![0xa5; usize::from(len)]);
+            // No source ID, no token, and a length that takes in the rest of the datagram.
+            initial.extend([0, 0, 0x44, 0x80]);
+            initial.resize(1_200, 0);
+            client.send_raw(&initial, server.address).await;
+            let answered = client.read_raw(Duration::from_millis(200)).await;
+            assert_eq!(answered.len(), answers, "{len} bytes");
+        }
+    });
+}
+
 /// A server on every address of the host, IPv4's alone or both families', and its address as
 /// a client that reaches it on 127.0.0.2 knows it: not the one the kernel answers such a
 /// client from unless told. The whole of 127.0.0.0/8 is loopback on Linux.

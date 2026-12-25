@@ -73,8 +73,8 @@ struct Driving {
     /// When the handshake ended, from which the first request is timed.
     established_at: Option<Instant>,
     /// The ID the client first chose, which finds the connection until the handshake is
-    /// done.
-    chosen: Vec<u8>,
+    /// done: none from then on, when it may come to find a later handshake.
+    chosen: Option<Vec<u8>>,
     /// Every other ID the connection is known by in the listener's table.
     ids: Vec<Vec<u8>>,
     seen: Seen,
@@ -150,7 +150,7 @@ pub(crate) async fn drive<R, F, B, D, G>(
         ping_after: None,
         handshaking: true,
         established_at: None,
-        chosen,
+        chosen: Some(chosen),
         ids: vec![first_id],
         seen: Seen::default(),
         drain_by: None,
@@ -402,7 +402,7 @@ pub(crate) async fn drive<R, F, B, D, G>(
     });
     {
         let mut table = shared.table.borrow_mut();
-        for id in driving.ids.iter().chain(std::iter::once(&driving.chosen)) {
+        for id in driving.ids.iter().chain(&driving.chosen) {
             table.remove(id.as_slice());
         }
     }
@@ -643,7 +643,9 @@ fn turn(conn: &Rc<Conn>, shared: &Shared, driving: &mut Driving, found: &mut Vec
     }
     if established {
         // Done with its handshake, the client sends to the IDs it was given.
-        table.remove(driving.chosen.as_slice());
+        if let Some(chosen) = driving.chosen.take() {
+            table.remove(chosen.as_slice());
+        }
         if driving.handshaking {
             driving.handshaking = false;
             driving.established_at = Some(Instant::now());
