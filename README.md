@@ -34,24 +34,30 @@ Its config is read from a file every second, or taken from a control plane's str
 change takes over without dropping a request.
 
 - **Protocols:** HTTP/1.1, HTTP/2 and HTTP/3 (QUIC, on quiche) from clients; HTTP/1.1 and
-  HTTP/2 to backends; gRPC; WebSocket over all three client protocols; TCP and TLS
-  passthrough, routed by SNI.
+  HTTP/2 to backends; gRPC, and grpc-web bridged to it; WebSocket over all three client
+  protocols; TCP, UDP, and TLS passthrough routed by SNI.
 - **TLS** on BoringSSL: certificates chosen by SNI and rotated by replacing their files;
   mTLS towards clients and towards backends.
 - **Routing** with Gateway API's matches and precedence (host, path, method, headers,
-  query); header changes and rewrites, a rule's or a backend's own, redirects and mirrors; CORS, a browser's preflights
-  answered by the gateway; answers compressed in zstd or gzip where a rule asks; weighted backends.
-- **Upstreams:** pooled connections; power-of-two-choices or round-robin, with slow start;
-  HTTP, gRPC and TCP health checks; endpoints that cannot be connected to set aside;
-  timeouts for the request and for each try; retries on HTTP and gRPC statuses, within a
-  budget.
+  query); header changes and rewrites, a rule's or a backend's own, redirects and mirrors;
+  CORS, a browser's preflights answered by the gateway; answers compressed in zstd or gzip
+  where a rule asks; weighted backends.
+- **Authentication**, a rule at a time: JSON Web Tokens, API keys, users by basic
+  authentication, the name in a verified client certificate, and an external authorization
+  service, asked over HTTP or by Envoy's `ext_authz` over gRPC.
+- **Upstreams:** pooled connections; power-of-two-choices or round-robin, with slow start,
+  or consistent hashing; a client kept on one endpoint by a cookie; HTTP, gRPC and TCP
+  health checks; endpoints that cannot be connected to set aside; timeouts for the request
+  and for each try; retries on HTTP and gRPC statuses, within a budget; a cap on the
+  requests in flight to each backend pod, with a bounded queue.
 - **At the edge:** `X-Forwarded-*` and `Via`, believed only from listed proxies; PROXY
   protocol v1 and v2; request IDs; caps on connections and a fair share of each worker for
   every upstream; a drain on SIGTERM; Prometheus metrics; access logs, a line of JSON for
   each request, WebSocket and passthrough connection, to stdout or a file reopened on
   SIGUSR1.
-- **Rate limiting:** limits on route rules, keyed by the client's address (or,
-  experimentally, by a request header), each a token bucket, a fixed window or an exact
+- **Rate limiting:** limits on route rules, keyed by the client's address, by who
+  authentication says it is (or, experimentally, by a request header), or by nothing, one
+  count for all; each a token bucket, a fixed window or an exact
   rolling window, and dry runs that count without refusing. A
   refusal is a 429 with `Retry-After` and the `RateLimit` field. A data plane runs one
   mode, `off` (limits checked, none enforced) unless it says otherwise:
@@ -92,7 +98,17 @@ change takes over without dropping a request.
   ConfigMaps or the system's. It streams each config to its data planes over gRPC and
   mutual TLS, writes the status of each Ingress and Gateway API object (replicas elect one
   writer by a Lease; a Gateway is `Programmed` once its data plane's pods run it), and
-  serves an admission webhook that refuses an Ingress it could not translate.
+  serves an admission webhook that refuses an Ingress or a policy it could not serve.
+- **Policies**, resources of EdgeRush's own that attach to Gateway API objects, Ingresses
+  or Services:
+  - `RateLimitPolicy`: limits on a Gateway, a listener, a route, one of its rules or an
+    Ingress;
+  - `AuthPolicy`: the authentication above, on a Gateway, a route, a rule or an Ingress;
+  - `RoutePolicy`: compression;
+  - `TrafficPolicy`: a Service's session persistence or consistent hashing.
+
+  A Service's cap on requests in flight and its queue are annotations on it,
+  `gateway.edgerush.dev/max-in-flight-per-pod` among them.
 - **`edgerush proxy --control-plane`**, a data plane taking its config from that stream.
   Nothing is served until the first config runs; with the control plane gone, it serves
   on, and dials again.
@@ -116,10 +132,13 @@ change takes over without dropping a request.
   GATEWAY-UDP pass their core tests, and the extended features that pass are listed in each
   GatewayClass's `supportedFeatures`: only those are claimed.
 - Tested end to end in kind: the operator (`kind/operator.sh`), each route kind and the
-  control plane gone and back (`kind/stream.sh`), and counts shared across data-plane pods
-  through the rate-limiting service (`kind/ratelimit.sh`).
+  control plane gone and back (`kind/stream.sh`), backends scaled and rolled out under
+  load (`kind/discovery.sh`), counts shared across data-plane pods through the
+  rate-limiting service (`kind/ratelimit.sh`), and that service under faults
+  (`kind/chaos.sh`).
 
-**Not yet:** published images; `RateLimitPolicy` (being built); authentication.
+**Not yet:** published images; tracing; IP allow and deny lists; body-size limits; the
+grpc-web bridge from Kubernetes (a config file has it); limits driven by external data.
 
 ## Trying it
 
@@ -254,19 +273,24 @@ ingress_https_redirect_max_age: 30
 | `ports` | Optional: each port's settings, as a config's listener states them: `http3` (an `https` port's alone), `proxy_protocol`, `forwarding`, `request_id`, `access_log`, and `session_idle_seconds` and `session_answers` (for its UDP listener alone, which of the others takes `access_log` only). A port not listed trusts no proxy's forwarding headers, gives each request an ID and logs nothing. |
 | `ip_family` | Optional: `ipv4`, the default, binds `0.0.0.0`; `ipv6` and `dual` bind `[::]`. |
 | `backend_authorities` | Optional: certificates in PEM trusted for a Service port spoken to over TLS (`appProtocol: kubernetes.io/wss`). |
+| `rate_limiting` | Optional: its `mode`, `off` or `local`, its `max_key_bytes`, and its `global` limits, each written as in a limits file. |
 | `data_plane` | Optional: the data plane's own settings, as a config states them, written into every config. `own_service: edgerush.edge.svc.cluster.local` names the Service of the data plane's own pods, whose EndpointSlices say its zone. |
 
 The rest is chosen by flags:
 
 | Flags | What they do |
 |---|---|
+| `--control-plane edge` | Instead of `--data-plane`: serve every `DataPlane` naming this ControlPlane, as the operator runs it. |
 | `--namespace shop`, once for each | Follow these namespaces alone, not the whole cluster. |
 | `--namespace-selector 'team=payments'` | Instead, follow the namespaces whose labels the selector matches, as they come to match and stop: each that comes to match is taken in once all of it has been listed. |
 | `--write-config config.yaml` | Write each config as a file `edgerush proxy --config` reads, without the certificates it names. |
 | `--listen [::]:9443 --certificate tls.crt --key tls.key --authorities ca.crt` | Serve the config stream, gRPC over mutual TLS: each config goes to the data plane that dials with a certificate those authorities signed carrying the settings' `id`, or to any they signed where the settings state none, and what each says of it is reported; another is refused, with why. |
 | `--leader-lease edge/edgerush-control` | Replicas elect the one that writes status by this Lease. Each needs its Pod's name as `HOSTNAME` and its UID as `EDGERUSH_POD_UID` (the downward API's `metadata.uid`), or does not start. |
 | `--webhook-listen [::]:8443 --webhook-certificate tls.crt --webhook-key tls.key` | Serve the admission webhook, HTTPS, reviews `POST`ed to `/validate`: an Ingress of the class that would not translate alone is refused, with why. |
+| `--health [::]:8081` | Answer a readiness probe, plain HTTP at `/ready`. |
 | `--metrics [::]:9090` | Serve the controller's own metrics, plain HTTP at `/metrics`: when each certificate handed to the data plane expires, `edgerush_certificate_expiry_timestamp_seconds`. Every replica serves them. |
+
+`edgerush controller --help` has the rest.
 
 A data plane dials the stream with
 `edgerush proxy --control-plane edgerush-control.edge.svc:9443 --certificate tls.crt --key tls.key --authorities ca.crt`.
@@ -337,9 +361,9 @@ cargo +nightly fuzz run normalise fuzz/corpus/normalise fuzz/seeds/normalise -- 
 The first directory is the corpus the fuzzer grows (not kept in git); `fuzz/seeds/` holds a
 few hand-written inputs per target that show it the input format.
 
-Most targets compare the real code with the slow reference implementations in the router's,
+Many targets compare the real code with the slow reference implementations in the router's,
 the filters' and `edgerush-ext-authz`'s `reference` modules, the same ones the property tests
-use. The others:
+use. Among the others (each target's file says what it holds to):
 
 | Target | What it holds to |
 |---|---|
@@ -373,6 +397,9 @@ crates/edgerush    the binary, one subcommand for each part: `edgerush operator`
 crates/allocator   what the binaries ask of their allocator, mimalloc, beyond allocating
                    (`edgerush-allocator`): a thread that has it hand back, once a second, what a
                    quiet process freed
+crates/bench-support
+                   what the micro benchmarks share (`edgerush-bench-support`): the allocator left
+                   as a serving thread has it before what is measured; benchmarks only
 crates/certificates
                    a certificate and its key read and checked to belong together
                    (`edgerush-certificates`), by BoringSSL: what the data plane presents and what
@@ -425,6 +452,8 @@ crates/discovery   a Kubernetes Service's endpoints, from its EndpointSlices (`e
                    which addresses take requests, and which are hinted for a zone; pure, no I/O
 crates/dns         DNS's wire (`edgerush-dns`): A and AAAA queries written and a nameserver's
                    answers read, for upstreams that resolve a name; pure, no I/O
+crates/egress      default-deny egress (`edgerush-egress`): the addresses the gateway never sends
+                   to, of those it discovers or resolves; pure, no I/O
 crates/explain     where a request would go and why (`edgerush-explain`): what `edgerush explain`
                    prints and `edgerush test` checks, worked out by the request core without a
                    data plane; no I/O
@@ -438,12 +467,22 @@ crates/gateway-api the Gateway API kinds EdgeRush follows (`edgerush-gateway-api
 crates/jwt         JSON Web Tokens (`edgerush-jwt`): a request's bearer token read and checked
                    against the issuers its rule trusts, and an issuer's key set read; pure, no
                    I/O and no cryptography of its own: the proxy checks signatures over BoringSSL
+crates/key-fetch   an issuer's key set fetched from its URL (`edgerush-key-fetch`), held to the
+                   egress rules; the control plane's leader runs it, a data plane never does
 crates/kubernetes  EdgeRush's client of the Kubernetes API (`edgerush-kubernetes`): it lists and
                    watches the kinds EdgeRush reads and does nothing else, over h2 and BoringSSL
-crates/planes     EdgeRush's own kinds, ControlPlane and DataPlane (`edgerush-planes`): the CRDs,
+crates/memory      what data takes in memory (`edgerush-memory`), worked out from its types'
+                   sizes, for counts that follow real memory; pure, no I/O
+crates/operator    the operator (`edgerush-operator`): ControlPlanes and DataPlanes turned into
+                   what runs them, and kept so
+crates/planes      EdgeRush's own kinds (`edgerush-planes`), ControlPlane, DataPlane,
+                   PlatformDefaults and the policies: the CRDs,
                    ClusterRoles and admission policy the install ships in its `install/`, the
                    types written from the CRDs by `edgerush-crdgen`, and the objects the
                    operator makes for each resource, a pure function; no I/O
+crates/protection  backend protection (`edgerush-protection`): each backend pod's requests in
+                   flight, counted by a data plane's workers together, and the queue for a full
+                   backend; no I/O
 crates/ratelimit   rate limiting (`edgerush-ratelimit`): pure, no I/O; the admission models as
                    reference implementations behind one interface, an example that runs the same
                    clients through each (`cargo run -p edgerush-ratelimit --example timelines`),
@@ -468,9 +507,9 @@ bench              the macro benchmark: load generator, proxy and backend on one
                    (bench/README.md)
 fuzz               fuzz targets (cargo-fuzz; not part of the workspace)
 interop            EdgeRush as a quic-interop-runner endpoint (interop/README.md)
-vendor/quiche      quiche 0.30.0 with changes of ours, built in place of the published crate
+vendor/quiche      quiche 0.30.1 with changes of ours, built in place of the published crate
                    (vendor/quiche/VENDORED.md; BSD-2-Clause, not part of the workspace)
-vendor/h2          h2 0.4.19 with changes of ours, built in place of the published crate
+vendor/h2          h2 0.4.20 with changes of ours, built in place of the published crate
                    (vendor/h2/VENDORED.md; MIT, not part of the workspace)
 ```
 

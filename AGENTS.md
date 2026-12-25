@@ -6,9 +6,9 @@ adds what an agent tends to trip over here.
 
 ## The project
 
-EdgeRush is a Kubernetes-native API gateway in Rust, at an early stage: the data plane runs
-from a YAML file or from the control plane, which serves a cluster's Ingresses and Gateway
-API objects; rate limiting runs; the operator is not built yet.
+EdgeRush is a Kubernetes-native API gateway in Rust, not released yet: the operator runs
+control planes and data planes in a cluster, which serve its Ingresses and Gateway API
+objects; a data plane also runs from a YAML file; rate limiting and authentication run.
 [README.md](README.md) has what works, how to build (BoringSSL needs cmake and libclang,
 and NASM on Windows) and the layout of the crates.
 

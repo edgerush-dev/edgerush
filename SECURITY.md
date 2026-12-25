@@ -30,5 +30,5 @@ All code in this repository. `vendor/quiche` and `vendor/h2` are patched copies 
 problem that is in the upstream crate too should also be reported to that project, by its
 own security policy.
 
-The README lists what is not built yet, such as authentication and rate limiting; their
-absence is not a vulnerability.
+The README lists what is not built yet, such as IP allow and deny lists and body-size
+limits; their absence is not a vulnerability.

@@ -2,10 +2,10 @@
 //!
 //! One executable carries every role (operator, control plane, data plane) as
 //! subcommands: `operator`, which turns ControlPlanes and DataPlanes into what runs them,
-//! `proxy`, a data plane run from a config file — the development harness —
-//! `controller`, a control plane for one data plane, `explain`, which says where
-//! a request would go and why, and `test`, which checks a file of such requests and what
-//! is expected of them.
+//! `proxy`, a data plane, its config from a control plane or from a file (the development
+//! harness), `controller`, a control plane for its data planes, `explain`, which says where
+//! a request would go and why, `test`, which checks a file of such requests and what is
+//! expected of them, and `hash-password`, for a set of users.
 
 mod bind;
 mod config_file;
@@ -33,8 +33,8 @@ Usage: edgerush [OPTIONS] [COMMAND]
 
 Commands:
   operator    Run the operator, which makes what runs each ControlPlane and DataPlane, in a cluster
-  proxy       Run a data plane from a config file, without Kubernetes (development harness)
-  controller  Run a control plane for one data plane, in a cluster
+  proxy       Run a data plane, its config from a control plane or from a file (development harness)
+  controller  Run a control plane for its data planes, in a cluster
   explain     Say where a request to a listener goes, and why no other match took it
   test        Check where requests go against a file of tests, without running a data plane
   hash-password

@@ -1,8 +1,8 @@
 # Contributing to EdgeRush
 
-Thank you for looking. EdgeRush is a hobby project with no deadlines: the data plane runs,
-and the Kubernetes parts are still to come ([README.md](README.md) says what works today).
-Help of any size is welcome: a bug report, a fuzz run, a review, a fix.
+Thank you for looking. EdgeRush is a hobby project with no deadlines: the operator runs a
+gateway in a cluster, and nothing is released yet ([README.md](README.md) says what works
+today). Help of any size is welcome: a bug report, a fuzz run, a review, a fix.
 
 So is help from an AI assistant, from a question to a whole pull request; this repository
 is itself written with one. [Its rules](#using-an-ai-assistant) are short.
@@ -12,9 +12,10 @@ is itself written with one. [Its rules](#using-an-ai-assistant) are short.
 - **Small fixes** (a bug, a missing test, a clearer error) can go straight to a pull
   request.
 - **Anything larger** (a feature, a change of behaviour, a new dependency) starts as an
-  issue, so that it is agreed before you spend time on it. Work follows a staged plan, the
-  request path first, then rate limiting, then the control plane and the operator, and
-  something that belongs to a later stage may have to wait for it.
+  issue, so that it is agreed before you spend time on it. Work follows a staged plan:
+  the request path, rate limiting, the control plane and the operator are built, and the
+  features around them come now. Something that belongs to a later stage may have to wait
+  for it.
 - **Security problems** are reported privately, never in an issue: see
   [SECURITY.md](SECURITY.md).
 

@@ -115,7 +115,8 @@ Point a gRPC client at `127.0.0.1:8080` using plaintext HTTP/2 (h2c).
 only to the main upstream. The HTTP and gRPC examples both use port 8080, so run one at
 a time. One worker works on Windows too; Linux can use multiple workers.
 
-## Future Kubernetes designs
+## Kubernetes
 
-[kubernetes/](kubernetes/README.md) preserves illustrative manifests for features that
-are not built. They are not installation instructions or runnable examples.
+[kubernetes/](kubernetes/README.md) has two worked examples for a cluster, rate limits and
+session persistence, beside early designs that are not runnable; its README says which is
+which.
