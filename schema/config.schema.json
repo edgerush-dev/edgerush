@@ -1428,7 +1428,7 @@
           "minimum": 1
         },
         "session_idle_seconds": {
-          "description": "How long, in seconds, a `udp` listener's session may carry nothing either way before\nit is ended: 60 unless said otherwise, as Envoy's UDP proxy has it.\nUDP has no close, so this is how every session ends that is not refused, drained or\nended on its answers (`session_answers`). For those listeners only.",
+          "description": "How long, in seconds, a `udp` listener's session may carry nothing either way before\nit is ended: 60 unless said otherwise, as Envoy's UDP proxy has it.\nUDP has no close, so this is how every session ends that is not refused, drained,\nended on its answers (`session_answers`) or, never answered, ended for a new client\nthere is no room for. For those listeners only.",
           "type": [
             "integer",
             "null"

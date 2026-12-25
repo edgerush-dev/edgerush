@@ -316,8 +316,9 @@ pub struct Listener {
     pub tunnel_idle_seconds: Option<u64>,
     /// How long, in seconds, a `udp` listener's session may carry nothing either way before
     /// it is ended (24 in the docs): 60 unless said otherwise, as Envoy's UDP proxy has it.
-    /// UDP has no close, so this is how every session ends that is not refused, drained or
-    /// ended on its answers (`session_answers`). For those listeners only.
+    /// UDP has no close, so this is how every session ends that is not refused, drained,
+    /// ended on its answers (`session_answers`) or, never answered, ended for a new client
+    /// there is no room for. For those listeners only.
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
