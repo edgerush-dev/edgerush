@@ -7,12 +7,14 @@
 //! ([`Pods`]): a pod in both has one count, and a new config never starts it at zero beside
 //! the old one's requests (25 §3).
 //!
-//! **A pod is whose it is.** A Kubernetes Service's pods are counted by address alone,
-//! every upstream of the Service's ports sharing a pod's count; any other endpoint by its
-//! address and port, its upstream's own (25 §3). So is a queue: one for a Service, every
-//! upstream of its ports waiting in it, and one for any other upstream (25 §5). Every
-//! protected upstream has its backend's queue, asked for or not: a slot given back calls
-//! the next in it, whatever config the slot was taken under.
+//! **A pod is whose it is.** A Kubernetes Service's pods are counted by UID, so that a pod
+//! keeps its count at another address and one given a gone pod's address starts its own, or
+//! by address alone where no pod is named; every upstream of the Service's ports shares a
+//! pod's count. Any other endpoint is counted by its address and port, its upstream's own
+//! (25 §3). So is a queue: one for a Service, every upstream of its ports waiting in it, and
+//! one for any other upstream (25 §5). Every protected upstream has its backend's queue,
+//! asked for or not: a slot given back calls the next in it, whatever config the slot was
+//! taken under.
 
 use edgerush_config::{Compiled, PodsOf, ProtectionQueue};
 use edgerush_protection::{PodCount, Pods, Queue};
@@ -25,23 +27,27 @@ use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PodKey {
     of: PodsOf,
-    at: PodAddress,
+    at: PodAt,
 }
 
-/// Where a pod is, as far as its count is concerned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum PodAddress {
-    /// A Service's pod, whichever of its ports a request is for.
-    Pod(IpAddr),
+/// Which pod it is, as far as its count is concerned.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PodAt {
+    /// A Service's pod, by its UID, whichever of its ports and addresses a request is for.
+    Named(Arc<str>),
+    /// A Service's endpoint that names no pod, whichever of its ports a request is for.
+    Unnamed(IpAddr),
     /// Any other endpoint.
     Endpoint(SocketAddr),
 }
 
 impl PodKey {
-    fn of(pods_of: &PodsOf, address: SocketAddr) -> Self {
-        let at = match pods_of {
-            PodsOf::Service { .. } => PodAddress::Pod(address.ip()),
-            PodsOf::Upstream(_) => PodAddress::Endpoint(address),
+    /// Of `pods_of`'s endpoint at `address`, the pod of UID `uid` if it names one.
+    fn of(pods_of: &PodsOf, address: SocketAddr, uid: Option<&Arc<str>>) -> Self {
+        let at = match (pods_of, uid) {
+            (PodsOf::Service { .. }, Some(uid)) => PodAt::Named(Arc::clone(uid)),
+            (PodsOf::Service { .. }, None) => PodAt::Unnamed(address.ip()),
+            (PodsOf::Upstream(_), _) => PodAt::Endpoint(address),
         };
         Self {
             of: pods_of.clone(),
@@ -86,13 +92,14 @@ impl From<ProtectionQueue> for Terms {
 /// Every pod's count and every backend's queue still held.
 pub type Backends = Pods<PodsOf, PodKey>;
 
-/// By position of the upstream of `config`, whose endpoints are `endpoints`, its
-/// protection if it has one; and every pod's count and backend's queue, found again from
-/// what the config before had (`previous`).
+/// By position of the upstream of `config`, whose endpoints are `endpoints` and the UIDs of
+/// the pods at them `uids`, by position too, its protection if it has one; and every pod's
+/// count and backend's queue, found again from what the config before had (`previous`).
 #[must_use]
 pub fn protected(
     config: &Compiled,
     endpoints: &[Vec<SocketAddr>],
+    uids: &[Vec<Option<Arc<str>>>],
     previous: Option<&Backends>,
 ) -> (Backends, Vec<Option<Arc<Protected>>>) {
     let mut pods = Pods::after(previous);
@@ -102,14 +109,17 @@ pub fn protected(
         .enumerate()
         .map(|(position, upstream)| {
             let protection = upstream.protection.as_ref()?;
+            let uids = uids.get(position).map_or(&[][..], |uids| uids);
             let counts = endpoints
                 .get(position)
                 .into_iter()
                 .flatten()
-                .map(|&address| {
+                .enumerate()
+                .map(|(at, &address)| {
+                    let uid = uids.get(at).and_then(Option::as_ref);
                     pods.count(
                         &protection.pods_of,
-                        PodKey::of(&protection.pods_of, address),
+                        PodKey::of(&protection.pods_of, address, uid),
                     )
                 })
                 .collect();
@@ -144,7 +154,7 @@ mod tests {
     fn an_unprotected_upstream_has_no_counts() {
         let config =
             config("  plain: { load_balancer: p2c, endpoints: { listed: [\"127.0.0.1:81\"] } }\n");
-        let (pods, protected) = protected(&config, &[vec![address("127.0.0.1:81")]], None);
+        let (pods, protected) = protected(&config, &[vec![address("127.0.0.1:81")]], &[], None);
         assert!(protected[0].is_none());
         assert!(pods.is_empty());
     }
@@ -162,7 +172,7 @@ mod tests {
             vec![address("10.0.0.1:8080")],
             vec![address("10.0.0.1:80"), address("10.0.0.1:81")],
         ];
-        let (pods, protected) = protected(&config, &endpoints, None);
+        let (pods, protected) = protected(&config, &endpoints, &[], None);
         let counts = |at: usize| &protected[at].as_ref().unwrap().counts;
         assert!(
             Arc::ptr_eq(&counts(0)[0], &counts(1)[0]),
@@ -182,6 +192,49 @@ mod tests {
         assert!(!Arc::ptr_eq(line(0), line(2)), "the listed upstream's own");
     }
 
+    /// A named pod has one count on every port and at whatever address, and a pod given the
+    /// address of one that has gone does not start with its requests.
+    #[test]
+    fn a_named_pod_is_counted_by_its_uid() {
+        let config = config(concat!(
+            "  grpc: { load_balancer: p2c, endpoints: { kubernetes: \"search.shop.svc.cluster.local:grpc\" }, protection: { max_in_flight: 2 } }\n",
+            "  http: { load_balancer: p2c, endpoints: { kubernetes: \"search.shop.svc.cluster.local:http\" }, protection: { max_in_flight: 2 } }\n",
+        ));
+        let named = |uids: &[Option<&str>]| -> Vec<Option<Arc<str>>> {
+            uids.iter().map(|uid| uid.map(Arc::from)).collect()
+        };
+        let (pods, before) = protected(
+            &config,
+            &[
+                vec![address("[fd00::1]:9000")],
+                vec![address("10.0.0.1:8080"), address("10.0.0.2:8080")],
+            ],
+            &[named(&[Some("a")]), named(&[Some("a"), None])],
+            None,
+        );
+        let counts = |of: &[Option<Arc<Protected>>], at: usize| -> Vec<Arc<PodCount>> {
+            of[at].as_ref().unwrap().counts.to_vec()
+        };
+        let (grpc, http) = (counts(&before, 0), counts(&before, 1));
+        assert!(Arc::ptr_eq(&grpc[0], &http[0]), "one pod, two addresses");
+        assert!(!Arc::ptr_eq(&http[0], &http[1]), "one that names none");
+        let _held = PodCount::take(&http[0], CAP).unwrap();
+
+        // Its address now another pod's, and it at a new one.
+        let (_, after) = protected(
+            &config,
+            &[
+                vec![],
+                vec![address("10.0.0.1:8080"), address("10.0.0.3:8080")],
+            ],
+            &[vec![], named(&[Some("b"), Some("a")])],
+            Some(&pods),
+        );
+        let after = counts(&after, 1);
+        assert_eq!(after[0].in_flight(), 0, "another pod's request");
+        assert_eq!(after[1].in_flight(), 1, "its request still counts");
+    }
+
     #[test]
     fn a_pod_kept_by_the_next_config_keeps_its_count_whatever_its_cap() {
         let first = config(
@@ -190,11 +243,12 @@ mod tests {
         let second = config(
             "  up: { load_balancer: p2c, endpoints: { listed: [\"127.0.0.1:81\", \"127.0.0.1:82\"] }, protection: { max_in_flight: 5 } }\n",
         );
-        let (pods, before) = protected(&first, &[vec![address("127.0.0.1:81")]], None);
+        let (pods, before) = protected(&first, &[vec![address("127.0.0.1:81")]], &[], None);
         let held = PodCount::take(&before[0].as_ref().unwrap().counts[0], CAP).unwrap();
         let (_, after) = protected(
             &second,
             &[vec![address("127.0.0.1:81"), address("127.0.0.1:82")]],
+            &[],
             Some(&pods),
         );
         let after = after[0].as_ref().unwrap();

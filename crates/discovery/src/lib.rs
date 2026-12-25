@@ -19,6 +19,11 @@
 //! count; FQDN slices do not, as endpoints are pod addresses. An address listed more than
 //! once, as while slices are being replaced, is one endpoint, the readiest of its copies.
 //!
+//! A dual-stack Service lists each pod twice, in a slice of each family. The pod is still
+//! one endpoint, at its address of the data plane's own [`Family`]: two would each take the
+//! pod's cap (25 §3), and a retry kept from one would go to the same pod at the other. The
+//! two are known for one pod by its UID, so an endpoint that names no pod is its own.
+//!
 //! Zone hints are followed as kube-proxy follows them: [`Endpoints::for_zone`] gives the
 //! endpoints in use hinted for a zone only when every one in use carries a zone hint and at
 //! least one names it. An address listed more than once is hinted only if every copy is,
@@ -52,6 +57,37 @@ impl Transport {
     }
 }
 
+/// The family of address a pod of both is reached at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// IPv4.
+    V4,
+    /// IPv6.
+    V6,
+}
+
+impl Family {
+    /// The data plane's own, whose addresses are `own`, its primary first, as Kubernetes
+    /// lists a pod's: one it surely has a way out by, where it may have none by the other.
+    /// IPv4 where it knows none of its own.
+    #[must_use]
+    pub fn of(own: &[IpAddr]) -> Self {
+        match own.first().map(IpAddr::to_canonical) {
+            Some(IpAddr::V6(_)) => Self::V6,
+            Some(IpAddr::V4(_)) | None => Self::V4,
+        }
+    }
+
+    /// Whether a slice of this type is of its addresses.
+    fn is_of(self, address_type: &str) -> bool {
+        address_type
+            == match self {
+                Self::V4 => "IPv4",
+                Self::V6 => "IPv6",
+            }
+    }
+}
+
 /// The label an EndpointSlice names its Service with.
 pub const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 
@@ -78,22 +114,24 @@ enum Fit {
 impl Endpoints {
     /// The endpoints of `service`'s port in those of `slices` that are its: in its
     /// namespace and labelled with its name. Others are passed over, as is whatever the
-    /// data plane cannot use.
+    /// data plane cannot use. Over TCP, a pod of both families at its IPv4 address.
     #[must_use]
     pub fn of(service: &KubernetesService, slices: &[EndpointSlice]) -> Self {
-        Self::of_over(service, slices, Transport::Tcp)
+        Self::of_over(service, slices, Transport::Tcp, Family::V4)
     }
 
-    /// The same, for the Service's port over `transport`.
+    /// The same, for the Service's port over `transport`, a pod of both families at its
+    /// address of `family`.
     #[must_use]
     pub fn of_over(
         service: &KubernetesService,
         slices: &[EndpointSlice],
         transport: Transport,
+        family: Family,
     ) -> Self {
         let mut fit: BTreeMap<SocketAddr, Fit> = BTreeMap::new();
         let mut zones: BTreeMap<SocketAddr, Option<BTreeSet<String>>> = BTreeMap::new();
-        for (address, found, endpoint) in listed(service, slices, transport) {
+        for (address, found, endpoint) in listed(service, slices, transport, family) {
             let hinted = hinted_zones(endpoint);
             match zones.entry(address) {
                 Entry::Vacant(free) => {
@@ -171,9 +209,9 @@ impl Endpoints {
 }
 
 /// The UID of the pod at each endpoint of `service`'s port over `transport` that says which
-/// pod it is, among those [`Endpoints::of_over`] finds: a name for the pod that no other
-/// ever has, where its address may be another's once it has gone. None for an endpoint that
-/// names no pod, as one written by hand may not.
+/// pod it is, among those [`Endpoints::of_over`] finds for the same `family`: a name for the
+/// pod that no other ever has, where its address may be another's once it has gone. None for
+/// an endpoint that names no pod, as one written by hand may not.
 ///
 /// An address listed more than once is the pod its readiest copy says, as it is that copy's
 /// readiness it has; and of two as ready, one of them, the same in every data plane whatever
@@ -183,9 +221,10 @@ pub fn pods_of<'a>(
     service: &KubernetesService,
     slices: &'a [EndpointSlice],
     transport: Transport,
+    family: Family,
 ) -> BTreeMap<SocketAddr, &'a str> {
     let mut pods: BTreeMap<SocketAddr, (Fit, Option<&'a str>)> = BTreeMap::new();
-    for (address, fit, endpoint) in listed(service, slices, transport) {
+    for (address, fit, endpoint) in listed(service, slices, transport, family) {
         let copy = (fit, pod_uid(endpoint));
         pods.entry(address)
             .and_modify(|readiest| *readiest = copy.max(*readiest))
@@ -207,12 +246,46 @@ fn pod_uid(endpoint: &Endpoint) -> Option<&str> {
 }
 
 /// Every endpoint that `slices` list for `service`'s port over `transport` and that takes
-/// requests, with its address and what it is fit for: one listed twice, twice.
+/// requests, with its address and what it is fit for: one listed twice, twice, but a pod
+/// listed in both families only at its address of `family`.
+///
+/// That address decides whether the pod takes requests at all. The two slices are written
+/// one after the other, and a pod whose address of `family` is no longer ready is not to
+/// have new requests at the other in between.
 fn listed<'a>(
     service: &KubernetesService,
     slices: &'a [EndpointSlice],
     transport: Transport,
+    family: Family,
 ) -> impl Iterator<Item = (SocketAddr, Fit, &'a Endpoint)> {
+    // A Service of one family, as most are, has no pod to look for in the other.
+    let two_families = slices
+        .iter()
+        .any(|slice| !family.is_of(&slice.address_type));
+    let at_family: BTreeSet<&str> = if two_families {
+        addressed(service, slices, transport)
+            .filter(|(of, _, _)| family.is_of(of))
+            .filter_map(|(_, _, endpoint)| pod_uid(endpoint))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    addressed(service, slices, transport)
+        .filter(move |(of, _, endpoint)| {
+            family.is_of(of) || pod_uid(endpoint).is_none_or(|uid| !at_family.contains(uid))
+        })
+        .filter_map(|(_, address, endpoint)| {
+            Some((address, fit_of(endpoint.conditions.as_ref())?, endpoint))
+        })
+}
+
+/// Every endpoint that `slices` list for `service`'s port over `transport`, whether it takes
+/// requests or not, with its slice's address type and its address: one listed twice, twice.
+fn addressed<'a>(
+    service: &KubernetesService,
+    slices: &'a [EndpointSlice],
+    transport: Transport,
+) -> impl Iterator<Item = (&'a str, SocketAddr, &'a Endpoint)> {
     slices
         .iter()
         .filter(|slice| is_of(&service.namespace, &service.service, slice))
@@ -236,8 +309,8 @@ fn listed<'a>(
                         .addresses
                         .first()
                         .and_then(|address| ip_of(&slice.address_type, address))?;
-                    let fit = fit_of(endpoint.conditions.as_ref())?;
-                    Some((SocketAddr::new(ip, port), fit, endpoint))
+                    let of = slice.address_type.as_str();
+                    Some((of, SocketAddr::new(ip, port), endpoint))
                 })
         })
 }

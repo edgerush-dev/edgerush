@@ -18,7 +18,7 @@ use crate::upstream::destination::{Aside, Destinations, Keys, Listed, Retiring, 
 use crate::upstream::secure::{Secure, Stores};
 use arc_swap::ArcSwap;
 use edgerush_config::{Compiled, CompiledRateLimiting, CompiledUpstream, MOST_LISTENERS};
-use edgerush_discovery::{Endpoints, SERVICE_NAME_LABEL, Transport, pods_of, zone_of};
+use edgerush_discovery::{Endpoints, Family, SERVICE_NAME_LABEL, Transport, pods_of, zone_of};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -145,6 +145,9 @@ struct Endpointed {
     /// What names each kept endpoint of an upstream with session persistence, for its
     /// cookies, or with a consistent hash, for its keys: none for one with neither.
     pins: Vec<Vec<Pin>>,
+    /// The UID of the pod at each kept endpoint of a protected upstream, for its count (25
+    /// §3): none for an endpoint that names no pod, nor any for an upstream not protected.
+    uids: Vec<Vec<Option<Arc<str>>>>,
     refused: Vec<Vec<(SocketAddr, Refusal)>>,
 }
 
@@ -160,7 +163,7 @@ struct Gathered<'a> {
     /// Whether they are checked against what is refused.
     checked: bool,
     /// The UID of the pod at each address that is one, for an upstream whose endpoints are
-    /// named ([`Endpointed::pins`]).
+    /// named ([`Endpointed::pins`]) or counted ([`Endpointed::uids`]).
     pods: BTreeMap<SocketAddr, &'a str>,
 }
 
@@ -216,7 +219,8 @@ fn by_service(slices: &[EndpointSlice]) -> ByService {
 ///
 /// A discovered upstream's endpoints hinted for the data plane's zone, if it has found its
 /// zone and they are to be preferred, come first; and last, where it has session persistence,
-/// its pods that drain beside others that are ready.
+/// its pods that drain beside others that are ready. A pod of a dual-stack Service is one of
+/// them, at its address of the data plane's own family.
 fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
     let Found {
         discovered,
@@ -227,6 +231,7 @@ fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
         let slices = discovered.get(&own.namespace)?.get(&own.service)?;
         zone_of(&own.namespace, &own.service, slices, &denied.own)
     });
+    let family = Family::of(&denied.own);
     let all: Vec<Gathered<'_>> = config
         .upstreams()
         .iter()
@@ -242,7 +247,7 @@ fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
                     .get(&service.namespace)
                     .and_then(|services| services.get(&service.service))
                     .map_or(&[][..], |slices| slices);
-                let endpoints = Endpoints::of_over(service, slices, transport);
+                let endpoints = Endpoints::of_over(service, slices, transport, family);
                 let preferred = zone
                     .and_then(|zone| endpoints.for_zone(zone))
                     .unwrap_or_default();
@@ -260,8 +265,8 @@ fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
                         addresses.extend(endpoints.terminating());
                     }
                 }
-                if names_endpoints(upstream) {
-                    pods = pods_of(service, slices, transport);
+                if names_endpoints(upstream) || upstream.protection.is_some() {
+                    pods = pods_of(service, slices, transport, family);
                 }
                 Gathered {
                     addresses,
@@ -291,6 +296,7 @@ fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
         taking: Vec::with_capacity(all.len()),
         zoned: Vec::with_capacity(all.len()),
         pins: Vec::with_capacity(all.len()),
+        uids: Vec::with_capacity(all.len()),
         refused: Vec::with_capacity(all.len()),
     };
     for (gathered, upstream) in all.into_iter().zip(config.upstreams()) {
@@ -327,6 +333,12 @@ fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
         };
         endpointed.pins.push(if names_endpoints(upstream) {
             kept.iter().map(pin).collect()
+        } else {
+            Vec::new()
+        });
+        endpointed.uids.push(if upstream.protection.is_some() {
+            let uid = |address| pods.get(address).map(|uid| Arc::from(*uid));
+            kept.iter().map(uid).collect()
         } else {
             Vec::new()
         });
@@ -406,6 +418,7 @@ impl Snapshot {
             taking,
             zoned,
             pins,
+            uids,
             refused,
         } = resolved(&config, found);
         let endpoints = resolved
@@ -510,6 +523,7 @@ impl Snapshot {
         let (pods, protected) = crate::upstream::protected::protected(
             &config,
             &resolved,
+            &uids,
             previous.map(|previous| &previous.pods),
         );
         let persisting = config
