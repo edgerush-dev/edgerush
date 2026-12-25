@@ -212,6 +212,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "trace_parent"
+path = "fuzz_targets/trace_parent.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "accept_encoding"
 path = "fuzz_targets/accept_encoding.rs"
 test = false

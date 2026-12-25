@@ -43,6 +43,10 @@ name = "request_id"
 harness = false
 
 [[bench]]
+name = "trace_context"
+harness = false
+
+[[bench]]
 name = "compression"
 harness = false
 
