@@ -14,12 +14,11 @@
 //! writing half ended first.
 
 use crate::downstream::h2::writer::Outgoing;
-use crate::storage::Storage;
+use crate::received::Payer;
 use crate::upstream::h2::client::Place;
 use bytes::{Buf, Bytes};
 use std::io;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -35,7 +34,7 @@ pub(crate) struct H2Stream {
     reading: Bytes,
     /// Credit for the frame last received, given back when the next is asked for.
     owed: usize,
-    storage: Rc<Storage>,
+    payer: Payer,
     /// The writing half has been ended.
     finished: bool,
     /// For a stream to a backend, its place on the connection, held for the stream's life.
@@ -55,12 +54,12 @@ impl std::fmt::Debug for H2Stream {
 }
 
 impl H2Stream {
-    /// The stream whose halves are `send` and `recv`, its writes paid for from `storage`;
+    /// The stream whose halves are `send` and `recv`, its writes paid for by `payer`;
     /// `place` for one to a backend.
     pub(crate) fn new(
         send: ::h2::SendStream<Outgoing>,
         recv: ::h2::RecvStream,
-        storage: Rc<Storage>,
+        payer: Payer,
         place: Option<Place>,
     ) -> Self {
         Self {
@@ -68,7 +67,7 @@ impl H2Stream {
             recv,
             reading: Bytes::new(),
             owed: 0,
-            storage,
+            payer,
             finished: false,
             _place: place,
         }
@@ -128,11 +127,11 @@ impl AsyncWrite for H2Stream {
                 let count = granted.min(data.len()).min(PIECE);
                 // Said as the one kind a tunnel reads as the worker's shortage rather than
                 // this side failing.
-                let charge = this
-                    .storage
-                    .reserve(count)
+                let paid = this
+                    .payer
+                    .pay(count)
                     .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-                let piece = Outgoing::charged(Bytes::copy_from_slice(&data[..count]), charge);
+                let piece = Outgoing::paid(Bytes::copy_from_slice(&data[..count]), paid);
                 this.send.send_data(piece, false).map_err(failed)?;
                 return Poll::Ready(Ok(count));
             }

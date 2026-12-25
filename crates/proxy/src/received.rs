@@ -1,5 +1,6 @@
 //! What a worker's HTTP/2 connections hold of what their peers sent, charged to the worker's
-//! storage ([15 §3](../../docs/15-http2-and-grpc.md)).
+//! storage, and which of them is closed when it runs short
+//! ([15 §3](../../docs/15-http2-and-grpc.md)).
 //!
 //! h2 reads every frame as it arrives, whichever stream it is for, and holds a stream's DATA
 //! until it is read: up to the stream's window, and on a connection up to the connection's.
@@ -14,8 +15,11 @@
 //! turn reads no more than tokio's budget lets it, and never past the windows. So a charge
 //! that does not fit is made all the same, past the limit, and the worker is short, as it is
 //! when h2 refuses a server's allocation for want of room (`reclaim`). Then the connection
-//! charged the most that could make the room is closed — the one asking, if it is that one
-//! — and stays charged until it goes, for marking it frees nothing. One at a time: a
+//! holding the most, if that could make the room, is closed — the one asking, if it is that
+//! one — and stays charged until it goes, for marking it frees nothing. Holding counts, beside
+//! what a connection was sent, the answers its client has not taken: each piece is charged to
+//! storage by itself as it is handed to h2, and counted here until h2 lets it go ([`Payer`]),
+//! so that a client that asks for much and reads nothing goes before one uploading. One at a time: a
 //! shortage while one is going closes nobody else, and once it has gone the next is closed
 //! only for a shortage seen after, so that nothing is closed that nobody is waiting for.
 //! Where no connection could make the room, the shortage is held elsewhere and nobody is
@@ -27,7 +31,7 @@
 
 #![cfg_attr(not(feature = "fuzzing"), allow(unreachable_pub))]
 
-use crate::storage::{Charge, Storage};
+use crate::storage::{Charge, Exhausted, Storage};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -49,19 +53,23 @@ pub struct Received {
     next: Cell<u64>,
     /// The connection closed to make room and not yet gone, by its number.
     closing: Cell<Option<u64>>,
-    /// No connection that could be closed is charged more than this: the most one was when
-    /// they were last looked at, raised by any settled at more since.
+    /// No connection that could be closed holds more than this: the most one did when they
+    /// were last looked at, raised by any that has come to hold more since.
     most: Cell<usize>,
     /// How many times every connection has been looked at.
     #[cfg(test)]
     looks: Cell<usize>,
 }
 
-/// What one connection is charged, and whether it was closed to make room.
-#[derive(Default)]
+/// What one connection holds, and whether it was closed to make room.
+#[derive(Debug, Default)]
 struct Holding {
+    /// For what its peer sent.
     charge: RefCell<Option<Charge>>,
     charged: Cell<usize>,
+    /// Of the answers handed to h2 for its client, what h2 has not let go of. Each piece
+    /// carries its own charge ([`Paid`]).
+    unsent: Cell<usize>,
     shed: Cell<bool>,
     driver: RefCell<Option<Waker>>,
 }
@@ -96,16 +104,16 @@ impl Received {
         })
     }
 
-    /// The worker is `bytes` short: unless a connection is already going, the one charged
-    /// the most of those whose charge, with the room left, covers the shortage is closed.
-    /// With none, the shortage is held elsewhere, and nobody is; the connections are not
-    /// looked at to find that where the most any may be charged says it.
+    /// The worker is `bytes` short: unless a connection is already going, the one holding
+    /// the most is closed, if what it holds, with the room left, covers the shortage.
+    /// If not, the shortage is held elsewhere, and nobody is; the connections are not
+    /// looked at to find that where the most any may hold says it.
     fn short_by(&self, bytes: usize) {
         if self.closing.get().is_some() {
             return;
         }
         let room = self.storage.room();
-        let covers = |charged: usize| charged > 0 && charged.saturating_add(room) >= bytes;
+        let covers = |held: usize| held > 0 && held.saturating_add(room) >= bytes;
         if !covers(self.most.get()) {
             return;
         }
@@ -116,17 +124,22 @@ impl Received {
             .borrow()
             .iter()
             .filter(|(_, holding)| !holding.shed.get())
-            .max_by_key(|(_, holding)| holding.charged.get())
+            .max_by_key(|(_, holding)| holding.held())
             .map(|(number, holding)| (*number, Rc::clone(holding)));
-        let charged = heaviest
-            .as_ref()
-            .map_or(0, |(_, holding)| holding.charged.get());
-        self.most.set(charged);
+        let held = heaviest.as_ref().map_or(0, |(_, holding)| holding.held());
+        self.most.set(held);
         if let Some((number, holding)) = heaviest
-            && covers(charged)
+            && covers(held)
         {
             self.closing.set(Some(number));
             holding.shed();
+        }
+    }
+
+    /// A connection has come to hold `held`.
+    fn may_hold(&self, held: usize) {
+        if held > self.most.get() {
+            self.most.set(held);
         }
     }
 
@@ -157,9 +170,7 @@ impl Account {
         let storage = &self.table.storage;
         let charged = holding.charged.get();
         // Whether or not the charge changes: a reservation absorbed may have made it `held`.
-        if held > self.table.most.get() {
-            self.table.most.set(held);
-        }
+        self.table.may_hold(held + holding.unsent.get());
         if holding.charge_to(storage, held).is_err() {
             // Refused, so it is more than was charged and more than the room left.
             let short = held - charged - storage.room();
@@ -206,6 +217,15 @@ impl Account {
         Some(split)
     }
 
+    /// What pays for the answers sent on this connection, each piece counted as the
+    /// connection's until h2 lets it go.
+    pub fn payer(&self) -> Payer {
+        Payer {
+            storage: Rc::clone(&self.table.storage),
+            counted: Some((Rc::clone(&self.table), Rc::clone(&self.holding))),
+        }
+    }
+
     /// Whether the connection was closed to make room: its driver closes it.
     pub fn is_shed(&self) -> bool {
         self.holding.shed.get()
@@ -224,6 +244,63 @@ impl Account {
     pub fn charged(&self) -> usize {
         self.holding.charged.get()
     }
+
+    /// What the connection holds: what it is charged, and its answers not yet sent.
+    #[cfg(test)]
+    pub fn held(&self) -> usize {
+        self.holding.held()
+    }
+}
+
+/// What pays for what is handed to h2 to send, for as long as h2 holds it: the worker's
+/// storage; and, for answers to a client, what counts them as its connection's.
+#[derive(Debug, Clone)]
+pub struct Payer {
+    storage: Rc<Storage>,
+    counted: Option<(Rc<Received>, Rc<Holding>)>,
+}
+
+/// A piece handed to h2, paid for until this is dropped with it.
+#[derive(Debug)]
+pub struct Paid {
+    charge: Charge,
+    counted: Option<Rc<Holding>>,
+}
+
+impl Payer {
+    /// One that counts what it pays for as no connection's: an upload to an upstream, whose
+    /// connection carries many clients' requests.
+    pub fn uncounted(storage: &Rc<Storage>) -> Self {
+        Self {
+            storage: Rc::clone(storage),
+            counted: None,
+        }
+    }
+
+    /// Pays for `bytes` about to be handed to h2.
+    ///
+    /// # Errors
+    ///
+    /// [`Exhausted`] if the worker's storage has no room for them; nothing is counted.
+    pub fn pay(&self, bytes: usize) -> Result<Paid, Exhausted> {
+        let charge = self.storage.reserve(bytes)?;
+        let counted = self.counted.as_ref().map(|(table, holding)| {
+            holding.unsent.set(holding.unsent.get() + bytes);
+            table.may_hold(holding.held());
+            Rc::clone(holding)
+        });
+        Ok(Paid { charge, counted })
+    }
+}
+
+impl Drop for Paid {
+    fn drop(&mut self) {
+        if let Some(holding) = &self.counted {
+            holding
+                .unsent
+                .set(holding.unsent.get().saturating_sub(self.charge.bytes()));
+        }
+    }
 }
 
 impl Drop for Account {
@@ -239,11 +316,12 @@ impl Drop for Account {
 }
 
 impl Holding {
-    fn charge_to(
-        &self,
-        storage: &Rc<Storage>,
-        held: usize,
-    ) -> Result<(), crate::storage::Exhausted> {
+    /// What would be let go of with the connection.
+    fn held(&self) -> usize {
+        self.charged.get() + self.unsent.get()
+    }
+
+    fn charge_to(&self, storage: &Rc<Storage>, held: usize) -> Result<(), Exhausted> {
         let charged = self.charged.get();
         let mut charge = self.charge.borrow_mut();
         match charge.as_mut() {
@@ -467,15 +545,43 @@ mod tests {
         assert!(heavy.is_shed());
     }
 
+    /// Answers a client has not taken count for its connection as what it sent does, until h2
+    /// lets go of them; and what is uncounted, an upload to an upstream, for none.
+    #[test]
+    fn answers_not_taken_count_for_their_connection() {
+        let storage = Storage::with_provision(1000, 0);
+        let table = Received::new(Rc::clone(&storage));
+        let (unread, uploading) = (table.open(), table.open());
+        let answers: Vec<Paid> = (0..5).map(|_| unread.payer().pay(100).unwrap()).collect();
+        uploading.settle(300);
+        assert_eq!((unread.held(), unread.charged()), (500, 0));
+        assert_eq!(storage.used(), 800);
+        // Taken, they count for nobody.
+        drop(answers);
+        assert_eq!((unread.held(), storage.used()), (0, 300));
+        let uncounted = Payer::uncounted(&storage).pay(400).unwrap();
+        assert_eq!((unread.held(), uploading.held()), (0, 300));
+        drop(uncounted);
+        // Not taken, their connection goes before one that sent less.
+        let _answers: Vec<Paid> = (0..5).map(|_| unread.payer().pay(100).unwrap()).collect();
+        assert!(unread.payer().pay(300).is_err());
+        assert_eq!(unread.held(), 500, "a piece not paid for was counted");
+        uploading.reclaim(300);
+        assert!(unread.is_shed() && !uploading.is_shed());
+    }
+
     /// What may happen to a table: connection `on` is settled at `bytes`, absorbs a
-    /// reservation of them and is settled at half, hands them over, is refused them, or goes
-    /// and another takes its place.
+    /// reservation of them and is settled at half, hands them over, is refused them, is given
+    /// them of an answer, or goes and another takes its place; or the oldest piece of an
+    /// answer still held is taken.
     #[derive(Debug, Clone, Copy)]
     enum Step {
         Settle(usize, usize),
         Absorb(usize, usize),
         Split(usize, usize),
         Reclaim(usize, usize),
+        Answer(usize, usize),
+        Taken,
         Go(usize),
     }
 
@@ -488,13 +594,15 @@ mod tests {
             2 => (0..MANY, 0..400_usize).prop_map(|(on, bytes)| Step::Absorb(on, bytes)),
             1 => (0..MANY, 0..400_usize).prop_map(|(on, bytes)| Step::Split(on, bytes)),
             4 => (0..MANY, 0..1200_usize).prop_map(|(on, bytes)| Step::Reclaim(on, bytes)),
+            3 => (0..MANY, 0..400_usize).prop_map(|(on, bytes)| Step::Answer(on, bytes)),
+            2 => Just(Step::Taken),
             1 => (0..MANY).prop_map(Step::Go),
         ]
     }
 
     proptest! {
         /// Whatever came before, a refusal closes a connection just when looking at every one
-        /// says it should: when none is going and the one charged the most covers it.
+        /// says it should: when none is going and the one holding the most covers it.
         #[test]
         fn a_refusal_closes_just_whom_a_look_at_everyone_would(
             steps in proptest::collection::vec(step(), 1..80),
@@ -502,6 +610,7 @@ mod tests {
             let storage = Storage::with_provision(1000, 0);
             let table = Received::new(Rc::clone(&storage));
             let mut accounts: Vec<Account> = (0..MANY).map(|_| table.open()).collect();
+            let mut answers = std::collections::VecDeque::new();
             for step in steps {
                 match step {
                     Step::Settle(on, bytes) => accounts[on].settle(bytes),
@@ -512,16 +621,18 @@ mod tests {
                         }
                     }
                     Step::Split(on, bytes) => drop(accounts[on].split(bytes)),
+                    Step::Answer(on, bytes) => answers.extend(accounts[on].payer().pay(bytes)),
+                    Step::Taken => drop(answers.pop_front()),
                     Step::Go(on) => accounts[on] = table.open(),
                     Step::Reclaim(on, bytes) => {
                         let going = accounts.iter().any(Account::is_shed);
-                        let most = accounts.iter().map(Account::charged).max().unwrap_or(0);
+                        let most = accounts.iter().map(Account::held).max().unwrap_or(0);
                         let closes = !going && most > 0 && most + storage.room() >= bytes;
                         accounts[on].reclaim(bytes);
                         let shed: Vec<usize> = accounts
                             .iter()
                             .filter(|account| account.is_shed())
-                            .map(Account::charged)
+                            .map(Account::held)
                             .collect();
                         if closes {
                             prop_assert_eq!(shed, vec![most]);

@@ -4,9 +4,9 @@
 //! h2's `send_data` takes any amount and holds what the client's window does not allow, so
 //! nothing is handed to it before it has granted the room: capacity is asked for, awaited,
 //! and a frame is cut to what was granted. What h2 holds is then at most its send buffer a
-//! stream, and every piece handed over carries its storage [`Charge`], which goes when h2
+//! stream, and every piece handed over carries what [pays](Paid) for it, which goes when h2
 //! drops the piece — once it is written, or the stream is gone. So the ledger counts what
-//! waits in h2 to the byte, for as long as it waits.
+//! waits in h2 to the byte, for as long as it waits, and so does the client's connection.
 //!
 //! The last DATA frame carries END_STREAM, and trailers end the stream themselves: no empty
 //! frame is added to say what the last one could have said. A client that resets the stream
@@ -18,8 +18,9 @@
 //! has closed (15 §3), and [`Responder`] refuses it instead.
 
 use crate::downstream::h2::idle::Idle;
+use crate::received::{Paid, Payer};
 use crate::request_body::RequestBodyError;
-use crate::storage::{Charge, Exhausted, Storage};
+use crate::storage::Exhausted;
 use crate::unread::HeldBack;
 use bytes::{Buf, Bytes};
 use http::Response;
@@ -27,7 +28,6 @@ use http_body::Body;
 use std::error::Error as StdError;
 use std::future::poll_fn;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -39,21 +39,21 @@ const PIECE: usize = 16_384;
 #[derive(Debug)]
 pub(crate) struct Outgoing {
     bytes: Bytes,
-    _charge: Option<Charge>,
+    _paid: Option<Paid>,
 }
 
 impl Outgoing {
-    pub(crate) fn charged(bytes: Bytes, charge: Charge) -> Self {
+    pub(crate) fn paid(bytes: Bytes, paid: Paid) -> Self {
         Self {
             bytes,
-            _charge: Some(charge),
+            _paid: Some(paid),
         }
     }
 
     pub(crate) fn empty() -> Self {
         Self {
             bytes: Bytes::new(),
-            _charge: None,
+            _paid: None,
         }
     }
 }
@@ -149,7 +149,7 @@ impl Responder {
 pub(crate) async fn send_body<B>(
     stream: &mut ::h2::SendStream<Outgoing>,
     body: B,
-    storage: &Rc<Storage>,
+    payer: &Payer,
     idle: Duration,
 ) -> Result<(), SendError>
 where
@@ -157,7 +157,7 @@ where
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
     let mut idle = Idle::new(idle);
-    let sent = sending(stream, body, storage, &mut idle).await;
+    let sent = sending(stream, body, payer, &mut idle).await;
     match &sent {
         // The client's own upload stopping is the client's doing, whatever it broke on
         // the way: the upstream's answer, cut short because its request was.
@@ -213,7 +213,7 @@ fn client_stopped(error: &(dyn StdError + 'static)) -> bool {
 async fn sending<B>(
     stream: &mut ::h2::SendStream<Outgoing>,
     body: B,
-    storage: &Rc<Storage>,
+    payer: &Payer,
     idle: &mut Idle,
 ) -> Result<(), SendError>
 where
@@ -238,7 +238,7 @@ where
         match frame.into_data() {
             Ok(data) => {
                 let end = body.is_end_stream();
-                send_data(stream, data, end, storage, idle, body.as_mut()).await?;
+                send_data(stream, data, end, payer, idle, body.as_mut()).await?;
                 if end {
                     return Ok(());
                 }
@@ -261,7 +261,7 @@ async fn send_data<B>(
     stream: &mut ::h2::SendStream<Outgoing>,
     mut data: Bytes,
     end: bool,
-    storage: &Rc<Storage>,
+    payer: &Payer,
     idle: &mut Idle,
     mut body: Pin<&mut B>,
 ) -> Result<(), SendError>
@@ -290,8 +290,8 @@ where
         // grants room again as each frame of it goes, so a larger piece would be paid for
         // beside the next.
         let piece = data.split_to(granted.min(data.len()).min(PIECE));
-        let charge = storage.reserve(piece.len())?;
-        stream.send_data(Outgoing::charged(piece, charge), end && data.is_empty())?;
+        let paid = payer.pay(piece.len())?;
+        stream.send_data(Outgoing::paid(piece, paid), end && data.is_empty())?;
     }
     Ok(())
 }
@@ -360,12 +360,14 @@ mod tests {
     use crate::downstream::h2::body::IncomingH2;
     use crate::downstream::h2::testing::{LONG, locally, pair, post, serving, wire, within};
     use crate::h2_peer::{self, Frame as Wire, Peer, code, flag, kind, setting};
+    use crate::storage::Storage;
     use http::HeaderMap;
     use http_body::{Frame, SizeHint};
     use http_body_util::BodyExt;
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::pin::Pin;
+    use std::rc::Rc;
     use tokio::io::DuplexStream;
     use tokio::sync::mpsc;
 
@@ -504,9 +506,14 @@ mod tests {
             let mut responder = stream_one(&mut peer, &mut accepted).await;
             let mut stream = responder.final_head(Response::new(()), false).unwrap();
             let (body, _) = Scripted::new(vec![data(b"hello"), data(b"world")]);
-            within(send_body(&mut stream, body, &storage, LONG))
-                .await
-                .unwrap();
+            within(send_body(
+                &mut stream,
+                body,
+                &Payer::uncounted(&storage),
+                LONG,
+            ))
+            .await
+            .unwrap();
             assert_eq!(
                 on_stream_one(&peer.settled().await),
                 vec![
@@ -527,9 +534,14 @@ mod tests {
             let mut responder = stream_one(&mut peer, &mut accepted).await;
             let mut stream = responder.final_head(Response::new(()), false).unwrap();
             let (body, _) = Scripted::new(vec![data(b"hello"), Ok(Frame::trailers(sum()))]);
-            within(send_body(&mut stream, body, &storage, LONG))
-                .await
-                .unwrap();
+            within(send_body(
+                &mut stream,
+                body,
+                &Payer::uncounted(&storage),
+                LONG,
+            ))
+            .await
+            .unwrap();
             assert_eq!(
                 on_stream_one(&peer.settled().await),
                 vec![
@@ -550,7 +562,13 @@ mod tests {
             let mut responder = stream_one(&mut peer, &mut accepted).await;
             let mut stream = responder.final_head(Response::new(()), false).unwrap();
             let (body, _) = Scripted::new(vec![data(b"hel"), Err("the upstream went away")]);
-            let sent = within(send_body(&mut stream, body, &storage, LONG)).await;
+            let sent = within(send_body(
+                &mut stream,
+                body,
+                &Payer::uncounted(&storage),
+                LONG,
+            ))
+            .await;
             assert!(matches!(sent, Err(SendError::Body(_))), "{sent:?}");
             // Whatever of it had gone before the reset, the stream never ends cleanly: h2
             // drops a reset stream's frames still queued.
@@ -585,10 +603,9 @@ mod tests {
             let frames = (0..4).map(|_| Ok(Frame::data(Bytes::from(vec![7u8; 65_536]))));
             let (body, dropped) = Scripted::new(frames.collect());
             let paid = Rc::clone(&storage);
-            let sending =
-                tokio::task::spawn_local(
-                    async move { send_body(&mut stream, body, &paid, LONG).await },
-                );
+            let sending = tokio::task::spawn_local(async move {
+                send_body(&mut stream, body, &Payer::uncounted(&paid), LONG).await
+            });
 
             // The window is 16 KiB: that much is handed over, and it waits in h2, paid for,
             // behind a connection that will not take it.
@@ -638,10 +655,9 @@ mod tests {
             let mut stream = responder.final_head(Response::new(()), false).unwrap();
             let (body, dropped) = Scripted::new(vec![data(b"never sent")]);
             let paid = Rc::clone(&storage);
-            let sending =
-                tokio::task::spawn_local(
-                    async move { send_body(&mut stream, body, &paid, LONG).await },
-                );
+            let sending = tokio::task::spawn_local(async move {
+                send_body(&mut stream, body, &Payer::uncounted(&paid), LONG).await
+            });
             peer.settled().await;
             assert!(!sending.is_finished(), "sent into a window of nothing");
             peer.send(&h2_peer::rst_stream(1, code::CANCEL)).await;
@@ -723,7 +739,7 @@ mod tests {
                 .unwrap();
             let paid = Rc::clone(&storage);
             let answering = tokio::task::spawn_local(async move {
-                send_body(&mut stream, answer(), &paid, LONG).await
+                send_body(&mut stream, answer(), &Payer::uncounted(&paid), LONG).await
             });
             assert_eq!(received(response).await, 256 * 1024);
             within(answering).await.unwrap().unwrap();
@@ -737,7 +753,7 @@ mod tests {
                 .unwrap();
             let paid = Rc::clone(&storage);
             let answering = tokio::task::spawn_local(async move {
-                send_body(&mut stream, answer(), &paid, LONG).await
+                send_body(&mut stream, answer(), &Payer::uncounted(&paid), LONG).await
             });
             let uploaded = within(BodyExt::collect(IncomingH2::new(request.into_body(), LONG)))
                 .await
@@ -817,7 +833,7 @@ mod tests {
                 };
                 let paid = Rc::clone(&storage);
                 let sending = tokio::task::spawn_local(async move {
-                    send_body(&mut stream, body, &paid, LONG).await
+                    send_body(&mut stream, body, &Payer::uncounted(&paid), LONG).await
                 });
                 for _ in 0..1000 {
                     if held.get() > 0 {

@@ -73,6 +73,18 @@ fn ask_and_settle(driven: Driven) -> (Driven, usize) {
     (driven, held)
 }
 
+// What each piece of an answer pays, beside the storage it is charged to: counted as its
+// connection's as h2 is handed it, and let go of as h2 is done with it.
+#[library_benchmark]
+#[bench::a_piece(driven(0))]
+fn pay_and_let_go(driven: Driven) -> Driven {
+    let payer = driven.account.payer();
+    for _ in 0..TURNS {
+        drop(black_box(payer.pay(black_box(16_384))));
+    }
+    driven
+}
+
 // Where the charge moves every turn, between two amounts.
 #[library_benchmark]
 #[bench::moving(driven(0))]
@@ -110,6 +122,6 @@ fn refused_with_nobody_to_close(accounts: Vec<Account>) -> Vec<Account> {
 
 library_benchmark_group!(
     name = received;
-    benchmarks = ask_and_settle, settle_moving, refused_with_nobody_to_close
+    benchmarks = ask_and_settle, pay_and_let_go, settle_moving, refused_with_nobody_to_close
 );
 main!(library_benchmark_groups = received);

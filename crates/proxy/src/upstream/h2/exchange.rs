@@ -18,6 +18,7 @@ use crate::downstream::h2::body::IncomingH2;
 use crate::downstream::h2::writer::{Outgoing, SendError, send_body};
 use crate::h2_stream::H2Stream;
 use crate::interim::{Channel, Interim};
+use crate::received::Payer;
 use crate::request_body::{RequestBody, RequestBodyError};
 use crate::retry::replay::{kept, whole_again};
 use crate::storage::Storage;
@@ -250,10 +251,10 @@ impl Attempt<'_> {
             None
         } else {
             body.take().map(|body| {
-                let storage = Rc::clone(storage);
+                let payer = Payer::uncounted(storage);
                 let upload: Upload = Box::pin(async move {
                     let mut stream = stream;
-                    send_body(&mut stream, body, &storage, bounds.idle).await
+                    send_body(&mut stream, body, &payer, bounds.idle).await
                 });
                 upload
             })
@@ -387,7 +388,7 @@ pub(crate) async fn connect<F: OutgoingFields + ?Sized>(
         let (response, mut send) = sender.send_request(request, false).map_err(&failed)?;
         let (parts, recv) = response.await.map_err(&failed)?.into_parts();
         if parts.status.is_success() {
-            let stream = H2Stream::new(send, recv, Rc::clone(storage), Some(place));
+            let stream = H2Stream::new(send, recv, Payer::uncounted(storage), Some(place));
             return Ok(Connected::Switched(parts, stream));
         }
         // Nothing more goes up: its end is sent, and its answer read as any other's.

@@ -179,10 +179,15 @@ fn an_upstream_answer_goes_out_within_the_client_s_window_and_is_paid_for() {
             .final_head(Response::new(()), false)
             .unwrap();
         let paid = Rc::clone(&storage);
-        let sending =
-            tokio::task::spawn_local(
-                async move { send_body(&mut stream, body, &paid, LONG).await },
-            );
+        let sending = tokio::task::spawn_local(async move {
+            send_body(
+                &mut stream,
+                body,
+                &crate::received::Payer::uncounted(&paid),
+                LONG,
+            )
+            .await
+        });
 
         let delivered = |frames: &[h2_peer::Frame]| -> usize {
             frames

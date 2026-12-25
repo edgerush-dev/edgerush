@@ -25,7 +25,7 @@ use crate::grpc::call::Call;
 use crate::h2_stream::H2Stream;
 use crate::interim::Interim;
 use crate::metrics::Answer;
-use crate::received::{Account, Received};
+use crate::received::{Account, Payer, Received};
 use crate::request_body::RequestBody;
 use crate::storage::{Charge, Storage};
 use crate::unread::HeldBack;
@@ -269,6 +269,8 @@ async fn drive<S, R, F, B, D>(
     let drain = &streams.drain;
     // Its place among the worker's HTTP/2 connections, charged what h2 holds for it.
     let account = received.open();
+    // What pays for its answers, which count as the connection's until they are sent.
+    let payer = Rc::new(account.payer());
     // One timer for the two things a connection with no stream open waits for (`quiet`).
     let mut idle_since = Instant::now();
     let mut released = false;
@@ -297,7 +299,7 @@ async fn drive<S, R, F, B, D>(
             responder,
             open,
             Rc::clone(&respond),
-            Rc::clone(&storage),
+            Rc::clone(&payer),
             Rc::clone(&date),
             settings.idle,
             charge,
@@ -807,7 +809,7 @@ async fn stream_task<R, F, B, D>(
     responder: Responder,
     open: Open,
     respond: Rc<R>,
-    storage: Rc<Storage>,
+    payer: Rc<Payer>,
     date: Rc<D>,
     idle: Duration,
     charge: Charge,
@@ -823,7 +825,7 @@ async fn stream_task<R, F, B, D>(
         request,
         responder,
         &*respond,
-        &storage,
+        &payer,
         &*date,
         idle,
         &open.0.drain,
@@ -840,7 +842,7 @@ async fn answer<R, F, B, D>(
     request: Request<::h2::RecvStream>,
     mut responder: Responder,
     respond: &R,
-    storage: &Rc<Storage>,
+    payer: &Payer,
     date: &D,
     idle: Duration,
     drain: &Drain,
@@ -907,14 +909,14 @@ where
     };
     if let Some((switched, received)) = switched {
         drop(body);
-        let mut tunnel = H2Stream::new(stream, received, Rc::clone(storage), None);
+        let mut tunnel = H2Stream::new(stream, received, payer.clone(), None);
         let _carried = switched.carry(&mut tunnel, None, drain).await;
         return Ended::Otherwise;
     }
     if !end {
         // However the sending ends, there is nobody left to tell: a reset stream or a
         // failed body has been reset already.
-        let _sent = send_body(&mut stream, body, storage, idle).await;
+        let _sent = send_body(&mut stream, body, payer, idle).await;
     }
     Ended::Otherwise
 }
@@ -940,21 +942,19 @@ mod tests {
             Responder,
             Open,
             Rc<Respond>,
-            Rc<Storage>,
+            Rc<Payer>,
             Rc<Date>,
             Charge,
         );
         let future = size_of_made(
-            &|(request, responder, open, respond, storage, date, charge): Asked| {
-                stream_task(
-                    request, responder, open, respond, storage, date, LONG, charge,
-                )
+            &|(request, responder, open, respond, payer, date, charge): Asked| {
+                stream_task(request, responder, open, respond, payer, date, LONG, charge)
             },
         );
         let boxed = size_of_made(
-            &|(request, responder, open, respond, storage, date, charge): Asked| {
+            &|(request, responder, open, respond, payer, date, charge): Asked| {
                 Box::pin(stream_task(
-                    request, responder, open, respond, storage, date, LONG, charge,
+                    request, responder, open, respond, payer, date, LONG, charge,
                 ))
             },
         );
@@ -1186,6 +1186,81 @@ mod tests {
             assert!(
                 within(light_send.ready()).await.is_ok(),
                 "the light one was closed"
+            );
+        });
+    }
+
+    /// Answers a client does not read count for its connection when room has to be made: the
+    /// connection they were sent on, holding the most of the worker's storage, is closed, and
+    /// not the one uploading beside it.
+    #[test]
+    fn a_client_that_reads_no_answers_is_closed_before_one_uploading() {
+        use crate::h2_peer::{self, Peer, setting};
+        locally(async {
+            let settings = Settings::default();
+            let storage = Storage::with_provision(5 << 20, 0);
+            let received = Received::new(Rc::clone(&storage));
+            let date = Rc::new(|| HttpDate::from_unix(0));
+            // A GET is answered with a megabyte; a POST's upload is never read.
+            let respond = Rc::new(|request: Request<RequestBody>, _: Interim| async move {
+                if request.method() == Method::POST {
+                    let _unread = request;
+                    std::future::pending::<()>().await;
+                }
+                Answered::Map(Response::new(Full::new(Bytes::from(vec![0u8; 1 << 20]))))
+            });
+            // A client that gives every answer all the room it could want, and reads none.
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            let mut unread =
+                Peer::open_as_client(far, &[(setting::INITIAL_WINDOW_SIZE, 16 << 20)]).await;
+            let slow = settings
+                .builder()
+                .handshake::<_, Outgoing>(near)
+                .await
+                .unwrap();
+            let (mut send, uploading) = pair(&settings.builder()).await;
+            let cuts = [Rc::new(Cell::new(None)), Rc::new(Cell::new(None))];
+            for (mut connection, cut) in [slow, uploading].into_iter().zip(cuts.clone()) {
+                let (storage, received) = (Rc::clone(&storage), Rc::clone(&received));
+                let (date, respond) = (Rc::clone(&date), Rc::clone(&respond));
+                tokio::task::spawn_local(async move {
+                    drive(
+                        &mut connection,
+                        settings,
+                        storage,
+                        &received,
+                        date,
+                        Rc::new(Drain::default()),
+                        respond,
+                        |why| cut.set(Some(why)),
+                        |_, _| {},
+                    )
+                    .await;
+                });
+            }
+            unread.send(&h2_peer::settings_ack()).await;
+            unread.send(&h2_peer::window_update(0, 64 << 20)).await;
+            for id in (1..20).step_by(2) {
+                unread
+                    .send(&h2_peer::headers(id, h2_peer::request("GET", "/"), true))
+                    .await;
+            }
+            // Ten answers, each to the send buffer of its stream.
+            let staged = settled(&storage).await;
+            assert!(staged > 10 * 390 * 1024, "{staged} held of ten answers");
+
+            send = within(send.ready()).await.unwrap();
+            let before = storage.used();
+            let (_answer, mut upload) = send.send_request(post(), false).unwrap();
+            until_held(&storage, |used| used > before + STREAM + 4096).await;
+            upload
+                .send_data(Bytes::from(vec![2u8; 2 << 20]), false)
+                .unwrap();
+            until_held(&storage, |_| cuts.iter().any(|cut| cut.get().is_some())).await;
+            assert_eq!(
+                cuts.each_ref().map(|cut| cut.get()),
+                [Some(Cut::Exhausted), None],
+                "the client reading nothing, then the one uploading"
             );
         });
     }
@@ -1750,15 +1825,13 @@ mod tests {
             Responder,
             Open,
             Rc<Respond>,
-            Rc<Storage>,
+            Rc<Payer>,
             Rc<Date>,
             Charge,
         );
         let future = size_of_made(
-            &|(request, responder, open, respond, storage, date, charge): Asked| {
-                stream_task(
-                    request, responder, open, respond, storage, date, LONG, charge,
-                )
+            &|(request, responder, open, respond, payer, date, charge): Asked| {
+                stream_task(request, responder, open, respond, payer, date, LONG, charge)
             },
         );
         let storage = Storage::new(crate::storage::LIMIT);
