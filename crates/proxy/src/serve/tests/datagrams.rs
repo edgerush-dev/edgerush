@@ -1345,8 +1345,21 @@ async fn a_listener_kept_across_reloads_loses_nothing() {
         .await;
 }
 
-/// On a wildcard bind, a client answers from the address its datagram arrived on: a
-/// client connected to 127.0.0.2, which takes datagrams from there alone, is answered.
+/// A worker serving `config`'s one listener, a `udp` one, on `bind`, a wildcard address, and
+/// its port.
+#[cfg(target_os = "linux")]
+async fn serving_udp_everywhere(config: Compiled, bind: &str) -> (u16, Rc<Worker>) {
+    let proxy = Proxy::new(config, NonZeroUsize::MIN).unwrap();
+    let worker = Worker::with_deadlines(Arc::new(proxy), H1Limits::default(), SHORT);
+    let socket = UdpSocket::bind(bind).await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let _serving = tokio::task::spawn_local(Rc::clone(&worker).serve_udp(0, socket).unwrap());
+    (port, worker)
+}
+
+/// On a wildcard bind, a client is answered from the address its datagram arrived on: a
+/// client connected to 127.0.0.2, which takes datagrams from there alone, is answered, on a
+/// dual-stack bind too.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_wildcard_listener_answers_from_the_address_a_datagram_arrived_on() {
@@ -1354,16 +1367,39 @@ async fn a_wildcard_listener_answers_from_the_address_a_datagram_arrived_on() {
     local
         .run_until(async {
             let backend = echo_backend().await;
-            let proxy = Proxy::new(udp_to(&[backend], ""), NonZeroUsize::MIN).unwrap();
-            let worker = Worker::with_deadlines(Arc::new(proxy), H1Limits::default(), SHORT);
-            let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-            let port = socket.local_addr().unwrap().port();
-            let _serving =
-                tokio::task::spawn_local(Rc::clone(&worker).serve_udp(0, socket).unwrap());
-            // The whole of 127.0.0.0/8 is loopback on Linux.
-            for to in ["127.0.0.2", "127.0.0.3"] {
-                let client = client_of(SocketAddr::new(to.parse().unwrap(), port)).await;
-                assert_eq!(exchange(&client, to.as_bytes()).await, to.as_bytes());
+            for bind in ["0.0.0.0:0", "[::]:0"] {
+                let (port, _worker) = serving_udp_everywhere(udp_to(&[backend], ""), bind).await;
+                // The whole of 127.0.0.0/8 is loopback on Linux.
+                for to in ["127.0.0.2", "127.0.0.3"] {
+                    let client = client_of(SocketAddr::new(to.parse().unwrap(), port)).await;
+                    assert_eq!(exchange(&client, to.as_bytes()).await, to.as_bytes());
+                }
+            }
+        })
+        .await;
+}
+
+/// A client that sends to two addresses of a wildcard listener from one port has a session
+/// for each (24 §3), and each answer comes from the address its datagram went to, on a
+/// dual-stack bind too.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_client_of_two_addresses_of_a_wildcard_listener_has_a_session_for_each() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let backend = echo_backend().await;
+            for bind in ["0.0.0.0:0", "[::]:0"] {
+                let (port, worker) = serving_udp_everywhere(udp_to(&[backend], ""), bind).await;
+                let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                for to in [[127, 0, 0, 2], [127, 0, 0, 3], [127, 0, 0, 2]] {
+                    let to = SocketAddr::from((to, port));
+                    client.send_to(b"?", to).await.unwrap();
+                    let mut buffer = [0; 64];
+                    let (_, from) = within(client.recv_from(&mut buffer)).await.unwrap();
+                    assert_eq!(from, to, "{bind}");
+                }
+                counted(&worker, &accepted(2)).await;
             }
         })
         .await;

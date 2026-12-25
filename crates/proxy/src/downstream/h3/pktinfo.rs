@@ -1,4 +1,4 @@
-//! Replying from the right source on a wildcard HTTP/3 bind ([16 §3](../../../../../docs/16-http3.md)).
+//! Replying from the right source on a wildcard HTTP/3 bind ([16 §4](../../../../../docs/16-http3.md)).
 //!
 //! A socket bound to a wildcard address (`0.0.0.0` or `[::]`) does not, on its own, tell
 //! which of the host's addresses a datagram arrived on, and the kernel is free to send a
@@ -22,15 +22,17 @@ use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
 /// Asks the kernel to report each datagram's destination address on `socket`, for a wildcard
-/// bind. Harmless on a concrete bind, but called only for a wildcard one. `IP_PKTINFO` covers
-/// IPv4 and, on a dual-stack `[::]` socket, IPv4-mapped clients; `IPV6_RECVPKTINFO` covers
-/// IPv6.
+/// bind. Harmless on a concrete bind, but called only for a wildcard one. One option for each
+/// family of socket: on a dual-stack `[::]` socket `IPV6_RECVPKTINFO` reports an IPv4 client's
+/// destination too, as an IPv4-mapped address. `IP_PKTINFO` beside it would have the kernel
+/// report the same destination twice, more than [`control_space`] holds, and what does not
+/// fit is not read at all.
 pub(crate) fn enable(socket: &UdpSocket, ipv6: bool) -> io::Result<()> {
-    setsockopt(socket, Ipv4PacketInfo, &true).map_err(errno)?;
     if ipv6 {
-        setsockopt(socket, Ipv6RecvPacketInfo, &true).map_err(errno)?;
+        setsockopt(socket, Ipv6RecvPacketInfo, &true).map_err(errno)
+    } else {
+        setsockopt(socket, Ipv4PacketInfo, &true).map_err(errno)
     }
-    Ok(())
 }
 
 /// One datagram from a wildcard socket, with the address it arrived on. `Ok(None)` means the
@@ -189,6 +191,9 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    /// How long a datagram on the loopback is waited for before it is taken as lost.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
     /// Reads one datagram once the socket has it, waiting if it has none yet.
     async fn recv_one(
         socket: &UdpSocket,
@@ -232,6 +237,31 @@ mod tests {
         let (len, _from, dst) = recv_one(&server, &mut buffer, &mut control).await;
         assert_eq!(&buffer[..len], b"ping");
         assert_eq!(dst, Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))));
+    }
+
+    /// On a dual-stack bind an IPv4 client's destination is reported as IPv4-mapped, and a
+    /// reply given it as its source leaves from it, cut into datagrams by the kernel or not:
+    /// the client, connected to 127.0.0.2, takes datagrams from there alone.
+    #[tokio::test]
+    async fn an_ipv4_client_of_a_dual_stack_bind_is_answered_from_the_address_it_reached() {
+        let server = UdpSocket::bind("[::]:0").await.unwrap();
+        enable(&server, true).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(("127.0.0.2", port)).await.unwrap();
+        client.send(b"ping").await.unwrap();
+
+        let (mut buffer, mut control) = ([0u8; 16], control_space());
+        let (_len, from, dst) = recv_one(&server, &mut buffer, &mut control).await;
+        let reached = IpAddr::V6(Ipv4Addr::new(127, 0, 0, 2).to_ipv6_mapped());
+        assert_eq!(dst, Some(reached));
+        send_one(&server, b"pong", from, reached).await;
+        send(&server, &[7; 1_500], from, reached, Some(1_000)).unwrap();
+        let mut reply = [0u8; 2_000];
+        for expected in [4, 1_000, 500] {
+            let received = tokio::time::timeout(PATIENCE, client.recv(&mut reply)).await;
+            assert_eq!(received.expect("no reply").unwrap(), expected);
+        }
     }
 
     /// A reply sent with a source of 127.0.0.2 reaches a client connected to 127.0.0.2: the

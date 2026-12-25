@@ -87,17 +87,25 @@ const fn refused(_shared: &Shared) -> bool {
     false
 }
 
+/// The two addresses datagrams go between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Path {
+    /// The listener's: what a datagram is sent from, which has to be said only on a
+    /// wildcard bind (16 §4).
+    pub(crate) local: SocketAddr,
+    /// The client's.
+    pub(crate) peer: SocketAddr,
+}
+
 /// Datagrams quiche made that the socket had no room for, kept in order for the next
-/// flush: each a run of datagrams of `segment` bytes to one address, the last maybe shorter.
+/// flush: each a run of datagrams of `segment` bytes on one path, the last maybe shorter.
 pub(crate) type Unsent = Vec<Run>;
 
-/// Datagrams to one address, every one `segment` bytes but the last.
+/// Datagrams on one path, every one `segment` bytes but the last.
 pub(crate) struct Run {
     bytes: Vec<u8>,
     segment: usize,
-    to: SocketAddr,
-    /// The source to send from, which matters only on a wildcard bind (16 §3).
-    from: SocketAddr,
+    path: Path,
 }
 
 /// Where the datagram quiche has just made goes, given the run gathered before it, and
@@ -109,36 +117,37 @@ enum Joins {
     /// Into the run, which it ends, being shorter or the run full: the run goes, cut into
     /// datagrams of `segment` bytes.
     RunAndEnds { segment: usize },
-    /// Not into it, being for another address or longer than the run's datagrams: the run
-    /// goes without it, cut into datagrams of `segment` bytes, to `to`, and it begins the
+    /// Not into it, being on another path or longer than the run's datagrams: the run
+    /// goes without it, cut into datagrams of `segment` bytes, on `path`, and it begins the
     /// next.
-    Next { segment: usize, to: SocketAddr },
+    Next { segment: usize, path: Path },
 }
 
-/// A run being gathered: how many datagrams, of what size, to where.
+/// A run being gathered: how many datagrams, of what size, on which path.
 #[derive(Debug, Default)]
 struct Gathering {
     count: usize,
     segment: usize,
-    to: Option<SocketAddr>,
+    path: Option<Path>,
 }
 
 impl Gathering {
-    /// Where a datagram of `len` bytes for `to` goes, `most` datagrams being as many as a
-    /// run may hold and `datagram` the largest quiche makes.
-    fn admit(&mut self, len: usize, to: SocketAddr, most: usize, datagram: usize) -> Joins {
+    /// Where a datagram of `len` bytes on `path` goes, `most` datagrams being as many as a
+    /// run may hold and `datagram` the largest quiche makes. A connection being moved to
+    /// another path sends on both in one flush, and the two may differ in either address.
+    fn admit(&mut self, len: usize, path: Path, most: usize, datagram: usize) -> Joins {
         let before = std::mem::take(self);
-        if let Some(run_to) = before.to
-            && (run_to != to || len > before.segment)
+        if let Some(run_path) = before.path
+            && (run_path != path || len > before.segment)
         {
             *self = Self {
                 count: 1,
                 segment: len,
-                to: Some(to),
+                path: Some(path),
             };
             return Joins::Next {
                 segment: before.segment,
-                to: run_to,
+                path: run_path,
             };
         }
         let run = Self {
@@ -148,7 +157,7 @@ impl Gathering {
             } else {
                 before.segment
             },
-            to: Some(to),
+            path: Some(path),
         };
         let full = run.count >= most || (run.count + 1) * datagram > MOST_BYTES;
         if len < run.segment || full {
@@ -167,7 +176,7 @@ impl Gathering {
 pub(crate) fn flush(conn: &Conn, shared: &Shared, datagram: usize, unsent: &mut Unsent) {
     while !unsent.is_empty() {
         let run = &unsent[0];
-        if !send(shared, &run.bytes, run.segment, run.to, run.from) {
+        if !send(shared, &run.bytes, run.segment, run.path) {
             return;
         }
         unsent.remove(0);
@@ -177,9 +186,6 @@ pub(crate) fn flush(conn: &Conn, shared: &Shared, datagram: usize, unsent: &mut 
     gathered.clear();
     let mut gathering = Gathering::default();
     let most = sending.segments.get();
-    // The local address quiche last sent from, the source a wildcard bind replies from
-    // (16 §3); the whole flush is one connection's, so it does not change within it.
-    let mut from = shared.local;
     loop {
         let start = gathered.len();
         gathered.resize(start + datagram, 0);
@@ -188,24 +194,26 @@ pub(crate) fn flush(conn: &Conn, shared: &Shared, datagram: usize, unsent: &mut 
             gathered.truncate(start);
             break;
         };
-        from = info.from;
+        let path = Path {
+            local: info.from,
+            peer: info.to,
+        };
         gathered.truncate(start + len);
-        match gathering.admit(len, info.to, most, datagram) {
+        match gathering.admit(len, path, most, datagram) {
             Joins::Run => {}
             Joins::RunAndEnds { segment } => {
-                if !send_or_keep(shared, &gathered, segment, info.to, from, unsent) {
+                if !send_or_keep(shared, &gathered, segment, path, unsent) {
                     return;
                 }
                 gathered.clear();
             }
-            Joins::Next { segment, to } => {
-                if !send_or_keep(shared, &gathered[..start], segment, to, from, unsent) {
+            Joins::Next { segment, path: run } => {
+                if !send_or_keep(shared, &gathered[..start], segment, run, unsent) {
                     // The datagram that did not join is kept too, after the run.
                     unsent.push(Run {
                         bytes: gathered[start..].to_vec(),
                         segment: len,
-                        to: info.to,
-                        from,
+                        path,
                     });
                     return;
                 }
@@ -214,10 +222,10 @@ pub(crate) fn flush(conn: &Conn, shared: &Shared, datagram: usize, unsent: &mut 
             }
         }
     }
-    if let Some(to) = gathering.to
+    if let Some(path) = gathering.path
         && !gathered.is_empty()
     {
-        send_or_keep(shared, &gathered, gathering.segment, to, from, unsent);
+        send_or_keep(shared, &gathered, gathering.segment, path, unsent);
     }
 }
 
@@ -226,35 +234,39 @@ fn send_or_keep(
     shared: &Shared,
     bytes: &[u8],
     segment: usize,
-    to: SocketAddr,
-    from: SocketAddr,
+    path: Path,
     unsent: &mut Unsent,
 ) -> bool {
-    if send(shared, bytes, segment, to, from) {
+    if send(shared, bytes, segment, path) {
         return true;
     }
     unsent.push(Run {
         bytes: bytes.to_vec(),
         segment,
-        to,
-        from,
+        path,
     });
     false
 }
 
-/// Sends a run: false if the socket has no room. `from` is the source to send from, which
-/// matters only on a wildcard bind (16 §3).
-fn send(shared: &Shared, bytes: &[u8], segment: usize, to: SocketAddr, from: SocketAddr) -> bool {
+/// Sends one datagram that no connection stands behind, on the path of the one it answers.
+/// One the socket has no room for is lost, as it may be on any path: the client sends its
+/// Initial again.
+pub(crate) fn send_alone(shared: &Shared, bytes: &[u8], path: Path) {
+    let _sent = send(shared, bytes, bytes.len(), path);
+}
+
+/// Sends a run: false if the socket has no room.
+fn send(shared: &Shared, bytes: &[u8], segment: usize, path: Path) -> bool {
     if refused(shared) {
         return false;
     }
-    // A wildcard bind sets the source, except where the local address is the unspecified one
-    // — a dual-stack socket's IPv4-mapped peer, left to the kernel's routing (16 §3).
+    let to = path.peer;
+    // A wildcard bind sets the source, except where the kernel did not say which address
+    // the client's datagram arrived on: the source is then the kernel's to choose (16 §4).
     #[cfg(target_os = "linux")]
-    if shared.wildcard && !from.ip().is_unspecified() {
-        return send_from(shared, bytes, segment, to, from);
+    if shared.wildcard && !path.local.ip().is_unspecified() {
+        return send_from(shared, bytes, segment, path);
     }
-    let _ = from;
     let sent = if bytes.len() > segment {
         send_segmented(&shared.socket, bytes, segment, to)
     } else {
@@ -279,27 +291,23 @@ fn send(shared: &Shared, bytes: &[u8], segment: usize, to: SocketAddr, from: Soc
     }
 }
 
-/// Sends a run from `from`, for a wildcard bind: a packet-info control message sets the
-/// source so the reply leaves from the address the client reached (16 §3). The GSO fallback
+/// Sends a run from its path's own address, for a wildcard bind: a packet-info control
+/// message sets the source so the reply leaves from the address the client reached (16 §4).
+/// The GSO fallback
 /// is the plain path's, each datagram sent with its own source.
 #[cfg(target_os = "linux")]
-fn send_from(
-    shared: &Shared,
-    bytes: &[u8],
-    segment: usize,
-    to: SocketAddr,
-    from: SocketAddr,
-) -> bool {
+fn send_from(shared: &Shared, bytes: &[u8], segment: usize, path: Path) -> bool {
+    let (to, from) = (path.peer, path.local.ip());
     let cut = (bytes.len() > segment)
         .then(|| u16::try_from(segment).ok())
         .flatten();
-    match super::pktinfo::send(&shared.socket, bytes, to, from.ip(), cut) {
+    match super::pktinfo::send(&shared.socket, bytes, to, from, cut) {
         Ok(()) => true,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
         Err(error) if cut.is_some() && refused_segmenting(&error) => {
             shared.sending.segments.set(1);
             for one in bytes.chunks(segment) {
-                let _sent = super::pktinfo::send(&shared.socket, one, to, from.ip(), None);
+                let _sent = super::pktinfo::send(&shared.socket, one, to, from, None);
             }
             true
         }
@@ -394,12 +402,20 @@ mod tests {
         SocketAddr::from(([127, 0, 0, 1], port))
     }
 
+    /// The path to `port`, from the one address of a listener that has one.
+    fn to(port: u16) -> Path {
+        Path {
+            local: at(443),
+            peer: at(port),
+        }
+    }
+
     /// Where each of `datagrams` (length, port) goes, a run holding at most `most`.
     fn runs(datagrams: &[(usize, u16)], most: usize) -> Vec<Joins> {
         let mut gathering = Gathering::default();
         datagrams
             .iter()
-            .map(|&(len, port)| gathering.admit(len, at(port), most, 1_350))
+            .map(|&(len, port)| gathering.admit(len, to(port), most, 1_350))
             .collect()
     }
 
@@ -424,7 +440,7 @@ mod tests {
                 Joins::Run,
                 Joins::Next {
                     segment: 200,
-                    to: at(1)
+                    path: to(1)
                 },
                 Joins::Run
             ]
@@ -437,7 +453,7 @@ mod tests {
                 Joins::Run,
                 Joins::Next {
                     segment: 1_350,
-                    to: at(1)
+                    path: to(1)
                 }
             ]
         );
@@ -452,7 +468,7 @@ mod tests {
                 Joins::Run,
                 Joins::Next {
                     segment: 1_350,
-                    to: at(1)
+                    path: to(1)
                 },
                 Joins::Run
             ]
@@ -464,11 +480,34 @@ mod tests {
                 Joins::Run,
                 Joins::Next {
                     segment: 1_000,
-                    to: at(1)
+                    path: to(1)
                 },
                 Joins::Run
             ]
         );
+    }
+
+    /// A datagram sent from another of the listener's addresses does not join a run to the
+    /// same client, and the run goes from the address it was gathered for, not the next's.
+    #[test]
+    fn a_run_goes_from_one_address() {
+        let from = |ip: [u8; 4]| Path {
+            local: SocketAddr::from((ip, 443)),
+            peer: at(1),
+        };
+        let (first, second) = (from([127, 0, 0, 2]), from([127, 0, 0, 3]));
+        let mut gathering = Gathering::default();
+        let mut admit = |path| gathering.admit(1_350, path, 64, 1_350);
+        assert_eq!(admit(first), Joins::Run);
+        assert_eq!(
+            admit(second),
+            Joins::Next {
+                segment: 1_350,
+                path: first
+            }
+        );
+        assert_eq!(admit(second), Joins::Run);
+        assert_eq!(gathering.path, Some(second));
     }
 
     /// A run ends at as many datagrams as one call may carry, and before its bytes would
