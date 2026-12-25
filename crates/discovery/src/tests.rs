@@ -1,4 +1,5 @@
 use super::*;
+use k8s_openapi::api::core::v1::ObjectReference;
 use k8s_openapi::api::discovery::v1::{Endpoint, EndpointHints, ForZone};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use proptest::prelude::*;
@@ -32,7 +33,7 @@ fn addresses(set: &BTreeSet<SocketAddr>) -> Vec<String> {
 
 /// The pod at each endpoint of `web`'s port `http`, as `address uid`.
 fn pods(slices: &[EndpointSlice]) -> Vec<String> {
-    pods_of(&web(), slices, Transport::Tcp)
+    pods_of(&web(), slices, Transport::Tcp, Family::V4)
         .iter()
         .map(|(address, uid)| format!("{address} {uid}"))
         .collect()
@@ -221,7 +222,12 @@ fn a_slice_without_the_port_over_tcp_with_a_number_gives_nothing() {
 fn a_port_is_matched_over_its_upstreams_transport() {
     let endpoint = "  - { addresses: [10.0.0.1] }\n";
     let over = |ports: &str, transport| {
-        let endpoints = Endpoints::of_over(&web(), &[slice("IPv4", ports, endpoint)], transport);
+        let endpoints = Endpoints::of_over(
+            &web(),
+            &[slice("IPv4", ports, endpoint)],
+            transport,
+            Family::V4,
+        );
         addresses(endpoints.ready())
     };
     let udp = "[{ name: http, port: 5353, protocol: UDP }]";
@@ -236,7 +242,7 @@ fn a_port_is_matched_over_its_upstreams_transport() {
     }
     let only = KubernetesService::parse("web.shop.svc.cluster.local:53").unwrap();
     let unnamed = slice("IPv4", "[{ port: 53, protocol: UDP }]", endpoint);
-    let found = Endpoints::of_over(&only, &[unnamed], Transport::Udp);
+    let found = Endpoints::of_over(&only, &[unnamed], Transport::Udp, Family::V4);
     assert_eq!(addresses(found.ready()), ["10.0.0.1:53"]);
 }
 
@@ -270,6 +276,127 @@ fn ipv4_and_ipv6_slices_both_count_and_fqdn_slices_do_not() {
         addresses(endpoints.ready()),
         ["10.0.0.1:8080", "[fd00::1]:8080"]
     );
+}
+
+/// `web`'s slices of each family, its port `http` 8080, of these endpoints.
+fn dual(v4: &str, v6: &str) -> [EndpointSlice; 2] {
+    let ports = "[{ name: http, port: 8080 }]";
+    [slice("IPv4", ports, v4), slice("IPv6", ports, v6)]
+}
+
+/// `web`'s endpoints for a data plane of `family`.
+fn reached(slices: &[EndpointSlice], family: Family) -> Endpoints {
+    Endpoints::of_over(&web(), slices, Transport::Tcp, family)
+}
+
+#[test]
+fn the_data_planes_family_is_that_of_its_first_address() {
+    for (own, family) in [
+        (vec![], Family::V4),
+        (vec!["10.0.0.7", "fd00::7"], Family::V4),
+        (vec!["fd00::7", "10.0.0.7"], Family::V6),
+        (vec!["fd00::7"], Family::V6),
+        (vec!["::ffff:10.0.0.7"], Family::V4),
+    ] {
+        let own: Vec<IpAddr> = own.into_iter().map(ip).collect();
+        assert_eq!(Family::of(&own), family, "{own:?}");
+    }
+}
+
+/// A pod of both families is one endpoint, at its address of the data plane's; one of a
+/// single family is at the address it has, and those that name no pod are each their own.
+#[test]
+fn a_pod_of_both_families_is_one_endpoint() {
+    let slices = dual(
+        "  - { addresses: [10.0.0.1], targetRef: { kind: Pod, uid: a } }
+  - { addresses: [10.0.0.2], targetRef: { kind: Pod, uid: b } }
+  - { addresses: [10.0.0.4] }
+",
+        "  - { addresses: [\"fd00::1\"], targetRef: { kind: Pod, uid: a } }
+  - { addresses: [\"fd00::3\"], targetRef: { kind: Pod, uid: c } }
+  - { addresses: [\"fd00::4\"] }
+",
+    );
+    for (family, expected) in [
+        (
+            Family::V4,
+            [
+                "10.0.0.1:8080",
+                "10.0.0.2:8080",
+                "10.0.0.4:8080",
+                "[fd00::3]:8080",
+                "[fd00::4]:8080",
+            ],
+        ),
+        (
+            Family::V6,
+            [
+                "10.0.0.2:8080",
+                "10.0.0.4:8080",
+                "[fd00::1]:8080",
+                "[fd00::3]:8080",
+                "[fd00::4]:8080",
+            ],
+        ),
+    ] {
+        assert_eq!(
+            addresses(reached(&slices, family).ready()),
+            expected,
+            "{family:?}"
+        );
+        let named = pods_of(&web(), &slices, Transport::Tcp, family);
+        assert_eq!(
+            named.values().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from(["a", "b", "c"])
+        );
+        assert_eq!(named.len(), 3, "{family:?}: a pod at two addresses");
+    }
+}
+
+/// The slices of the two families are written one after the other: a pod on its way out in
+/// one of them is not sent new requests at its address in the other.
+#[test]
+fn a_pods_address_of_the_data_planes_family_decides_what_it_takes() {
+    let pod = |address: &str, conditions: &str| {
+        format!(
+            "  - {{ addresses: [\"{address}\"], conditions: {{ {conditions} }}, targetRef: {{ kind: Pod, uid: a }} }}\n"
+        )
+    };
+    let draining = "ready: false, serving: true, terminating: true";
+    let slices = dual(&pod("10.0.0.1", draining), &pod("fd00::1", "ready: true"));
+    let found = reached(&slices, Family::V4);
+    assert!(found.ready().is_empty());
+    assert_eq!(addresses(found.terminating()), ["10.0.0.1:8080"]);
+    assert_eq!(
+        addresses(reached(&slices, Family::V6).ready()),
+        ["[fd00::1]:8080"]
+    );
+
+    let slices = dual(
+        &pod("10.0.0.1", "ready: false"),
+        &pod("fd00::1", "ready: true"),
+    );
+    assert_eq!(reached(&slices, Family::V4), Endpoints::default());
+}
+
+/// Hints too are those of the address used: the other family's slice hinted later, or for
+/// other zones, neither turns preference off nor adds to it.
+#[test]
+fn a_pod_of_both_families_is_hinted_as_its_address_used_is() {
+    let pod = |address: &str, hints: &str| {
+        format!(
+            "  - {{ addresses: [\"{address}\"], {hints} targetRef: {{ kind: Pod, uid: a }} }}\n"
+        )
+    };
+    let slices = dual(
+        &pod("10.0.0.1", "hints: { forZones: [{ name: a }] },"),
+        &pod("fd00::1", ""),
+    );
+    assert_eq!(
+        zone(&reached(&slices, Family::V4), "a"),
+        Some(vec!["10.0.0.1:8080".to_owned()])
+    );
+    assert_eq!(zone(&reached(&slices, Family::V6), "a"), None);
 }
 
 #[test]
@@ -487,7 +614,72 @@ fn slices() -> impl Strategy<Value = Vec<EndpointSlice>> {
     })
 }
 
+/// [`slices`], some of whose hosts are pods with a UID, the same in both families.
+fn named() -> impl Strategy<Value = Vec<EndpointSlice>> {
+    (slices(), any::<[bool; 4]>()).prop_map(|(mut slices, named)| {
+        for endpoint in slices
+            .iter_mut()
+            .flat_map(|slice| slice.endpoints.iter_mut().flatten())
+        {
+            let host = endpoint.addresses[0].bytes().last().unwrap() - b'0';
+            if named[usize::from(host)] {
+                endpoint.target_ref = Some(ObjectReference {
+                    kind: Some("Pod".to_owned()),
+                    uid: Some(format!("pod-{host}")),
+                    ..ObjectReference::default()
+                });
+            }
+        }
+        slices
+    })
+}
+
 proptest! {
+    /// Pods named, what is used is what would be were the other family's copies of each pod
+    /// with an address of the data plane's own family not listed at all: worked out here the
+    /// slow way, by taking them out; and in whatever order the slices came.
+    #[test]
+    fn a_pod_is_only_ever_at_one_family(slices in named(), v6 in any::<bool>()) {
+        let family = if v6 { Family::V6 } else { Family::V4 };
+        let ours = |slice: &EndpointSlice| {
+            is_of("shop", "web", slice)
+                && slice.ports.iter().flatten().any(|port| port.name.as_deref() == Some("http"))
+        };
+        let uid = |endpoint: &Endpoint| endpoint.target_ref.as_ref().and_then(|pod| pod.uid.clone());
+        let mut taken_out = slices.clone();
+        for slice in &mut taken_out {
+            if slice.address_type == if v6 { "IPv6" } else { "IPv4" } {
+                continue;
+            }
+            slice.endpoints.as_mut().unwrap().retain(|endpoint| {
+                uid(endpoint).is_none()
+                    || !slices.iter().any(|other| {
+                        ours(other)
+                            && other.address_type != slice.address_type
+                            && other.endpoints.iter().flatten().any(|listed| uid(listed) == uid(endpoint))
+                    })
+            });
+        }
+        // With none named, nothing is merged.
+        let mut unnamed = taken_out;
+        for endpoint in unnamed.iter_mut().flat_map(|slice| slice.endpoints.iter_mut().flatten()) {
+            endpoint.target_ref = None;
+        }
+        let found = reached(&slices, family);
+        prop_assert_eq!(&found, &reached(&unnamed, family));
+        let mut reversed = slices.clone();
+        reversed.reverse();
+        prop_assert_eq!(&reached(&reversed, family), &found);
+
+        // Each address used that names a pod is told as that pod's, in one family alone.
+        let mut families: BTreeMap<&str, bool> = BTreeMap::new();
+        for (address, pod) in pods_of(&web(), &slices, Transport::Tcp, family) {
+            prop_assert!(found.ready().contains(&address) || found.terminating().contains(&address));
+            let before = families.insert(pod, address.is_ipv6());
+            prop_assert!(before.is_none_or(|before| before == address.is_ipv6()));
+        }
+    }
+
     /// The slices' order, and a slice seen twice, change nothing: a watch delivers them in
     /// any order, and a slice being replaced may be seen beside its replacement.
     #[test]

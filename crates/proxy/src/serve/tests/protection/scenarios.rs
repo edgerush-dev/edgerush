@@ -26,6 +26,7 @@
 //! | A mirror's backend full | `a_copy_to_a_full_mirror_is_not_sent` |
 //! | An upstream by the cluster IP | `an_upstream_by_the_cluster_ip_holds_the_whole_service_to_the_cap` |
 //! | Several routes, Gateways or ports reaching one pod | `a_services_ports_share_each_pods_count` |
+//! | A pod of a dual-stack Service | `a_pod_of_two_families_takes_its_cap_once`, `a_pod_that_changes_address_keeps_its_count` |
 //! | Two DataPlanes fronting one Service | `each_data_plane_holds_each_pod_to_its_cap_for_itself` |
 //! | A full pod and health | `a_full_pod_is_passed_over_for_one_with_room` |
 //! | An operator looks | `protection_is_seen_per_upstream_and_only_where_it_is_set` |
@@ -628,6 +629,97 @@ async fn a_full_zone_spills_to_the_others_before_the_backend_refuses() {
                 status_of(front, "/ok").await,
                 StatusCode::SERVICE_UNAVAILABLE
             );
+        })
+        .await;
+}
+
+/// Namespace `shop`'s slices of Service `web`, its port `http` on `port`: the pod whose UID
+/// is `a`, in a slice of each family of `addresses`, as a dual-stack Service has it.
+fn two_family_pod(port: u16, addresses: &[&str]) -> (String, Option<Arc<[EndpointSlice]>>) {
+    let slices: Vec<EndpointSlice> = addresses
+        .iter()
+        .map(|address| {
+            let family = if address.contains(':') { "IPv6" } else { "IPv4" };
+            serde_saphyr::from_str(&format!(
+                "metadata: {{ name: web-{family}, namespace: shop, labels: {{ kubernetes.io/service-name: web }} }}\naddressType: {family}\nports: [{{ name: http, port: {port} }}]\nendpoints: [{{ addresses: [\"{address}\"], targetRef: {{ kind: Pod, uid: a }} }}]\n",
+            ))
+            .unwrap()
+        })
+        .collect();
+    ("shop".to_owned(), Some(Arc::from(slices)))
+}
+
+/// A dual-stack Service lists a pod in a slice of each family: it is one endpoint, at its
+/// address of the data plane's own family, and takes its cap once (03 §6, 25 §3, §9).
+#[tokio::test]
+async fn a_pod_of_two_families_takes_its_cap_once() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            // By the data plane's own addresses, its first saying its family; outside a
+            // cluster it has none.
+            for (own, reached) in [
+                (vec!["10.9.0.1", "fd00::9"], 0),
+                (vec!["fd00::9", "10.9.0.1"], 1),
+                (vec![], 0),
+            ] {
+                let (port, held) = scripted_pods(&["127.0.0.1", "::1"]).await;
+                let proxy = Arc::new(Proxy::new(following_web(1, ""), NonZeroUsize::MIN).unwrap());
+                proxy.deny(
+                    crate::egress::Denied {
+                        own: own.iter().map(|ip| ip.parse().unwrap()).collect(),
+                        ..crate::egress::Denied::default()
+                    },
+                    |_, _, _| {},
+                );
+                assert!(
+                    proxy
+                        .rediscover([two_family_pod(port, &["127.0.0.1", "::1"])])
+                        .unwrap()
+                );
+                let (front, _worker) = serving_from(&proxy).await;
+                let _waiting = silent(front).await;
+                until(|| held.iter().map(|held| held.borrow().len()).sum::<usize>() == 1).await;
+                assert_eq!(held[reached].borrow().len(), 1, "{own:?}");
+                assert_eq!(
+                    status_of(front, "/ok").await,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{own:?}: the pod's other address took it past its cap"
+                );
+                assert_eq!(counts_of(&proxy, "up").len(), 1, "{own:?}");
+            }
+        })
+        .await;
+}
+
+/// A pod whose other family's slice comes a moment later moves to its address there, and
+/// keeps its count: its requests at the address it had are still its own (25 §3).
+#[tokio::test]
+async fn a_pod_that_changes_address_keeps_its_count() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (port, held) = scripted_pods(&["127.0.0.1", "::1"]).await;
+            let proxy = Arc::new(Proxy::new(following_web(1, ""), NonZeroUsize::MIN).unwrap());
+            let (front, _worker) = serving_from(&proxy).await;
+            assert!(proxy.rediscover([two_family_pod(port, &["::1"])]).unwrap());
+            let waiting = silent(front).await;
+            until(|| held[1].borrow().len() == 1).await;
+
+            assert!(
+                proxy
+                    .rediscover([two_family_pod(port, &["127.0.0.1", "::1"])])
+                    .unwrap()
+            );
+            let now = SocketAddr::from(([127, 0, 0, 1], port));
+            assert_eq!(counts_of(&proxy, "up"), [(now, 1)]);
+            assert_eq!(
+                status_of(front, "/ok").await,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            drop(waiting);
+            until(|| all_in_flight(&proxy) == 0).await;
+            assert_eq!(status_of(front, "/ok").await, StatusCode::OK);
         })
         .await;
 }
