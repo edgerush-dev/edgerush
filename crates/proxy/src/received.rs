@@ -226,6 +226,12 @@ impl Account {
         }
     }
 
+    /// What h2 has not let go of yet of the answers handed to it for this connection's
+    /// client: what the client has still to take.
+    pub fn unsent(&self) -> usize {
+        self.holding.unsent.get()
+    }
+
     /// Whether the connection was closed to make room: its driver closes it.
     pub fn is_shed(&self) -> bool {
         self.holding.shed.get()
