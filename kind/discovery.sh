@@ -16,6 +16,12 @@
 #   - the backend is served;
 #   - scaled to three pods, every one of them is;
 #   - scaled to none, the upstream answers 503, and scaled back, it is served again;
+#   - examples/kubernetes/session-persistence applied as it is, its TrafficPolicy accepted
+#     for the IngressClass, and asked all the while by clients that keep their cookies and by
+#     new ones: scaled from three pods to six, every client stays on its pod and new ones
+#     reach all six; rolled out, every client stays on its old pod while that finishes, and
+#     moves once, to a new pod, before it stops, no new client is sent to a pod told to
+#     stop, and no request fails (kind/discovery/sessions.py);
 #   - with the operator stopped and the data plane's binding in `shop` deleted, a data
 #     plane just started waits 15 s for its first list, says it serves without it, and the
 #     403, and answers 503; the operator back puts the binding back, and it serves.
@@ -36,8 +42,12 @@ kubeconfig=$(kind/cluster.sh up "$version")
 export KUBECONFIG="$kubeconfig"
 k() { kubectl --kubeconfig "$kubeconfig" "$@"; }
 forward_pid=
+asking_pid=
+watching_pid=
 finish() {
-    [ -n "$forward_pid" ] && kill "$forward_pid" 2>/dev/null || true
+    for pid in "$forward_pid" "$asking_pid" "$watching_pid"; do
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    done
     if [ "${KEEP:-}" != 1 ]; then kind/cluster.sh down "$version" >/dev/null; fi
 }
 trap finish EXIT
@@ -226,6 +236,59 @@ k -n shop scale deploy/web --replicas=1 >/dev/null
 k -n shop rollout status deploy/web --timeout=120s >/dev/null
 answers 200 30 || fail "scaled back, the upstream answers $(status)"
 pass "scaled back, served"
+
+echo "== clients kept on their pods"
+k apply -f examples/kubernetes/session-persistence/manifests.yaml >/dev/null
+k -n shop rollout status deploy/cart --timeout=120s >/dev/null || fail "the example never ran"
+# What the policy's status says of the class: "<kind> <name> <Accepted>".
+accepted() {
+    k -n shop get trafficpolicy cart -o jsonpath='{range .status.ancestors[*]}{.ancestorRef.kind} {.ancestorRef.name} {.conditions[?(@.type=="Accepted")].status}{end}' 2>/dev/null
+}
+for _ in $(seq 1 150); do
+    [ "$(accepted)" = "IngressClass edge.web True" ] && break
+    sleep 0.2
+done
+[ "$(accepted)" = "IngressClass edge.web True" ] ||
+    fail "TrafficPolicy cart is not accepted for the class: $(k -n shop get trafficpolicy cart -o jsonpath='{.status}')"
+pass "the example's TrafficPolicy is accepted for IngressClass edge.web"
+cookie() { curl -s -o /dev/null -D - -H 'Host: cart.example.com' "http://127.0.0.1:$port/hostname" | grep -i '^set-cookie: edgerush-'; }
+for _ in $(seq 1 150); do
+    cookie >/dev/null && break
+    sleep 0.2
+done
+cookie >/dev/null || fail "an answer of the example gives no cookie"
+
+asked="target/kind/$name-sessions.log"
+pods="target/kind/$name-sessions-pods.log"
+# Not through `k`, whose process would be a shell's child, and outlive it once killed.
+kubectl --kubeconfig "$kubeconfig" -n shop get pods -l app=cart -w \
+    -o jsonpath='{.metadata.name} {.metadata.deletionTimestamp} {.metadata.deletionGracePeriodSeconds}{"\n"}' >"$pods" 2>/dev/null &
+watching_pid=$!
+python3 kind/discovery/sessions.py ask "$port" "$asked" &
+asking_pid=$!
+sleep 3
+k -n shop scale deploy/cart --replicas=6 >/dev/null
+k -n shop rollout status deploy/cart --timeout=120s >/dev/null || fail "the example never scaled to six"
+# Long enough for the data plane to hear of the last pod, and new clients to reach them all.
+sleep 2
+grown=$(date +%s)
+sleep 8
+rolled=$(date +%s)
+k -n shop rollout restart deploy/cart >/dev/null
+k -n shop rollout status deploy/cart --timeout=120s >/dev/null || fail "the example never rolled out"
+for _ in $(seq 1 450); do
+    [ "$(k -n shop get pods -l app=cart -o name | grep -c .)" = 6 ] && break
+    sleep 0.2
+done
+sleep 2
+kill "$asking_pid" && wait "$asking_pid" || fail "the clients did not ask to the end"
+asking_pid=
+kill "$watching_pid" 2>/dev/null || true
+watching_pid=
+kept=$(python3 kind/discovery/sessions.py judge "$asked" "$pods" "$grown" "$rolled") ||
+    fail "clients were not kept as the example says: $kept"
+pass "through a scale-up and a rollout, clients kept on their pods: $kept"
+k delete -f examples/kubernetes/session-persistence/manifests.yaml --wait=false >/dev/null
 
 echo "== a data plane started without permission to list"
 # The operator stopped first, as it would put the binding straight back.

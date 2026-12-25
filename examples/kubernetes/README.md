@@ -1,6 +1,6 @@
 # Kubernetes designs — mostly not implemented
 
-These manifests, but `rate-limits/`, illustrate planned APIs. Do not apply them expecting
+These manifests, but `rate-limits/` and `session-persistence/`, illustrate planned APIs. Do not apply them expecting
 a working gateway: the ingress-nginx annotation translator they use is not built, and the
 `ControlPlane` and `DataPlane` here are early designs whose fields differ from the CRDs the
 operator now serves.
@@ -20,5 +20,9 @@ of objects it then serves.
 [rate-limits/](rate-limits/README.md) is built: a data plane shared by several teams, its
 RateLimitPolicies at every level, and common mistakes with what `kubectl` and status show
 of each.
+
+[session-persistence/](session-persistence/README.md) is built too: an application whose
+clients are each kept on the pod that has their session, by a TrafficPolicy, through a
+scale-up and a rollout.
 
 For a working local example, use [Docker Compose](../docker-compose/README.md).
