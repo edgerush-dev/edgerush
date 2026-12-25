@@ -11,7 +11,6 @@ spec:
     namespaces:
       selector: { matchLabels: { team: payments } }
   replicas: 2
-  nginxCompat: true
   sources:
     files:
       - { name: limits, configMap: client-limits }     # readable by Tables
