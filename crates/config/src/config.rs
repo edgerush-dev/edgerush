@@ -879,7 +879,8 @@ pub enum Endpoints {
     /// What a name resolves to, each address on the port given: `<name>:<port>`, looked
     /// up as an absolute name, again as each answer's time to live runs out. A Service's
     /// own name, so that kube-proxy or a mesh chooses the pod, or a headless Service's,
-    /// whose answer is its pods.
+    /// whose answer is its pods. Of a Service's name's addresses, where they are of both
+    /// families, only those of the data plane's own are used; of any other name's, all.
     Dns(String),
 }
 
