@@ -1631,9 +1631,10 @@ async fn a_data_planes_served_says_which_generation_is_served_and_why_one_is_hel
 
 /// A DataPlane's global limit keyed by what an authentication establishes, on no route as
 /// no rule asks for that authentication, is served all the same, and its `Served` says so
-/// beside the generation served (05 §1, 04 §6).
+/// beside the generation served (05 §1, 04 §6); and so it is with a trace collector that
+/// cannot be used, which leaves it tracing nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_data_planes_served_names_a_global_limit_on_no_route() {
+async fn a_data_planes_served_names_what_it_is_served_without() {
     let fake = Fake::start(&["127.0.0.1"], move |path| {
         if path == SERVED_APPLIED {
             return answer(200, "{}");
@@ -1666,7 +1667,12 @@ async fn a_data_planes_served_names_a_global_limit_on_no_route() {
   mode: local
   global:
     - { name: per-client, key: client, model: { bucket: { rate: 100/s, burst: 100 } } }
-    - { name: per-caller, key: auth.principal, model: { bucket: { rate: 10/s, burst: 10 } } }",
+    - { name: per-caller, key: auth.principal, model: { bucket: { rate: 10/s, burst: 10 } } }
+tracing:
+  collector: { kind: Service, name: otel, namespace: edge, port: 4317, from: edge }
+  service_name: web.edge
+  sampling_rate: { numerator: 1, denominator: 1 }
+  parents: ignored",
     );
     let api = fake.client(&token("controller-unplaced", "secret"), Timing::default());
     let heard: Rc<RefCell<Heard>> = Rc::default();
@@ -1724,7 +1730,8 @@ async fn a_data_planes_served_names_a_global_limit_on_no_route() {
         served["message"],
         "generation 1 is what its data planes are given; its global limit `per-caller` is on \
          no route: keyed by Principal, it counts only requests that pass a JSON Web Token's \
-         check, and none of the rules it would be on checks one"
+         check, and none of the rules it would be on checks one; it traces nothing: Service \
+         edge/otel does not exist"
     );
 }
 

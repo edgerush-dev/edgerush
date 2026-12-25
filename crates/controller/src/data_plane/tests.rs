@@ -242,6 +242,89 @@ fn a_value_the_data_plane_cannot_take_is_said_by_its_field() {
     );
 }
 
+/// A DataPlane's tracing is its plane's: its collector of its own namespace unless it says
+/// another, named by itself unless it says a name, and its callers obeyed unless it says
+/// otherwise. None, and the plane has none.
+#[test]
+fn a_data_planes_tracing_is_its_planes() {
+    let of = |tracing: &str| {
+        let spec = format!("  ingress: {{ httpPort: 80, httpsPort: 443 }}\n{tracing}");
+        plane(&web(1, &spec, ""), &own())
+            .map(|plane| plane.tracing.map(|tracing| *tracing))
+            .map_err(|error| error.to_string())
+    };
+    let one = |numerator, denominator| Fraction {
+        numerator,
+        denominator,
+    };
+    assert_eq!(of(""), Ok(None));
+    let collector = PlaneCollector {
+        group: String::new(),
+        kind: "Service".to_owned(),
+        name: "otel".to_owned(),
+        namespace: "edge".to_owned(),
+        port: Some(4317),
+        from: "edge".to_owned(),
+    };
+    assert_eq!(
+        of(
+            "  tracing: { provider: { backendRef: { name: otel, port: 4317 } }, samplingRate: { numerator: 5 } }\n"
+        ),
+        Ok(Some(PlaneTracing {
+            collector: collector.clone(),
+            service_name: "web.edge".to_owned(),
+            sampling_rate: one(5, 100),
+            parents: Parents::Obeyed(one(1, 1)),
+        }))
+    );
+    assert_eq!(
+        of(
+            "  tracing: { provider: { backendRef: { name: otel, namespace: monitoring, port: 4317 } }, samplingRate: { numerator: 0, denominator: 1 }, serviceName: shop, parentBasedSampling: { samplingRate: { numerator: 1, denominator: 3 } } }\n"
+        ),
+        Ok(Some(PlaneTracing {
+            collector: PlaneCollector {
+                namespace: "monitoring".to_owned(),
+                ..collector
+            },
+            service_name: "shop".to_owned(),
+            sampling_rate: one(0, 1),
+            parents: Parents::Obeyed(one(1, 3)),
+        }))
+    );
+    let more = |more: &str| {
+        of(&format!(
+            "  tracing: {{ provider: {{ backendRef: {{ name: otel, port: 4317 }} }}, {more} }}\n"
+        ))
+    };
+    let ignoring = more("samplingRate: { numerator: 1 }, parentBasedSampling: { mode: Disabled }");
+    assert_eq!(ignoring.unwrap().unwrap().parents, Parents::Ignored);
+    for (stated, why) in [
+        (
+            "samplingRate: { numerator: 101 }",
+            "samplingRate: 101/100 is not a share",
+        ),
+        (
+            "samplingRate: { numerator: -1 }",
+            "samplingRate: -1/100 is not a share",
+        ),
+        (
+            "samplingRate: { numerator: 0, denominator: 0 }",
+            "samplingRate: 0/0 is not a share",
+        ),
+        (
+            "samplingRate: { numerator: 1 }, parentBasedSampling: { samplingRate: { numerator: 2, denominator: 1 } }",
+            "parentBasedSampling.samplingRate: 2/1 is not a share",
+        ),
+        (
+            "samplingRate: { numerator: 1 }, parentBasedSampling: { mode: Perhaps }",
+            "parentBasedSampling.mode: `Perhaps` is not Enabled or Disabled",
+        ),
+    ] {
+        let said = format!("DataPlane edge/web: tracing.{why}");
+        assert_eq!(more(stated), Err(said));
+    }
+}
+
 /// A DataPlane's rate limiting is its plane's: its mode, the config's `off` for `Disabled`,
 /// its bound on keys, and its global limits, each the limits file's own; none, and the plane
 /// has none.

@@ -1,0 +1,1 @@
+the data plane traces nothing: Service monitoring/otel is another namespace's, and no ReferenceGrant there lets DataPlanes of edge reach it

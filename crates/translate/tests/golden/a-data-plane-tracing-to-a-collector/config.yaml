@@ -1,0 +1,22 @@
+listeners:
+  port-80:
+    address: "0.0.0.0:80"
+    protocol: http
+    proxy_protocol: off
+    forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }
+    request_id: generate
+routes:
+  - name: ingress/shop/api/api.example.com
+    listeners: [port-80]
+    hostnames: [{ name: api.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /v1 } }]
+        forward: { backends: [{ upstream: shop/api/8080, weight: 1 }] }
+upstreams:
+  shop/api/8080: { load_balancer: p2c, endpoints: { kubernetes: "api.shop.svc.cluster.local:8080" } }
+  monitoring/otel/otlp-grpc: { load_balancer: p2c, protocol: http2, endpoints: { kubernetes: "otel.monitoring.svc.cluster.local:otlp-grpc" } }
+tracing:
+  collector: monitoring/otel/otlp-grpc
+  service_name: web.edge
+  sampling_rate: { numerator: 5, denominator: 100 }
+  parents: { obeyed: { numerator: 1, denominator: 1 } }

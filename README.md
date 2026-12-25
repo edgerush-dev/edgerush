@@ -274,6 +274,7 @@ ingress_https_redirect_max_age: 30
 | `ip_family` | Optional: `ipv4`, the default, binds `0.0.0.0`; `ipv6` and `dual` bind `[::]`. |
 | `backend_authorities` | Optional: certificates in PEM trusted for a Service port spoken to over TLS (`appProtocol: kubernetes.io/wss`). |
 | `rate_limiting` | Optional: its `mode`, `off` or `local`, its `max_key_bytes`, and its `global` limits, each written as in a limits file. |
+| `tracing` | Optional: where the spans of sampled requests go and which are sampled: `collector` (a Service: `kind`, `name`, `namespace`, `port`, and `from`, the namespace a ReferenceGrant must let reach it), `service_name`, `sampling_rate` and `parents`, the last three as a config states them. |
 | `data_plane` | Optional: the data plane's own settings, as a config states them, written into every config. `own_service: edgerush.edge.svc.cluster.local` names the Service of the data plane's own pods, whose EndpointSlices say its zone. |
 
 The rest is chosen by flags:

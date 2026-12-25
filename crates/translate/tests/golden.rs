@@ -22,7 +22,7 @@
 //! ancestors it reaches, then each AuthPolicy's, each RoutePolicy's and each TrafficPolicy's,
 //! a line each; and, where the case says, `accepted.txt`, the version of each RateLimitPolicy
 //! that applies, a line each. The report's last lines are the hosts a claim of one API takes
-//! from the other's. And `events.txt`, what the control plane tells in Events of the objects
+//! from the other's, then why the data plane traces nothing though it is asked to. And `events.txt`, what the control plane tells in Events of the objects
 //! with no status to say it in, a line each (none otherwise). The data plane's settings are
 //! `tests/golden/plane.yaml`, unless the case has its own, and the control plane's system
 //! trusts no authority, unless the case has `system.pem`, the certificates it does; the
@@ -243,6 +243,12 @@ fn every_case_translates_to_its_config_and_report() {
             .chain(translation.tls.iter().map(ToString::to_string))
             .chain(translation.shadowed.iter().map(ToString::to_string))
             .chain(translation.taken.iter().map(ToString::to_string))
+            .chain(
+                translation
+                    .untraced
+                    .iter()
+                    .map(|why| format!("the data plane traces nothing: {why}")),
+            )
             .collect();
         let expected: Vec<String> = read(&case.join("report.txt"))
             .lines()

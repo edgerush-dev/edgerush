@@ -571,6 +571,9 @@ struct Serving {
     /// The DataPlane's global limits that the config handed on has on no route, which its
     /// `Served` says.
     handed_on_no_route: Vec<OnNoRoute>,
+    /// Why the config handed on traces nothing though its DataPlane asks it to, which its
+    /// `Served` says.
+    handed_untraced: Option<String>,
     /// The ports the config handed on binds.
     handed_ports: Option<BTreeMap<u16, Transports>>,
     /// The generation of the Gateway handed on, and when it was first.
@@ -640,6 +643,7 @@ impl Serving {
             handed_route_policies: None,
             handed_traffic_policies: None,
             handed_on_no_route: Vec::new(),
+            handed_untraced: None,
             handed_ports: None,
             handed_since: None,
             quiet: None,
@@ -1132,6 +1136,7 @@ async fn serve(
                     served
                         .handed_on_no_route
                         .clone_from(&translation.global_on_no_route);
+                    served.handed_untraced.clone_from(&translation.untraced);
                     if let Some(handed) = &served.handed_api {
                         let generation = handed.status.generation;
                         if served
@@ -1448,8 +1453,9 @@ fn ingress_class(name: &str) -> Object {
 }
 
 /// What `served`'s DataPlane's `Served` is to say (05 §1): true of the generation served
-/// where none is held back, naming each of its global limits on no route; false `HeldBack` of
-/// the one held back, once judged, saying why and which is served. Its own condition alone,
+/// where none is held back, naming each of its global limits on no route, and why it traces
+/// nothing where it is asked to; false `HeldBack` of the one held back, once judged, saying
+/// why and which is served. Its own condition alone,
 /// applied under the control plane's field manager, the operator's left to the operator.
 /// Nothing for the development harness, which has no DataPlane.
 fn want_served(served: &Serving) -> Option<Wanted> {
@@ -1473,13 +1479,19 @@ fn want_served(served: &Serving) -> Option<Wanted> {
         .iter()
         .map(|on| format!("; its global limit {on}"))
         .collect();
+    // As is a trace collector that cannot be used, which may be there later.
+    let untraced = served
+        .handed_untraced
+        .as_ref()
+        .map(|why| format!("; it traces nothing: {why}"))
+        .unwrap_or_default();
     let (generation, status, reason, message) = match (&served.wanted, &served.said_held) {
         (None, _) => (
             of.generation,
             "True",
             "Served",
             format!(
-                "generation {} is what its data planes are given{on_no_route}",
+                "generation {} is what its data planes are given{on_no_route}{untraced}",
                 of.generation
             ),
         ),

@@ -1854,6 +1854,153 @@ spec:
                   rule: self.type == 'LoadBalancer' || (!has(self.loadBalancerClass) && !has(self.loadBalancerSourceRanges))
                 - message: loadBalancerClass is fixed while the Service is a LoadBalancer
                   rule: oldSelf.type != 'LoadBalancer' || self.type != 'LoadBalancer' || (has(self.loadBalancerClass) == has(oldSelf.loadBalancerClass) && (!has(self.loadBalancerClass) || self.loadBalancerClass == oldSelf.loadBalancerClass))
+              tracing:
+                description: |-
+                  Tracing has every HTTP and gRPC request traced, its fields named as Gateway
+                  API's TelemetryPolicy (GEP-4768) names them: each goes to its backend with
+                  a traceparent header (W3C Trace Context), and the spans of those sampled
+                  are sent to a collector. Left out, no request is, and the header goes
+                  through as any other. A collector that cannot be used leaves the data
+                  plane serving, untraced, and is said in the DataPlane's Served condition;
+                  one that is slow or down costs its spans and holds up no request.
+                properties:
+                  parentBasedSampling:
+                    default:
+                      mode: Enabled
+                    description: |-
+                      ParentBasedSampling is what is made of a caller that says, in its
+                      request's traceparent, whether its trace is sampled. Any client can say
+                      so: where the data plane serves the internet, turn it off or give it a
+                      rate.
+                    properties:
+                      mode:
+                        default: Enabled
+                        description: |-
+                          Mode is Enabled to do as the caller says, or Disabled for
+                          samplingRate to decide for every request. The caller's trace goes on
+                          either way.
+                        enum:
+                        - Enabled
+                        - Disabled
+                        type: string
+                      samplingRate:
+                        description: |-
+                          SamplingRate is the share sampled of the requests whose callers
+                          sample their traces, which only Enabled takes; all of them unless
+                          said. Those whose callers do not are never sampled.
+                        properties:
+                          denominator:
+                            default: 100
+                            description: Denominator is out of how many.
+                            format: int32
+                            minimum: 1
+                            type: integer
+                          numerator:
+                            description: Numerator is how many.
+                            format: int32
+                            minimum: 0
+                            type: integer
+                        required:
+                        - numerator
+                        type: object
+                        x-kubernetes-validations:
+                        - message: numerator must be less than or equal to denominator
+                          rule: self.numerator <= self.denominator
+                    type: object
+                    x-kubernetes-validations:
+                    - message: samplingRate is for mode Enabled alone
+                      rule: self.mode == 'Enabled' || !has(self.samplingRate)
+                  provider:
+                    description: Provider is where the spans are sent.
+                    properties:
+                      backendRef:
+                        description: |-
+                          BackendRef is the collector: a Service and its port that takes
+                          OpenTelemetry's protocol over gRPC (OTLP, by custom on port 4317),
+                          reached as a GRPCRoute's backend is, its TLS a BackendTLSPolicy's.
+                          One in another namespace needs a ReferenceGrant there from
+                          DataPlanes of gateway.edgerush.dev.
+                        properties:
+                          group:
+                            default: ""
+                            description: Group is the referent's API group, empty for core.
+                            maxLength: 253
+                            pattern: ^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                            type: string
+                          kind:
+                            default: Service
+                            description: Kind is the referent's kind, Service unless said.
+                            maxLength: 63
+                            minLength: 1
+                            pattern: ^[a-zA-Z]([-a-zA-Z0-9]*[a-zA-Z0-9])?$
+                            type: string
+                          name:
+                            description: Name is the referent's name.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          namespace:
+                            description: |-
+                              Namespace is the referent's namespace, the DataPlane's left out;
+                              another needs a ReferenceGrant there.
+                            maxLength: 63
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
+                          port:
+                            description: Port is the Service's port, not its target port.
+                            format: int32
+                            maximum: 65535
+                            minimum: 1
+                            type: integer
+                        required:
+                        - name
+                        type: object
+                        x-kubernetes-validations:
+                        - message: Must have port for Service reference
+                          rule: '(size(self.group) == 0 && self.kind == ''Service'') ? has(self.port) : true'
+                    required:
+                    - backendRef
+                    type: object
+                  samplingRate:
+                    description: |-
+                      SamplingRate is the share sampled of the requests that come with no
+                      trace of their own; it must be given, a numerator of 0 for none. It
+                      decides for more than the data plane: a service behind it that does as
+                      its caller's traceparent says, as OpenTelemetry's SDKs do unless told
+                      otherwise, records the requests sampled here and no others, whatever
+                      its own rate.
+                    properties:
+                      denominator:
+                        default: 100
+                        description: Denominator is out of how many.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      numerator:
+                        description: Numerator is how many.
+                        format: int32
+                        minimum: 0
+                        type: integer
+                    required:
+                    - numerator
+                    type: object
+                    x-kubernetes-validations:
+                    - message: numerator must be less than or equal to denominator
+                      rule: self.numerator <= self.denominator
+                  serviceName:
+                    description: |-
+                      ServiceName is the name the data plane goes by in its traces,
+                      OpenTelemetry's service.name: its own name and namespace,
+                      `<name>.<namespace>`, unless said.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-zA-Z0-9_.:/-]+$
+                    type: string
+                required:
+                - provider
+                - samplingRate
+                type: object
             required:
             - controlPlaneRef
             type: object

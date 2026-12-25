@@ -100,6 +100,15 @@ pub struct DataPlaneSpec {
     /// DataPlane and lasts as long.
     #[serde(default = "default_data_plane_spec_service")]
     pub service: DataPlaneService,
+    /// Tracing has every HTTP and gRPC request traced, its fields named as Gateway
+    /// API's TelemetryPolicy (GEP-4768) names them: each goes to its backend with
+    /// a traceparent header (W3C Trace Context), and the spans of those sampled
+    /// are sent to a collector. Left out, no request is, and the header goes
+    /// through as any other. A collector that cannot be used leaves the data
+    /// plane serving, untraced, and is said in the DataPlane's Served condition;
+    /// one that is slow or down costs its spans and holds up no request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracing: Option<DataPlaneTracing>,
 }
 
 /// ControlPlaneRef names the ControlPlane that serves it.
@@ -1614,6 +1623,132 @@ pub struct DataPlaneService {
     pub r#type: String,
 }
 
+/// Tracing has every HTTP and gRPC request traced, its fields named as Gateway
+/// API's TelemetryPolicy (GEP-4768) names them: each goes to its backend with
+/// a traceparent header (W3C Trace Context), and the spans of those sampled
+/// are sent to a collector. Left out, no request is, and the header goes
+/// through as any other. A collector that cannot be used leaves the data
+/// plane serving, untraced, and is said in the DataPlane's Served condition;
+/// one that is slow or down costs its spans and holds up no request.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct DataPlaneTracing {
+    /// ParentBasedSampling is what is made of a caller that says, in its
+    /// request's traceparent, whether its trace is sampled. Any client can say
+    /// so: where the data plane serves the internet, turn it off or give it a
+    /// rate.
+    #[serde(rename = "parentBasedSampling")]
+    #[serde(default = "default_data_plane_tracing_parent_based_sampling")]
+    pub parent_based_sampling: DataPlaneTracingParentBasedSampling,
+    /// Provider is where the spans are sent.
+    #[serde(default)]
+    pub provider: DataPlaneTracingProvider,
+    /// SamplingRate is the share sampled of the requests that come with no
+    /// trace of their own; it must be given, a numerator of 0 for none. It
+    /// decides for more than the data plane: a service behind it that does as
+    /// its caller's traceparent says, as OpenTelemetry's SDKs do unless told
+    /// otherwise, records the requests sampled here and no others, whatever
+    /// its own rate.
+    #[serde(rename = "samplingRate")]
+    #[serde(default)]
+    pub sampling_rate: DataPlaneTracingSamplingRate,
+    /// ServiceName is the name the data plane goes by in its traces,
+    /// OpenTelemetry's service.name: its own name and namespace,
+    /// `<name>.<namespace>`, unless said.
+    #[serde(rename = "serviceName")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_name: Option<String>,
+}
+
+/// ParentBasedSampling is what is made of a caller that says, in its
+/// request's traceparent, whether its trace is sampled. Any client can say
+/// so: where the data plane serves the internet, turn it off or give it a
+/// rate.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct DataPlaneTracingParentBasedSampling {
+    /// Mode is Enabled to do as the caller says, or Disabled for
+    /// samplingRate to decide for every request. The caller's trace goes on
+    /// either way.
+    ///
+    /// The schema's values: `Enabled`, `Disabled`. Another is read as it is.
+    #[serde(default = "default_data_plane_tracing_parent_based_sampling_mode")]
+    pub mode: String,
+    /// SamplingRate is the share sampled of the requests whose callers
+    /// sample their traces, which only Enabled takes; all of them unless
+    /// said. Those whose callers do not are never sampled.
+    #[serde(rename = "samplingRate")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_rate: Option<DataPlaneTracingParentBasedSamplingSamplingRate>,
+}
+
+/// SamplingRate is the share sampled of the requests whose callers
+/// sample their traces, which only Enabled takes; all of them unless
+/// said. Those whose callers do not are never sampled.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct DataPlaneTracingParentBasedSamplingSamplingRate {
+    /// Denominator is out of how many.
+    #[serde(
+        default = "default_data_plane_tracing_parent_based_sampling_sampling_rate_denominator"
+    )]
+    pub denominator: i32,
+    /// Numerator is how many.
+    #[serde(default)]
+    pub numerator: i32,
+}
+
+/// Provider is where the spans are sent.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct DataPlaneTracingProvider {
+    /// BackendRef is the collector: a Service and its port that takes
+    /// OpenTelemetry's protocol over gRPC (OTLP, by custom on port 4317),
+    /// reached as a GRPCRoute's backend is, its TLS a BackendTLSPolicy's.
+    /// One in another namespace needs a ReferenceGrant there from
+    /// DataPlanes of gateway.edgerush.dev.
+    #[serde(rename = "backendRef")]
+    #[serde(default)]
+    pub backend_ref: DataPlaneTracingProviderBackendRef,
+}
+
+/// BackendRef is the collector: a Service and its port that takes
+/// OpenTelemetry's protocol over gRPC (OTLP, by custom on port 4317),
+/// reached as a GRPCRoute's backend is, its TLS a BackendTLSPolicy's.
+/// One in another namespace needs a ReferenceGrant there from
+/// DataPlanes of gateway.edgerush.dev.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct DataPlaneTracingProviderBackendRef {
+    /// Group is the referent's API group, empty for core.
+    #[serde(default = "default_data_plane_tracing_provider_backend_ref_group")]
+    pub group: String,
+    /// Kind is the referent's kind, Service unless said.
+    #[serde(default = "default_data_plane_tracing_provider_backend_ref_kind")]
+    pub kind: String,
+    /// Name is the referent's name.
+    #[serde(default)]
+    pub name: String,
+    /// Namespace is the referent's namespace, the DataPlane's left out;
+    /// another needs a ReferenceGrant there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// Port is the Service's port, not its target port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<i32>,
+}
+
+/// SamplingRate is the share sampled of the requests that come with no
+/// trace of their own; it must be given, a numerator of 0 for none. It
+/// decides for more than the data plane: a service behind it that does as
+/// its caller's traceparent says, as OpenTelemetry's SDKs do unless told
+/// otherwise, records the requests sampled here and no others, whatever
+/// its own rate.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct DataPlaneTracingSamplingRate {
+    /// Denominator is out of how many.
+    #[serde(default = "default_data_plane_tracing_sampling_rate_denominator")]
+    pub denominator: i32,
+    /// Numerator is how many.
+    #[serde(default)]
+    pub numerator: i32,
+}
+
 /// Status is what the operator and the control plane report of it.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct DataPlaneStatus {
@@ -1765,6 +1900,42 @@ fn default_data_plane_replicas_min() -> i32 {
 #[rustfmt::skip]
 fn default_data_plane_service_type() -> String {
     String::from("LoadBalancer")
+}
+
+/// The schema's default.
+#[rustfmt::skip]
+fn default_data_plane_tracing_parent_based_sampling() -> DataPlaneTracingParentBasedSampling {
+    DataPlaneTracingParentBasedSampling { mode: String::from("Enabled"), ..Default::default() }
+}
+
+/// The schema's default.
+#[rustfmt::skip]
+fn default_data_plane_tracing_parent_based_sampling_mode() -> String {
+    String::from("Enabled")
+}
+
+/// The schema's default.
+#[rustfmt::skip]
+fn default_data_plane_tracing_parent_based_sampling_sampling_rate_denominator() -> i32 {
+    100
+}
+
+/// The schema's default.
+#[rustfmt::skip]
+fn default_data_plane_tracing_provider_backend_ref_group() -> String {
+    String::from("")
+}
+
+/// The schema's default.
+#[rustfmt::skip]
+fn default_data_plane_tracing_provider_backend_ref_kind() -> String {
+    String::from("Service")
+}
+
+/// The schema's default.
+#[rustfmt::skip]
+fn default_data_plane_tracing_sampling_rate_denominator() -> i32 {
+    100
 }
 
 impl k8s_openapi::Resource for DataPlane {

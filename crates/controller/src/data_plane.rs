@@ -20,22 +20,22 @@
 //! waits, its last accepted served meanwhile.
 
 use edgerush_config::{
-    AccessLog, Certificate, Forwarding, Http3, ListenerProxyProtocol, PathParameters,
-    RateLimitHealthCheck, RateLimitService, RateLimitServiceTls, RateLimitSynchronous, RequestId,
-    WhenUnreachable,
+    AccessLog, Certificate, Forwarding, Fraction, Http3, ListenerProxyProtocol, Parents,
+    PathParameters, RateLimitHealthCheck, RateLimitService, RateLimitServiceTls,
+    RateLimitSynchronous, RequestId, Share, WhenUnreachable,
 };
 use edgerush_kubernetes::{ApiServer, Scope};
 use edgerush_planes::data_plane::{
     DataPlane, DataPlanePorts, DataPlaneRateLimiting, DataPlaneRateLimitingSynchronous,
-    DataPlaneResources,
+    DataPlaneResources, DataPlaneTracing,
 };
 use edgerush_planes::objects::ratelimit::{RATELIMIT_PORT, ratelimit_name};
 use edgerush_planes::objects::{
     ProxyService, data_plane_id, identity_secret, key_secret_secret, proxy_name, spiffe_id,
 };
 use edgerush_translate::{
-    GatewayName, IpFamily, Plane, PlaneRateLimitMode, PlaneRateLimiting, PortSettings,
-    data_plane_limit,
+    GatewayName, IpFamily, Plane, PlaneCollector, PlaneRateLimitMode, PlaneRateLimiting,
+    PlaneTracing, PortSettings, data_plane_limit,
 };
 
 use crate::across::{Across, follow_across, watch_parts};
@@ -575,6 +575,12 @@ pub fn plane(data_plane: &DataPlane, own: &Own) -> Result<Plane, Unusable> {
         limiting.max_key_bytes = default_max_key_bytes(spec.resources.as_ref())
             .map_err(|(field, why)| unusable(format!("resources.{field}"), why))?;
     }
+    let tracing = spec
+        .tracing
+        .as_ref()
+        .map(|asked| tracing(asked, &namespace, &name).map(Box::new))
+        .transpose()
+        .map_err(|(field, why)| unusable(format!("tracing.{field}"), why))?;
     let ingress = spec.ingress.as_ref();
     let (http_port, https_port) = match ingress {
         Some(ingress) => {
@@ -639,6 +645,75 @@ pub fn plane(data_plane: &DataPlane, own: &Own) -> Result<Plane, Unusable> {
             ..edgerush_config::DataPlane::default()
         },
         rate_limiting,
+        tracing,
+    })
+}
+
+/// How the data plane `name` of `namespace` traces its requests, as `asked` states it; or the
+/// field, below `tracing`, and why it cannot be.
+fn tracing(
+    asked: &DataPlaneTracing,
+    namespace: &str,
+    name: &str,
+) -> Result<PlaneTracing, (String, String)> {
+    let share = |field: &str, numerator: i32, denominator: i32| {
+        let fraction =
+            number(numerator, 0)
+                .zip(number(denominator, 1))
+                .map(|(numerator, denominator)| Fraction {
+                    numerator,
+                    denominator,
+                });
+        fraction
+            .filter(|fraction| Share::of(*fraction).is_some())
+            .ok_or_else(|| {
+                (
+                    field.to_owned(),
+                    format!("{numerator}/{denominator} is not a share"),
+                )
+            })
+    };
+    let rate = &asked.sampling_rate;
+    let callers = &asked.parent_based_sampling;
+    let parents = match callers.mode.as_str() {
+        "Enabled" => Parents::Obeyed(match &callers.sampling_rate {
+            Some(rate) => share(
+                "parentBasedSampling.samplingRate",
+                rate.numerator,
+                rate.denominator,
+            )?,
+            None => Fraction {
+                numerator: 1,
+                denominator: 1,
+            },
+        }),
+        "Disabled" => Parents::Ignored,
+        other => {
+            return Err((
+                "parentBasedSampling.mode".to_owned(),
+                format!("`{other}` is not Enabled or Disabled"),
+            ));
+        }
+    };
+    let backend = &asked.provider.backend_ref;
+    Ok(PlaneTracing {
+        collector: PlaneCollector {
+            group: backend.group.clone(),
+            kind: backend.kind.clone(),
+            name: backend.name.clone(),
+            namespace: backend
+                .namespace
+                .clone()
+                .unwrap_or_else(|| namespace.to_owned()),
+            port: backend.port,
+            from: namespace.to_owned(),
+        },
+        service_name: asked
+            .service_name
+            .clone()
+            .unwrap_or_else(|| format!("{name}.{namespace}")),
+        sampling_rate: share("samplingRate", rate.numerator, rate.denominator)?,
+        parents,
     })
 }
 

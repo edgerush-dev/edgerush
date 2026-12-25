@@ -83,6 +83,7 @@ mod route_policy;
 pub mod status;
 mod tcp_route;
 mod tls_route;
+mod tracing;
 mod traffic_policy;
 mod udp_route;
 
@@ -106,6 +107,7 @@ pub use status::{
     ListenerStatus, ParentStatus, PolicyStatus, RoutePolicyStatus, RouteStatus,
     TrafficPolicyStatus,
 };
+pub use tracing::{PlaneCollector, PlaneTracing};
 pub use traffic_policy::traffic_policy_refused_alone;
 
 /// The controller an IngressClass names to be served by EdgeRush (02 §2).
@@ -188,6 +190,10 @@ pub struct Plane {
     /// are. None, and its configs have no rate limiting and no limits.
     #[serde(default)]
     pub rate_limiting: Option<PlaneRateLimiting>,
+    /// How the data plane traces its requests ([05 §1](../../../docs/05-operator.md)). None,
+    /// and its configs trace none.
+    #[serde(default)]
+    pub tracing: Option<Box<PlaneTracing>>,
 }
 
 /// How a data plane enforces its rate limits, and its global limits: a DataPlane's
@@ -543,6 +549,9 @@ pub struct Translation {
     /// on no route, as no rule asks for that authentication: what its `Served` condition says
     /// beside what is served (05 §1).
     pub global_on_no_route: Vec<OnNoRoute>,
+    /// Why the data plane traces nothing though its settings ask it to: its collector cannot
+    /// be used. What its DataPlane's `Served` condition says too (05 §1).
+    pub untraced: Option<String>,
 }
 
 impl Problem {
@@ -2415,6 +2424,19 @@ fn translated(
     // The external services of the AuthPolicies applied, beside the routes' backends: a
     // Service's port a route reaches too is one upstream, made the same way (04 §4).
     upstreams.extend(auth.upstreams());
+    // And the collector its requests' spans go to. One that cannot be used leaves the config
+    // tracing nothing, and is said: traffic does not wait on what watches it (05 §1).
+    let mut untraced = None;
+    let mut tracing = None;
+    if let Some(asked) = &plane.tracing {
+        match tracing::traced(asked, plane, cluster, &policies, &unprotected) {
+            Ok((traced, upstream)) => {
+                upstreams.extend([upstream]);
+                tracing = Some(traced);
+            }
+            Err(why) => untraced = Some(why),
+        }
+    }
     // Every limit is named on the rules it applies to, the DataPlane's own included, so the
     // limits' `global` is empty (07 §2).
     let limits = (!rate_limits.limits.is_empty()).then(|| Limits {
@@ -2434,6 +2456,7 @@ fn translated(
             &plane.system_authorities,
         )
     };
+    config.tracing = tracing;
     config.issuers = auth.issuers();
     (config.api_keys, config.users) = auth.sets(&mut report);
     config.tls_routes = passthrough;
@@ -2589,6 +2612,7 @@ fn translated(
         traffic_policy_statuses,
         taken,
         global_on_no_route: rate_limits.global_on_no_route(),
+        untraced,
         rate_limit_policies: rate_limits.accepted,
     }
 }

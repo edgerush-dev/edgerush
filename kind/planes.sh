@@ -12,7 +12,8 @@
 #   - a ControlPlane and DataPlanes of each kind (Ingress, Gateway API, both) are admitted,
 #     and so is every golden case's resource of crates/planes, and DataPlanes limiting
 #     locally under a limit of each model and limits of no key, with rate limiting disabled, synchronously, and
-#     asynchronously of every default and of each setting; a ControlPlane's rate-limiting
+#     asynchronously of every default and of each setting, and one traced, of every default
+#     and of every field; a ControlPlane's rate-limiting
 #     service of every default, which are three pods, 256 shards and two copies, of every
 #     field, and, dropped, declared again of other shards; and RateLimitPolicies on each
 #     level, whole and by section, of limits, of ignore alone, of both, of either beside
@@ -43,7 +44,9 @@
 #     Gateway beside a gateway or ingress of its own; a Gateway-first entry holding
 #     ingress, or two entries of one class; a key fetch's host in upper case, of a port,
 #     its wildcard not leftmost or alone, a host twice or more than 64, or plain http of a
-#     value other than Allow; rate limiting of a mode the DataPlane does not
+#     value other than Allow; tracing of no rate, of one over all, of callers' traces at a
+#     rate over all or at any while they are ignored, or to a Service of no port; rate
+#     limiting of a mode the DataPlane does not
 #     take or of none, a bound on keys with it disabled or that, with half as much again,
 #     its memory limit cannot hold (by an admission policy), a request of a resource above
 #     its limit of it, however each is written (by another), a resource but cpu, memory
@@ -266,6 +269,24 @@ refused "a ControlPlane selecting without a selector" "selector must be given" "
 refused "a ControlPlane of its own namespace with a selector" "selector must be given" "$(control_plane payments 'spec: { watch: { namespaces: { selector: { matchLabels: { a: b } } } } }')"
 refused "a ControlPlane of no replicas" "spec.replicas" "$(control_plane payments 'spec: { replicas: 0 }')"
 refused "a ControlPlane's authority naming no Secret" "spec.authority.secretRef" "$(control_plane payments 'spec: { authority: {} }')"
+
+# A DataPlane's tracing: `tracing <fields>`, a DataPlane tracing to a collector with them.
+tracing() {
+    data_plane public "  ingress: { httpPort: 80, httpsPort: 443 }
+  tracing: { provider: { backendRef: { name: otel, port: 4317 } }, $1 }"
+}
+admitted "tracing of every default" "$(tracing 'samplingRate: { numerator: 5 }')"
+defaults=$(k apply --dry-run=server -o jsonpath='{.spec.tracing}' -f - <<<"$(tracing 'samplingRate: { numerator: 5 }')")
+expected='{"parentBasedSampling":{"mode":"Enabled"},"provider":{"backendRef":{"group":"","kind":"Service","name":"otel","port":4317}},"samplingRate":{"denominator":100,"numerator":5}}'
+[ "$defaults" = "$expected" ] || fail "tracing left to its defaults is $defaults"
+pass "tracing left to its defaults does as callers say, a rate out of 100"
+admitted "tracing of every field" "$(tracing 'samplingRate: { numerator: 0, denominator: 1 }, serviceName: shop.web, parentBasedSampling: { mode: Enabled, samplingRate: { numerator: 1, denominator: 3 } }')"
+refused "tracing with no rate" "spec.tracing.samplingRate" "$(tracing 'serviceName: shop')"
+refused "tracing of a rate over all" "less than or equal to denominator" "$(tracing 'samplingRate: { numerator: 101 }')"
+refused "tracing of callers' traces over all" "less than or equal to denominator" "$(tracing 'samplingRate: { numerator: 1 }, parentBasedSampling: { samplingRate: { numerator: 2, denominator: 1 } }')"
+refused "tracing callers' traces at a rate, with callers ignored" "for mode Enabled alone" "$(tracing 'samplingRate: { numerator: 1 }, parentBasedSampling: { mode: Disabled, samplingRate: { numerator: 1 } }')"
+refused "tracing to a Service of no port" "Must have port" "$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }
+  tracing: { provider: { backendRef: { name: otel } }, samplingRate: { numerator: 1 } }')"
 
 # A ControlPlane's rate-limiting service: `serving <service>`, a ControlPlane declaring it.
 serving() { control_plane payments "spec: { rateLimiting: { service: $1 } }"; }
