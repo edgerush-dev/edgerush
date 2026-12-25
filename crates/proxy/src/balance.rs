@@ -290,7 +290,8 @@ fn too_few(serving: usize, endpoints: usize) -> bool {
     serving * 2 < endpoints
 }
 
-/// Why a client is not kept on the endpoint it is pinned to.
+/// Why a client is not kept on the endpoint it is pinned to, or a key's request is not sent
+/// to the key's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unkept {
     /// It does not serve.
@@ -324,6 +325,57 @@ pub fn kept(candidates: &impl Candidates, at: usize) -> Result<(), Unkept> {
     } else {
         Err(Unkept::Full)
     }
+}
+
+/// A key's endpoint, `scores` saying how each scores for it, by position
+/// ([`crate::hashing`]): of those a balancer could take, by health, room and what was tried,
+/// the highest, whatever its zone; and, where that is not the highest of all, its own, why
+/// not. `None` only if there are no endpoints, or none that health allows has room.
+///
+/// While health is ignored one set aside, which nothing connects to, is still passed over
+/// for one that is not, as [`kept`] has it: its keys would otherwise all be failed for as
+/// long as most of the upstream is down, where a draw fails each request only at times.
+///
+/// Every endpoint is scored, and one looked at, where that one may be taken; each is looked
+/// at only where it may not. An endpoint whose score ties another's is another address of
+/// the same pod, and the first is taken.
+pub fn hashed(
+    candidates: &impl Candidates,
+    tried: &Tried,
+    scores: impl Iterator<Item = u64> + Clone,
+) -> Option<(usize, Option<Unkept>)> {
+    let endpoints = candidates.count();
+    let scored = || scores.clone().take(endpoints).enumerate();
+    let highest = |may: &dyn Fn(usize) -> bool| {
+        scored()
+            .filter(|&(at, _)| may(at))
+            .reduce(|best, next| if next.1 > best.1 { next } else { best })
+    };
+    let (own, _) = scored().reduce(|best, next| if next.1 > best.1 { next } else { best })?;
+    let (serves, has_room) = (candidates.serves(own), candidates.has_room(own));
+    if serves && has_room && !tried.contains(own) {
+        return Some((own, None));
+    }
+    let rule = Rule::of(candidates, tried);
+    let allows = |at| rule.allows(candidates, tried, at);
+    let (at, score) =
+        highest(&|at| allows(at) && !candidates.set_aside(at)).or_else(|| highest(&allows))?;
+    for (above, _) in scored().filter(|&(_, scored)| scored > score) {
+        if !candidates.has_room(above) {
+            candidates.passed_over(above);
+        }
+    }
+    let why = if at == own {
+        None
+    } else if !serves {
+        Some(Unkept::NotServing)
+    } else if !has_room {
+        Some(Unkept::Full)
+    } else {
+        // A retry's: a try went there.
+        None
+    };
+    Some((at, why))
 }
 
 /// What a pick found of an endpoint it looked at.
@@ -1322,7 +1374,62 @@ mod tests {
         assert_eq!(picks[..4], [50, 0, 50, 0], "{picks:?}");
     }
 
+    /// A key's endpoint is the highest of those that may be taken, and why it is not its own
+    /// is said: its own not serving before its being full, and nothing of one already tried.
+    #[test]
+    fn a_key_goes_to_the_highest_that_may_be_taken() {
+        let scores = || [10_u64, 40, 30, 20].into_iter();
+        let pick = |endpoints: &Endpoints, at: &[usize]| hashed(endpoints, &tried(at), scores());
+        let mut four = Endpoints::serving(4);
+        four.in_flight[1] = 90;
+        assert_eq!(pick(&four, &[]), Some((1, None)), "however busy");
+        assert_eq!(pick(&four, &[1]), Some((2, None)));
+        assert_eq!(pick(&four, &[1, 2]), Some((3, None)));
+        assert_eq!(pick(&four, &[0, 1, 2, 3]), Some((1, None)), "all tried");
+        four.room[1] = false;
+        assert_eq!(pick(&four, &[]), Some((2, Some(Unkept::Full))));
+        four.serves[2] = false;
+        assert_eq!(pick(&four, &[]), Some((3, Some(Unkept::Full))));
+        four.serves[1] = false;
+        assert_eq!(pick(&four, &[]), Some((3, Some(Unkept::NotServing))));
+        assert_eq!(pick(&Endpoints::with_room(&[false; 4]), &[]), None);
+        assert_eq!(hashed(&Endpoints::serving(0), &tried(&[]), scores()), None);
+        // Two addresses of one pod.
+        let both = hashed(&Endpoints::serving(3), &tried(&[]), [5, 9, 9].into_iter());
+        assert_eq!(both, Some((1, None)));
+    }
+
+    /// While most are out, a key's own is taken whatever its checks say, but one set aside
+    /// only if every one that may be taken is.
+    #[test]
+    fn a_key_is_not_sent_to_one_set_aside_while_health_is_ignored() {
+        let failing = |serves: &[bool], aside: &[bool]| Aside {
+            endpoints: Endpoints::with_health(serves),
+            aside: aside.to_vec(),
+        };
+        let pick = |endpoints: &Aside| hashed(endpoints, &tried(&[]), [30_u64, 20, 10].into_iter());
+        let most_fail = failing(&[false, false, true], &[false; 3]);
+        assert_eq!(pick(&most_fail), Some((0, None)));
+        let first_aside = failing(&[false, false, true], &[true, false, false]);
+        assert_eq!(pick(&first_aside), Some((1, Some(Unkept::NotServing))));
+        let all_aside = failing(&[true; 3], &[true; 3]);
+        assert_eq!(pick(&all_aside), Some((0, None)));
+    }
+
     proptest! {
+        /// A key's pick is the highest score among those the reference may take.
+        #[test]
+        fn a_key_goes_where_the_reference_would_send_it(
+            (endpoints, already) in endpoints(),
+            scores in proptest::collection::vec(any::<u64>(), 10),
+        ) {
+            let expected = may_take(&endpoints, &already)
+                .into_iter()
+                .max_by_key(|&at| scores[at]);
+            let picked = hashed(&endpoints, &tried(&already), scores.iter().copied());
+            prop_assert_eq!(picked.map(|(at, _)| at), expected);
+        }
+
         /// A pick that keeps to the zone takes one of its endpoints that serve with room,
         /// untried; one that does not keeps to nothing, as its zone is fewer than half
         /// serving with room, or tried.

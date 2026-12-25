@@ -121,6 +121,19 @@ fn parse_name(name: &str) -> Result<Box<[u8]>, QueryPredicateError> {
     Ok(name.as_bytes().into())
 }
 
+/// The decoded value of `query`'s first parameter whose decoded name is `name`, found as a
+/// predicate on it finds it: none if there is none, or its value's percent-encoding is
+/// malformed. Allocates only to decode a value that has encoding in it.
+#[must_use]
+pub fn first<'q>(query: &'q str, name: &[u8]) -> Option<Cow<'q, [u8]>> {
+    let (_, value) = pairs(query).find(|(named, _)| decoded_equals(named, name) == Some(true))?;
+    if value.iter().any(|byte| matches!(byte, b'%' | b'+')) {
+        decoded(value).collect::<Option<Vec<u8>>>().map(Cow::Owned)
+    } else {
+        Some(Cow::Borrowed(value))
+    }
+}
+
 /// The raw (name, value) pairs of a query string. A pair without `=` has an empty value;
 /// empty pieces between `&`s are not pairs.
 fn pairs(query: &str) -> impl Iterator<Item = (&[u8], &[u8])> {
@@ -236,6 +249,18 @@ mod tests {
 
     fn regex(name: &str, pattern: &str) -> QueryPredicate {
         QueryPredicate::regex(name, pattern).unwrap()
+    }
+
+    /// The value a predicate on the parameter would judge: the first of its name, decoded.
+    #[test]
+    fn the_first_value_is_the_one_a_predicate_sees() {
+        let first = |query| first(query, b"room").map(Cow::into_owned);
+        assert_eq!(first("a=1&room=42&room=43").as_deref(), Some(&b"42"[..]));
+        assert_eq!(first("r%6Fom=a+b%26").as_deref(), Some(&b"a b&"[..]));
+        assert_eq!(first("room").as_deref(), Some(&b""[..]));
+        for absent in ["", "Room=1", "rooms=1", "room=%4", "room=%zz&room=1"] {
+            assert_eq!(first(absent), None, "{absent}");
+        }
     }
 
     #[test]
@@ -456,6 +481,18 @@ mod tests {
                 });
             (Just(rule), written)
         })
+    }
+
+    proptest! {
+        /// The first value is the reference's.
+        #[test]
+        fn the_first_value_is_the_references(query in query(), name in prop::sample::select(vec!["a", "b", "ab", "a b"])) {
+            let expected = reference::query_parameters(&query)
+                .into_iter()
+                .find(|(named, _)| named == name.as_bytes())
+                .and_then(|(_, value)| value);
+            prop_assert_eq!(first(&query, name.as_bytes()).map(Cow::into_owned), expected);
+        }
     }
 
     proptest! {

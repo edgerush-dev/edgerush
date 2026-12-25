@@ -8,6 +8,7 @@ use super::{
 use crate::access_log::{Logs, Sink};
 use crate::downstream::h3::listener as h3_listener;
 use crate::egress::{Denied, Refusal};
+use crate::hashing::Hashing;
 use crate::metrics::{AcceptPause, Metrics};
 use crate::persistence::{Persisting, Pin};
 use crate::routed::Routed;
@@ -16,7 +17,7 @@ use crate::upstream::balancing::Carry;
 use crate::upstream::destination::{Aside, Destinations, Keys, Listed, Retiring, ReuseIdentity};
 use crate::upstream::secure::{Secure, Stores};
 use arc_swap::ArcSwap;
-use edgerush_config::{Compiled, CompiledRateLimiting, MOST_LISTENERS};
+use edgerush_config::{Compiled, CompiledRateLimiting, CompiledUpstream, MOST_LISTENERS};
 use edgerush_discovery::{Endpoints, SERVICE_NAME_LABEL, Transport, pods_of, zone_of};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -141,8 +142,8 @@ struct Endpointed {
     /// How many of those, first, are its zone's, to be preferred (03 §6): as many as there
     /// are when none is.
     zoned: Vec<usize>,
-    /// How a cookie names each kept endpoint of an upstream with session persistence: none
-    /// for one without.
+    /// What names each kept endpoint of an upstream with session persistence, for its
+    /// cookies, or with a consistent hash, for its keys: none for one with neither.
     pins: Vec<Vec<Pin>>,
     refused: Vec<Vec<(SocketAddr, Refusal)>>,
 }
@@ -158,8 +159,8 @@ struct Gathered<'a> {
     preferred: usize,
     /// Whether they are checked against what is refused.
     checked: bool,
-    /// The UID of the pod at each address that is one, for an upstream with session
-    /// persistence.
+    /// The UID of the pod at each address that is one, for an upstream whose endpoints are
+    /// named ([`Endpointed::pins`]).
     pods: BTreeMap<SocketAddr, &'a str>,
 }
 
@@ -258,6 +259,8 @@ fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
                     if !endpoints.ready().is_empty() {
                         addresses.extend(endpoints.terminating());
                     }
+                }
+                if names_endpoints(upstream) {
                     pods = pods_of(service, slices, transport);
                 }
                 Gathered {
@@ -322,14 +325,21 @@ fn resolved(config: &Compiled, found: Found<'_>) -> Endpointed {
             Some(uid) => Pin::of_pod(uid),
             None => Pin::of_address(*address),
         };
-        endpointed.pins.push(match upstream.session_persistence {
-            Some(_) => kept.iter().map(pin).collect(),
-            None => Vec::new(),
+        endpointed.pins.push(if names_endpoints(upstream) {
+            kept.iter().map(pin).collect()
+        } else {
+            Vec::new()
         });
         endpointed.kept.push(kept);
         endpointed.refused.push(refused);
     }
     endpointed
+}
+
+/// Whether what names each endpoint of `upstream` is worked out: for its clients' cookies or
+/// its requests' keys.
+fn names_endpoints(upstream: &CompiledUpstream) -> bool {
+    upstream.session_persistence.is_some() || upstream.consistent_hash.is_some()
 }
 
 /// The addresses `next` refuses that `previous` did not, by upstream name: those to be
@@ -505,10 +515,19 @@ impl Snapshot {
         let persisting = config
             .upstreams()
             .iter()
-            .zip(pins)
+            .zip(&pins)
             .map(|(upstream, pins)| {
                 let persistence = upstream.session_persistence.as_ref()?;
-                Some(Arc::new(Persisting::new(persistence, pins)))
+                Some(Arc::new(Persisting::new(persistence, pins.clone())))
+            })
+            .collect();
+        let hashing = config
+            .upstreams()
+            .iter()
+            .zip(pins)
+            .map(|(upstream, pins)| {
+                let source = upstream.consistent_hash.clone()?;
+                Some(Arc::new(Hashing::new(source, pins)))
             })
             .collect();
         let carried = previous.map_or_else(
@@ -533,6 +552,7 @@ impl Snapshot {
             upstream_slots,
             protected,
             persisting,
+            hashing,
             pods,
             limit_slots,
             carried,
@@ -1360,6 +1380,15 @@ impl Proxy {
             })
             .collect();
         scrape.push_str(&self.metrics.render_persisting(&persisting));
+        let hashing: Vec<(&str, usize)> = snapshot
+            .config
+            .upstreams()
+            .iter()
+            .zip(&snapshot.upstream_slots)
+            .filter(|(upstream, _)| upstream.consistent_hash.is_some())
+            .map(|(upstream, slot)| (upstream.name.as_str(), *slot))
+            .collect();
+        scrape.push_str(&self.metrics.render_hashing(&hashing));
         // Only a config that enforces limits shows them.
         let max_key_bytes = snapshot
             .config

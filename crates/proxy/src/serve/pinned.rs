@@ -5,6 +5,7 @@
 use super::{Body, Snapshot};
 use crate::balance::{Tried, Unkept};
 use crate::downstream::h1::connection::Answered;
+use crate::hashing::Keyed;
 use crate::metrics::{Answer, Persisted, UpstreamCounters};
 use crate::persistence::{Persisting, Pins};
 use crate::upstream::balancing::{self, InFlight, Unpicked};
@@ -104,17 +105,19 @@ impl Pinning {
 pub(super) type Chosen = (usize, Option<InFlight>, bool);
 
 /// The endpoint `balance` takes among `destinations`, the first `zoned` of them its zone's:
-/// the one a request's client is pinned to, `pinning`, while it is kept there, and
-/// otherwise the balancer's pick. Only looked at, where `later`, and not taken.
+/// the one a request's client is pinned to, `pinning`, while it is kept there, otherwise its
+/// key's, if it is `keyed`, as GEP-1619 has the two together, and otherwise the balancer's
+/// pick. Only looked at, where `later`, and not taken.
 pub(super) fn choose(
     balance: &balancing::Upstream,
     destinations: &[Arc<ReuseIdentity>],
     zoned: usize,
     later: bool,
     pinning: Option<&mut Pinning>,
+    keyed: Option<&Keyed>,
 ) -> Result<Chosen, Unpicked> {
     let Some(pinning) = pinning else {
-        return balanced(balance, destinations, zoned, later);
+        return balanced(balance, destinations, zoned, later, keyed);
     };
     pinning.moved = match pinning.persisting.find(&pinning.pins) {
         None if pinning.pins.is_empty() => Persisted::New,
@@ -128,23 +131,24 @@ pub(super) fn choose(
             Err(Unkept::NotServing) => Persisted::NotServing,
         },
     };
-    let (at, counted, passed_over) = balanced(balance, destinations, zoned, later)?;
+    let (at, counted, passed_over) = balanced(balance, destinations, zoned, later, keyed)?;
     pinning.at.set(at);
     Ok((at, counted, passed_over || pinning.moved == Persisted::Full))
 }
 
-/// The balancer's pick, for a request nothing pins.
+/// Its key's endpoint or the balancer's pick, for a request nothing pins.
 fn balanced(
     balance: &balancing::Upstream,
     destinations: &[Arc<ReuseIdentity>],
     zoned: usize,
     later: bool,
+    keyed: Option<&Keyed>,
 ) -> Result<Chosen, Unpicked> {
     Ok(if later {
-        let looked = balance.look(destinations, zoned, &Tried::default())?;
+        let looked = balance.look_for(keyed, destinations, zoned, &Tried::default())?;
         (looked.at, None, looked.passed_over)
     } else {
-        let picked = balance.pick(destinations, zoned, &Tried::default())?;
+        let picked = balance.pick_for(keyed, destinations, zoned, &Tried::default())?;
         (picked.at, Some(picked.counted), picked.passed_over)
     })
 }

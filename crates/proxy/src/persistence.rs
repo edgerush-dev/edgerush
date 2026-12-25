@@ -54,6 +54,11 @@ impl Pin {
         Self(u64::from_be_bytes([a, b, c, d, e, f, g, h]))
     }
 
+    /// The hash it is.
+    pub(crate) fn bits(self) -> u64 {
+        self.0
+    }
+
     /// As the cookie has it.
     fn written(self) -> [u8; Self::LEN] {
         let mut digits = [0; Self::LEN];

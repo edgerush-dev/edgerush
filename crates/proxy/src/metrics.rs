@@ -16,6 +16,7 @@ use crate::client_name::CertificateRefusal;
 use crate::downstream::h1::codec::RequestError;
 use crate::forwarding::Cut;
 use crate::grpc::status::{Code, NAMES};
+use crate::hashing::Hashed;
 use crate::ratelimit::Usage;
 use crate::request::Rejection;
 use edgerush_filters::compression::Coding;
@@ -1305,6 +1306,9 @@ pub(crate) struct UpstreamCounters {
     /// Requests to an upstream with session persistence, by whether each was kept where its
     /// client was pinned (03 §6), as [`Persisted::ALL`] has them.
     persisted: [Counter; Persisted::ALL.len()],
+    /// Requests to an upstream with a consistent hash, by where each went (03 §6), as
+    /// [`Hashed::ALL`] has them.
+    hashed: [Counter; Hashed::ALL.len()],
     /// Endpoints set aside because a try could not connect to them (03 §6), counted by the
     /// health checker as it finds them.
     pub(crate) set_asides: Counter,
@@ -1357,6 +1361,13 @@ impl UpstreamCounters {
     /// A request to it, an upstream with session persistence, went out.
     pub(crate) fn persisted(&self, persisted: Persisted) {
         if let Some(counter) = self.persisted.get(persisted as usize) {
+            counter.inc();
+        }
+    }
+
+    /// A request to it, an upstream with a consistent hash, went out.
+    pub(crate) fn hashed(&self, went: Hashed) {
+        if let Some(counter) = self.hashed.get(went as usize) {
             counter.inc();
         }
     }
@@ -1866,6 +1877,42 @@ impl Metrics {
             for (at, outcome) in Persisted::ALL.into_iter().enumerate() {
                 let labels = [("upstream", upstream), ("outcome", outcome.label())];
                 let count = series.sum(|shard| shard.persisted.get(at).map_or(0, Counter::get));
+                scrape.sample(name, &labels, count);
+            }
+        }
+        scrape.finish()
+    }
+
+    /// The scrape's consistent hashes, for `upstreams`, those of the current config that have
+    /// one, each with the slot it has: a scrape without any shows none of it. Upstreams that
+    /// share a series are shown once.
+    pub(crate) fn render_hashing(&self, upstreams: &[(&str, usize)]) -> String {
+        let mut scrape = Exposition::new();
+        if upstreams.is_empty() {
+            return scrape.finish();
+        }
+        let name = "edgerush_upstream_consistent_hash_total";
+        let help = "Requests sent to the upstream, by where each went: to its key's own \
+                    endpoint; to the next in line for its key, because its own is full or does \
+                    not serve; where the balancer chose, having no key; or where its client is \
+                    pinned by session persistence.";
+        scrape.family(name, Kind::Counter, help);
+        let mut shared = false;
+        for (upstream, slot) in upstreams {
+            let upstream = if *slot == OVERFLOW_SLOT {
+                if std::mem::replace(&mut shared, true) {
+                    continue;
+                }
+                OVERFLOW_NAME
+            } else {
+                upstream
+            };
+            let Some(series) = self.upstreams.get(*slot).and_then(OnceLock::get) else {
+                continue;
+            };
+            for (at, outcome) in Hashed::ALL.into_iter().enumerate() {
+                let labels = [("upstream", upstream), ("outcome", outcome.label())];
+                let count = series.sum(|shard| shard.hashed.get(at).map_or(0, Counter::get));
                 scrape.sample(name, &labels, count);
             }
         }

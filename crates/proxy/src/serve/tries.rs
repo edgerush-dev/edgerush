@@ -212,6 +212,9 @@ impl Worker {
                     // Sent: a copy with a place goes (08 §1).
                     if let Some(counters) = self.proxy.metrics.upstream(mirror.upstream.slot()) {
                         counters.requests.inc();
+                        if let Some(keyed) = &mirror.keyed {
+                            counters.hashed(keyed.went());
+                        }
                     }
                     let counted = mirror.counted.take();
                     Some((mirror, admitted.counting(counted)))
