@@ -547,7 +547,7 @@ fn storage_is_said_as_it_was_before_the_sweep() {
         let before = storage.used();
         assert!(before >= 64 * 1024, "{before}");
 
-        worker.look_over(false);
+        worker.look_over();
         assert!(storage.used() < before, "the sweep let go of it");
         let scrape = proxy.metrics.render(&[Some("web".to_owned())], &[], &[]);
         assert!(
@@ -1382,7 +1382,7 @@ fn what_the_pods_sockets_hold_past_the_workers_charges_is_charged_at_the_sweep()
             stat.clone(),
         );
         let storage = Rc::clone(worker.blocks.borrow().storage());
-        worker.look_over(false);
+        worker.look_over();
         let held = storage.used();
         assert_eq!(worker.sockets.borrow().bytes(), 300_000);
         assert!(held >= 300_000, "{held}");
@@ -1392,10 +1392,10 @@ fn what_the_pods_sockets_hold_past_the_workers_charges_is_charged_at_the_sweep()
             "{scrape}"
         );
         std::fs::write(&stat, "sock 100000\n").unwrap();
-        worker.look_over(false);
+        worker.look_over();
         assert_eq!(held - storage.used(), 200_000);
         std::fs::write(&stat, "sock 0\n").unwrap();
-        worker.look_over(false);
+        worker.look_over();
         assert_eq!(held - storage.used(), 300_000);
         std::fs::remove_file(&stat).unwrap();
     }));
@@ -1429,7 +1429,7 @@ fn what_the_pods_sockets_hold_past_storage_holds_the_worker_full_and_cuts_nobody
         answered(&mut kept).await;
 
         std::fs::write(&stat, format!("sock {}\n", 2 * storage)).unwrap();
-        worker.look_over(false);
+        worker.look_over();
         assert!(worker.blocks.borrow().storage().over() > 0);
         kept.write_all(ASKED).await.unwrap();
         let mut byte = [0; 1];
@@ -1441,7 +1441,7 @@ fn what_the_pods_sockets_hold_past_storage_holds_the_worker_full_and_cuts_nobody
         );
 
         std::fs::write(&stat, "sock 0\n").unwrap();
-        worker.look_over(false);
+        worker.look_over();
         answered(&mut kept).await;
         assert_eq!(status_over_http1(front).await, StatusCode::OK);
         std::fs::remove_file(&stat).unwrap();
@@ -1474,7 +1474,7 @@ fn what_a_worker_charges_for_its_own_sockets_is_not_charged_again() {
             .unwrap();
         let own = worker.unread.charged();
         assert!(own > 0, "nothing charged for the socket");
-        worker.look_over(false);
+        worker.look_over();
         assert_eq!(worker.sockets.borrow().bytes(), 300_000 - own);
         std::fs::remove_file(&stat).unwrap();
     }));

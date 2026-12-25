@@ -27,6 +27,8 @@ mod pinned;
 mod plane;
 pub use plane::{Changes, Opened, Slotted, Unkeyed};
 mod respond;
+mod spans;
+mod traced;
 mod tries;
 mod watched;
 mod worker;
@@ -636,6 +638,9 @@ pub struct Worker {
     /// What its requests' access-log records are written into, until handed to the logger
     /// ([21 §4](../../docs/21-access-logs.md)).
     batches: Batches,
+    /// What its sampled requests' spans are written into, until sent to the collector
+    /// ([08 §3](../../docs/08-observability.md)).
+    spans: spans::Spans,
     /// What its sweep last said it holds.
     said: crate::metrics::Said,
     /// What its sweep last said its rate limiter's keys hold.
@@ -1001,6 +1006,8 @@ struct Snapshot {
     /// Every issuer's keys, made BoringSSL's as the config is taken in, so that no request's
     /// check builds a key (03 §5). Kept for the same config.
     jwt_keys: Arc<crate::jwt::JwtKeys>,
+    /// Whom the collector is told the spans come from, for a config that traces (08 §3).
+    spans_from: Option<edgerush_otlp::Source>,
 }
 
 impl Snapshot {
@@ -1141,8 +1148,11 @@ struct Directed {
     /// a worker has ([03 §9](../../docs/03-data-plane.md)). Beside the other flag, where
     /// it costs a request's future nothing.
     alone: bool,
-    /// Its access-log record, for each try to note itself in; none for a request whose
-    /// listener does not log, nor for a mirror's copy (21 §4).
+    /// Whether the gateway tells its upstream of its trace, one try at a time where it is
+    /// sampled (08 §3).
+    tells_trace: bool,
+    /// Its record, for each try to note itself in; none for a request whose listener does
+    /// not log and that is not sampled, nor for a mirror's copy (21 §4).
     logging: Option<Rc<Logging>>,
 }
 
@@ -1162,6 +1172,7 @@ impl Directed {
             caller: None,
             upstream,
             alone,
+            tells_trace: false,
             endpoint,
             counted: None,
             pending: None,
@@ -1316,6 +1327,8 @@ enum Pending {
 
 /// Where one copy of a request goes: drawn with the request, from the same snapshot.
 struct Mirrored {
+    /// Its upstream's name, for the span of a sampled request's copy.
+    named: Option<Box<str>>,
     /// The worker's state for the mirror's upstream.
     upstream: Rc<balancing::Upstream>,
     endpoint: Arc<ReuseIdentity>,

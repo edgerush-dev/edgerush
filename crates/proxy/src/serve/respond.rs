@@ -4,6 +4,7 @@
 use super::external::Asked;
 use super::logged::{Logging, logged};
 use super::pinned::{self, Pinning};
+use super::traced::{Sampled, Traced};
 use super::{
     Body, Called, Connection, Directed, Directing, Handshake, Looking, Mirrored, Others, Pending,
     Proxy, Queued, Redirect, Shared, Snapshot, TUNNEL_IDLE, Timed, Timing, Toward, Worker,
@@ -40,6 +41,7 @@ use edgerush_config::{
     Caller, CompiledMethod, CompiledRateLimiting, CompiledRule, RequestId, UpstreamProtocol,
 };
 use edgerush_filters::request_id;
+use edgerush_filters::trace_context::{TRACEPARENT, TraceParent};
 use edgerush_jwt::Verified;
 use edgerush_router::Fields;
 use http::uri::Authority;
@@ -103,19 +105,20 @@ impl Worker {
 
     /// The record of a request that came in on `listener` from `client`, if its listener
     /// logs in `snapshot`, the config that routes it (03 §4), made from its head as it came
-    /// (21 §4). A request of a listener that does not log looks at one entry.
+    /// (21 §4), or if it is `sampled` (08 §3). Any other looks at one entry.
     pub(super) fn logging<H: Forwarded>(
         &self,
         snapshot: &Snapshot,
         listener: usize,
         client: &Rc<Client>,
         head: &H,
+        sampled: Option<Sampled>,
     ) -> Option<Rc<Logging>> {
-        if !matches!(snapshot.logs.get(listener), Some(Some(_))) {
+        if sampled.is_none() && !matches!(snapshot.logs.get(listener), Some(Some(_))) {
             return None;
         }
         let worker = self.me.upgrade()?;
-        Logging::start(&worker, snapshot, listener, client, head)
+        Logging::start(&worker, snapshot, listener, client, head, sampled)
     }
 
     /// The same for a request's head of whatever kind: a map, or the raw head our own
@@ -510,10 +513,16 @@ impl Worker {
         handed: &Cell<Option<Rc<Logging>>>,
         sharing: &Cell<Option<Shared>>,
     ) -> Answered<Body> {
+        // Its trace, from its head as it came, if the data plane traces (08 §3).
+        let traced = snapshot
+            .config
+            .tracing()
+            .and_then(|tracing| Traced::of(tracing, &head.fields()));
+        let sampled = traced.and_then(|traced| traced.sampled);
         // Its record, from its head as it came, and its body counted for it (21 §4).
         // Only ever moved from here on, never borrowed, so that this future keeps it no longer
         // than until `direct` takes it (14 §3).
-        let logging = match self.logging(&snapshot, listener, client, &head) {
+        let logging = match self.logging(&snapshot, listener, client, &head, sampled) {
             Some(logging) => {
                 logging.identified(id);
                 handed.set(Some(Rc::clone(&logging)));
@@ -522,6 +531,16 @@ impl Worker {
             }
             None => None,
         };
+        if let Some(traced) = traced
+            && let Err(rejection) = traced.clear(&mut head)
+        {
+            let call = Call::of(head.version(), head.method(), head.outgoing(), Instant::now);
+            return self
+                .proxy
+                .answer_to(listener, rejection.into(), call)
+                .into();
+        }
+        let unsampled = traced.and_then(|traced| traced.unsampled);
         // A request's trailers go no further than the gateway (03 §11): its body ends
         // where they would come, for the upstream, a retry and a mirror alike.
         body.drop_trailers();
@@ -565,6 +584,7 @@ impl Worker {
                     id,
                     &self.balancing,
                     logging,
+                    unsampled,
                     sharing,
                     &bridged,
                 );
@@ -849,7 +869,16 @@ impl Worker {
             body
         } else {
             let mirrors = std::mem::take(&mut directed.mirrors);
-            self.mirror(mirrors, directed.alone, &head, &nominated, sending, body)
+            self.mirror(
+                mirrors,
+                directed.alone,
+                &head,
+                &nominated,
+                sending,
+                body,
+                directed.logging.as_deref(),
+                directed.tells_trace,
+            )
         };
         let retry = directed.rule.as_ref().and_then(|rule| rule.retry());
         let outcome = match retry {
@@ -864,12 +893,18 @@ impl Worker {
                 .await
             }
             None => {
+                if let Err(answer) = directed.begin_try(&mut head) {
+                    return self.proxy.answer_to(listener, answer, call).into();
+                }
                 let endpoint = Arc::clone(&directed.endpoint);
-                self.attempt(
-                    &directed, &endpoint, &head, &nominated, sending, body, admitted, interim,
-                    timing,
-                )
-                .await
+                let outcome = self
+                    .attempt(
+                        &directed, &endpoint, &head, &nominated, sending, body, admitted, interim,
+                        timing,
+                    )
+                    .await;
+                directed.tried(&outcome);
+                outcome
             }
         };
         if outcome.is_ok()
@@ -1299,6 +1334,7 @@ impl Proxy {
         id: Option<&HeaderValue>,
         balancing: &RefCell<Balancing>,
         logging: Option<Rc<Logging>>,
+        unsampled: Option<TraceParent>,
         sharing: &Cell<Option<Shared>>,
         bridged: &Cell<Option<crate::grpc::web::Bridged>>,
     ) -> Result<Directing, Answer> {
@@ -1365,10 +1401,11 @@ impl Proxy {
                     listener: came_on,
                     checking: *checking,
                     logging,
+                    unsampled,
                 })))
             }
             decided => self.directed(
-                &snapshot, came_on, client, head, decided, balancing, logging,
+                &snapshot, came_on, client, head, decided, balancing, logging, unsampled,
             ),
         }
     }
@@ -1390,6 +1427,7 @@ impl Proxy {
         decided: Decision<'_>,
         balancing: &RefCell<Balancing>,
         logging: Option<Rc<Logging>>,
+        unsampled: Option<TraceParent>,
     ) -> Result<Directing, Answer> {
         let forward = match decided {
             Decision::Forward(forward) => forward,
@@ -1403,6 +1441,7 @@ impl Proxy {
                         redirected.caller,
                     ));
                     logging.certified(certified(redirected.rule, client));
+                    logging.matched(redirected.rule.path.as_deref());
                 }
                 let kept =
                     redirected.rule.response_headers.is_some() || redirected.rule.cors.is_some();
@@ -1442,6 +1481,7 @@ impl Proxy {
                 forward.caller,
             ));
             logging.certified(certified(forward.rule, client));
+            logging.matched(forward.rule.path.as_deref());
         }
         let endpoints = snapshot.endpoints.get(upstream).ok_or(Answer::NoBackend)?;
         let destinations = snapshot.destinations.of(upstream);
@@ -1518,6 +1558,17 @@ impl Proxy {
 
         let target = at_endpoint(head.uri(), endpoint).ok_or(Answer::BadTarget)?;
         head.set_uri(target);
+        // Its upstream is told of its trace by the gateway, unless the rule's own changes,
+        // made by now, say what becomes of the header (08 §3). One that is not sampled is
+        // told here, once; one that is, as each try goes.
+        let tells_trace = (unsampled.is_some()
+            || logging.as_ref().is_some_and(|logging| logging.is_sampled()))
+            && !forward.rule.changes(forward.backend, &TRACEPARENT);
+        let unsampled = unsampled.filter(|_| tells_trace);
+        if let Some(parent) = unsampled {
+            head.set_field(TRACEPARENT, parent.value())
+                .map_err(Answer::from)?;
+        }
         let upgradable = head.version() == Version::HTTP_11;
         head.onward();
         // A handshake goes on as HTTP/1.1's upgrade to a backend spoken to in HTTP/1.1, and
@@ -1559,7 +1610,13 @@ impl Proxy {
                 continue;
             };
             let (target, fields) = match mirroring.own {
-                Some(copied) => (copied.target, Some(copied.fields)),
+                Some(mut copied) => {
+                    // Copied before its request was told.
+                    if let Some(parent) = unsampled {
+                        copied.fields.insert(TRACEPARENT, parent.value());
+                    }
+                    (copied.target, Some(copied.fields))
+                }
                 None => (head.uri().clone(), None),
             };
             let upstream = mirror.upstream.0;
@@ -1622,6 +1679,11 @@ impl Proxy {
                 continue;
             };
             mirrors.push(Mirrored {
+                named: logging
+                    .as_ref()
+                    .filter(|logging| logging.is_sampled())
+                    .and_then(|_| snapshot.config.upstreams().get(upstream))
+                    .map(|upstream| upstream.name.as_str().into()),
                 upstream: balance,
                 endpoint: Arc::clone(destination),
                 counted,
@@ -1676,6 +1738,7 @@ impl Proxy {
             websocket,
             upgradable,
             alone: snapshot.upstream_slots.len() < 2,
+            tells_trace,
             logging,
         }))
     }

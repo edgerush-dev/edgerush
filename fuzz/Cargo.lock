@@ -472,6 +472,14 @@ name = "edgerush-memory"
 version = "0.0.0"
 
 [[package]]
+name = "edgerush-otlp"
+version = "0.0.0"
+dependencies = [
+ "edgerush-telemetry",
+ "prost",
+]
+
+[[package]]
 name = "edgerush-planes"
 version = "0.0.0"
 dependencies = [
@@ -505,6 +513,7 @@ dependencies = [
  "edgerush-filters",
  "edgerush-jwt",
  "edgerush-kubernetes",
+ "edgerush-otlp",
  "edgerush-protection",
  "edgerush-ratelimit",
  "edgerush-ratelimit-service",

@@ -189,6 +189,7 @@ impl Worker {
             routes: RefCell::default(),
             reloaded: RefCell::default(),
             batches,
+            spans: super::spans::Spans::default(),
             said: Said::default(),
             limiter_said: LimiterSaid::default(),
             watcher: Rc::default(),
@@ -452,11 +453,15 @@ impl Worker {
     /// worker without it keeps what it should drop, and none of its deadlines ever comes.
     pub async fn maintain(self: Rc<Self>) {
         let mut timing = pin!(Rc::clone(&self.timers).run());
+        let exporting = Rc::clone(&self);
+        let mut exporting = pin!(exporting.export_spans());
         let mut sweeping = pin!(self.sweep());
         poll_fn(|context| {
             if let Poll::Ready(never) = timing.as_mut().poll(context) {
                 match never {}
             }
+            // Never over: it sends the worker's spans for as long as the worker runs.
+            let _exporting = exporting.as_mut().poll(context);
             sweeping.as_mut().poll(context)
         })
         .await;
@@ -479,14 +484,20 @@ impl Worker {
                 })
                 .await
             };
-            self.look_over(finishing);
+            self.look_over();
+            if finishing {
+                // The records are on their way by now, and the spans get what they can of
+                // the same wait.
+                self.last_spans().await;
+                self.batches.finished();
+            }
         }
     }
 
     /// One pass of the sweep: the date, a drain or reload to take up, the pools, blocks and
-    /// slots to look over, the gauges to set and the access-log records to hand over.
-    /// `finishing` says the data plane is about to end.
-    pub(super) fn look_over(&self, finishing: bool) {
+    /// slots to look over, the gauges to set, the access-log records to hand over and the
+    /// spans to send.
+    pub(super) fn look_over(&self) {
         self.date.set(HttpDate::from_unix(unix_now()));
         if self.proxy.draining.load(Ordering::Acquire) && !self.drain.is_on() {
             self.drain();
@@ -540,9 +551,8 @@ impl Worker {
         // What its listeners logged since the last sweep goes to be written, so that a
         // quiet worker holds no record for longer than a sweep (21 §4).
         self.batches.hand_over(&self.proxy.logs);
-        if finishing {
-            self.batches.finished();
-        }
+        // And its sampled requests' spans, for the same reason (08 §3).
+        self.send_spans();
     }
 
     /// Charges this worker's part of what the pod's sockets hold past what every worker

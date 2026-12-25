@@ -42,6 +42,8 @@ edgerush-kubernetes.workspace = true
 edgerush-filters.workspace = true
 # JSON Web Tokens read and checked, their signatures by BoringSSL here (`jwt`).
 edgerush-jwt.workspace = true
+# The spans of sampled requests, written as a trace collector is sent them (08 §3).
+edgerush-otlp.workspace = true
 # Each backend pod's requests in flight, every worker's together (25).
 edgerush-protection.workspace = true
 # Rules' rate limits: each worker a data plane of the rate-limiting
@@ -91,6 +93,8 @@ edgerush-cluster-modes.workspace = true
 edgerush-certificates = { workspace = true, features = ["testing"] }
 # A fake API server, for the namespaces followed.
 edgerush-kubernetes = { workspace = true, features = ["testing"] }
+# An export read as a collector reads it.
+edgerush-otlp = { workspace = true, features = ["reference"] }
 # The engine's clients and its either-version server, for tests only: what talks to the
 # proxy as a client would, upstreams that speak both versions, and a second oracle for
 # EdgeRush's own HTTP/1 client (`upstream::h1::differential`).

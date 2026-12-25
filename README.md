@@ -51,10 +51,10 @@ change takes over without dropping a request.
   and for each try; retries on HTTP and gRPC statuses, within a budget; a cap on the
   requests in flight to each backend pod, with a bounded queue.
 - **At the edge:** `X-Forwarded-*` and `Via`, believed only from listed proxies; PROXY
-  protocol v1 and v2; request IDs; caps on connections and a fair share of each worker for
-  every upstream; a drain on SIGTERM; Prometheus metrics; access logs, a line of JSON for
-  each request, WebSocket and passthrough connection, to stdout or a file reopened on
-  SIGUSR1.
+  protocol v1 and v2; request IDs; W3C trace context, with sampled requests' spans sent to
+  an OpenTelemetry collector; caps on connections and a fair share of each worker for every
+  upstream; a drain on SIGTERM; Prometheus metrics; access logs, a line of JSON for each
+  request, WebSocket and passthrough connection, to stdout or a file reopened on SIGUSR1.
 - **Rate limiting:** limits on route rules, keyed by the client's address, by who
   authentication says it is (or, experimentally, by a request header), or by nothing, one
   count for all; each a token bucket, a fixed window or an exact
@@ -137,7 +137,7 @@ change takes over without dropping a request.
   rate-limiting service (`kind/ratelimit.sh`), and that service under faults
   (`kind/chaos.sh`).
 
-**Not yet:** published images; tracing; IP allow and deny lists; body-size limits; the
+**Not yet:** published images; IP allow and deny lists; body-size limits; the
 grpc-web bridge from Kubernetes (a config file has it); limits driven by external data.
 
 ## Trying it

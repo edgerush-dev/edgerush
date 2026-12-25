@@ -73,10 +73,12 @@ mod retries;
 // What it asks of the kernel can be read back on Linux alone.
 #[cfg(target_os = "linux")]
 mod sockets;
+mod spans;
 mod stale;
 mod sync_limits;
 mod timeouts;
 mod tls;
+mod tracing;
 mod upstream_h2;
 mod upstream_tls;
 mod websocket;

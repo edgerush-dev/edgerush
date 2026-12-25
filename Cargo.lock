@@ -660,6 +660,7 @@ dependencies = [
  "edgerush-filters",
  "edgerush-jwt",
  "edgerush-kubernetes",
+ "edgerush-otlp",
  "edgerush-protection",
  "edgerush-ratelimit",
  "edgerush-ratelimit-service",

@@ -408,6 +408,10 @@ impl Snapshot {
             }
             _ => crate::ratelimit::service_tls(&config)?,
         };
+        let spans_from = config.tracing().map(|tracing| {
+            let name = [("service.name", tracing.service_name.as_str())];
+            edgerush_otlp::Source::new(&name, env!("CARGO_PKG_VERSION"))
+        });
         // Kept for the same config, as its TLS is. A key BoringSSL will not take is set
         // aside, as the key set's own unusable keys are, and an issuer it takes none of has
         // its rules answer 500; `explain` shows which.
@@ -584,6 +588,7 @@ impl Snapshot {
             logs,
             service_tls,
             jwt_keys,
+            spans_from,
         };
         Ok((snapshot, retiring))
     }

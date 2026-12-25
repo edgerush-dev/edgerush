@@ -183,8 +183,18 @@ async fn a_requests_record_follows_the_config_that_routed_it() {
                 .into_parts()
                 .0;
             let client = Rc::new(crate::forwarding::Client::new("127.0.0.1".parse().unwrap()));
-            assert!(logged.worker.logging(&routed, 0, &client, &head).is_some());
-            assert!(logged.worker.logging(&newer, 0, &client, &head).is_none());
+            assert!(
+                logged
+                    .worker
+                    .logging(&routed, 0, &client, &head, None)
+                    .is_some()
+            );
+            assert!(
+                logged
+                    .worker
+                    .logging(&newer, 0, &client, &head, None)
+                    .is_none()
+            );
         })
         .await;
 }
@@ -232,7 +242,12 @@ async fn a_listener_taken_away_logs_its_drain() {
                 .0;
             let client = Rc::new(crate::forwarding::Client::new("127.0.0.1".parse().unwrap()));
             let freed = proxy.current.load_full();
-            assert!(logged.worker.logging(&freed, 0, &client, &head).is_none());
+            assert!(
+                logged
+                    .worker
+                    .logging(&freed, 0, &client, &head, None)
+                    .is_none()
+            );
         })
         .await;
 }

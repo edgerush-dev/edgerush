@@ -1,6 +1,8 @@
 //! The tries a request is given: again where its rule's retry says and its budget allows,
 //! and a copy to each of its mirrors.
 
+use super::logged::Logging;
+use super::spans::What;
 use super::{Admitted, Body, Directed, Mirrored, Timing, Worker, wants_again};
 use crate::balance::Tried;
 use crate::downstream::h1::connection::Answered;
@@ -14,6 +16,7 @@ use crate::retry::replay;
 use crate::upstream::balancing::Unpicked;
 use crate::upstream::h1::codec::{OutgoingFields, Sending};
 use edgerush_config::CompiledRetry;
+use edgerush_filters::trace_context::TRACEPARENT;
 use http::{HeaderMap, HeaderName, HeaderValue, Request};
 use http_body::Body as HttpBody;
 use std::future::Future;
@@ -66,6 +69,7 @@ impl Worker {
             tried.add(others.first);
         }
         loop {
+            directed.begin_try(head)?;
             let outcome = self
                 .attempt(
                     directed,
@@ -79,6 +83,7 @@ impl Worker {
                     timing,
                 )
                 .await;
+            directed.tried(&outcome);
             if retried >= retry.attempts || !wants_again(retry, &outcome) {
                 return outcome;
             }
@@ -142,6 +147,7 @@ impl Worker {
             }
             tried.add(at);
             drop(outcome);
+            directed.set_aside();
             tokio::time::sleep(wait).await;
             if let Some(upstream) = upstream() {
                 upstream.retries.inc();
@@ -162,7 +168,12 @@ impl Worker {
     /// of its own that nothing waits for, and gives back the body the request is to be
     /// sent with, which copies itself to them as it goes (03 §6). Each copy takes a place
     /// as any exchange does; a worker without one to give sends none. Its answer is read
-    /// and thrown away.
+    /// and thrown away. Each has a span of its own where the request is sampled, as its
+    /// record, `logging`, knows, and is told it where the gateway `tells` of a trace (08 §3).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is a different thing a copy needs, as for `through_h1`"
+    )]
     pub(super) fn mirror<H: Forwarded>(
         &self,
         mirrors: Vec<Mirrored>,
@@ -171,6 +182,8 @@ impl Worker {
         nominated: &[HeaderName],
         sending: Sending,
         body: RequestBody,
+        logging: Option<&Logging>,
+        tells: bool,
     ) -> RequestBody {
         let given_up = |slot: usize,
                         counter: fn(
@@ -256,6 +269,16 @@ impl Worker {
             parts.headers = headers;
             // Nobody is there to be told to go on: a copy is sent without asking.
             parts.headers.remove(http::header::EXPECT);
+            let mut span = logging.and_then(|logging| {
+                let named = mirror.named.as_deref().unwrap_or_default();
+                logging.sending(What::Mirror, &parts.method, named)
+            });
+            if let Some(sent) = &mut span {
+                sent.to(mirror.endpoint.address());
+                if tells {
+                    parts.headers.insert(TRACEPARENT, sent.parent().value());
+                }
+            }
             let nominated = nominated.to_vec();
             let worker = Rc::clone(&worker);
             let _copying = tokio::task::spawn_local(async move {
@@ -282,6 +305,12 @@ impl Worker {
                                 Timing::FIXED,
                             )
                             .await;
+                        if let Some(sent) = &mut span {
+                            match &answered {
+                                Ok(answered) => sent.answered(answered.status()),
+                                Err(why) => sent.failed(why.label()),
+                            }
+                        }
                         // Read to its end, so that its connection can carry another request.
                         let mut body = match answered {
                             Ok(Answered::Raw(_, body)) => body,

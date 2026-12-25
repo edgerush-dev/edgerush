@@ -12,19 +12,24 @@
 //! A `tcp` or `tls` listener's connection has a record of its own kind, [`Passing`], which
 //! the one task that carries it fills in and writes.
 
+use super::spans::{Sent, What, name_of, of_method};
+use super::traced::Sampled;
 use super::{Body, BodyError, Snapshot, Worker};
 use crate::access_log::Sink;
 use crate::downstream::h1::connection::{self as h1, Answered};
 use crate::forwarding::{Client, Cut, FORWARDED_FOR};
+use crate::grpc::status::NAMES;
 use crate::head::Forwarded;
 use crate::metrics::{Coded, SessionEnd, Tunnel};
 use crate::ratelimit::Established;
 use crate::request_body::Counts;
 use crate::tunnel::Tunneled;
 use edgerush_filters::forwarding::client_address;
+use edgerush_filters::trace_context::TraceParent;
+use edgerush_otlp::{Name, Parent};
 use edgerush_router::Fields;
 use edgerush_telemetry::access_log::{Kind, Protocol, Record};
-use http::{HeaderValue, StatusCode, Version};
+use http::{HeaderValue, Method, StatusCode, Version};
 use http_body::Body as HttpBody;
 use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, SocketAddr};
@@ -39,10 +44,22 @@ struct Span {
     to: usize,
 }
 
-/// A request's record while it is served.
+/// A request's record while it is served: what its listener logs of it, what its span says
+/// of it if it is sampled (08 §3), or both.
 pub(super) struct Logging {
     worker: Rc<Worker>,
-    sink: Sink,
+    /// Where its listener's log is written, if it logs.
+    sink: Option<Sink>,
+    /// Its trace, if it is sampled.
+    sampled: Option<Sampled>,
+    /// The span of the try under way, or of the one whose answer is on its way back.
+    trying: RefCell<Option<Sent>>,
+    /// Whether its listener is an `https` one.
+    https: bool,
+    /// The path its rule matches by, if it matches by one.
+    matched: Cell<Option<Span>>,
+    /// Whether its answer's body failed.
+    broke: Cell<bool>,
     time_ms: u64,
     came_in: Instant,
     /// The connection's client, which says whether the gateway cut the connection.
@@ -93,17 +110,18 @@ pub(super) struct Logging {
 }
 
 impl Logging {
-    /// A record for a request that came in on `listener` now, if the listener logs: what
-    /// its head says, kept before routing changes any of it.
+    /// A record for a request that came in on `listener` now, if the listener logs or the
+    /// request is `sampled`: what its head says, kept before routing changes any of it.
     pub(super) fn start<H: Forwarded>(
         worker: &Rc<Worker>,
         snapshot: &Snapshot,
         listener: usize,
         client: &Rc<Client>,
         head: &H,
+        sampled: Option<Sampled>,
     ) -> Option<Rc<Self>> {
         let came_in = Instant::now();
-        let sink = (*snapshot.logs.get(listener)?)?;
+        let sink = snapshot.logs.get(listener).copied().flatten();
         let compiled = snapshot.logged_listener(listener)?;
         let mut texts = String::with_capacity(160);
         let listener = keep(&mut texts, &compiled.name);
@@ -137,6 +155,11 @@ impl Logging {
         Some(Rc::new(Self {
             worker: Rc::clone(worker),
             sink,
+            sampled,
+            trying: RefCell::new(None),
+            https: compiled.protocol == edgerush_config::Protocol::Https,
+            matched: Cell::new(None),
+            broke: Cell::new(false),
             time_ms: unix_millis(Duration::ZERO),
             came_in,
             connection: Rc::clone(client),
@@ -171,6 +194,77 @@ impl Logging {
             opened: Cell::new(None),
             tunneled: Cell::new(None),
         }))
+    }
+
+    /// The span of something new sent for the request, `what`, to `upstream`, if the request
+    /// is sampled.
+    pub(super) fn sending(&self, what: What, method: &Method, upstream: &str) -> Option<Sent> {
+        let sampled = self.sampled?;
+        let upstream = upstream.to_owned();
+        Some(Sent::begin(
+            &self.worker,
+            sampled,
+            what,
+            method.clone(),
+            upstream,
+        ))
+    }
+
+    /// Whether the request is sampled.
+    pub(super) fn is_sampled(&self) -> bool {
+        self.sampled.is_some()
+    }
+
+    /// Begins the span of a try sent with `method`, if the request is sampled, and what the
+    /// try goes with.
+    pub(super) fn begin_try(&self, method: &Method) -> Option<TraceParent> {
+        self.sampled?;
+        let sent = {
+            let texts = self.texts.try_borrow().ok()?;
+            let upstream = self.upstream.get();
+            let upstream = upstream.and_then(|span| texts.get(span.from..span.to));
+            self.sending(What::Try, method, upstream.unwrap_or_default())?
+                .after(self.tries.get())
+        };
+        let parent = sent.parent();
+        self.trying.replace(Some(sent));
+        Some(parent)
+    }
+
+    /// Notes what came of the try under way: the status it was answered, or why it was not,
+    /// which ends it.
+    pub(super) fn end_try(&self, outcome: Result<StatusCode, &'static str>) {
+        let over = {
+            let mut trying = self.trying.borrow_mut();
+            match (&mut *trying, outcome) {
+                (Some(sent), Ok(status)) => {
+                    sent.answered(status);
+                    None
+                }
+                (Some(sent), Err(why)) => {
+                    sent.failed(why);
+                    trying.take()
+                }
+                (None, _) => None,
+            }
+        };
+        drop(over);
+    }
+
+    /// Ends the span of a try whose answer goes no further.
+    pub(super) fn set_aside(&self) {
+        let over = self.trying.take();
+        drop(over);
+    }
+
+    /// Notes the path its rule matches by, if the request is sampled.
+    pub(super) fn matched(&self, path: Option<&str>) {
+        if self.sampled.is_some()
+            && let Some(path) = path
+            && let Ok(mut texts) = self.texts.try_borrow_mut()
+        {
+            self.matched.set(Some(keep(&mut texts, path)));
+        }
     }
 
     /// Notes the request's ID, once it has one.
@@ -239,6 +333,9 @@ impl Logging {
     pub(super) fn tried(&self, endpoint: SocketAddr) {
         self.tries.set(self.tries.get() + 1);
         self.endpoint.set(Some(endpoint));
+        if let Some(sent) = &mut *self.trying.borrow_mut() {
+            sent.to(endpoint);
+        }
     }
 
     /// Notes that the upstream's answer head has arrived, for the last try that got one.
@@ -304,26 +401,142 @@ impl Logging {
 
     fn failed(&self, error: &BodyError) {
         self.reason.set(Some(error.answer().label()));
+        self.broke.set(true);
+    }
+
+    /// Why the gateway answered it itself, or how it ended short. A client that got no
+    /// answer, or not all of one, left before it could: unless something else is known to
+    /// have ended it, the gateway closing its connection among them.
+    fn why(&self) -> Option<&'static str> {
+        self.reason.get().or_else(|| {
+            (!self.whole.get()).then(|| {
+                self.connection
+                    .was_cut()
+                    .map_or("client_closed", Cut::label)
+            })
+        })
+    }
+
+    /// Writes the request's span, now that it is over, if it is sampled: by OpenTelemetry's
+    /// names for what it has names for, and the gateway's own for the rest. Its query is
+    /// left out, being where secrets travel.
+    fn span(&self) {
+        let (Some(sampled), Ok(texts)) = (self.sampled, self.texts.try_borrow()) else {
+            return;
+        };
+        let text = |span: Span| texts.get(span.from..span.to);
+        let method = text(self.method).unwrap_or_default();
+        let matched = self.matched.get().and_then(text);
+        let why = self.why();
+        let grpc = self.grpc_status.get();
+        // Failed for the gateway's part or its upstream's, never its client's: a 5xx, a call
+        // ended as gRPC ends one the server failed, an answer cut short, or a connection the
+        // gateway cut.
+        let status = self.status.get();
+        let by_status = status.filter(|status| *status >= 500);
+        let by_call = grpc.filter(|code| matches!(code, 2 | 4 | 12..=15));
+        let cut = !self.whole.get() && self.connection.was_cut().is_some();
+        let failed = by_status.is_some() || by_call.is_some() || self.broke.get() || cut;
+        let called = grpc.map(|code| {
+            let name = usize::try_from(code).ok().and_then(|code| NAMES.get(code));
+            name.copied().unwrap_or("UNKNOWN")
+        });
+        let span = edgerush_otlp::Span {
+            trace: sampled.trace.bytes(),
+            id: sampled.span.bytes(),
+            parent: sampled.parent.map(|parent| Parent {
+                id: parent.bytes(),
+                remote: true,
+            }),
+            name: Name {
+                first: name_of(method),
+                then: matched,
+            },
+            kind: edgerush_otlp::Kind::Server,
+            start_ns: sampled.at(self.came_in),
+            end_ns: sampled.at(Instant::now()),
+            failed,
+        };
+        self.worker.span(|batch| {
+            span.write(batch, |out| {
+                of_method(out, method);
+                out.text("url.scheme", if self.https { "https" } else { "http" });
+                if let Some(path) = self.path.and_then(text) {
+                    out.text("url.path", path.split('?').next().unwrap_or_default());
+                }
+                if let Some(host) = self.host.and_then(text) {
+                    let (name, port) = host_and_port(host);
+                    out.text("server.address", name);
+                    if let Some(port) = port {
+                        out.number("server.port", u32::from(port));
+                    }
+                }
+                if let Some(protocol) = self.protocol {
+                    out.text("network.protocol.version", protocol.name());
+                }
+                out.address("client.address", self.client);
+                if let Some(peer) = self.peer {
+                    out.address("network.peer.address", peer.ip());
+                    out.number("network.peer.port", u32::from(peer.port()));
+                }
+                if let Some(path) = matched {
+                    out.text("http.route", path);
+                }
+                if let Some(status) = status {
+                    out.number("http.response.status_code", u32::from(status));
+                }
+                if let Some(called) = called {
+                    out.text("rpc.system.name", "grpc");
+                    out.text("rpc.status_code", called);
+                }
+                if failed {
+                    let by_call = by_call.and(called);
+                    match (why.or(by_call), status) {
+                        (Some(why), _) => out.text("error.type", why),
+                        (None, Some(status)) => {
+                            // A status of three digits: always one.
+                            if let Ok(status) = StatusCode::from_u16(status) {
+                                out.text("error.type", status.as_str());
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
+                if let Some(why) = why {
+                    out.text("edgerush.reason", why);
+                }
+                for (key, value) in [
+                    ("edgerush.request_id", self.id.get().and_then(text)),
+                    ("edgerush.listener", text(self.listener)),
+                    ("edgerush.route", self.route.get().and_then(text)),
+                    ("edgerush.upstream", self.upstream.get().and_then(text)),
+                ] {
+                    if let Some(value) = value {
+                        out.text(key, value);
+                    }
+                }
+                if let Some(rule) = self.rule.get() {
+                    out.number("edgerush.rule", u32::try_from(rule).unwrap_or(u32::MAX));
+                }
+                if self.tries.get() > 0 {
+                    out.number("edgerush.tries", self.tries.get());
+                }
+            });
+        });
     }
 
     /// Writes the record as it stands now, as one of `kind`: the request's, a WebSocket's
     /// first, or its second, which has its tunnel's outcome, bytes and life in place of the
     /// handshake's.
     fn write(&self, kind: Kind) {
+        let Some(sink) = self.sink else {
+            return;
+        };
         let Ok(texts) = self.texts.try_borrow() else {
             return;
         };
         let text = |span: Span| texts.get(span.from..span.to);
-        // A client that got no answer, or not all of one, left before it could: unless
-        // something else is known to have ended it, the gateway closing its connection
-        // among them.
-        let reason = self.reason.get().or_else(|| {
-            (!self.whole.get()).then(|| {
-                self.connection
-                    .was_cut()
-                    .map_or("client_closed", Cut::label)
-            })
-        });
+        let reason = self.why();
         let mut record = Record {
             time_ms: self.time_ms,
             kind,
@@ -372,7 +585,7 @@ impl Logging {
         let worker = &self.worker;
         worker
             .batches
-            .record(&worker.proxy.logs, self.sink, |out| record.write(out));
+            .record(&worker.proxy.logs, sink, |out| record.write(out));
     }
 }
 
@@ -391,6 +604,21 @@ impl Drop for Logging {
             Kind::Request
         };
         self.write(kind);
+        // Its last try's span first, which ends no later than its own.
+        self.set_aside();
+        self.span();
+    }
+}
+
+/// A host as a request names it, and the port after it, if it has one.
+fn host_and_port(host: &str) -> (&str, Option<u16>) {
+    // An IPv6 address has colons of its own, inside brackets.
+    match host.rsplit_once(':') {
+        Some((name, port)) if !port.contains(']') => match port.parse() {
+            Ok(port) => (name, Some(port)),
+            Err(_) => (host, None),
+        },
+        _ => (host, None),
     }
 }
 
@@ -641,4 +869,23 @@ fn unix_millis(ago: Duration) -> u64 {
     let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH);
     let at = since_epoch.map_or(Duration::ZERO, |since| since.saturating_sub(ago));
     u64::try_from(at.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_and_port;
+
+    #[test]
+    fn a_hosts_port_is_told_from_its_name() {
+        for (host, name, port) in [
+            ("a.test", "a.test", None),
+            ("a.test:8080", "a.test", Some(8080)),
+            ("[::1]", "[::1]", None),
+            ("[::1]:8443", "[::1]", Some(8443)),
+            ("a.test:", "a.test:", None),
+            ("a.test:99999", "a.test:99999", None),
+        ] {
+            assert_eq!(host_and_port(host), (name, port), "{host}");
+        }
+    }
 }

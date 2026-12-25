@@ -332,11 +332,11 @@ pub(crate) struct Replayed {
 }
 
 impl Replayed {
-    /// A body of these bytes alone, made by the gateway: an external check's gRPC message
-    /// ([03 §5](../../../docs/03-data-plane.md)).
-    pub(crate) fn given(data: Bytes) -> Self {
+    /// A body of these bytes alone, one after another, made by the gateway: an external
+    /// check's gRPC message ([03 §5](../../../docs/03-data-plane.md)), a batch of spans.
+    pub(crate) fn given(data: impl IntoIterator<Item = Bytes>) -> Self {
         Self {
-            frames: VecDeque::from([Kept::Data(data)]),
+            frames: data.into_iter().map(Kept::Data).collect(),
         }
     }
 

@@ -83,6 +83,44 @@ impl LogsDropped {
     pub(crate) const ALL: [Self; 2] = [Self::Behind, Self::Unwritten];
 }
 
+/// Why a sampled request's span never reached the collector
+/// ([08 §3](../../docs/08-observability.md)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpansDropped {
+    /// The worker's batch was full: the collector takes them slower than they are made.
+    Behind,
+    /// The worker's storage could not pay to hold it.
+    NoRoom,
+    /// The export it was in failed: the collector out of reach, too slow, or refusing.
+    Failed,
+    /// The collector took the export and rejected it.
+    Rejected,
+    /// The running config traces no longer.
+    NoCollector,
+}
+
+impl SpansDropped {
+    /// The name this reason is counted under.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Behind => "behind",
+            Self::NoRoom => "no_room",
+            Self::Failed => "failed",
+            Self::Rejected => "rejected",
+            Self::NoCollector => "no_collector",
+        }
+    }
+
+    /// Every one of them, for a scrape that shows a series whether it has happened or not.
+    const ALL: [Self; 5] = [
+        Self::Behind,
+        Self::NoRoom,
+        Self::Failed,
+        Self::Rejected,
+        Self::NoCollector,
+    ];
+}
+
 /// Why an exchange by EdgeRush's own path ended without an answer.
 ///
 /// A fixed list, and what a counter is labelled with is a name from it: an upstream
@@ -1442,6 +1480,10 @@ pub(crate) struct Metrics {
     limiters: Sharded<LimiterGauges>,
     /// Access-log records dropped, by why: counted by the workers and by the logger.
     pub(crate) logs_dropped: crate::access_log::Dropped,
+    /// Spans the collector took.
+    spans_sent: Sharded<Counter>,
+    /// Spans it never got, by why.
+    spans_dropped: Sharded<[Counter; SpansDropped::ALL.len()]>,
     /// Handshakes of connections to upstreams over TLS, counted by the TLS each upstream
     /// has, which holds it.
     handshakes: Arc<Handshakes>,
@@ -1607,6 +1649,8 @@ impl Metrics {
             workers: Sharded::new(shards),
             limiters: Sharded::new(shards),
             logs_dropped: Arc::new(Sharded::new(shards)),
+            spans_sent: Sharded::new(shards),
+            spans_dropped: Sharded::new(shards),
             handshakes: Arc::new(Handshakes::new(shards)),
         }
     }
@@ -1673,6 +1717,18 @@ impl Metrics {
     /// This thread's shard of the counters in an upstream's slot.
     pub(crate) fn upstream(&self, slot: usize) -> Option<&UpstreamCounters> {
         self.upstreams.get(slot)?.get().map(Sharded::local)
+    }
+
+    /// Counts `spans` the collector took.
+    pub(crate) fn spans_sent(&self, spans: u64) {
+        self.spans_sent.local().add(spans);
+    }
+
+    /// Counts `spans` that never reached the collector, for `why`.
+    pub(crate) fn spans_dropped(&self, why: SpansDropped, spans: u64) {
+        if let Some(counter) = self.spans_dropped.local().get(why as usize) {
+            counter.add(spans);
+        }
     }
 
     /// This thread's shard of the counters in a rate limit's slot.
@@ -2565,6 +2621,18 @@ impl Metrics {
             let labels = [("reason", why.name())];
             let count = |shard: &[Counter; LogsDropped::ALL.len()]| shard[why as usize].get();
             scrape.sample(name, &labels, self.logs_dropped.sum(count));
+        }
+        let name = "edgerush_trace_spans_sent_total";
+        let help = "Spans of sampled requests the trace collector took.";
+        scrape.family(name, Kind::Counter, help);
+        scrape.sample(name, &[], self.spans_sent.sum(Counter::get));
+        let name = "edgerush_trace_spans_dropped_total";
+        let help = "Spans of sampled requests that never reached the trace collector, by why.";
+        scrape.family(name, Kind::Counter, help);
+        for why in SpansDropped::ALL {
+            let labels = [("reason", why.name())];
+            let count = |shard: &[Counter; SpansDropped::ALL.len()]| shard[why as usize].get();
+            scrape.sample(name, &labels, self.spans_dropped.sum(count));
         }
 
         let name = "edgerush_config_reloads_total";

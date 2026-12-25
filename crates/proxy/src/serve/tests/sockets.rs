@@ -456,7 +456,7 @@ async fn at_full_storage_a_socket_waits_for_room_and_goes_on_once_there_is() {
             let mut said = [0; 5];
             within(client.read_exact(&mut said)).await.unwrap();
             assert_eq!(&said, b"hello");
-            worker.look_over(false);
+            worker.look_over();
             let scrape = worker.proxy().metrics();
             assert!(
                 scrape.contains("\nedgerush_worker_unacknowledged_waits_total 1\n"),
@@ -630,7 +630,7 @@ async fn under_a_memory_limit_a_counted_answer_reserves_its_upstream_buffer() {
                 let reserved = worker.unread.charged();
                 if on {
                     assert_eq!(reserved, held());
-                    worker.look_over(false);
+                    worker.look_over();
                     let scrape = worker.proxy().metrics();
                     assert_eq!(
                         sample(&scrape, "edgerush_worker_unread_bytes"),
@@ -797,7 +797,7 @@ async fn under_a_memory_limit_an_answer_held_back_with_no_room_is_answered_503()
             assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
             let record = within(async {
                 loop {
-                    worker.look_over(false);
+                    worker.look_over();
                     let written = std::fs::read_to_string(&path).unwrap_or_default();
                     if let Some(line) = written.lines().next() {
                         return serde_json::from_str::<serde_json::Value>(line).unwrap();

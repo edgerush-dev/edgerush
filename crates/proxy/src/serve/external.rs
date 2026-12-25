@@ -15,6 +15,7 @@
 
 use super::logged::Logging;
 use super::respond::{certified, established};
+use super::spans::{Sent, What};
 use super::{Body, Directed, Directing, Snapshot, Timing, Worker, at_endpoint, balance_of};
 use crate::downstream::h1::connection::Answered;
 use crate::forwarding::Client;
@@ -38,6 +39,7 @@ use edgerush_ext_authz::wire::{
     SocketAddress, TCP, UDP,
 };
 use edgerush_ext_authz::{PATH, Verdict, framed, text, unframed};
+use edgerush_filters::trace_context::{self, TRACEPARENT, TRACESTATE, TraceParent};
 use edgerush_router::Fields;
 use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, Version};
@@ -62,8 +64,11 @@ pub(super) struct Asking {
     pub(super) listener: usize,
     /// Where deciding stopped to ask.
     pub(super) checking: Checking,
-    /// Its access-log record, if its listener logs.
+    /// Its record, if its listener logs or it is sampled.
     pub(super) logging: Option<Rc<Logging>>,
+    /// What it goes on with of a trace the gateway does not sample
+    /// ([`super::traced::Traced::unsampled`]).
+    pub(super) unsampled: Option<TraceParent>,
 }
 
 /// What came of asking a request's service.
@@ -123,6 +128,7 @@ impl Worker {
             listener: came_on,
             checking,
             logging,
+            unsampled,
         } = *asking;
         let Some((rule, external)) = checking.rule(&snapshot.config) else {
             return Asked::Answered(
@@ -179,19 +185,36 @@ impl Worker {
             Some(deadline) if deadline < ends => (deadline, false),
             _ => (ends, true),
         };
+        // The check's span, if the request is sampled (08 §3).
+        let mut span = logging.as_ref().and_then(|logging| {
+            let service = snapshot.config.upstreams().get(external.upstream.0);
+            let named = service.map_or("", |service| service.name.as_str());
+            let method = match external.protocol {
+                ExternalProtocol::Http => method_of(head, &checking),
+                ExternalProtocol::Grpc => Method::POST,
+            };
+            logging.sending(What::AuthCheck, &method, named)
+        });
         let about = About {
             nominated,
             checking: &checking,
             client,
             routed_on,
             sending,
+            traceparent: checked_under(&snapshot, head, span.as_ref(), unsampled),
         };
-        let asked = self.check(&snapshot, external, head, forwarded, &about, until);
+        let asked = self.check(
+            &snapshot, external, head, forwarded, &about, until, &mut span,
+        );
         let heard = match tokio::time::timeout_at(until, asked).await {
             Ok(heard) => heard,
             Err(_) if own => Err(Answer::AuthExternalTimeout),
             Err(_) => Err(Answer::DeadlineExceeded),
         };
+        if let (Some(span), Err(why)) = (&mut span, &heard) {
+            span.failed(why.label());
+        }
+        drop(span);
         let changes = match heard {
             Ok(Heard::Allowed(changes)) => changes,
             Ok(Heard::Denied {
@@ -228,6 +251,7 @@ impl Worker {
                 decided,
                 &self.balancing,
                 logging.clone(),
+                unsampled,
             )
         });
         let refused = match decided {
@@ -325,7 +349,11 @@ impl Worker {
     /// and its answer read, as [`Heard`] or the reason there is none. `forwarded` is the
     /// request's body, and its length, where the service is sent it; `about`, what the check
     /// says of the request beside its head; `until`, when the check is given up, of which a
-    /// gRPC service is told.
+    /// gRPC service is told; `span`, the check's, told where it went and what it was answered.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is a different thing the check needs, as for `ask`"
+    )]
     async fn check<H: Forwarded>(
         &self,
         snapshot: &Snapshot,
@@ -334,6 +362,7 @@ impl Worker {
         forwarded: Option<(Replayed, usize)>,
         about: &About<'_>,
         until: Instant,
+        span: &mut Option<Sent>,
     ) -> Result<Heard, Answer> {
         let unavailable = Answer::AuthExternalUnavailable;
         let upstream = external.upstream.0;
@@ -360,7 +389,7 @@ impl Worker {
             .map_err(|_| unavailable)?
             .counting(counted);
         let counters = self.proxy.metrics.upstream(balance.slot());
-        let (parts, body, length, timing) = match external.protocol {
+        let (mut parts, body, length, timing) = match external.protocol {
             ExternalProtocol::Http => {
                 let (body, length) = forwarded.map_or((RequestBody::None, 0), |(body, length)| {
                     (RequestBody::Replayed(body), length)
@@ -374,8 +403,8 @@ impl Worker {
                     .map_err(|_| Answer::AuthExternalInvalid)?;
                 let message = framed(&described).ok_or(Answer::AuthExternalInvalid)?;
                 let length = message.len();
-                let parts = called(authority).map_err(|_| Answer::AuthExternalInvalid)?;
-                let body = RequestBody::Replayed(Replayed::given(Bytes::from(message)));
+                let parts = called(authority, PATH).map_err(|_| Answer::AuthExternalInvalid)?;
+                let body = RequestBody::Replayed(Replayed::given([Bytes::from(message)]));
                 // The service is told how long it is waited for.
                 let timing = Timing {
                     told: Some(until),
@@ -384,8 +413,21 @@ impl Worker {
                 (parts, body, length, timing)
             }
         };
+        // The service is told of the request's trace whatever headers its rule lists.
+        if let Some(parent) = &about.traceparent {
+            parts.headers.insert(TRACEPARENT, parent.clone());
+            parts.headers.remove(TRACESTATE);
+            for state in head.fields().values(&TRACESTATE) {
+                if let Ok(state) = HeaderValue::from_bytes(state) {
+                    parts.headers.append(TRACESTATE, state);
+                }
+            }
+        }
         if let Some(counters) = counters {
             counters.requests.inc();
+        }
+        if let Some(span) = span {
+            span.to(endpoint.address());
         }
         let directed = Directed::to(balance, Arc::clone(endpoint), alone);
         let answered = self
@@ -412,6 +454,9 @@ impl Worker {
                 (parts.status, parts.headers, body)
             }
         };
+        if let Some(span) = span {
+            span.answered(status);
+        }
         if external.protocol == ExternalProtocol::Grpc {
             let verdict = verdict(status, &headers, &mut body).await?;
             return heard(verdict, counters);
@@ -499,6 +544,7 @@ fn note(snapshot: &Snapshot, checking: &Checking, client: &Client, logging: Opti
         checking.caller,
     ));
     logging.certified(certified(rule, client));
+    logging.matched(rule.path.as_deref());
 }
 
 /// What a check says of its request beside its head.
@@ -513,6 +559,24 @@ pub(super) struct About<'a> {
     pub(super) routed_on: &'a CompiledListener,
     /// How its body comes, as it came.
     pub(super) sending: Sending,
+    /// The `traceparent` the check goes with, if any.
+    pub(super) traceparent: Option<HeaderValue>,
+}
+
+/// The `traceparent` a check goes with, where the data plane traces: a span of its own in a
+/// sampled request's trace, and otherwise what the request itself goes on with.
+fn checked_under<H: Forwarded>(
+    snapshot: &Snapshot,
+    head: &H,
+    span: Option<&Sent>,
+    unsampled: Option<TraceParent>,
+) -> Option<HeaderValue> {
+    snapshot.config.tracing()?;
+    span.map(Sent::parent)
+        .or(unsampled)
+        // Neither: it goes on as it came.
+        .or_else(|| trace_context::read(&head.fields()))
+        .map(|parent| parent.value())
 }
 
 /// The check sent about a request over HTTP: its method — a WebSocket's extended CONNECT as
@@ -580,10 +644,13 @@ fn host_of<H: Forwarded>(head: &H) -> Option<HeaderValue> {
 /// The head of a gRPC check, to the endpoint at `authority`: a call of Envoy's
 /// `Authorization/Check`, its `:authority` the endpoint's, as a gRPC client names the server
 /// it calls.
-fn called(authority: &http::uri::Authority) -> Result<http::request::Parts, Rejection> {
+pub(super) fn called(
+    authority: &http::uri::Authority,
+    path: &'static str,
+) -> Result<http::request::Parts, Rejection> {
     let (mut parts, ()) = Request::new(()).into_parts();
     parts.method = Method::POST;
-    parts.uri = at_endpoint(&Uri::from_static(PATH), authority).ok_or(Rejection::Target)?;
+    parts.uri = at_endpoint(&Uri::from_static(path), authority).ok_or(Rejection::Target)?;
     parts.version = Version::HTTP_2;
     let headers = &mut parts.headers;
     let host = HeaderValue::from_str(authority.as_str()).map_err(|_| Rejection::Target)?;
@@ -784,7 +851,7 @@ fn heard(
 
 /// `body` read to its end, if that is no more than `most` bytes and it can be read, and its
 /// trailers, if it has any.
-async fn read(body: &mut Body, most: usize) -> Option<(Bytes, Option<HeaderMap>)> {
+pub(super) async fn read(body: &mut Body, most: usize) -> Option<(Bytes, Option<HeaderMap>)> {
     let mut read = BytesMut::new();
     let mut trailers = None;
     loop {

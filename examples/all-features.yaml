@@ -350,6 +350,21 @@ upstreams:
     protocol: udp
     load_balancer: p2c
 
+  # An OpenTelemetry collector, taking OTLP over gRPC: named by tracing, below.
+  collector:
+    endpoints: { listed: ["127.0.0.1:4317"] }
+    protocol: http2
+    load_balancer: p2c
+
+# Every HTTP request goes on with a traceparent; one in a hundred of those that bring no
+# trace is sampled, and every one whose caller samples it, their spans sent to collector.
+# With none there, spans are dropped and counted, and no request waits.
+tracing:
+  collector: collector
+  service_name: all-features
+  sampling_rate: { numerator: 1, denominator: 100 }
+  parents: { obeyed: { numerator: 1, denominator: 1 } }
+
 data_plane:
   set_aside_ms: 5000
 
