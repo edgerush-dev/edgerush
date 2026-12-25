@@ -16,8 +16,8 @@ use crate::route::{
     ValueMatch, ValuePredicate, Wildcard,
 };
 use crate::{
-    AccessLog, Backend, Certificate, ClientValidation, Config, ConsistentHash, DnsName,
-    DnsNameError, Endpoints, Forwarding, HealthCheck, Http3, Keepalive, KubernetesService,
+    AccessLog, Backend, Certificate, ClientValidation, CompiledTracing, Config, ConsistentHash,
+    DnsName, DnsNameError, Endpoints, Forwarding, HealthCheck, Http3, Keepalive, KubernetesService,
     Listener, ListenerProxyProtocol, LoadBalancer, PathParameters, Probe, ProtectionQueue,
     Protocol, ProxyProtocolVersion, RateLimitMode, RequestId, Rule, ServiceName, ServiceNameError,
     SessionPersistence, SharingListener, SlowStart, UpstreamProtocol, VerifiedName,
@@ -123,6 +123,8 @@ pub struct Compiled {
     data_plane: CompiledDataPlane,
     /// How its rate limits are enforced.
     rate_limiting: CompiledRateLimiting,
+    /// How its requests are traced, if they are.
+    tracing: Option<CompiledTracing>,
     /// The engine's limits, each at its position.
     limits: Vec<Arc<CompiledLimit>>,
     /// The issuers of JSON Web Tokens, by id: in the order of their names.
@@ -308,6 +310,12 @@ impl Compiled {
     #[must_use]
     pub fn rate_limiting(&self) -> &CompiledRateLimiting {
         &self.rate_limiting
+    }
+
+    /// How its requests are traced; none if they are not.
+    #[must_use]
+    pub fn tracing(&self) -> Option<&CompiledTracing> {
+        self.tracing.as_ref()
     }
 
     /// The rate-limiting service, in the asynchronous mode.
@@ -578,6 +586,10 @@ pub struct CompiledRule {
     /// Which of its answers are compressed, if any is
     /// ([03 §5](../../../docs/03-data-plane.md)): none costs an answer one branch.
     pub compression: Option<edgerush_filters::compression::Compression>,
+    /// The path all its matches state, as they write it, in a config that traces: what its
+    /// requests' spans are named by. None where they state more than one, since which of
+    /// them took a request is not kept.
+    pub path: Option<Box<str>>,
 }
 
 /// What one backend has done to the requests it is sent and to its answers, after what its
@@ -598,6 +610,18 @@ impl CompiledRule {
     #[must_use]
     pub fn of_backend(&self, at: usize) -> Option<&BackendChanges> {
         self.by_backend.get(at)?.as_ref()
+    }
+
+    /// Whether what it, or its backend at `at`, changes of a request's headers names `name`.
+    #[must_use]
+    pub fn changes(&self, at: usize, name: &HeaderName) -> bool {
+        let own = self
+            .of_backend(at)
+            .and_then(|own| own.request_headers.as_ref());
+        [self.request_headers.as_ref(), own]
+            .into_iter()
+            .flatten()
+            .any(|changes| changes.names(name))
     }
 
     /// When a request is sent again, if ever: never, for a rule that does not forward.
@@ -690,14 +714,41 @@ pub enum Outcome {
 pub struct CompiledMirror {
     /// The upstream the copies go to.
     pub upstream: UpstreamId,
-    numerator: u32,
-    denominator: u32,
+    share: Share,
 }
 
 impl CompiledMirror {
     /// Whether the request `random` was drawn for is one of the share copied.
     #[must_use]
     pub fn takes(&self, random: u64) -> bool {
+        self.share.takes(random)
+    }
+}
+
+/// A share of requests, checked: so many out of so many, the first no more than the second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Share {
+    numerator: u32,
+    denominator: u32,
+}
+
+impl Share {
+    /// The share `fraction` states; none if it is not one, more than all or out of none.
+    #[must_use]
+    pub fn of(fraction: Fraction) -> Option<Self> {
+        let Fraction {
+            numerator,
+            denominator,
+        } = fraction;
+        (denominator > 0 && numerator <= denominator).then_some(Self {
+            numerator,
+            denominator,
+        })
+    }
+
+    /// Whether the request `random` was drawn for, uniform over `u64`, is one of the share.
+    #[must_use]
+    pub fn takes(self, random: u64) -> bool {
         random % u64::from(self.denominator) < u64::from(self.numerator)
     }
 }
@@ -1649,6 +1700,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
         errors.push(Place::of(Object::DataPlane).problem(Problem::SetAsideNever));
     }
     let rate_limiting = rate_limiting(config, &mut errors);
+    let tracing = crate::tracing::tracing(config, &upstream_ids, &mut errors);
     for (name, upstream) in &config.upstreams {
         match &upstream.endpoints {
             Endpoints::Listed(endpoints) => {
@@ -2190,6 +2242,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 auth,
                 cors: cors(rule, &place, &mut errors),
                 compression: compression(rule, &place, &mut errors),
+                path: config.tracing.as_ref().and_then(|_| only_path(rule)),
             }));
         }
         rules.push(compiled_rules);
@@ -2294,6 +2347,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 .collect(),
             data_plane,
             rate_limiting,
+            tracing,
             limits: engine.all(),
             issuers: issuers.all(),
             issuer_names: issuers.names(),
@@ -2350,6 +2404,28 @@ fn forwarding_of(forwarding: &Forwarding) -> Result<CompiledForwarding, Forwardi
             forwarding.trusted_only_headers.iter().map(String::as_str),
         )?,
     })
+}
+
+/// The path every match of `rule` states, if it is the same one: a gRPC method's, the path its
+/// calls have, `*` for a service that is not said.
+fn only_path(rule: &Rule) -> Option<Box<str>> {
+    let stated = |matching: &Match| -> Option<String> {
+        if let Some(path) = &matching.path {
+            let (PathMatch::Exact(path) | PathMatch::Prefix(path) | PathMatch::Regex(path)) = path;
+            return Some(path.clone());
+        }
+        let GrpcMethod { service, method } = matching.grpc.as_ref()?;
+        let service = service.as_deref().unwrap_or("*");
+        Some(match method {
+            Some(method) => format!("/{service}/{method}"),
+            None => format!("/{service}"),
+        })
+    };
+    let mut paths = rule.matches.iter().map(stated);
+    let first = paths.next()??;
+    paths
+        .all(|path| path.as_ref() == Some(&first))
+        .then(|| first.into())
 }
 
 /// A listener's PROXY senders, compiled: ranges written as a trusted proxy's are.
@@ -3119,7 +3195,8 @@ fn filters(
                     numerator,
                     denominator,
                 } = mirror.fraction;
-                if denominator == 0 || numerator > denominator {
+                let share = Share::of(mirror.fraction);
+                if share.is_none() {
                     errors.push(place.problem(Problem::MirrorFraction {
                         numerator,
                         denominator,
@@ -3127,14 +3204,11 @@ fn filters(
                 }
                 // A share of none is valid, as Gateway API has it, and costs nothing.
                 if let Some(upstream) = upstream
+                    && let Some(share) = share
                     && numerator > 0
                 {
                     steps.push(Step::Copy(mirrors.len()));
-                    mirrors.push(CompiledMirror {
-                        upstream,
-                        numerator,
-                        denominator,
-                    });
+                    mirrors.push(CompiledMirror { upstream, share });
                 }
                 continue;
             }
@@ -3547,6 +3621,8 @@ pub enum Object {
     Upstream(String),
     /// The data plane's own settings.
     DataPlane,
+    /// How the data plane traces its requests.
+    Tracing,
     /// The rate-limiting engine's limit of this name.
     Limit(String),
     /// The rate-limiting engine's configuration as a whole.
@@ -3615,6 +3691,7 @@ impl fmt::Display for Place {
             Object::Route(name) => write!(f, "route `{name}`")?,
             Object::Upstream(name) => write!(f, "upstream `{name}`")?,
             Object::DataPlane => write!(f, "the data plane")?,
+            Object::Tracing => write!(f, "tracing")?,
             Object::Limit(name) => write!(f, "limit `{name}`")?,
             Object::Limits => write!(f, "the rate limits")?,
             Object::Issuer(name) => write!(f, "issuer `{name}`")?,
@@ -4111,6 +4188,22 @@ pub enum Problem {
     /// A mirror's share that is not one: out of nothing, or more than all.
     #[error("a mirror's fraction {numerator}/{denominator} is not a share of the requests")]
     MirrorFraction {
+        /// How many.
+        numerator: u32,
+        /// Out of how many.
+        denominator: u32,
+    },
+    /// A trace collector not spoken to in HTTP/2, which gRPC is carried over.
+    #[error("`collector`: a collector is spoken to in HTTP/2, and `{0}` is not")]
+    CollectorNeedsHttp2(String),
+    /// A data plane that traces by no name.
+    #[error("`service_name` is empty: traces say whose they are by it")]
+    ServiceNameEmpty,
+    /// A share of traces sampled that is more than all, or a share of none.
+    #[error("`{of}` {numerator}/{denominator} is not a share of the traces")]
+    SamplingShare {
+        /// The field that states it.
+        of: &'static str,
         /// How many.
         numerator: u32,
         /// Out of how many.

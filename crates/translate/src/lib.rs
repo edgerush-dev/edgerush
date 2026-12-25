@@ -3143,6 +3143,7 @@ fn config_of(
         upstreams,
         data_plane: DataPlane::default(),
         rate_limiting: None,
+        tracing: None,
         system_authorities: if trusts_system {
             system.to_vec()
         } else {

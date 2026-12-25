@@ -29,6 +29,7 @@ mod limits;
 pub mod memory;
 mod route;
 mod service_file;
+mod tracing;
 mod users;
 
 pub use api_keys::{ApiKeysError, Caller, CompiledApiKeys, MOST_API_KEYS};
@@ -50,7 +51,7 @@ pub use compile::{
     CompiledRetry, CompiledRule, CompiledServiceTls, CompiledSynchronous, CompiledTimeouts,
     CompiledTls, CompiledUpstream, CompiledUpstreamTls, ConfigError, HashKey, KeySecret, L4,
     L4Route, MOST_ATTEMPTS, MOST_LIMITS, MOST_LISTENERS, MatchId, Matches, NamedCertificate,
-    Object, Outcome, Place, PodsOf, PresentedCertificate, Problem, RuleId, SharedListeners,
+    Object, Outcome, Place, PodsOf, PresentedCertificate, Problem, RuleId, Share, SharedListeners,
     SniRouter, Step, Timeout, asynchronous_most_burst, compile, compile_with_matches, is_dns_name,
     is_host_name, is_spiffe_id, is_uri, session_persistence_problems,
 };
@@ -80,6 +81,7 @@ pub use route::{
 pub use service_file::{
     STORE_MOST_MS, ServiceFile, ServiceKeys, ServicePod, ServicePodTls, ServiceStore,
 };
+pub use tracing::{CompiledTracing, Parents, Tracing};
 pub use users::{
     CompiledUsers, Digest, FEWEST_ROUNDS, HashError, MOST_ROUNDS, MOST_USERS, PasswordHash,
     UsersError,

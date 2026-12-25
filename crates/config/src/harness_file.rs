@@ -10,7 +10,7 @@
 
 use crate::{
     Certificate, Config, DataPlane, IssuerKeys, JwtIssuer, Limits, Listener, RateLimiting, Route,
-    TcpRoute, TlsRoute, UdpRoute, Upstream,
+    TcpRoute, TlsRoute, Tracing, UdpRoute, Upstream,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -55,6 +55,9 @@ pub struct HarnessFile {
     /// enforces none, though it checks them.
     #[serde(default)]
     pub rate_limiting: Option<RateLimiting>,
+    /// How the data plane traces its requests; left out, it traces none.
+    #[serde(default)]
+    pub tracing: Option<Tracing>,
     /// The files of each certificate that listeners and upstreams name, by its name. A key
     /// is never written into the config file itself.
     #[serde(default)]
@@ -161,6 +164,7 @@ impl HarnessFile {
             upstreams: self.upstreams,
             data_plane: self.data_plane,
             rate_limiting: self.rate_limiting,
+            tracing: self.tracing,
             // The harness reads no system's store: an upstream of a file lists its own.
             system_authorities: Vec::new(),
             certificates: read,

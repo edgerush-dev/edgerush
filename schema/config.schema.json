@@ -85,6 +85,18 @@
         "$ref": "#/$defs/TlsRoute"
       }
     },
+    "tracing": {
+      "description": "How the data plane traces its requests; left out, it traces none.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Tracing"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "udp_routes": {
       "description": "The routes of `udp` listeners: at most one for each.",
       "type": "array",
@@ -1579,6 +1591,29 @@
       },
       "additionalProperties": false
     },
+    "Parents": {
+      "description": "What a data plane makes of its callers' sampling.",
+      "oneOf": [
+        {
+          "description": "Nothing: `sampling_rate` decides for every request. The caller's trace goes on all\nthe same.",
+          "type": "string",
+          "const": "ignored"
+        },
+        {
+          "description": "A trace its caller does not sample is not sampled, and of those it does, this share\nis: `{ numerator: 1, denominator: 1 }` for all. Any client can say its trace is\nsampled, so a gateway that serves the internet may want fewer, or `ignored`.",
+          "type": "object",
+          "properties": {
+            "obeyed": {
+              "$ref": "#/$defs/Fraction"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "obeyed"
+          ]
+        }
+      ]
+    },
     "PathChange": {
       "description": "A change to a request's path. Either replacement is a path in normal form, without `?` or\n`#`.",
       "oneOf": [
@@ -2746,6 +2781,35 @@
         "listeners",
         "hostnames",
         "backends"
+      ]
+    },
+    "Tracing": {
+      "description": "Every request of the `http` and `https` listeners traced: each goes upstream with a\n`traceparent` (W3C Trace Context) that says whether it is sampled, and those that are\nhave their spans sent to a collector. Left out, none is, and `traceparent` goes through\nas any header does.",
+      "type": "object",
+      "properties": {
+        "collector": {
+          "description": "The upstream that is the collector, sent spans by OpenTelemetry's protocol over gRPC\n(OTLP), and so spoken to in HTTP/2.",
+          "type": "string"
+        },
+        "parents": {
+          "description": "What is made of a caller's word, in the `traceparent` its request came with, on\nwhether its trace is sampled.",
+          "$ref": "#/$defs/Parents"
+        },
+        "sampling_rate": {
+          "description": "The share of new traces sampled: of the requests that come with no trace of their\nown, and of all of them where `parents` is `ignored`. None is a numerator of 0. It\ndecides for more than the gateway: a service behind it that does as its caller's\n`traceparent` says, as OpenTelemetry's SDKs do unless told otherwise, records the\nrequests sampled here and no others, whatever rate of its own it has.",
+          "$ref": "#/$defs/Fraction"
+        },
+        "service_name": {
+          "description": "The name the gateway goes by in its traces, OpenTelemetry's `service.name`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "collector",
+        "service_name",
+        "sampling_rate",
+        "parents"
       ]
     },
     "UdpRoute": {

@@ -41,6 +41,10 @@ pub struct Config {
     /// checks them.
     #[serde(default)]
     pub rate_limiting: Option<RateLimiting>,
+    /// How the data plane traces its requests
+    /// ([08 §3](../../../docs/08-observability.md)); left out, it traces none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracing: Option<crate::Tracing>,
     /// The certificates, in PEM, of the authorities the control plane's own system trusts:
     /// those an upstream's TLS trusts where it says `well_known_authorities: system`
     /// (BackendTLSPolicy's `wellKnownCACertificates`), carried once for all of them, and
@@ -676,6 +680,7 @@ impl fmt::Debug for Config {
             upstreams,
             data_plane,
             rate_limiting,
+            tracing,
             system_authorities,
             issuers,
             certificates,
@@ -695,6 +700,7 @@ impl fmt::Debug for Config {
             .field("upstreams", upstreams)
             .field("data_plane", data_plane)
             .field("rate_limiting", rate_limiting)
+            .field("tracing", tracing)
             .field("system_authorities", system_authorities)
             .field("issuers", issuers)
             .field("certificates", certificates)
