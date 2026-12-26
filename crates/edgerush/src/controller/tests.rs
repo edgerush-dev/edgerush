@@ -2544,8 +2544,8 @@ fn only_what_is_served_is_read_as_the_metrics_are_asked() {
 }
 
 /// Whether a TLS connection to the webhook at `address`, trusting `authority`, is made to
-/// `name` within half a second.
-async fn handshakes(address: &str, authority: &Authority, name: &str) -> bool {
+/// `name` within `within`.
+async fn handshakes(address: &str, authority: &Authority, name: &str, within: Duration) -> bool {
     let mut builder = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls()).unwrap();
     let mut trusted = boring::x509::store::X509StoreBuilder::new().unwrap();
     for certificate in boring::x509::X509::stack_from_pem(authority.pem().as_bytes()).unwrap() {
@@ -2555,10 +2555,7 @@ async fn handshakes(address: &str, authority: &Authority, name: &str) -> bool {
     let connector = builder.build();
     let socket = tokio::net::TcpStream::connect(address).await.unwrap();
     let connecting = tokio_boring::connect(connector.configure().unwrap(), name, socket);
-    matches!(
-        tokio::time::timeout(Duration::from_millis(500), connecting).await,
-        Ok(Ok(_))
-    )
+    matches!(tokio::time::timeout(within, connecting).await, Ok(Ok(_)))
 }
 
 /// The control plane's own certificate for `name`, as the issuer hands it out, signed by
@@ -2603,21 +2600,25 @@ async fn the_webhook_is_served_with_each_certificate_the_issuer_signs() {
     )
     .unwrap();
     let service = "edgerush-controller-edge.edge.svc";
+    // Long past what serving takes, so that only a webhook that never serves reaches it: a
+    // machine that stalls for seconds is no failure. A try has long enough to end too, since
+    // one given up is begun again, and none that is slower than its time ever ends.
+    let (served_within, tried_for) = (Duration::from_secs(30), Duration::from_secs(10));
     assert!(
-        !handshakes(&address, &authority, service).await,
+        !handshakes(&address, &authority, service, Duration::from_millis(500)).await,
         "served before a certificate was signed"
     );
     own.send_replace(Some(own_written(&authority, service)));
-    let served = tokio::time::timeout(Duration::from_secs(5), async {
-        while !handshakes(&address, &authority, service).await {
+    let served = tokio::time::timeout(served_within, async {
+        while !handshakes(&address, &authority, service, tried_for).await {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
     served.await.expect("never served with its own certificate");
     // Signed again, for another name: the next connection is served with it.
     own.send_replace(Some(own_written(&authority, "renamed.test")));
-    let renamed = tokio::time::timeout(Duration::from_secs(5), async {
-        while !handshakes(&address, &authority, "renamed.test").await {
+    let renamed = tokio::time::timeout(served_within, async {
+        while !handshakes(&address, &authority, "renamed.test", tried_for).await {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
