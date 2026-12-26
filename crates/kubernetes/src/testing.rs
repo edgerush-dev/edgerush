@@ -23,7 +23,7 @@ use tokio::net::TcpListener;
 /// and a pause before each.
 #[derive(Debug, Clone)]
 pub struct Answer {
-    /// The status.
+    /// The status; 0 for none, the request never answered ([`silence`]).
     pub status: u16,
     /// The body, a chunk at a time.
     pub chunks: Vec<Bytes>,
@@ -37,6 +37,17 @@ pub fn answer(status: u16, body: &str) -> Answer {
     Answer {
         status,
         chunks: vec![Bytes::copy_from_slice(body.as_bytes())],
+        pause: Duration::ZERO,
+    }
+}
+
+/// No answer at all, as from an API server that hangs: the request is read, and its stream
+/// left open.
+#[must_use]
+pub fn silence() -> Answer {
+    Answer {
+        status: 0,
+        chunks: Vec::new(),
         pause: Duration::ZERO,
     }
 }
@@ -173,6 +184,11 @@ impl Fake {
                                 }
                                 seen.body = String::from_utf8(written).unwrap();
                                 recorded.lock().unwrap().push(seen);
+                            }
+                            if answer.status == 0 {
+                                // Held, as letting go of it would reset the stream.
+                                let _held = respond;
+                                return std::future::pending().await;
                             }
                             let mut head = http::Response::builder().status(answer.status);
                             // As the API server says it while it is too busy.

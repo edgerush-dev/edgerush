@@ -1,7 +1,7 @@
 use super::*;
 use bytes::Bytes;
 use edgerush_kubernetes::Timing;
-use edgerush_kubernetes::testing::{Answer, Fake, answer, token};
+use edgerush_kubernetes::testing::{Answer, Fake, answer, silence, token};
 use edgerush_planes::objects::ProxyService;
 use edgerush_translate::{GATEWAY_CONTROLLER, GatewayName, translate};
 use k8s_openapi::ByteString;
@@ -2156,6 +2156,23 @@ fn object(name: &str) -> Object {
     }
 }
 
+/// Ingress `name`, as [`ingress`] reads it, to say `addresses`.
+fn saying_now(name: &str, addresses: Vec<IngressLoadBalancerIngress>) -> Wanted {
+    Wanted {
+        object: object(name),
+        version: Some("6".to_owned()),
+        what: What::Addresses(addresses),
+    }
+}
+
+/// Makes each of `wanted`, once and in order.
+async fn make(wanted: Vec<Wanted>, api: &ApiServer, said: &dyn Fn(Said<'_>)) {
+    for write in wanted {
+        let made = write.make(api).await;
+        write.say(made.as_ref().map(|_| ()), said);
+    }
+}
+
 #[test]
 fn a_status_is_written_where_it_says_other_than_what_is_served() {
     let addresses = vec![
@@ -2187,14 +2204,8 @@ fn a_status_is_written_where_it_says_other_than_what_is_served() {
     assert_eq!(
         changes,
         [
-            status::Change {
-                ingress: object("web"),
-                addresses: vec![addresses[0].clone(), addresses[1].clone()],
-            },
-            status::Change {
-                ingress: object("old"),
-                addresses: Vec::new(),
-            },
+            saying_now("web", vec![addresses[0].clone(), addresses[1].clone()]),
+            saying_now("old", Vec::new()),
         ]
     );
     assert_eq!(
@@ -2243,10 +2254,7 @@ fn an_ingress_of_a_class_no_data_plane_may_serve_is_let_go_of() {
         .chain([annotated, classless])
         .collect();
     let kept = BTreeSet::from(["edge.api".to_owned()]);
-    let released = |name: &str| status::Change {
-        ingress: object(name),
-        addresses: Vec::new(),
-    };
+    let released = |name: &str| saying_now(name, Vec::new());
     assert_eq!(
         status::released("edge", &kept, &ingresses),
         [released("gone"), released("annotated")]
@@ -3504,6 +3512,223 @@ async fn a_config_is_not_held_up_by_its_status() {
     );
 }
 
+/// A fake of the data plane's Service, as wanted and of an address, and of Ingresses `names`
+/// of its class, each to be given that address, whose writes of status it answers as
+/// `written` says for their path.
+async fn of_ingresses(
+    names: &'static [&'static str],
+    written: impl Fn(&str) -> Answer + Send + Sync + 'static,
+) -> Fake {
+    Fake::start(&["127.0.0.1"], move |path| {
+        if path.ends_with("/status") {
+            return written(path);
+        }
+        if path.contains("watch=true") {
+            return open();
+        }
+        if path.starts_with("/apis/networking.k8s.io/v1/ingressclasses?") {
+            page(&[class()])
+        } else if path.starts_with("/apis/networking.k8s.io/v1/ingresses?") {
+            let of: Vec<Ingress> = names
+                .iter()
+                .map(|name| ingress_saying(name, "edge", &[], &[]))
+                .collect();
+            page(&of)
+        } else if path.starts_with("/api/v1/services?") {
+            page(&[service("shop")])
+        } else if path.starts_with("/api/v1/namespaces/edge/services?") {
+            page(&[as_wanted(
+                &operated(&plane(), ""),
+                &[80, 443],
+                &["203.0.113.7"],
+            )])
+        } else if path == SERVICE_APPLIED {
+            answer(
+                200,
+                r#"{"apiVersion":"v1","kind":"Service","metadata":{"name":"edgerush-proxy-web"}}"#,
+            )
+        } else if path.starts_with("/api/v1/secrets?") {
+            page(&[secret("shop", &["shop.example"])])
+        } else {
+            otherwise(path)
+        }
+    })
+    .await
+}
+
+/// The paths of the writes of status the fake was sent, in order.
+fn statuses_written(fake: &Fake) -> Vec<String> {
+    fake.seen()
+        .into_iter()
+        .filter(|seen| seen.path.ends_with("/status"))
+        .map(|seen| seen.path)
+        .collect()
+}
+
+/// `control` of the data plane `planes` gives, as `leading` says, on `api`.
+async fn controlled(
+    api: ApiServer,
+    planes: watch::Receiver<Planes>,
+    leading: Option<watch::Receiver<bool>>,
+    said: impl Fn(Said<'_>) + 'static,
+) {
+    control(
+        api,
+        &WatchScope::Parts(vec![Scope::Cluster]),
+        planes,
+        None,
+        Debounce::default(),
+        leading,
+        acks(),
+        None,
+        None,
+        "replica".to_owned(),
+        said,
+    )
+    .await;
+}
+
+/// The API server never answering a write of status, the next change is translated and
+/// handed on all the same (04 §6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_that_hangs_does_not_hold_up_the_next_config() {
+    let fake = of_ingresses(&["web"], |_| silence()).await;
+    let api = fake.client(&token("controller-hung", "secret"), Timing::default());
+    let heard: Rc<RefCell<Heard>> = Rc::default();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let first = operated(&plane(), "");
+            let (settings, planes) = watch::channel(only(first.clone()));
+            let controlling = tokio::task::spawn_local(controlled(api, planes, None, hear(&heard)));
+            until("the status asked for", || {
+                statuses_written(&fake).len() == 1
+            })
+            .await;
+            let mut redirecting = first;
+            redirecting.plane.ingress_https_redirect = true;
+            settings.send_replace(only(redirecting));
+            until("the next config handed on", || {
+                heard.borrow().translations.len() == 2
+            })
+            .await;
+            controlling.abort();
+        })
+        .await;
+}
+
+/// A write that fails is made again by itself, nothing in the cluster having changed; the
+/// others go on meanwhile (04 §6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_that_fails_is_written_again_with_nothing_changed() {
+    let failed = AtomicBool::new(false);
+    let fake = of_ingresses(&["a", "b"], move |path| {
+        if path.contains("/ingresses/a/") && !failed.swap(true, Ordering::SeqCst) {
+            answer(500, "")
+        } else {
+            answer(200, "{}")
+        }
+    })
+    .await;
+    let api = fake.client(&token("controller-again", "secret"), Timing::default());
+    let heard: Rc<RefCell<Heard>> = Rc::default();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let planes = watch::channel(only(operated(&plane(), ""))).1;
+            let controlling = tokio::task::spawn_local(controlled(api, planes, None, hear(&heard)));
+            until("written once it is answered", || {
+                !said_of(&heard, "status of Ingress shop/a: ").is_empty()
+            })
+            .await;
+            controlling.abort();
+        })
+        .await;
+    let path = |name| format!("/apis/networking.k8s.io/v1/namespaces/shop/ingresses/{name}/status");
+    assert_eq!(statuses_written(&fake), [path("a"), path("b"), path("a")]);
+}
+
+/// A replica that stops leading while a write is under way makes none of those after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_that_stops_leading_makes_no_write_after_the_one_under_way() {
+    let fake = of_ingresses(&["a", "b", "c"], |_| silence()).await;
+    let timing = Timing {
+        answer: Duration::from_secs(2),
+        ..Timing::default()
+    };
+    let api = fake.client(&token("controller-deposed", "secret"), timing);
+    let heard: Rc<RefCell<Heard>> = Rc::default();
+    let (leads, leading) = watch::channel(true);
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let planes = watch::channel(only(operated(&plane(), ""))).1;
+            let controlling =
+                tokio::task::spawn_local(controlled(api, planes, Some(leading), hear(&heard)));
+            until("the first asked for", || statuses_written(&fake).len() == 1).await;
+            leads.send_replace(false);
+            until("the first given up on", || {
+                !said_of(&heard, "status of Ingress shop/a not written").is_empty()
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            controlling.abort();
+        })
+        .await;
+    assert_eq!(statuses_written(&fake).len(), 1);
+}
+
+/// A data plane let go of has no more written for it, not even what had failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_written_again_for_a_data_plane_let_go_of() {
+    let fake = of_ingresses(&["web"], |_| answer(500, "")).await;
+    let api = fake.client(&token("controller-let-go", "secret"), Timing::default());
+    let heard: Rc<RefCell<Heard>> = Rc::default();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (settings, planes) = watch::channel(only(operated(&plane(), "")));
+            let controlling = tokio::task::spawn_local(controlled(api, planes, None, hear(&heard)));
+            until("failed", || {
+                !said_of(&heard, "status of Ingress shop/web not written").is_empty()
+            })
+            .await;
+            settings.send_replace(Planes::new());
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            controlling.abort();
+        })
+        .await;
+    assert_eq!(statuses_written(&fake).len(), 1);
+}
+
+/// A status written is not written again before the watch shows the object as it now is,
+/// however many rounds come first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_written_is_not_written_again_before_it_is_seen() {
+    let fake = of_ingresses(&["web"], |_| answer(200, "{}")).await;
+    let api = fake.client(&token("controller-unseen", "secret"), Timing::default());
+    let heard: Rc<RefCell<Heard>> = Rc::default();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let first = operated(&plane(), "");
+            let (settings, planes) = watch::channel(only(first.clone()));
+            let controlling = tokio::task::spawn_local(controlled(api, planes, None, hear(&heard)));
+            until("written", || {
+                !said_of(&heard, "status of Ingress shop/web: ").is_empty()
+            })
+            .await;
+            let mut redirecting = first;
+            redirecting.plane.ingress_https_redirect = true;
+            settings.send_replace(only(redirecting));
+            until("another round", || heard.borrow().translations.len() == 2).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            controlling.abort();
+        })
+        .await;
+    assert_eq!(statuses_written(&fake).len(), 1);
+}
+
 /// A replica that does not lead writes no status, nor the data plane's Service; as it comes
 /// to, it writes each that says otherwise, and the Service, nothing else having changed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3797,10 +4022,10 @@ spec:
         vec![dns.clone()],
         vec![tls.clone(), old_tls.clone(), quiet.clone()],
     );
-    kinds
-        .write_own(&api, &handed, &addresses, &programmed, &said)
-        .await;
-    kinds.write_shared(&api, &[&handed], None, &said).await;
+    let mut wanted = Vec::new();
+    kinds.want_own(&handed, &addresses, &programmed, &mut wanted);
+    kinds.want_shared(&[&handed], None, &mut wanted);
+    make(wanted, &api, &said).await;
     assert_eq!(
         heard.borrow().lines,
         [
@@ -3971,10 +4196,10 @@ spec:
         vec![dns],
         vec![tls, old_tls, quiet],
     );
-    kinds
-        .write_own(&api, &handed, &addresses, &programmed, &said)
-        .await;
-    kinds.write_shared(&api, &[&handed], None, &said).await;
+    let mut wanted = Vec::new();
+    kinds.want_own(&handed, &addresses, &programmed, &mut wanted);
+    kinds.want_shared(&[&handed], None, &mut wanted);
+    make(wanted, &api, &said).await;
     assert_eq!(fake.seen().len(), 11, "a status written again");
 }
 
@@ -5453,9 +5678,9 @@ status:
     };
     let heard: Rc<RefCell<Heard>> = Rc::default();
     let said = hear(&heard);
-    kinds
-        .write_shared(&api, &[&web, &api_handed], None, &said)
-        .await;
+    let mut wanted = Vec::new();
+    kinds.want_shared(&[&web, &api_handed], None, &mut wanted);
+    make(wanted, &api, &said).await;
     assert_eq!(
         heard.borrow().lines,
         [
@@ -5561,9 +5786,11 @@ spec: {{ controllerName: {controller} }}"
     };
     let heard: Rc<RefCell<Heard>> = Rc::default();
     let said = hear(&heard);
-    kinds.write_shared(&api, &[], None, &said).await;
-    assert!(heard.borrow().lines.is_empty(), "the harness wrote a class");
-    kinds.write_shared(&api, &[], Some(&own), &said).await;
+    let mut wanted = Vec::new();
+    kinds.want_shared(&[], None, &mut wanted);
+    assert!(wanted.is_empty(), "the harness wrote a class");
+    kinds.want_shared(&[], Some(&own), &mut wanted);
+    make(wanted, &api, &said).await;
     assert_eq!(heard.borrow().lines, ["status of GatewayClass edge"]);
     let written: serde_json::Value = serde_json::from_str(&fake.seen()[0].body).unwrap();
     let conditions: Vec<(&str, &str, i64)> = written["status"]["conditions"]

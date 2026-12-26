@@ -14,7 +14,8 @@
 //! (HTTPRoute, GRPCRoute or TLSRoute) as the config handed on serves them, merged with what each says now as the spec has it;
 //! where it writes the data plane's Service, each Ingress's likewise (04 §6), [`status`],
 //! the addresses that Service gives in both. That Service it writes as the config handed
-//! on binds, [`service`] (05 §2). The admission
+//! on binds, [`service`] (05 §2). All of these are written on a task of their own, so that a
+//! slow API server holds up no config. The admission
 //! webhook's reviews are read, the Ingress each asks about judged alone, and answered by
 //! [`admission`] (04 §3). What a translation cannot read back from the objects is the
 //! leader's, written for the other replicas and read by them as a [`snapshot`] (04 §2).
@@ -37,9 +38,7 @@ use edgerush_kubernetes::{
 };
 use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::data_plane::DataPlane;
-use edgerush_planes::objects::{
-    ProxyService, SERVICE_MANAGED_BY, Transports, control_plane_labels,
-};
+use edgerush_planes::objects::{ProxyService, Transports, control_plane_labels};
 use edgerush_planes::platform_defaults::PlatformDefaults;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use edgerush_planes::route_policy::RoutePolicy;
@@ -66,6 +65,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
+use writes::{Status, Wanted, What};
 
 pub mod acks;
 pub mod across;
@@ -83,6 +83,7 @@ pub mod snapshot;
 pub mod status;
 pub mod unimplementable;
 pub mod unprotected;
+mod writes;
 
 use edgerush_kubernetes::gateway_api::{GatewayKind, Served};
 
@@ -282,7 +283,7 @@ pub enum Said<'a> {
         why: &'a HeldBack,
     },
     /// The status of a Gateway API object written, as the config handed on serves it; or
-    /// why it could not be, to be written again at the next change.
+    /// why it could not be, to be written again after a wait.
     GatewayApiStatus {
         /// The object.
         object: &'a Object,
@@ -298,7 +299,7 @@ pub enum Said<'a> {
         now: ServiceNow<'a>,
     },
     /// An Ingress's status written to say these addresses, none taking them away; or why it
-    /// could not be, to be written again at the next change.
+    /// could not be, to be written again after a wait.
     Status {
         /// The Ingress.
         ingress: &'a Object,
@@ -339,7 +340,7 @@ pub enum Said<'a> {
 pub enum ServiceNow<'a> {
     /// Written, listing these ports, `80/TCP`, `443/UDP`.
     Applied(&'a [String]),
-    /// The API server refused it, and it is written again at the next change; what it was
+    /// The API server refused it, and it is written again after a wait; what it was
     /// stays.
     Refused(&'a ApiError),
     /// One of its name is there that its DataPlane does not own: left alone, and no address
@@ -457,6 +458,14 @@ pub async fn control(
         leading.clone(),
         Rc::clone(&said),
     ));
+    // As are the statuses and the Services.
+    let (writes, to_write) = watch::channel(Rc::new(Vec::new()));
+    writing.spawn_local(writes::write(
+        Rc::clone(&api),
+        to_write,
+        leading.clone(),
+        Rc::clone(&said),
+    ));
     loop {
         if planes.borrow_and_update().is_empty() && classes.is_none() {
             // Settings that will never come are nothing to serve.
@@ -476,6 +485,7 @@ pub async fn control(
             snapshots.as_ref(),
             &keys,
             &wanting,
+            &writes,
             &said,
         )
         .await;
@@ -541,8 +551,6 @@ struct Serving {
     wanted: Option<Settings>,
     /// Why `wanted` was last said to be held back, so that each reason is said once.
     said_held: Option<HeldBack>,
-    /// Its DataPlane's `Served` as this replica last wrote it while it leads.
-    served_written: Option<Condition>,
     translator: Translator,
     /// What the config handed on serves: the Ingresses claimed, and those served.
     handed: Option<(Vec<Object>, Vec<Object>)>,
@@ -567,9 +575,8 @@ struct Serving {
     handed_ports: Option<BTreeMap<u16, Transports>>,
     /// The generation of the Gateway handed on, and when it was first.
     handed_since: Option<(i64, Instant)>,
-    /// Its Service as this replica last wrote it while it leads, and what was last said of
-    /// it that is said once.
-    written: Written,
+    /// What was last said of its Service that is said once.
+    quiet: Option<Quiet>,
 }
 
 /// Why a generation of a DataPlane is held back whole, the one before served (04 §4).
@@ -625,7 +632,6 @@ impl Serving {
             settings,
             wanted: None,
             said_held: None,
-            served_written: None,
             translator: Translator::default(),
             handed: None,
             handed_api: None,
@@ -636,7 +642,7 @@ impl Serving {
             handed_on_no_route: Vec::new(),
             handed_ports: None,
             handed_since: None,
-            written: Written::default(),
+            quiet: None,
         }
     }
 
@@ -805,6 +811,7 @@ async fn serve(
     snapshots: Option<&Snapshots>,
     keys: &Keys,
     wanting: &watch::Sender<BTreeSet<events::Wanted>>,
+    writes: &watch::Sender<Rc<Vec<Wanted>>>,
     said: &Rc<dyn Fn(Said<'_>)>,
 ) {
     let changed = Rc::new(Notify::new());
@@ -937,6 +944,7 @@ async fn serve(
         if planes.has_changed().unwrap_or(false) {
             let now = planes.borrow_and_update().clone();
             if now.is_empty() && classes.is_none() {
+                writes.send_replace(Rc::default());
                 return;
             }
             served_now(&mut serving, &now);
@@ -1179,90 +1187,91 @@ async fn serve(
                 .as_ref()
                 .map(|taken| taken.count);
         }
-        // Every round, so that a status changed by another, or written in vain, is written
-        // again; one at a time, which is all the pace there is. A status written is a change
-        // to its object, and the round it brings finds nothing more to write. Each data
-        // plane's addresses, where it writes its Service, once that Service's namespace is
-        // listed, from that Service if it is its DataPlane's.
+        // Every round, so that a status changed by another is written again; made on a task
+        // of their own ([`writes`]), so that none holds up the next round. Each data plane's
+        // addresses, where it writes its Service, once that Service's namespace is listed,
+        // from that Service if it is its DataPlane's.
         let leads = leading.is_none_or(|leads| *leads.borrow());
-        for served in serving.values_mut() {
-            let is_held = held(followed.gateway_api.as_ref(), &served.settings);
-            write_statuses(api, &followed, served, acks, leads, is_held, &**said).await;
-        }
-        // Each Ingress of a class of the ControlPlane's that no data plane serves and none
-        // is kept for, once the DataPlanes are listed (04 §6). Taken out of the watch first,
-        // as nothing is held of it across the writes.
-        let kept = classes.and_then(|classes| classes.kept.borrow().clone());
-        if let (Some(classes), Some(mut kept), true) = (classes, kept, leads) {
-            kept.extend(
-                serving
-                    .values()
-                    .filter_map(|served| served.settings.plane.ingress_class.clone()),
-            );
-            let ingresses = followed.ingresses();
-            for change in status::released(&classes.control_plane, &kept, &ingresses) {
-                write_ingress_status(api, &change, &**said).await;
-            }
-        }
-        // Those the data planes share, once for them all (04 §6).
-        if let (Some(gateway_api), true, true) =
-            (&followed.gateway_api, followed.own_listed(), leads)
-        {
-            let handed: Vec<&Handed> = serving
-                .values()
-                .filter_map(|served| served.handed_api.as_ref())
-                .collect();
-            let own = classes
-                .map(|classes| control_plane_labels(&classes.namespace, &classes.control_plane));
-            gateway_api
-                .write_shared(api, &handed, own.as_ref(), &**said)
-                .await;
-        }
-        // Each RateLimitPolicy's, AuthPolicy's, RoutePolicy's and TrafficPolicy's, once for
-        // every data plane, whether or not the Gateway API is followed: an Ingress is an
-        // ancestor too, and an IngressClass (04 §6).
+        let mut to_write = Vec::new();
         if leads {
-            write_policies(
-                api,
+            for served in serving.values_mut() {
+                let is_held = held(followed.gateway_api.as_ref(), &served.settings);
+                want_statuses(&followed, served, acks, is_held, &**said, &mut to_write);
+            }
+            // Each Ingress of a class of the ControlPlane's that no data plane serves and
+            // none is kept for, once the DataPlanes are listed (04 §6).
+            let kept = classes.and_then(|classes| classes.kept.borrow().clone());
+            if let (Some(classes), Some(mut kept)) = (classes, kept) {
+                kept.extend(
+                    serving
+                        .values()
+                        .filter_map(|served| served.settings.plane.ingress_class.clone()),
+                );
+                to_write.extend(status::released(
+                    &classes.control_plane,
+                    &kept,
+                    &followed.ingresses(),
+                ));
+            }
+            // Those the data planes share, once for them all (04 §6).
+            if let (Some(gateway_api), true) = (&followed.gateway_api, followed.own_listed()) {
+                let handed: Vec<&Handed> = serving
+                    .values()
+                    .filter_map(|served| served.handed_api.as_ref())
+                    .collect();
+                let own = classes.map(|classes| {
+                    control_plane_labels(&classes.namespace, &classes.control_plane)
+                });
+                gateway_api.want_shared(&handed, own.as_ref(), &mut to_write);
+            }
+            // Each RateLimitPolicy's, AuthPolicy's, RoutePolicy's and TrafficPolicy's, once
+            // for every data plane, whether or not the Gateway API is followed: an Ingress
+            // is an ancestor too, and an IngressClass (04 §6).
+            want_policies(
                 &followed,
                 &serving,
-                &**said,
                 "RateLimitPolicy",
                 &objects(&followed.rate_limit_policies),
                 &gateway_status::LIMIT_ANCESTOR_TYPES,
-            )
-            .await;
-            write_policies(
-                api,
+                &mut to_write,
+            );
+            want_policies(
                 &followed,
                 &serving,
-                &**said,
                 "AuthPolicy",
                 &objects(&followed.auth_policies),
                 &gateway_status::AUTH_ANCESTOR_TYPES,
-            )
-            .await;
-            write_policies(
-                api,
+                &mut to_write,
+            );
+            want_policies(
                 &followed,
                 &serving,
-                &**said,
                 "RoutePolicy",
                 &objects(&followed.route_policies),
                 &gateway_status::ROUTE_ANCESTOR_TYPES,
-            )
-            .await;
-            write_policies(
-                api,
+                &mut to_write,
+            );
+            want_policies(
                 &followed,
                 &serving,
-                &**said,
                 "TrafficPolicy",
                 &objects(&followed.traffic_policies),
                 &gateway_status::TRAFFIC_ANCESTOR_TYPES,
-            )
-            .await;
+                &mut to_write,
+            );
+        } else {
+            // Said afresh as it comes to lead.
+            for served in serving.values_mut() {
+                served.quiet = None;
+            }
         }
+        writes.send_if_modified(|now| {
+            let changed = !(now.is_empty() && to_write.is_empty());
+            if changed {
+                *now = Rc::new(to_write);
+            }
+            changed
+        });
         // What every data plane's last translation tells of the objects with no status to
         // say it in, each once, for the Events written of it (04 §6); an object no longer
         // followed is told nothing.
@@ -1362,83 +1371,70 @@ fn held(gateway_api: Option<&GatewayApi>, settings: &Settings) -> bool {
     })
 }
 
-/// Writes, as far as `leads`, each status of `served`'s data plane alone that says other
-/// than what was handed on for it: its Service, its Gateway's and the ListenerSets naming
-/// it, and its Ingresses'. Those it shares with other data planes are written once for them
-/// all ([`GatewayApi::write_shared`]). Its Gateway's and its ListenerSets' are left alone
-/// while it is `held`.
-async fn write_statuses(
-    api: &ApiServer,
+/// Has `to_write` hold each status of `served`'s data plane alone that says other than what
+/// was handed on for it, and its Service: its DataPlane's `Served`, its Gateway's and the
+/// ListenerSets naming it, and its Ingresses'. Those it shares with other data planes are
+/// written once for them all ([`GatewayApi::want_shared`]). Its Gateway's and its
+/// ListenerSets' are left alone while it is `held`.
+fn want_statuses(
     followed: &Followed,
     served: &mut Serving,
     acks: &Acks,
-    leads: bool,
     held: bool,
     said: &dyn Fn(Said<'_>),
+    to_write: &mut Vec<Wanted>,
 ) {
-    if leads {
-        write_served(api, served, said).await;
-    } else {
-        // A leader before it may have written it otherwise.
-        served.served_written = None;
-    }
+    to_write.extend(want_served(served));
     let own = served.settings.service.as_ref();
     let live = own.and_then(|own| followed.own_service(own));
-    if let (Some(own), Some(ports), true, true) =
-        (own, &served.handed_ports, followed.own_listed(), leads)
-    {
-        served
-            .written
-            .write(api, own, live.as_ref(), ports, said)
-            .await;
-    } else if !leads {
-        // A leader before it may have written it otherwise: looked at afresh as it comes
-        // to lead.
-        served.written = Written::default();
+    if let Some(own) = own {
+        let ports = served
+            .handed_ports
+            .as_ref()
+            .filter(|_| followed.own_listed());
+        to_write.push(want_service(
+            own,
+            live.as_ref(),
+            ports,
+            &mut served.quiet,
+            said,
+        ));
     }
     let addresses = match own {
-        _ if !followed.own_listed() => None,
-        None => Some(Vec::new()),
+        _ if !followed.own_listed() => return,
+        None => Vec::new(),
         Some(own) => {
             let ours = live
                 .as_ref()
                 .filter(|live| service::ours(live, own.owner_uid()));
-            Some(
-                service::addresses(ours)
-                    .iter()
-                    .map(|address| status::address(address))
-                    .collect(),
-            )
+            service::addresses(ours)
+                .iter()
+                .map(|address| status::address(address))
+                .collect()
         }
     };
     // The Gateway API's, always, as the spec has every controller write them (04 §6), but
     // for a Gateway held, whose status the operator writes.
-    if let (Some(gateway_api), Some(handed), Some(addresses), true, false) = (
-        &followed.gateway_api,
-        &served.handed_api,
-        &addresses,
-        leads,
-        held,
-    ) {
-        let addresses = gateway_status::addresses(addresses);
+    if let (Some(gateway_api), Some(handed), false) =
+        (&followed.gateway_api, &served.handed_api, held)
+    {
+        let addresses = gateway_status::addresses(&addresses);
         let pods = followed.pods(acks);
         let ready = own_service(&served.settings.plane).map(|service| followed.ready(&service));
         let overdue = served
             .handed_since
             .is_some_and(|(_, since)| since.elapsed() >= PROGRAMMED_WITHIN);
         let programmed = Programmed::of(handed.status.generation, &pods, ready.as_deref(), overdue);
-        gateway_api
-            .write_own(api, handed, &addresses, &programmed, said)
-            .await;
+        gateway_api.want_own(handed, &addresses, &programmed, to_write);
     }
     // An Ingress's only where the control plane writes the Service its addresses are.
-    if let (Some(_), Some((claimed, served)), Some(addresses), true) =
-        (own, &served.handed, &addresses, leads)
-    {
-        let ingresses = followed.ingresses();
-        for change in status::changes(claimed, served, &ingresses, addresses) {
-            write_ingress_status(api, &change, said).await;
-        }
+    if let (Some(_), Some((claimed, served))) = (own, &served.handed) {
+        to_write.extend(status::changes(
+            claimed,
+            served,
+            &followed.ingresses(),
+            &addresses,
+        ));
     }
 }
 
@@ -1451,15 +1447,24 @@ fn ingress_class(name: &str) -> Object {
     }
 }
 
-/// Writes `served`'s DataPlane's `Served` where it says other than this replica last wrote
-/// (05 §1): true of the generation served where none is held back, naming each of its global
-/// limits on no route; false `HeldBack` of the one held back, once judged, saying why and
-/// which is served. Its own condition alone,
+/// What `served`'s DataPlane's `Served` is to say (05 §1): true of the generation served
+/// where none is held back, naming each of its global limits on no route; false `HeldBack` of
+/// the one held back, once judged, saying why and which is served. Its own condition alone,
 /// applied under the control plane's field manager, the operator's left to the operator.
 /// Nothing for the development harness, which has no DataPlane.
-async fn write_served(api: &ApiServer, served: &mut Serving, said: &dyn Fn(Said<'_>)) {
-    let Some(of) = &served.settings.data_plane else {
-        return;
+fn want_served(served: &Serving) -> Option<Wanted> {
+    let of = served.settings.data_plane.as_ref()?;
+    let wanted = |what| {
+        Some(Wanted {
+            object: Object {
+                kind: "DataPlane",
+                namespace: of.namespace.clone(),
+                name: of.name.clone(),
+            },
+            // Not followed here.
+            version: None,
+            what,
+        })
     };
     // Served all the same, and said: the authentication their keys need may come later
     // (04 §6).
@@ -1478,10 +1483,8 @@ async fn write_served(api: &ApiServer, served: &mut Serving, said: &dyn Fn(Said<
                 of.generation
             ),
         ),
-        (Some(wanted), Some(why)) => {
-            let Some(held) = &wanted.data_plane else {
-                return;
-            };
+        (Some(now), Some(why)) => {
+            let held = now.data_plane.as_ref()?;
             (
                 held.generation,
                 "False",
@@ -1495,49 +1498,17 @@ async fn write_served(api: &ApiServer, served: &mut Serving, said: &dyn Fn(Said<
             )
         }
         // Not judged yet: what was written stands.
-        (Some(_), None) => return,
+        (Some(_), None) => return wanted(What::AsItIs),
     };
-    let last = served.served_written.as_ref();
-    if last.is_some_and(|last| {
-        last.observed_generation == Some(generation)
-            && last.status == status
-            && last.reason == reason
-            && last.message == message
-    }) {
-        return;
-    }
-    let since = last.filter(|last| last.status == status).map_or_else(
-        || Time(lease::wall_clock()),
-        |last| last.last_transition_time.clone(),
-    );
-    let condition = Condition {
-        last_transition_time: since,
+    wanted(What::Served(Condition {
+        // Given as it is written.
+        last_transition_time: Time(lease::wall_clock()),
         message,
         observed_generation: Some(generation),
         reason: reason.to_owned(),
         status: status.to_owned(),
         type_: SERVED.to_owned(),
-    };
-    let (namespace, name) = (of.namespace.clone(), of.name.clone());
-    let result = api
-        .apply_status::<DataPlane>(
-            SERVICE_MANAGED_BY,
-            &namespace,
-            &name,
-            &serde_json::json!({ "conditions": [&condition] }),
-        )
-        .await;
-    said(Said::GatewayApiStatus {
-        object: &Object {
-            kind: "DataPlane",
-            namespace,
-            name,
-        },
-        written: result.as_ref().map(|_| ()),
-    });
-    if result.is_ok() {
-        served.served_written = Some(condition);
-    }
+    }))
 }
 
 /// What the config handed on says a policy's status is to say of the ancestors it reaches
@@ -1641,21 +1612,20 @@ impl AncestorPolicy for TrafficPolicy {
     }
 }
 
-/// Writes, one at a time and once for every data plane `serving`, the status of each of
+/// Has `to_write` hold, once for every data plane `serving`, the status of each of
 /// `policies`, of `kind`, that says other than they have it (04 §6): an ancestor of ours
 /// for each data plane's Gateway, its IngressClass and each Ingress of that class that a
 /// policy reaches, as its translation handed on says, its condition types `types`, and none
 /// for one it no longer reaches. This controller's entries of a Gateway or an IngressClass
 /// gone, or of an Ingress of the policy's namespace that is not there, are taken away; every
 /// other kept whole.
-async fn write_policies<K: AncestorPolicy>(
-    api: &ApiServer,
+fn want_policies<K: AncestorPolicy>(
     followed: &Followed,
     serving: &BTreeMap<String, Serving>,
-    said: &dyn Fn(Said<'_>),
     kind: &'static str,
     policies: &[K],
     types: &[&str],
+    to_write: &mut Vec<Wanted>,
 ) {
     let handed: Vec<(&Serving, Vec<Reaching<'_>>)> = serving
         .values()
@@ -1769,33 +1739,9 @@ async fn write_policies<K: AncestorPolicy>(
             now,
         );
         if live.unwrap_or_default() != status {
-            let version = metadata.resource_version.as_deref().unwrap_or_default();
-            let result = api
-                .replace_status::<K>(&object.namespace, &object.name, version, &status)
-                .await;
-            said(Said::GatewayApiStatus {
-                object: &object,
-                written: result.as_ref().map(|_| ()),
-            });
+            to_write.push(Wanted::status(object, metadata, Status::Policy(status)));
         }
     }
-}
-
-/// Writes an Ingress's status to say what `change` has it say, and says so.
-async fn write_ingress_status(api: &ApiServer, change: &status::Change, said: &dyn Fn(Said<'_>)) {
-    let written = match status::patch(&change.addresses) {
-        Ok(patch) => {
-            let object = &change.ingress;
-            api.patch_status::<Ingress>(&object.namespace, &object.name, &patch)
-                .await
-        }
-        Err(error) => Err(ApiError::Unreadable(error.to_string())),
-    };
-    said(Said::Status {
-        ingress: &change.ingress,
-        addresses: &change.addresses,
-        written: written.as_ref().map(|_| ()),
-    });
 }
 
 /// What starts the follows.
@@ -2234,16 +2180,15 @@ impl GatewayApi {
         (followed, there)
     }
 
-    /// Writes, one at a time, each status of a data plane's own that says other than
+    /// Has `to_write` hold each status of a data plane's own that says other than
     /// `handed` has it: that of its Gateway, `addresses` among it, and of each ListenerSet
     /// naming it. Nothing while the Gateway is not there.
-    async fn write_own(
+    fn want_own(
         &self,
-        api: &ApiServer,
         handed: &Handed,
         addresses: &[edgerush_gateway_api::gateway::GatewayStatusAddresses],
         programmed: &Programmed,
-        said: &dyn Fn(Said<'_>),
+        to_write: &mut Vec<Wanted>,
     ) {
         let now = lease::wall_clock();
         let Some(gateway) = self.gateway_of(handed) else {
@@ -2257,19 +2202,11 @@ impl GatewayApi {
             now,
         );
         if gateway.status.as_ref() != Some(&status) {
-            let object = &handed.gateway;
-            let version = gateway
-                .metadata
-                .resource_version
-                .as_deref()
-                .unwrap_or_default();
-            let result = api
-                .replace_status::<Gateway>(&object.namespace, &object.name, version, &status)
-                .await;
-            said(Said::GatewayApiStatus {
-                object,
-                written: result.as_ref().map(|_| ()),
-            });
+            to_write.push(Wanted::status(
+                handed.gateway.clone(),
+                &gateway.metadata,
+                Status::Gateway(status),
+            ));
         }
         let sets = self
             .listener_sets
@@ -2286,24 +2223,16 @@ impl GatewayApi {
             };
             let status = gateway_status::listener_set(set.status.as_ref(), wanted, programmed, now);
             if set.status.as_ref() != Some(&status) {
-                let version = set.metadata.resource_version.as_deref().unwrap_or_default();
-                let result = api
-                    .replace_status::<ListenerSet>(
-                        &object.namespace,
-                        &object.name,
-                        version,
-                        &status,
-                    )
-                    .await;
-                said(Said::GatewayApiStatus {
-                    object,
-                    written: result.as_ref().map(|_| ()),
-                });
+                to_write.push(Wanted::status(
+                    object.clone(),
+                    &set.metadata,
+                    Status::ListenerSet(status),
+                ));
             }
         }
     }
 
-    /// Writes, one at a time and once for every data plane served, each status shared
+    /// Has `to_write` hold, once for every data plane served, each status shared
     /// between them that says other than they have it, from what was handed on for each,
     /// `handed` (04 §6): that of each class of their Gateways; of each route followed,
     /// HTTPRoute, GRPCRoute, TLSRoute, TCPRoute or UDPRoute, its parents of every data
@@ -2314,12 +2243,11 @@ impl GatewayApi {
     /// control plane, `own` the labels the operator makes its class with, that class's
     /// whether or not a Gateway of it is served: accepted before any is written, as Gateway
     /// API tooling waits for, and saying nothing of a data plane.
-    async fn write_shared(
+    fn want_shared(
         &self,
-        api: &ApiServer,
         handed: &[&Handed],
         own: Option<&BTreeMap<String, String>>,
-        said: &dyn Fn(Said<'_>),
+        to_write: &mut Vec<Wanted>,
     ) {
         let now = lease::wall_clock();
         let there: Vec<(&Handed, Gateway)> = handed
@@ -2368,18 +2296,11 @@ impl GatewayApi {
                         namespace: String::new(),
                         name: name.to_owned(),
                     };
-                    let version = class
-                        .metadata
-                        .resource_version
-                        .as_deref()
-                        .unwrap_or_default();
-                    let result = api
-                        .replace_status::<GatewayClass>("", &object.name, version, &status)
-                        .await;
-                    said(Said::GatewayApiStatus {
-                        object: &object,
-                        written: result.as_ref().map(|_| ()),
-                    });
+                    to_write.push(Wanted::status(
+                        object,
+                        &class.metadata,
+                        Status::Class(status),
+                    ));
                 }
             }
         }
@@ -2448,34 +2369,7 @@ impl GatewayApi {
                 now,
             );
             if live.unwrap_or_default() != status {
-                let version = metadata.resource_version.as_deref().unwrap_or_default();
-                let (namespace, name) = (&object.namespace, &object.name);
-                let result = match kind {
-                    "GRPCRoute" => {
-                        api.replace_status::<GRPCRoute>(namespace, name, version, &status)
-                            .await
-                    }
-                    "TLSRoute" => {
-                        api.replace_status::<TLSRoute>(namespace, name, version, &status)
-                            .await
-                    }
-                    "TCPRoute" => {
-                        api.replace_status::<TCPRoute>(namespace, name, version, &status)
-                            .await
-                    }
-                    "UDPRoute" => {
-                        api.replace_status::<UDPRoute>(namespace, name, version, &status)
-                            .await
-                    }
-                    _ => {
-                        api.replace_status::<HTTPRoute>(namespace, name, version, &status)
-                            .await
-                    }
-                };
-                said(Said::GatewayApiStatus {
-                    object: &object,
-                    written: result.as_ref().map(|_| ()),
-                });
+                to_write.push(Wanted::status(object, metadata, Status::Route(status)));
             }
         }
         let policies = self
@@ -2507,23 +2401,11 @@ impl GatewayApi {
                 now,
             );
             if policy.status.clone().unwrap_or_default() != status {
-                let version = policy
-                    .metadata
-                    .resource_version
-                    .as_deref()
-                    .unwrap_or_default();
-                let result = api
-                    .replace_status::<BackendTLSPolicy>(
-                        &object.namespace,
-                        &object.name,
-                        version,
-                        &status,
-                    )
-                    .await;
-                said(Said::GatewayApiStatus {
-                    object: &object,
-                    written: result.as_ref().map(|_| ()),
-                });
+                to_write.push(Wanted::status(
+                    object,
+                    &policy.metadata,
+                    Status::Policy(status),
+                ));
             }
         }
     }
@@ -2988,16 +2870,6 @@ fn objects<K: Clone>(follows: &[Follow<K>]) -> Vec<K> {
         .collect()
 }
 
-/// The data plane's Service as this replica last wrote it, and what was last said of it
-/// that is said once.
-#[derive(Debug, Default)]
-struct Written {
-    /// What was last applied, while it leads: none after a refusal, or as it comes to lead.
-    applied: Option<Service>,
-    /// What was last said once: its being another's, or of no port.
-    quiet: Option<Quiet>,
-}
-
 /// What is said once of the data plane's Service, until it changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Quiet {
@@ -3005,67 +2877,49 @@ enum Quiet {
     NoPort,
 }
 
-impl Written {
-    /// Writes the Service `own` shapes, of `ports`, where `live` says otherwise than it, or
-    /// it differs from what was last written; a Service of its name that is not its
-    /// DataPlane's left alone.
-    async fn write(
-        &mut self,
-        api: &ApiServer,
-        own: &ProxyService,
-        live: Option<&Service>,
-        ports: &BTreeMap<u16, Transports>,
-        said: &dyn Fn(Said<'_>),
-    ) {
-        let named = format!("{}/{}", own.namespace(), own.name());
-        let wanted = own.service(ports);
-        let quiet = match (&wanted, live) {
-            (_, Some(live)) if !service::ours(live, own.owner_uid()) => Some(Quiet::NotOurs),
-            (None, _) => Some(Quiet::NoPort),
-            (Some(_), _) => None,
-        };
-        if let Some(quiet) = quiet {
-            if self.quiet != Some(quiet) {
-                said(Said::Service {
-                    service: &named,
-                    now: match quiet {
-                        Quiet::NotOurs => ServiceNow::NotOurs,
-                        Quiet::NoPort => ServiceNow::NoPort,
-                    },
-                });
-            }
-            self.quiet = Some(quiet);
-            return;
-        }
-        self.quiet = None;
-        let Some(wanted) = wanted else {
-            return;
-        };
-        let changed = self.applied.as_ref() != Some(&wanted)
-            || live.is_none_or(|live| service::differs(live, &wanted));
-        if !changed {
-            return;
-        }
-        match api
-            .apply::<Service>(SERVICE_MANAGED_BY, own.namespace(), own.name(), &wanted)
-            .await
-        {
-            Ok(_) => {
-                said(Said::Service {
-                    service: &named,
-                    now: ServiceNow::Applied(&service::listed(&wanted)),
-                });
-                self.applied = Some(wanted);
-            }
-            Err(error) => {
-                said(Said::Service {
-                    service: &named,
-                    now: ServiceNow::Refused(&error),
-                });
-                self.applied = None;
-            }
-        }
+/// The Service `own` shapes, of `ports`, none if they are not known yet, with whether `live`
+/// says otherwise than it; a Service of its name that is not its DataPlane's left alone, and
+/// so said, once, as is a config of no port: `quiet` holds what was.
+fn want_service(
+    own: &ProxyService,
+    live: Option<&Service>,
+    ports: Option<&BTreeMap<u16, Transports>>,
+    quiet: &mut Option<Quiet>,
+    said: &dyn Fn(Said<'_>),
+) -> Wanted {
+    let wanted = |what| Wanted {
+        object: Object {
+            kind: "Service",
+            namespace: own.namespace().to_owned(),
+            name: own.name().to_owned(),
+        },
+        version: live.and_then(|live| live.metadata.resource_version.clone()),
+        what,
+    };
+    let Some(ports) = ports else {
+        return wanted(What::AsItIs);
+    };
+    let (now, service) = match (own.service(ports), live) {
+        (_, Some(live)) if !service::ours(live, own.owner_uid()) => (Some(Quiet::NotOurs), None),
+        (None, _) => (Some(Quiet::NoPort), None),
+        (Some(service), _) => (None, Some(service)),
+    };
+    if let Some(now) = now
+        && *quiet != Some(now)
+    {
+        said(Said::Service {
+            service: &format!("{}/{}", own.namespace(), own.name()),
+            now: match now {
+                Quiet::NotOurs => ServiceNow::NotOurs,
+                Quiet::NoPort => ServiceNow::NoPort,
+            },
+        });
     }
+    *quiet = now;
+    wanted(service.map_or(What::AsItIs, |service| What::Service {
+        differs: live.is_none_or(|live| service::differs(live, &service)),
+        service: Box::new(service),
+    }))
 }
 
 /// The changes waited on: when the first and the last came.

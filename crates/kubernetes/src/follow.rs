@@ -61,6 +61,17 @@ impl Default for Retry {
     }
 }
 
+impl Retry {
+    /// The wait after a failure with `before` in a row before it: the first doubled for
+    /// each, at most the most.
+    #[must_use]
+    pub fn wait(self, before: u32) -> Duration {
+        self.first
+            .saturating_mul(1 << before.min(20))
+            .min(self.most)
+    }
+}
+
 /// What failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Failure {
@@ -200,11 +211,7 @@ impl Waits {
     /// The wait after one more failure: between half and all of the first doubled for each
     /// before it, at most the most.
     fn next(&mut self) -> Duration {
-        let doubled = self
-            .retry
-            .first
-            .saturating_mul(1 << self.failed.min(20))
-            .min(self.retry.most);
+        let doubled = self.retry.wait(self.failed);
         self.failed = self.failed.saturating_add(1);
         let part = self.random.hash_one(self.failed) % 1000;
         doubled / 2 + doubled / 2 * u32::try_from(part).unwrap_or(0) / 1000
