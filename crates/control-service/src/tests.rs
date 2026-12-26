@@ -825,8 +825,14 @@ async fn a_second_stream_on_a_connection_is_refused() {
         .await
         .expect("nothing sent");
     assert!(sent.unwrap().is_some());
-    // Ended, it gives the connection's one stream back.
-    drop((up, first));
+    // Ended, it gives the connection's one stream back. What it is sent is read to its end:
+    // dropped before, it would end as either side came to see it first.
+    drop(up);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Some(_)) = first.message().await {}
+    })
+    .await
+    .expect("it never ended");
     assert_eq!(plane.next().await, Heard::Closed(None));
     let _third = open().await.expect("the next is served");
     assert!(matches!(plane.next().await, Heard::Opened { .. }));
