@@ -459,6 +459,10 @@ mod tests {
             report.metadata.labels.as_ref().unwrap()["gateway.edgerush.dev/acks"],
             "edgerush-control"
         );
+        // As another replica follows it, too: a ConfigMap is kept without most of its keys.
+        let mut kept = report.clone();
+        edgerush_kubernetes::Kind::trim(&mut kept);
+        assert_eq!(read(&kept).as_ref(), Some(&pods));
         assert_eq!(read(&report), Some(pods));
         assert_eq!(
             read(&k8s_openapi::api::core::v1::ConfigMap::default()),

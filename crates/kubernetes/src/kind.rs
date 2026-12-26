@@ -77,8 +77,27 @@ impl Kind for Event {
     const NAMESPACED: bool = true;
 }
 
+/// A ConfigMap's keys that are kept: the CA certificates a BackendTLSPolicy or a Gateway
+/// names it for, and what a replica of the control plane says its data planes' pods run.
+const KEPT_CONFIG: [&str; 2] = ["ca.crt", "pods.json"];
+
 impl Kind for ConfigMap {
     const NAMESPACED: bool = true;
+
+    /// Every one in scope is followed for the few that are read, and any may be 1 MiB of
+    /// another's config: only the keys EdgeRush reads are kept, and not kubectl's record of
+    /// what it applied, which holds the whole ConfigMap again.
+    fn trim(&mut self) {
+        let metadata = self.metadata_mut();
+        metadata.managed_fields = None;
+        if let Some(annotations) = metadata.annotations.as_mut() {
+            annotations.remove("kubectl.kubernetes.io/last-applied-configuration");
+        }
+        self.binary_data = None;
+        if let Some(data) = self.data.as_mut() {
+            data.retain(|key, _| KEPT_CONFIG.contains(&key.as_str()));
+        }
+    }
 }
 
 impl Kind for Ingress {

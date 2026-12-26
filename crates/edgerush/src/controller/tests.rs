@@ -300,6 +300,9 @@ fn cluster_answer(path: &str) -> Answer {
         "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults" => {
             list("PlatformDefaults", "gateway.edgerush.dev/v1alpha1", "")
         }
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions" => {
+            list("CustomResourceDefinition", "apiextensions.k8s.io/v1", "")
+        }
         // The control plane's own Service's endpoints, one not ready, and another
         // Service's, which are not the gateway's.
         "/apis/discovery.k8s.io/v1/namespaces/edge/endpointslices" => list(
@@ -414,12 +417,16 @@ async fn each_translation_is_said_and_written_as_a_harness_file() {
         |lines| lines.iter().any(|line| line.starts_with("written to ")),
     )
     .await;
-    assert_eq!(
-        lines[0],
-        "waiting to have listed ingressclasses in the cluster, ingresses in the cluster, \
-         services in the cluster, secrets in the cluster, ratelimitpolicies in the cluster, \
-         authpolicies in the cluster, routepolicies in the cluster, \
-         trafficpolicies in the cluster, platformdefaults in the cluster"
+    // The Gateway API's CRDs after them.
+    assert!(
+        lines[0].starts_with(
+            "waiting to have listed ingressclasses in the cluster, ingresses in the cluster, \
+             services in the cluster, secrets in the cluster, ratelimitpolicies in the \
+             cluster, authpolicies in the cluster, routepolicies in the cluster, \
+             trafficpolicies in the cluster, platformdefaults in the cluster, \
+             customresourcedefinitions named "
+        ),
+        "{lines:?}"
     );
     assert!(
         lines.iter().any(|line| line.starts_with(
@@ -2320,6 +2327,9 @@ async fn secured_cluster(certificate: &Certificate) -> Fake {
             }
             "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults" => {
                 list("PlatformDefaults", "gateway.edgerush.dev/v1alpha1", "")
+            }
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions" => {
+                list("CustomResourceDefinition", "apiextensions.k8s.io/v1", "")
             }
             _ => answer(500, ""),
         }

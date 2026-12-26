@@ -2,9 +2,9 @@
 //! planes' configs are made of, followed once for them all in the scope the control plane
 //! watches, translated for each data plane on its own once every kind it needs has been
 //! listed whole, and each config that compiles and differs from that data plane's last
-//! handed on. Where a data plane is a Gateway, the Gateway API's kinds are followed too,
-//! each while its CRD serves the version read
-//! ([`gateway_api`](edgerush_kubernetes::gateway_api)).
+//! handed on. The Gateway API's kinds are among them, each while its CRD serves the version
+//! read ([`gateway_api`](edgerush_kubernetes::gateway_api)): ReferenceGrants and
+//! BackendTLSPolicies always, the others where a data plane is a Gateway.
 //!
 //! The changes of a moment make one translation: it waits until no change has come for
 //! [`Debounce::quiet`], and never more than [`Debounce::most`] after the first it waits on
@@ -220,9 +220,9 @@ pub enum Said<'a> {
     /// These have not been listed whole, and nothing is translated until they are: said at
     /// the start, and again each time they are fewer, until none are left.
     Waiting(&'a [String]),
-    /// What the cluster has of each Gateway API kind, where the data plane is a Gateway:
-    /// said once each kind's CRD has been listed, and again whenever it changes. A kind not
-    /// served is taken as having no objects.
+    /// What the cluster has of each Gateway API kind: said once each kind's CRD has been
+    /// listed, and again whenever it changes. A kind not served is taken as having no
+    /// objects.
     GatewayApi(&'a [(GatewayKind, Served)]),
     /// A namespace came to match the watch scope's selector, joined it, or stopped matching
     /// and was dropped with its objects (04 §1).
@@ -378,10 +378,10 @@ pub enum Membership {
 /// Follows, through `api`, the kinds the configs of the data planes `planes` holds are made
 /// of in `scope`, IngressClasses in the cluster, and translates them for each data plane on
 /// its own each time they change, once every one it needs has been listed whole; says how
-/// it goes to `said`. Where a data plane names a Gateway, the Gateway API's kinds are
-/// followed too, GatewayClasses in the cluster and Gateways in the namespaces of the
-/// Gateways named alone, each from when its CRD is listed and serves the version read until
-/// it no longer does, and Namespaces in the cluster. Where a data plane's settings hold its
+/// it goes to `said`. ReferenceGrants and BackendTLSPolicies are followed, and where a data
+/// plane names a Gateway the Gateway API's other kinds, GatewayClasses in the cluster and
+/// Gateways in the namespaces of the Gateways named alone, each from when its CRD is listed
+/// and serves the version read until it no longer does, and Namespaces in the cluster. Where a data plane's settings hold its
 /// Service, it writes that Service as each config handed on for it binds, follows it, and
 /// writes each Ingress's status to say the addresses it gives as that config serves the
 /// Ingress, where it says otherwise. It writes that of each data plane's GatewayClass, its
@@ -877,9 +877,7 @@ async fn serve(
         route_policies: start.follows(&with_gateway_namespaces(&parts, &shape.gateways)),
         traffic_policies: start.follows(&parts),
         own_services: start.follows(&shape.services),
-        gateway_api: (classes.is_some() || !shape.gateways.is_empty())
-            .then(|| GatewayApi::start(&mut start, &shape.gateways)),
-        own_class: classes.is_some(),
+        gateway_api: GatewayApi::start(&mut start, &shape.gateways, classes.is_some()),
         watched: match scope {
             WatchScope::Parts(parts) => watched(parts),
             WatchScope::Selector(_) => Some(Vec::new()),
@@ -981,8 +979,8 @@ async fn serve(
             }
         }
         // The follows of the Gateway API kinds, started and stopped as their CRDs say.
-        if let Some(gateway_api) = &mut followed.gateway_api
-            && let Some(served) = gateway_api.served()
+        let gateway_api = &mut followed.gateway_api;
+        if let Some(served) = gateway_api.served()
             && gateway_api.last.as_ref() != Some(&served)
         {
             let mut start = Start {
@@ -1006,8 +1004,8 @@ async fn serve(
         // Follows stopped are aborted: what is left of them is let go of.
         while tasks.try_join_next().is_some() {}
         // Each data plane translated on its own, once what it needs is listed whole: the
-        // Gateway API's kinds only where it is a Gateway. The objects are taken once for
-        // them all.
+        // Gateway API's kinds that only a Gateway needs, only where it is one. The objects
+        // are taken once for them all.
         let (unlisted, unlisted_api) = followed.unlisted();
         let every = unlisted.iter().chain(&unlisted_api).cloned().collect();
         if let Some(waited) = wait_said(&mut said_unlisted, every) {
@@ -1082,7 +1080,7 @@ async fn serve(
             }
             // Its data plane keeps its last config, and the operator says why (05 §3); or,
             // following, is handed the leader's, as a new pod is to serve what the others do.
-            if held(followed.gateway_api.as_ref(), &served.settings) {
+            if held(&followed.gateway_api, &served.settings) {
                 if let Some(config) = record.and_then(|record| served.keep(record)) {
                     said(Said::Kept {
                         data_plane: name,
@@ -1181,7 +1179,7 @@ async fn serve(
             let planes = serving
                 .iter()
                 .map(|(name, served)| {
-                    let held = held(followed.gateway_api.as_ref(), &served.settings);
+                    let held = held(&followed.gateway_api, &served.settings);
                     (name.clone(), served.record(held))
                 })
                 .collect();
@@ -1200,7 +1198,7 @@ async fn serve(
         let mut to_write = Vec::new();
         if leads {
             for served in serving.values_mut() {
-                let is_held = held(followed.gateway_api.as_ref(), &served.settings);
+                let is_held = held(&followed.gateway_api, &served.settings);
                 want_statuses(&followed, served, acks, is_held, &**said, &mut to_write);
             }
             // Each Ingress of a class of the ControlPlane's that no data plane serves and
@@ -1219,7 +1217,7 @@ async fn serve(
                 ));
             }
             // Those the data planes share, once for them all (04 §6).
-            if let (Some(gateway_api), true) = (&followed.gateway_api, followed.own_listed()) {
+            if followed.own_listed() {
                 let handed: Vec<&Handed> = serving
                     .values()
                     .filter_map(|served| served.handed_api.as_ref())
@@ -1227,7 +1225,9 @@ async fn serve(
                 let own = classes.map(|classes| {
                     control_plane_labels(&classes.namespace, &classes.control_plane)
                 });
-                gateway_api.want_shared(&handed, own.as_ref(), &mut to_write);
+                followed
+                    .gateway_api
+                    .want_shared(&handed, own.as_ref(), &mut to_write);
             }
             // Each RateLimitPolicy's, AuthPolicy's, RoutePolicy's and TrafficPolicy's, once
             // for every data plane, whether or not the Gateway API is followed: an Ingress
@@ -1361,10 +1361,8 @@ fn take(
 /// DataPlane generated for it that sets `infrastructure.parametersRef`, which names no kind
 /// EdgeRush reads. While it does, it is translated no further, its data plane keeping its
 /// last config, and its status is the operator's (05 §3).
-fn held(gateway_api: Option<&GatewayApi>, settings: &Settings) -> bool {
-    let (true, Some(gateway_api), Some(name)) =
-        (settings.generated, gateway_api, &settings.plane.gateway)
-    else {
+fn held(gateway_api: &GatewayApi, settings: &Settings) -> bool {
+    let (true, Some(name)) = (settings.generated, &settings.plane.gateway) else {
         return false;
     };
     gateway_api.gateway(name).is_some_and(|gateway| {
@@ -1420,9 +1418,7 @@ fn want_statuses(
     };
     // The Gateway API's, always, as the spec has every controller write them (04 §6), but
     // for a Gateway held, whose status the operator writes.
-    if let (Some(gateway_api), Some(handed), false) =
-        (&followed.gateway_api, &served.handed_api, held)
-    {
+    if let (Some(handed), false) = (&served.handed_api, held) {
         let addresses = gateway_status::addresses(&addresses);
         let pods = followed.pods(acks);
         let ready = own_service(&served.settings.plane).map(|service| followed.ready(&service));
@@ -1430,7 +1426,9 @@ fn want_statuses(
             .handed_since
             .is_some_and(|(_, since)| since.elapsed() >= PROGRAMMED_WITHIN);
         let programmed = Programmed::of(handed.status.generation, &pods, ready.as_deref(), overdue);
-        gateway_api.want_own(handed, &addresses, &programmed, to_write);
+        followed
+            .gateway_api
+            .want_own(handed, &addresses, &programmed, to_write);
     }
     // An Ingress's only where the control plane writes the Service its addresses are.
     if let (Some(_), Some((claimed, served))) = (own, &served.handed) {
@@ -1674,11 +1672,7 @@ fn want_policies<K: AncestorPolicy>(
                 .extend(status.ancestors.iter().map(|ancestor| (ancestor, of)));
         }
     }
-    let (followed_gateways, gateways_there) = followed
-        .gateway_api
-        .as_ref()
-        .map(GatewayApi::gateways_known)
-        .unwrap_or_default();
+    let (followed_gateways, gateways_there) = followed.gateway_api.gateways_known();
     let gateways = gateway_status::Gateways {
         namespaces: &followed_gateways,
         there: &gateways_there,
@@ -1904,7 +1898,9 @@ impl Drop for Tasks {
 }
 
 /// The follows of the Gateway API's kinds: each kind's CRD by its name, and the kind's
-/// objects while the CRD serves the version read.
+/// objects while the CRD serves the version read. ReferenceGrants and BackendTLSPolicies
+/// say what any data plane may reach, and how; the others are a Gateway's, followed while
+/// a data plane is one.
 struct GatewayApi {
     crds: Vec<(GatewayKind, Follow<CustomResourceDefinition>)>,
     /// Every Namespace, for the labels a listener's selector of namespaces matches: a kind
@@ -1914,6 +1910,9 @@ struct GatewayApi {
     /// The namespaces of the data planes' Gateways: those Gateways are followed in, as no
     /// other Gateway is read (04 §2).
     gateway_namespaces: Vec<Scope>,
+    /// Whether the control plane has a class of its own, a ControlPlane's: GatewayClasses
+    /// are followed, and it written, whether or not a data plane is a Gateway (04 §6).
+    own_class: bool,
     /// What was last said of the kinds, and followed by.
     last: Option<Vec<(GatewayKind, Served)>>,
     gateway_classes: Option<Vec<Follow<GatewayClass>>>,
@@ -1933,7 +1932,7 @@ struct GatewayApi {
 
 impl GatewayApi {
     /// Starts following each kind's CRD; the kinds wait on what they say.
-    fn start(start: &mut Start<'_>, gateways: &[Scope]) -> Self {
+    fn start(start: &mut Start<'_>, gateways: &[Scope], own_class: bool) -> Self {
         let crds = GatewayKind::ALL
             .into_iter()
             .flat_map(|kind| {
@@ -1951,6 +1950,7 @@ impl GatewayApi {
                 start.follows(&[Scope::Cluster])
             },
             gateway_namespaces: gateways.to_vec(),
+            own_class,
             last: None,
             gateway_classes: None,
             gateways: None,
@@ -1981,12 +1981,18 @@ impl GatewayApi {
     /// cluster, Gateways in the namespaces of the data planes' Gateways; ListenerSets, HTTPRoutes,
     /// GRPCRoutes, TLSRoutes, TCPRoutes, UDPRoutes, ReferenceGrants and BackendTLSPolicies
     /// in `scope`, with the ConfigMaps there while BackendTLSPolicies are), and stops
-    /// following each it says is not; while no data plane is a Gateway, GatewayClasses
-    /// alone.
+    /// following each it says is not. While no data plane is a Gateway, ReferenceGrants and
+    /// BackendTLSPolicies alone, which an Ingress's backends, an AuthPolicy's service and a
+    /// trace collector are reached by too, and GatewayClasses for a class of its own.
     fn follow(&mut self, served: &[(GatewayKind, Served)], start: &mut Start<'_>, scope: &[Scope]) {
         let gateways = !self.gateway_namespaces.is_empty();
         for (kind, served) in served {
-            let on = served.is_served() && (gateways || *kind == GatewayKind::GatewayClass);
+            let on = served.is_served()
+                && match kind {
+                    GatewayKind::ReferenceGrant | GatewayKind::BackendTLSPolicy => true,
+                    GatewayKind::GatewayClass => gateways || self.own_class,
+                    _ => gateways,
+                };
             match kind {
                 GatewayKind::GatewayClass => {
                     keep(&mut self.gateway_classes, on, || {
@@ -2017,15 +2023,27 @@ impl GatewayApi {
         }
     }
 
-    /// Every follow translation waits on that has not been listed whole: the CRDs', and
-    /// those of each kind followed.
-    fn unlisted(&self) -> impl Iterator<Item = String> + '_ {
+    /// Every follow each data plane's translation waits on that has not been listed whole:
+    /// the CRDs', which say what is followed, and those of what says how any backend is
+    /// reached. Without them one could be reached in the clear that a policy covers.
+    fn unlisted_of_all(&self) -> impl Iterator<Item = String> + '_ {
         self.crds
             .iter()
             .map(|(_, follow)| follow)
             .filter(|follow| !follow.objects.borrow().listed)
             .map(|follow| follow.name.clone())
-            .chain(unlisted(&self.namespaces))
+            .chain(unlisted(
+                self.reference_grants.as_deref().unwrap_or_default(),
+            ))
+            .chain(unlisted(
+                self.backend_tls_policies.as_deref().unwrap_or_default(),
+            ))
+            .chain(unlisted(self.config_maps.as_deref().unwrap_or_default()))
+    }
+
+    /// Those a Gateway's translation alone waits on: of each other kind followed.
+    fn unlisted_of_gateways(&self) -> impl Iterator<Item = String> + '_ {
+        unlisted(&self.namespaces)
             .chain(unlisted(
                 self.gateway_classes.as_deref().unwrap_or_default(),
             ))
@@ -2036,19 +2054,12 @@ impl GatewayApi {
             .chain(unlisted(self.tls_routes.as_deref().unwrap_or_default()))
             .chain(unlisted(self.tcp_routes.as_deref().unwrap_or_default()))
             .chain(unlisted(self.udp_routes.as_deref().unwrap_or_default()))
-            .chain(unlisted(
-                self.reference_grants.as_deref().unwrap_or_default(),
-            ))
-            .chain(unlisted(
-                self.backend_tls_policies.as_deref().unwrap_or_default(),
-            ))
-            .chain(unlisted(self.config_maps.as_deref().unwrap_or_default()))
     }
 
     /// The follows made to follow the Gateways of `gateways`, the namespaces of the data
     /// planes' Gateways now, Gateways and ListenerSets there, in the watch scope `parts`;
-    /// the kinds but GatewayClasses started as the first data plane is a Gateway, and
-    /// stopped as the last is no longer.
+    /// the kinds only a Gateway needs started as the first data plane is one, and stopped as
+    /// the last is no longer.
     fn reshape(&mut self, gateways: &[Scope], parts: &[Scope], start: &mut Start<'_>) {
         if let Some(follows) = &mut self.gateways {
             rescope(follows, gateways, start);
@@ -2485,12 +2496,8 @@ struct Followed {
     /// The namespaces of the data planes' Services, where the control plane writes them,
     /// followed for what they are and the addresses they give.
     own_services: Vec<Follow<Service>>,
-    /// The Gateway API's kinds, where a data plane is a Gateway, and the CRDs and
-    /// GatewayClasses alone where none is but the control plane has a class of its own.
-    gateway_api: Option<GatewayApi>,
-    /// Whether the control plane has a class of its own, a ControlPlane's: written whether
-    /// or not a data plane is a Gateway (04 §6).
-    own_class: bool,
+    /// The Gateway API's CRDs, and its kinds as they and the data planes have them.
+    gateway_api: GatewayApi,
     /// The namespaces watched, where not every one is: of a selector, those joined.
     watched: Option<Vec<String>>,
     /// The Namespaces a selector scope matches, where the scope is one.
@@ -2511,8 +2518,8 @@ struct Followed {
 
 impl Followed {
     /// The follows translation waits on that have not been listed whole, by name: those
-    /// every data plane's waits on, and those of the Gateway API's kinds, which only a
-    /// Gateway's waits on.
+    /// every data plane's waits on, and those of the Gateway API's kinds that only a
+    /// Gateway's does.
     fn unlisted(&self) -> (Vec<String>, Vec<String>) {
         (
             unlisted(self.selected.as_slice())
@@ -2525,19 +2532,15 @@ impl Followed {
                 .chain(unlisted(&self.route_policies))
                 .chain(unlisted(&self.traffic_policies))
                 .chain(unlisted(&self.platform_defaults))
+                .chain(self.gateway_api.unlisted_of_all())
                 .collect(),
-            self.gateway_api
-                .iter()
-                .flat_map(GatewayApi::unlisted)
-                .collect(),
+            self.gateway_api.unlisted_of_gateways().collect(),
         )
     }
 
     /// The follows made to follow what `next` shapes: what it alone needs started, what it
     /// no longer needs stopped, and the rest followed on as it was, so that no data plane
-    /// added or let go of begins another's follows again (05 §3). The Gateway API's kinds
-    /// are followed while any data plane is a Gateway, and its CRDs and GatewayClasses
-    /// always where the control plane has a class of its own.
+    /// added or let go of begins another's follows again (05 §3).
     fn reshape(&mut self, next: Shape, start: &mut Start<'_>) {
         if next == self.shape {
             return;
@@ -2549,13 +2552,7 @@ impl Followed {
         rescope(&mut self.route_policies, &secrets, start);
         rescope(&mut self.own_services, &next.services, start);
         rescope(&mut self.ready, &next.own_services, start);
-        if next.gateways.is_empty() && !self.own_class {
-            self.gateway_api = None;
-        } else if let Some(gateway_api) = &mut self.gateway_api {
-            gateway_api.reshape(&next.gateways, &self.parts, start);
-        } else {
-            self.gateway_api = Some(GatewayApi::start(start, &next.gateways));
-        }
+        self.gateway_api.reshape(&next.gateways, &self.parts, start);
         self.shape = next;
     }
 
@@ -2655,7 +2652,7 @@ impl Followed {
 
     /// Every object followed, as translation takes them.
     fn cluster(&self) -> Cluster {
-        let gateway_api = self.gateway_api.as_ref();
+        let gateway_api = &self.gateway_api;
         // A kind not followed has no objects.
         fn of<K: Clone>(follows: Option<&Vec<Follow<K>>>) -> Vec<K> {
             follows.map(|follows| objects(follows)).unwrap_or_default()
@@ -2666,26 +2663,24 @@ impl Followed {
             services: objects(&self.services),
             secrets: objects(&self.secrets),
             secrets_assumed: false,
-            gateway_classes: of(gateway_api.and_then(|g| g.gateway_classes.as_ref())),
-            gateways: of(gateway_api.and_then(|g| g.gateways.as_ref())),
-            listener_sets: of(gateway_api.and_then(|g| g.listener_sets.as_ref())),
-            http_routes: of(gateway_api.and_then(|g| g.http_routes.as_ref())),
-            grpc_routes: of(gateway_api.and_then(|g| g.grpc_routes.as_ref())),
-            tls_routes: of(gateway_api.and_then(|g| g.tls_routes.as_ref())),
-            tcp_routes: of(gateway_api.and_then(|g| g.tcp_routes.as_ref())),
-            udp_routes: of(gateway_api.and_then(|g| g.udp_routes.as_ref())),
-            reference_grants: of(gateway_api.and_then(|g| g.reference_grants.as_ref())),
-            backend_tls_policies: of(gateway_api.and_then(|g| g.backend_tls_policies.as_ref())),
-            config_maps: of(gateway_api.and_then(|g| g.config_maps.as_ref())),
+            gateway_classes: of(gateway_api.gateway_classes.as_ref()),
+            gateways: of(gateway_api.gateways.as_ref()),
+            listener_sets: of(gateway_api.listener_sets.as_ref()),
+            http_routes: of(gateway_api.http_routes.as_ref()),
+            grpc_routes: of(gateway_api.grpc_routes.as_ref()),
+            tls_routes: of(gateway_api.tls_routes.as_ref()),
+            tcp_routes: of(gateway_api.tcp_routes.as_ref()),
+            udp_routes: of(gateway_api.udp_routes.as_ref()),
+            reference_grants: of(gateway_api.reference_grants.as_ref()),
+            backend_tls_policies: of(gateway_api.backend_tls_policies.as_ref()),
+            config_maps: of(gateway_api.config_maps.as_ref()),
             rate_limit_policies: objects(&self.rate_limit_policies),
             auth_policies: objects(&self.auth_policies),
             route_policies: objects(&self.route_policies),
             traffic_policies: objects(&self.traffic_policies),
             fetched: BTreeMap::new(),
             key_fetch: self.key_fetch(),
-            namespaces: gateway_api
-                .map(|g| objects(&g.namespaces))
-                .unwrap_or_default(),
+            namespaces: objects(&gateway_api.namespaces),
             watched: self.watched.clone(),
             gateway_class_labels: None,
         }
@@ -2749,9 +2744,7 @@ impl Followed {
         rescope(&mut self.rate_limit_policies, &secrets, start);
         rescope(&mut self.auth_policies, &secrets, start);
         rescope(&mut self.route_policies, &secrets, start);
-        if let Some(gateway_api) = &mut self.gateway_api {
-            gateway_api.rescope(&parts, start);
-        }
+        self.gateway_api.rescope(&parts, start);
         self.parts = parts;
         self.scoped = true;
         self.watched = Some(self.joined());
@@ -2811,9 +2804,7 @@ impl Followed {
         parts_of(&mut self.auth_policies, &mut parts);
         parts_of(&mut self.route_policies, &mut parts);
         parts_of(&mut self.traffic_policies, &mut parts);
-        if let Some(gateway_api) = &mut self.gateway_api {
-            gateway_api.parts(&mut parts);
-        }
+        self.gateway_api.parts(&mut parts);
         parts
     }
 }

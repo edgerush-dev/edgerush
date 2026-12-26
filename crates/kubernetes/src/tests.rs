@@ -7,7 +7,7 @@ use edgerush_gateway_api::reference_grant::ReferenceGrant;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::coordination::v1::Lease;
-use k8s_openapi::api::core::v1::{Namespace, Pod, Secret, Service};
+use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Pod, Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
 use k8s_openapi::api::rbac::v1::RoleBinding;
@@ -830,6 +830,44 @@ async fn a_namespace_is_kept_for_its_labels_alone() {
     assert_eq!(kept.metadata.managed_fields, None);
     assert_eq!((kept.spec.is_none(), kept.status.is_none()), (true, true));
     assert_eq!(fake.seen()[0].path, "/api/v1/namespaces?limit=500");
+}
+
+/// Every ConfigMap in scope is followed for its CA certificates: another's config, of up to
+/// 1 MiB, is not kept, nor kubectl's copy of it.
+#[test]
+fn a_config_map_is_kept_with_what_is_read_of_it_alone() {
+    let mut config_map: ConfigMap = serde_json::from_value(serde_json::json!({
+        "metadata": {
+            "name": "ca",
+            "namespace": "shop",
+            "resourceVersion": "2",
+            "labels": { "app": "web" },
+            "annotations": {
+                "a": "b",
+                "kubectl.kubernetes.io/last-applied-configuration": "all of it again",
+            },
+            "managedFields": [{ "manager": "kubectl" }],
+        },
+        "data": { "ca.crt": "PEM", "dashboard.json": "large" },
+        "binaryData": { "logo.png": "bGFyZ2U=" },
+    }))
+    .unwrap();
+    config_map.trim();
+    assert_eq!(
+        serde_json::to_value(&config_map).unwrap(),
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "ca",
+                "namespace": "shop",
+                "resourceVersion": "2",
+                "labels": { "app": "web" },
+                "annotations": { "a": "b" },
+            },
+            "data": { "ca.crt": "PEM" },
+        })
+    );
 }
 
 #[tokio::test]
