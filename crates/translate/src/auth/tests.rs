@@ -1983,3 +1983,21 @@ fn settings_the_data_plane_would_refuse_fail_the_policy_closed() {
         assert!(refused.is_some_and(|why| why.contains(problem)), "{more}");
     }
 }
+
+/// A policy that names a target twice holds it. Its CRD refuses one, and one it let by
+/// must not end the control plane.
+#[test]
+fn a_target_named_twice_is_held_once() {
+    let target = "{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: web }";
+    let twice = policy(
+        "twice",
+        1,
+        &format!("[{target}, {target}]"),
+        "anonymous: {}",
+    );
+    let translation = translated(&twice);
+    assert_eq!(translation.report, []);
+    let statuses = &translation.auth_policy_statuses;
+    assert_eq!(statuses.len(), 1);
+    assert!(statuses[0].conditions[0].status);
+}

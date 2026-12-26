@@ -278,6 +278,11 @@ impl Auth {
                             free.insert(at);
                             CameTo::Holds
                         }
+                        // Its own already, where it names one target twice, which its CRD
+                        // refuses.
+                        std::collections::btree_map::Entry::Occupied(held) if *held.get() == at => {
+                            CameTo::Holds
+                        }
                         std::collections::btree_map::Entry::Occupied(held) => {
                             let by = auth.judged[*held.get()].object.clone();
                             say(Problem::AuthConflicted {

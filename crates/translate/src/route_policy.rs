@@ -177,6 +177,9 @@ impl RoutePolicies {
                             free.insert(at);
                             CameTo::Holds
                         }
+                        // Its own already, where it names one target twice, which its CRD
+                        // refuses.
+                        Entry::Occupied(held) if *held.get() == at => CameTo::Holds,
                         Entry::Occupied(held) => {
                             let by = all.judged[*held.get()].object.clone();
                             say(Problem::RouteConflicted {
@@ -496,6 +499,7 @@ impl Judged {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Cluster;
 
     fn alone(compression: &str) -> Option<String> {
         let spec = serde_saphyr::from_str(&format!("{{ targetRefs: [], {compression} }}"));
@@ -515,6 +519,28 @@ mod tests {
         assert!(Problem::RouteNotForwarding(target()).is_note());
         assert!(!Problem::RouteTargetsNoneThere.is_note());
         assert!(!Problem::RoutePolicyUnserved("why".to_owned()).is_note());
+    }
+
+    /// A policy that names a target twice holds it. Its CRD refuses one, and one it let by
+    /// must not end the control plane.
+    #[test]
+    fn a_target_named_twice_is_held_once() {
+        let target = "{ group: networking.k8s.io, kind: Ingress, name: web }";
+        let cluster = Cluster {
+            ingresses: serde_saphyr::from_str("[{ metadata: { name: web, namespace: shop } }]")
+                .unwrap(),
+            route_policies: serde_saphyr::from_str(&format!(
+                "[{{ metadata: {{ name: twice, namespace: shop }},
+                    spec: {{ targetRefs: [{target}, {target}], compression: {{}} }} }}]"
+            ))
+            .unwrap(),
+            ..Cluster::default()
+        };
+        let mut report = Vec::new();
+        let policies = RoutePolicies::of(&Indexed::of(&cluster), None, &[], &[], &mut report);
+        assert_eq!(report, []);
+        let ingress = Object::of("Ingress", &cluster.ingresses[0].metadata);
+        assert!(policies.compression_of_ingress(&ingress).is_some());
     }
 
     /// A policy judged alone is refused for what the data plane would refuse, as its status
