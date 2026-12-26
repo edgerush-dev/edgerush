@@ -128,7 +128,7 @@ impl Showed {
 pub struct Asked {
     /// As they were at the handshake: a reload that changes them drains the connection.
     shared: Arc<SharedListeners>,
-    listener: Option<u8>,
+    listener: Option<u32>,
 }
 
 impl Asked {

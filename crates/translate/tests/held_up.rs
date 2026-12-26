@@ -167,6 +167,27 @@ fn a_certificate_tls_cannot_present_is_left_out_alone() {
     }
 }
 
+/// A Gateway's ListenerSets share one HTTPS port among more listeners than a Gateway holds,
+/// every one of them served.
+#[test]
+fn listener_sets_share_an_https_port_past_a_gateways_most_listeners() {
+    let mut cluster = cluster();
+    let names = |set: usize| (0..64).map(move |at| format!("l{at}.s{set}.example.com"));
+    cluster
+        .secrets
+        .push(secret("own", &certificate(&["shop.example.com"])));
+    for set in 0..5 {
+        let listeners: Vec<(String, &str)> = names(set).map(|name| (name, "own")).collect();
+        listener_set(&mut cluster, &format!("s{set}"), &listeners);
+    }
+    let translation = taken(&cluster);
+    let tls = translation.config.listeners["port-443"]
+        .tls
+        .as_ref()
+        .unwrap();
+    assert_eq!(tls.shared_by.len(), 5 * 64);
+}
+
 /// A route the data plane would refuse is dropped by itself whatever each port's settings
 /// say, a tunnel idle bound on an HTTPS port that passes nothing through among them: its own
 /// check rests on listeners that compile, and without them every route went unchecked.

@@ -1453,27 +1453,23 @@ pub struct CompiledTls {
     pub shared_by: Option<Arc<SharedListeners>>,
 }
 
-/// The most listeners that share an `https` listener's port: a Gateway's 64, as many as
-/// its CRD allows, all on the one port, and Ingress's TLS hosts, one listener together
-/// (04 §2 in the docs).
-pub(crate) const MOST_SHARING: usize = 65;
-
 /// The listeners, in Gateway API's sense, sharing an `https` listener's port, found by
 /// name: the one a connection's SNI is for, and the one each of its requests' hosts is for
-/// (03 §3 in the docs).
+/// (03 §3 in the docs). Of any number: a Gateway's ListenerSets add listeners to one port
+/// without end (04 §2 in the docs), and finding a name's costs the same among many.
 #[derive(Debug)]
 pub struct SharedListeners {
     /// As the config states them, which is what tells one set from another.
     stated: Vec<SharingListener>,
     /// Each hostname's listener, by its position.
-    hosts: HostIndex<Option<u8>>,
+    hosts: HostIndex<Option<u32>>,
     /// The catch-all's, if one shares the port.
-    catch_all: Option<u8>,
+    catch_all: Option<u32>,
 }
 
 impl SharedListeners {
     /// The listeners, if two or more share the port, or one passes its connections
-    /// through, and they fit; `None` otherwise, for which nothing is checked.
+    /// through; `None` otherwise, for which nothing is checked.
     fn new(stated: &[SharingListener]) -> Option<Self> {
         if stated.len() < 2 && !stated.iter().any(|sharing| sharing.passes_through) {
             return None;
@@ -1481,7 +1477,8 @@ impl SharedListeners {
         let mut claims = Vec::new();
         let mut catch_all = None;
         for (at, listener) in stated.iter().enumerate() {
-            let at = u8::try_from(at).ok()?;
+            // A config in memory never states as many as 32 bits count.
+            let at = u32::try_from(at).ok()?;
             for hostname in &listener.hostnames {
                 let pattern = host_pattern(&hostname.name, hostname.wildcard).ok()?;
                 if pattern.is_none() {
@@ -1496,7 +1493,7 @@ impl SharedListeners {
         }
         Some(Self {
             stated: stated.to_vec(),
-            hosts: HostIndex::new(claims, |members: Vec<u8>| members.first().copied()),
+            hosts: HostIndex::new(claims, |members: Vec<u32>| members.first().copied()),
             catch_all,
         })
     }
@@ -1505,7 +1502,7 @@ impl SharedListeners {
     /// the most specific hostname that covers it, or for `None`, a client that asks for no
     /// name, the catch-all; none if no hostname covers it. Never allocates.
     #[must_use]
-    pub fn of(&self, name: Option<&str>) -> Option<u8> {
+    pub fn of(&self, name: Option<&str>) -> Option<u32> {
         match name {
             Some(name) => {
                 let name = name.strip_suffix('.').unwrap_or(name);
@@ -1526,7 +1523,7 @@ impl SharedListeners {
     #[must_use]
     pub fn passes_through(&self, name: Option<&str>) -> bool {
         self.of(name)
-            .and_then(|at| self.stated.get(usize::from(at)))
+            .and_then(|at| self.stated.get(usize::try_from(at).ok()?))
             .is_some_and(|sharing| sharing.passes_through)
     }
 }
@@ -1952,10 +1949,6 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                     Place::listener(name)
                         .problem(Problem::WithoutSniUnknown(tls.without_sni.clone())),
                 );
-            }
-            if tls.shared_by.len() > MOST_SHARING {
-                let problem = Problem::TooManySharing(tls.shared_by.len());
-                errors.push(Place::listener(name).problem(problem));
             }
             // Each name one listener's, so that which one it is for is never a tie.
             let mut stated = HashSet::new();
@@ -3767,9 +3760,6 @@ pub enum Problem {
     /// A name a listener refuses that is not a host name.
     #[error("`refused` names `{0}`, which is not a host name")]
     RefusedName(String),
-    /// More listeners sharing a listener's port than any Gateway and Ingress make.
-    #[error("{0} listeners share the port; the most is 65")]
-    TooManySharing(usize),
     /// A listener sharing the port that has no hostname: no name would be for it.
     #[error("a listener sharing the port has no hostnames")]
     NoSharingHostnames,
@@ -6419,17 +6409,20 @@ upstreams: {{}}
             refused(r#"{ hostnames: [{ name: "a..example.com" }] }, { hostnames: [{ name: a.example.com }] }"#).len(),
             1
         );
-        let listeners = |count: usize| {
-            (0..count)
-                .map(|at| format!("{{ hostnames: [{{ name: l{at}.example.com }}] }}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        assert!(sharing(&listeners(65)).is_ok());
-        assert_eq!(
-            refused(&listeners(66)),
-            ["listener `l`: 66 listeners share the port; the most is 65"]
-        );
+    }
+
+    /// Any number of listeners share a port, as a Gateway's ListenerSets may add them
+    /// without end, each still told from every other.
+    #[test]
+    fn any_number_of_listeners_share_a_port() {
+        let listeners: Vec<String> = (0..1000)
+            .map(|at| format!("{{ hostnames: [{{ name: l{at}.example.com }}] }}"))
+            .collect();
+        let compiled = sharing(&listeners.join(", ")).unwrap();
+        let shared = shared_of(&compiled).unwrap();
+        for at in [0, 64, 65, 255, 256, 999] {
+            assert_eq!(shared.of(Some(&format!("l{at}.example.com"))), Some(at));
+        }
     }
 
     /// Certificates reach a data plane apart from the rest of its config, so no file a

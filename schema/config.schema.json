@@ -2727,8 +2727,7 @@
           "default": [],
           "items": {
             "$ref": "#/$defs/SharingListener"
-          },
-          "maxItems": 65
+          }
         },
         "without_sni": {
           "description": "The certificate for a client that asks for no name (no SNI): one of\n`certificates`, or `none` to refuse such a client in the handshake. Said on every\nlistener with TLS, so that which one is never left to their order. It holds for the\nlistener's HTTP/3 socket too.",

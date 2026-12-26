@@ -554,10 +554,6 @@ pub struct Tls {
     /// connections through: then a connection whose SNI is for that one is carried, not
     /// handshaken.
     #[serde(default)]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(length(max = crate::compile::MOST_SHARING))
-    )]
     pub shared_by: Vec<SharingListener>,
 }
 
