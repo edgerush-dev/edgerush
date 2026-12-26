@@ -768,6 +768,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "edgerush-tap"
+version = "0.0.0"
+dependencies = [
+ "edgerush-filters",
+ "edgerush-telemetry",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "edgerush-telemetry"
 version = "0.0.0"
 dependencies = [

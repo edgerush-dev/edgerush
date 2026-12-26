@@ -503,6 +503,8 @@ crates/router      request matching (`edgerush-router`): pure logic, no I/O
 crates/rules       limit rules (`edgerush-rules`), a spike of the DSL question: expressions over the
                    request context in CEL's syntax for the part rules need, and rules as plain
                    fields, checked when compiled and decided without allocating; pure, no I/O
+crates/tap         watching requests (`edgerush-tap`): what a tap asks for, what of a request it is
+                   shown and what is hidden, and how it is written; pure, no I/O
 crates/telemetry   metrics and access logs (`edgerush-telemetry`): counters sharded by thread, the
                    Prometheus text format, an access-log record as a line of JSON
 crates/translate   translation (`edgerush-translate`): Kubernetes objects into the config one data

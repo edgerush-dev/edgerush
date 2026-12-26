@@ -139,6 +139,12 @@ pub struct Record<'a> {
 impl Record<'_> {
     /// Appends the record to `out` as one line of JSON, its newline included.
     pub fn write(&self, out: &mut Vec<u8>) {
+        self.write_with(out, |_| {});
+    }
+
+    /// [`Self::write`], with what `more` appends before the line's closing brace: members of
+    /// the record's object, each after a comma of its own.
+    pub fn write_with(&self, out: &mut Vec<u8>, more: impl FnOnce(&mut Vec<u8>)) {
         out.extend_from_slice(b"{\"time\":\"");
         time(out, self.time_ms);
         out.extend_from_slice(b"\",\"kind\":\"");
@@ -213,6 +219,7 @@ impl Record<'_> {
             out.extend_from_slice(b",\"upstream_ms\":");
             milliseconds(out, us);
         }
+        more(out);
         out.extend_from_slice(b"}\n");
     }
 }
@@ -229,6 +236,12 @@ fn optional_number(out: &mut Vec<u8>, key: &[u8], value: Option<u64>) {
         out.extend_from_slice(key);
         decimal(out, value);
     }
+}
+
+/// Appends `value` as a JSON string, as a record's are written: for what is written beside
+/// one ([`Record::write_with`]).
+pub fn json_string(out: &mut Vec<u8>, value: &str) {
+    string(out, value);
 }
 
 /// Appends `value` as a JSON string (RFC 8259 §7): quoted, with `"`, `\` and the control

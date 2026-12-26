@@ -1,0 +1,22 @@
+[package]
+name = "edgerush-tap"
+description = "EdgeRush tap: what someone watching a data plane's requests asks for, what of a request they are shown, and how it is written; pure, no I/O"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+edgerush-filters.workspace = true
+edgerush-telemetry.workspace = true
+serde.workspace = true
+# What is asked, and each request shown, go over the admin socket as lines of JSON.
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
