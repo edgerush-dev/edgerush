@@ -186,7 +186,13 @@ impl<'a> Policies<'a> {
     /// of it reaches a target of the policy, one the policy covers or one it is conflicted
     /// on, and the status has room for it.
     pub(crate) fn statuses(&self) -> Vec<PolicyStatus> {
-        let reached = self.reached.borrow();
+        let all_reached = self.reached.borrow();
+        // The ports reached of each Service, by name.
+        let mut reached: BTreeMap<(&str, &str), Vec<Option<&str>>> = BTreeMap::new();
+        for (namespace, service, port) in all_reached.iter() {
+            let ports = reached.entry((namespace, service)).or_default();
+            ports.push(port.as_deref());
+        }
         self.outcomes
             .iter()
             .filter(|outcome| outcome.standing.unimplementable.is_none())
@@ -194,10 +200,8 @@ impl<'a> Policies<'a> {
                 let in_namespace = namespace(&outcome.policy.metadata);
                 outcome.targets.iter().any(|(_, came_to, (name, section))| {
                     !matches!(came_to, Target::NotFound(_))
-                        && reached.iter().any(|(namespace, service, port)| {
-                            namespace == in_namespace
-                                && service == name
-                                && section.is_none_or(|section| port.as_deref() == Some(section))
+                        && reached.get(&(in_namespace, *name)).is_some_and(|ports| {
+                            section.is_none_or(|section| ports.contains(&Some(section)))
                         })
                 })
             })

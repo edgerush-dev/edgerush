@@ -23,10 +23,11 @@
 //! is free for another in the same translation, whichever is judged first. Where neither
 //! held it, as after a restart, the older takes it, then by namespace and name.
 
+use crate::auth::{Key, Reachable, key};
 use crate::cluster::Indexed;
 use crate::gateway::GatewayOutcome;
 use crate::http_route::{Attachment, RouteOutcome};
-use crate::status::{Condition, GatewayStatus, LimitPolicyStatus, RouteStatus};
+use crate::status::{Condition, GatewayStatus, LimitPolicyStatus, RouteStatus, by_object};
 use crate::{
     Finding, Object, Plane, PlaneRateLimitMode, PlaneRateLimiting, Problem, config_of, namespace,
 };
@@ -38,7 +39,7 @@ use edgerush_planes::data_plane::DataPlaneRateLimitingGlobal;
 use edgerush_planes::rate_limit_policy::{
     RateLimitPolicy, RateLimitPolicyLimits, RateLimitPolicySpec,
 };
-use std::cell::RefCell;
+use std::cell::{LazyCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -203,13 +204,25 @@ impl AcceptedPolicy {
         }
     }
 
-    /// Whether this is a version of `policy`.
-    fn is_of(&self, policy: &RateLimitPolicy) -> bool {
-        let metadata = &policy.metadata;
-        self.namespace == namespace(metadata)
-            && Some(&self.name) == metadata.name.as_ref()
-            && self.uid == metadata.uid
+    /// What says which policy this is a version of.
+    fn key(&self) -> PolicyKey<'_> {
+        (&self.namespace, &self.name, self.uid.as_deref())
     }
+}
+
+/// Which policy one is: its namespace, its name and its UID.
+type PolicyKey<'a> = (&'a str, &'a str, Option<&'a str>);
+
+/// `policy`'s key, which every version accepted of it has.
+fn key_of(policy: &RateLimitPolicy) -> PolicyKey<'_> {
+    let metadata = &policy.metadata;
+    let name = metadata.name.as_deref().unwrap_or_default();
+    (namespace(metadata), name, metadata.uid.as_deref())
+}
+
+/// The version accepted of each policy, by its key.
+fn by_key(accepted: &[AcceptedPolicy]) -> BTreeMap<PolicyKey<'_>, &AcceptedPolicy> {
+    accepted.iter().map(|last| (last.key(), last)).collect()
 }
 
 /// The limits of a policy's spec, as the limits file writes them, if the data plane, in its
@@ -313,13 +326,32 @@ impl Judged<'_> {
     }
 }
 
+/// The versions of the policies judged that state a limit of each name, by the policy's
+/// position, in their order.
+type Stating<'a> = BTreeMap<&'a str, Vec<(usize, Applied)>>;
+
+/// The versions of `judged` that state a limit of each name.
+fn stating<'a>(judged: &'a [Judged<'_>]) -> Stating<'a> {
+    let mut stating = Stating::new();
+    for (at, policy) in judged.iter().enumerate() {
+        for version in [Applied::Spec, Applied::Last] {
+            for limit in policy.limits(version) {
+                let of = stating.entry(limit.name.as_str()).or_default();
+                of.push((at, version));
+            }
+        }
+    }
+    stating
+}
+
 /// Which version of each of `judged` applies, given that each held what `before` says, and
 /// what keeps a spec from applying: each judged in turn against the DataPlane's names,
 /// `global`, and the versions the others hold, those judged before it in this round by what
-/// they now apply.
+/// they now apply; `stating` are the versions of `judged` by the names they state.
 fn round(
     judged: &[Judged<'_>],
     global: &[String],
+    stating: &Stating<'_>,
     before: &[Applied],
 ) -> (Vec<Applied>, Vec<Finding>) {
     let mut now: Vec<Applied> = Vec::with_capacity(judged.len());
@@ -330,18 +362,15 @@ fn round(
                 if global.iter().any(|held| held == name) {
                     return Some(None);
                 }
-                judged.iter().enumerate().find_map(|(other, judged)| {
-                    let applied = match other.cmp(&at) {
-                        Ordering::Less => now[other],
-                        Ordering::Equal => return None,
-                        Ordering::Greater => before[other],
-                    };
-                    let holds = judged
-                        .limits(applied)
-                        .iter()
-                        .any(|limit| limit.name == name);
-                    holds.then(|| Some(judged.object.clone()))
-                })
+                let stating = stating.get(name).into_iter().flatten();
+                let mut holding = stating.filter(|(other, version)| match other.cmp(&at) {
+                    Ordering::Less => now[*other] == *version,
+                    Ordering::Equal => false,
+                    Ordering::Greater => before[*other] == *version,
+                });
+                holding
+                    .next()
+                    .map(|(other, _)| Some(judged[*other].object.clone()))
             };
             // Every name another holds, so that its status names each (04 §6).
             let takes = |limits: &Result<Vec<Limit>, Problem>| -> Result<(), Vec<Problem>> {
@@ -399,14 +428,16 @@ pub(crate) fn refuse_overfull(
     accepted: &[AcceptedPolicy],
     forced: &mut Forced,
 ) -> bool {
-    let unchanged = |policy: &AcceptedPolicy| {
-        accepted.iter().any(|last| {
-            last.namespace == policy.namespace
-                && last.name == policy.name
-                && last.uid == policy.uid
-                && last.spec == policy.spec
-        })
-    };
+    // The changes, the youngest first, looked for only once a rule is over.
+    let changed: LazyCell<Vec<&AcceptedPolicy>, _> = LazyCell::new(|| {
+        let accepted = by_key(accepted);
+        let unchanged = |policy: &AcceptedPolicy| {
+            let last = accepted.get(&policy.key());
+            last.is_some_and(|last| last.spec == policy.spec)
+        };
+        let changes = applied.iter().rev().filter(|policy| !unchanged(policy));
+        changes.collect()
+    });
     let mut refused = false;
     for route in &config.routes {
         for (at, rule) in route.rules.iter().enumerate() {
@@ -415,7 +446,7 @@ pub(crate) fn refuse_overfull(
                 continue;
             };
             // The changes whose limits the rule is under, the youngest first.
-            for policy in applied.iter().rev().filter(|policy| !unchanged(policy)) {
+            for policy in changed.iter() {
                 if over == 0 {
                     break;
                 }
@@ -518,18 +549,25 @@ fn forwards_nothing(
     redirecting: &BTreeSet<(Object, Option<String>)>,
     forwarding: &BTreeSet<Object>,
 ) -> bool {
-    if !matches!(target.kind.as_str(), "HTTPRoute" | "GRPCRoute") {
+    let kind = match target.kind.as_str() {
+        "HTTPRoute" => "HTTPRoute",
+        "GRPCRoute" => "GRPCRoute",
+        _ => return false,
+    };
+    let route = Object {
+        kind,
+        namespace: namespace.to_owned(),
+        name: target.name.clone(),
+    };
+    if target.section.is_some() {
+        return redirecting.contains(&(route, target.section.clone()));
+    }
+    if forwarding.contains(&route) {
         return false;
     }
-    let is = |route: &Object| {
-        route.kind == target.kind && route.namespace == namespace && route.name == target.name
-    };
-    match &target.section {
-        Some(named) => redirecting
-            .iter()
-            .any(|(route, rule)| is(route) && rule.as_ref() == Some(named)),
-        None => redirecting.iter().any(|(route, _)| is(route)) && !forwarding.iter().any(is),
-    }
+    // A rule of no name is a route's first in the order.
+    let mut from = redirecting.range((route.clone(), None)..);
+    from.next().is_some_and(|(first, _)| *first == route)
 }
 
 /// The most ancestors a policy's status holds, as its CRD has it.
@@ -547,9 +585,8 @@ pub(crate) fn leave_out_unimplementable(
     let mut left = false;
     for status in &translation.limit_policy_statuses {
         let Some(policy) = cluster
-            .rate_limit_policies
-            .iter()
-            .find(|policy| Object::of("RateLimitPolicy", &policy.metadata) == status.policy)
+            .rate_limit_policy
+            .get(&status.policy.namespace, &status.policy.name)
         else {
             continue;
         };
@@ -648,26 +685,6 @@ struct Stated {
     applied: Vec<Target>,
 }
 
-impl Taken {
-    /// Whether the policy targets `kind` of `group` named `name` in `namespace`, with the
-    /// section `section` or, for `None`, the whole of it.
-    fn targets(
-        &self,
-        (group, kind): (&str, &str),
-        namespace: &str,
-        name: &str,
-        section: Option<&str>,
-    ) -> bool {
-        self.namespace == namespace
-            && self.targets.iter().any(|target| {
-                target.group == group
-                    && target.kind == kind
-                    && target.name == name
-                    && target.section.as_deref() == section
-            })
-    }
-}
-
 /// Where a rule of a route of the Gateway API is served: the route's attachment to one
 /// listener, the route, and the rule's name, if it has one.
 pub(crate) struct Place<'a> {
@@ -689,6 +706,8 @@ pub(crate) struct RateLimits {
     gateway: Option<Object>,
     /// The policies taken, oldest first, then by namespace and name.
     taken: Vec<Taken>,
+    /// Those of them on each target, by their positions in `taken`.
+    on: BTreeMap<Key, Vec<usize>>,
     /// Every limit: the DataPlane's, then each policy's taken, in the order they rank.
     pub(crate) limits: Vec<Limit>,
     /// The version of each policy that applies, in the order they rank.
@@ -775,16 +794,11 @@ impl RateLimits {
                         applied: Vec::new(),
                     })
                     .collect(),
-                accepted: accepted
-                    .iter()
-                    .filter(|last| {
-                        cluster
-                            .rate_limit_policies
-                            .iter()
-                            .any(|policy| last.is_of(policy))
-                    })
-                    .cloned()
-                    .collect(),
+                accepted: {
+                    let there: BTreeSet<_> = policies.iter().map(|policy| key_of(policy)).collect();
+                    let kept = accepted.iter().filter(|last| there.contains(&last.key()));
+                    kept.cloned().collect()
+                },
                 ..Self::default()
             };
         };
@@ -793,11 +807,12 @@ impl RateLimits {
             .iter()
             .map(|limit| limit.name.clone())
             .collect();
+        let accepted = by_key(accepted);
         let mut before = Vec::with_capacity(policies.len());
         let judged: Vec<Judged<'_>> = policies
             .into_iter()
             .map(|policy| {
-                let last = accepted.iter().find(|last| last.is_of(policy));
+                let last = accepted.get(&key_of(policy)).copied();
                 before.push(match last {
                     None => Applied::Nothing,
                     Some(last) if last.spec == policy.spec => Applied::Spec,
@@ -828,10 +843,11 @@ impl RateLimits {
             .collect();
         // A policy that applies its spec in one round does in every later one, so the rounds
         // settle within one a policy; the bound is for certainty.
+        let stating = stating(&judged);
         let mut applied = before;
         let mut rounds = 0;
         let findings = loop {
-            let (now, findings) = round(&judged, &global, &applied);
+            let (now, findings) = round(&judged, &global, &stating, &applied);
             rounds += 1;
             let settled = now == applied;
             applied = now;
@@ -876,6 +892,17 @@ impl RateLimits {
             });
             limits.extend(own.iter().cloned());
         }
+        let mut on: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+        for (at, policy) in taken.iter().enumerate() {
+            let policy: &Taken = policy;
+            for target in &policy.targets {
+                let of = on.entry(key(target, &policy.namespace)).or_default();
+                // Once, though it names one target twice.
+                if of.last() != Some(&at) {
+                    of.push(at);
+                }
+            }
+        }
         let needs = limits
             .iter()
             .filter_map(|limit| Some((limit.name.clone(), needs(&limit.key)?)))
@@ -884,6 +911,7 @@ impl RateLimits {
             global,
             gateway: gateway.map(|gateway| gateway.gateway.clone()),
             taken,
+            on,
             limits,
             accepted: kept,
             limiting: true,
@@ -975,16 +1003,7 @@ impl RateLimits {
         let limits = |taken: &&Taken| {
             taken.limits.is_empty() || self.on_no_route(&taken.limits).len() < taken.limits.len()
         };
-        let by = |(group, kind): (&str, &str), object: &Object, section: Option<&str>| {
-            let names: Vec<String> = self
-                .taken
-                .iter()
-                .filter(limits)
-                .filter(|taken| {
-                    taken.targets((group, kind), &object.namespace, &object.name, section)
-                })
-                .map(|taken| taken.object.to_string())
-                .collect();
+        let affected = |names: Vec<String>| {
             (!names.is_empty()).then(|| {
                 Condition::new(
                     AFFECTED,
@@ -994,59 +1013,59 @@ impl RateLimits {
                 )
             })
         };
+        let by = |object: &Object, section: Option<&str>| {
+            let on = self.on_level(GATEWAY_GROUP, object, section).into_iter();
+            affected(
+                on.filter(limits)
+                    .map(|taken| taken.object.to_string())
+                    .collect(),
+            )
+        };
         if let (Some(status), Some(object)) = (gateway, &self.gateway) {
-            let of = (GATEWAY_GROUP, "Gateway");
-            status.conditions.extend(by(of, object, None));
+            status.conditions.extend(by(object, None));
             for listener in &mut status.listeners {
-                listener
-                    .conditions
-                    .extend(by(of, object, Some(&listener.name)));
+                listener.conditions.extend(by(object, Some(&listener.name)));
             }
             for set in &mut status.listener_sets {
-                let of = (GATEWAY_GROUP, "ListenerSet");
-                set.conditions.extend(by(of, &set.set, None));
+                set.conditions.extend(by(&set.set, None));
                 for listener in &mut set.listeners {
                     listener
                         .conditions
-                        .extend(by(of, &set.set, Some(&listener.name)));
+                        .extend(by(&set.set, Some(&listener.name)));
+                }
+            }
+        }
+        // The policies that limit something of each route, or of a rule of it.
+        let mut on_route: BTreeMap<(&str, &str, &str), BTreeSet<usize>> = BTreeMap::new();
+        for (at, taken) in self.taken.iter().enumerate() {
+            if !limits(&taken) {
+                continue;
+            }
+            let namespace = taken.namespace.as_str();
+            for target in &taken.targets {
+                if target.group == GATEWAY_GROUP
+                    && matches!(target.kind.as_str(), "HTTPRoute" | "GRPCRoute")
+                    && not_there(cluster, namespace, target).is_none()
+                    && !forwards_nothing(target, namespace, &redirecting, &forwarding)
+                {
+                    let of = (target.kind.as_str(), namespace, target.name.as_str());
+                    on_route.entry(of).or_default().insert(at);
                 }
             }
         }
         for route in routes {
-            if !matches!(route.route.kind, "HTTPRoute" | "GRPCRoute") {
-                continue;
-            }
             // A rule has no status of its own: a policy on one says so on its route.
-            let names: Vec<String> = self
-                .taken
-                .iter()
-                .filter(limits)
-                .filter(|taken| {
-                    taken.namespace == route.route.namespace
-                        && taken.targets.iter().any(|target| {
-                            target.group == GATEWAY_GROUP
-                                && target.kind == route.route.kind
-                                && target.name == route.route.name
-                                && not_there(cluster, &taken.namespace, target).is_none()
-                                && !forwards_nothing(
-                                    target,
-                                    &taken.namespace,
-                                    &redirecting,
-                                    &forwarding,
-                                )
-                        })
-                })
-                .map(|taken| taken.object.to_string())
-                .collect();
-            if names.is_empty() {
+            let Object {
+                kind,
+                namespace,
+                name,
+            } = &route.route;
+            let on = on_route.get(&(*kind, namespace.as_str(), name.as_str()));
+            let on = on.into_iter().flatten();
+            let names = on.map(|&at| self.taken[at].object.to_string()).collect();
+            let Some(affected) = affected(names) else {
                 continue;
-            }
-            let affected = Condition::new(
-                AFFECTED,
-                true,
-                "Accepted",
-                format!("affected by {}", names.join(", ")),
-            );
+            };
             for parent in &mut route.parents {
                 let accepted = parent
                     .conditions
@@ -1133,51 +1152,24 @@ impl RateLimits {
         claimed: &[Object],
         report: &[Finding],
     ) -> Vec<LimitPolicyStatus> {
+        let reachable = Reachable::of(gateway, routes, claimed);
+        let said_of = by_object(report);
         self.stated
             .iter()
             .filter_map(|stated| {
                 let namespace = stated.object.namespace.as_str();
                 let mut ancestors: Vec<Object> = Vec::new();
                 for target in stated.targets.iter().chain(&stated.applied) {
-                    let is = |object: &Object| {
-                        object.namespace == namespace
-                            && object.name == target.name
-                            && object.kind == target.kind
-                    };
-                    let reached = match (target.group.as_str(), target.kind.as_str()) {
-                        (GATEWAY_GROUP, "Gateway") => gateway
-                            .filter(|gateway| is(&gateway.gateway))
-                            .map(|gateway| gateway.gateway.clone()),
-                        (GATEWAY_GROUP, "ListenerSet") => gateway
-                            .filter(|gateway| {
-                                gateway.sets.iter().any(|set| set.attached && is(&set.set))
-                            })
-                            .map(|gateway| gateway.gateway.clone()),
-                        (GATEWAY_GROUP, "HTTPRoute" | "GRPCRoute") => gateway
-                            .filter(|_| {
-                                routes.iter().any(|route| {
-                                    is(&route.route)
-                                        && route.parents.iter().any(|p| p.attached.is_ok())
-                                })
-                            })
-                            .map(|gateway| gateway.gateway.clone()),
-                        (INGRESS_GROUP, "Ingress") => claimed.iter().find(|i| is(i)).cloned(),
-                        _ => None,
-                    };
-                    if let Some(reached) = reached
-                        && !ancestors.contains(&reached)
+                    if let Some(reached) = reachable.reached(target, namespace)
+                        && !ancestors.contains(reached)
                     {
-                        ancestors.push(reached);
+                        ancestors.push(reached.clone());
                     }
                 }
                 if ancestors.is_empty() {
                     return None;
                 }
-                let said: Vec<&Problem> = report
-                    .iter()
-                    .filter(|finding| finding.object == stated.object)
-                    .map(|finding| &finding.problem)
-                    .collect();
+                let said = said_of.get(&stated.object).map_or(&[][..], Vec::as_slice);
                 // One left out has no room in its status to say so: the report says it.
                 if said
                     .iter()
@@ -1189,7 +1181,7 @@ impl RateLimits {
                     policy: stated.object.clone(),
                     generation: stated.generation,
                     ancestors,
-                    conditions: vec![self.accepted(&said)],
+                    conditions: vec![self.accepted(said)],
                 })
             })
             .collect()
@@ -1276,14 +1268,7 @@ impl RateLimits {
     /// the DataPlane's and the Ingress's own policies', those keyed by what an
     /// authentication establishes only where `auth` is it.
     pub(crate) fn of_ingress(&self, ingress: &Object, auth: Option<&RuleAuth>) -> Vec<String> {
-        let own = self.on_level(|taken| {
-            taken.targets(
-                (INGRESS_GROUP, "Ingress"),
-                &ingress.namespace,
-                &ingress.name,
-                None,
-            )
-        });
+        let own = self.on_level(INGRESS_GROUP, ingress, None);
         self.established(self.under(vec![own]), auth)
     }
 
@@ -1295,56 +1280,38 @@ impl RateLimits {
         let mut levels = Vec::new();
         let listener = place.attachment.listener.as_str();
         if let Some(gateway) = &self.gateway {
-            let on_gateway = |section: Option<&str>| {
-                self.on_level(|taken| {
-                    taken.targets(
-                        (GATEWAY_GROUP, "Gateway"),
-                        &gateway.namespace,
-                        &gateway.name,
-                        section,
-                    )
-                })
-            };
-            levels.push(on_gateway(None));
+            levels.push(self.on_level(GATEWAY_GROUP, gateway, None));
             if place.attachment.set.is_none() {
-                levels.push(on_gateway(Some(listener)));
+                levels.push(self.on_level(GATEWAY_GROUP, gateway, Some(listener)));
             }
         }
         if let Some(set) = &place.attachment.set {
-            let on_set = |section: Option<&str>| {
-                self.on_level(|taken| {
-                    taken.targets(
-                        (GATEWAY_GROUP, "ListenerSet"),
-                        &set.namespace,
-                        &set.name,
-                        section,
-                    )
-                })
-            };
-            levels.push(on_set(None));
-            levels.push(on_set(Some(listener)));
+            levels.push(self.on_level(GATEWAY_GROUP, set, None));
+            levels.push(self.on_level(GATEWAY_GROUP, set, Some(listener)));
         }
         let route = place.route;
-        let on_route = |section: Option<&str>| {
-            self.on_level(|taken| {
-                taken.targets(
-                    (GATEWAY_GROUP, route.kind),
-                    &route.namespace,
-                    &route.name,
-                    section,
-                )
-            })
-        };
-        levels.push(on_route(None));
+        levels.push(self.on_level(GATEWAY_GROUP, route, None));
         if let Some(rule) = place.rule {
-            levels.push(on_route(Some(rule)));
+            levels.push(self.on_level(GATEWAY_GROUP, route, Some(rule)));
         }
         self.established(self.under(levels), auth)
     }
 
-    /// The policies taken that `on` says are on a level.
-    fn on_level(&self, on: impl Fn(&Taken) -> bool) -> Vec<&Taken> {
-        self.taken.iter().filter(|taken| on(taken)).collect()
+    /// The policies taken on a level: on `object`, of `group`, with the section `section` or,
+    /// for `None`, the whole of it.
+    fn on_level(&self, group: &str, object: &Object, section: Option<&str>) -> Vec<&Taken> {
+        if self.on.is_empty() {
+            return Vec::new();
+        }
+        let key = (
+            group.to_owned(),
+            object.kind.to_owned(),
+            object.namespace.clone(),
+            object.name.clone(),
+            section.map(str::to_owned),
+        );
+        let on = self.on.get(&key).into_iter().flatten();
+        on.map(|&at| &self.taken[at]).collect()
     }
 
     /// The names of the limits a rule is under, of the DataPlane and of the policies of

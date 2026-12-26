@@ -213,6 +213,8 @@ pub(crate) struct Auth {
     /// What two of the sets of the policies applied both hold, set aside in each, once
     /// [`Auth::sets`] has written them.
     clashes: RefCell<Vec<Clash>>,
+    /// Each Secret a policy names, said with the policies that name it.
+    secrets_said: BTreeMap<String, String>,
 }
 
 impl Auth {
@@ -242,6 +244,7 @@ impl Auth {
             gateway: gateway.map(|gateway| gateway.gateway.clone()),
             ..Self::default()
         };
+        let reachable = Reachable::of(gateway, routes.iter().copied(), claimed);
         for policy in policies {
             let at = auth.judged.len();
             let object = Object::of("AuthPolicy", &policy.metadata);
@@ -285,10 +288,10 @@ impl Auth {
                         }
                     },
                 };
-                if let Some(reached) = reached(&target, &in_namespace, gateway, routes, claimed)
-                    && !ancestors.contains(&reached)
+                if let Some(reached) = reachable.reached(&target, &in_namespace)
+                    && !ancestors.contains(reached)
                 {
-                    ancestors.push(reached);
+                    ancestors.push(reached.clone());
                 }
                 targets.push((target, written, came_to));
             }
@@ -349,6 +352,20 @@ impl Auth {
                 ancestors,
             });
         }
+        let mut naming: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for judged in &auth.judged {
+            if let Some(credentials) = &judged.asked.credentials {
+                let by = naming.entry(&credentials.secret).or_default();
+                by.push(judged.object.to_string());
+            }
+        }
+        auth.secrets_said = naming
+            .into_iter()
+            .map(|(secret, by)| {
+                let said = format!("Secret {secret} ({})", by.join(", "));
+                (secret.to_owned(), said)
+            })
+            .collect();
         auth
     }
 
@@ -503,21 +520,10 @@ impl Auth {
         said
     }
 
-    /// The Secret `set`, said with the policies that name it.
+    /// The Secret `set`, a policy's, said with the policies that name it.
     fn secret_said(&self, set: &str) -> String {
-        let naming: Vec<String> = self
-            .judged
-            .iter()
-            .filter(|judged| {
-                judged
-                    .asked
-                    .credentials
-                    .as_ref()
-                    .is_some_and(|credentials| credentials.secret == set)
-            })
-            .map(|judged| judged.object.to_string())
-            .collect();
-        format!("Secret {set} ({})", naming.join(", "))
+        let said = self.secrets_said.get(set).cloned();
+        said.unwrap_or_else(|| format!("Secret {set}"))
     }
 
     /// Says on each object of the Gateway API a policy holds that it does, as GEP-713 has
@@ -539,20 +545,23 @@ impl Auth {
                 )
             })
         };
-        // The policies that hold `object`, or a section of it.
+        // The policies that hold each object, or a section of it.
+        let mut holders: BTreeMap<(&str, &str, &str), BTreeSet<usize>> = BTreeMap::new();
+        for (at, judged) in self.judged.iter().enumerate() {
+            for (target, _, came_to) in &judged.targets {
+                if matches!(came_to, CameTo::Holds) && target.group == GATEWAY_GROUP {
+                    let of = (target.kind.as_str(), judged.object.namespace.as_str());
+                    let holding = holders.entry((of.0, of.1, &target.name)).or_default();
+                    holding.insert(at);
+                }
+            }
+        }
         let holding = |object: &Object| -> Vec<String> {
-            self.judged
-                .iter()
-                .filter(|judged| {
-                    judged.object.namespace == object.namespace
-                        && judged.targets.iter().any(|(target, _, came_to)| {
-                            matches!(came_to, CameTo::Holds)
-                                && target.group == GATEWAY_GROUP
-                                && target.kind == object.kind
-                                && target.name == object.name
-                        })
-                })
-                .map(|judged| judged.object.to_string())
+            holders
+                .get(&(object.kind, object.namespace.as_str(), object.name.as_str()))
+                .into_iter()
+                .flatten()
+                .map(|&at| self.judged[at].object.to_string())
                 .collect()
         };
         if let (Some(status), Some(object)) = (gateway, &self.gateway) {
@@ -724,36 +733,62 @@ pub(crate) fn key(target: &Target, namespace: &str) -> Key {
     )
 }
 
-/// The ancestor of this data plane `target`, of a policy of `namespace`, reaches, if it
-/// reaches one: its Gateway, `gateway`, where the target is that Gateway or a listener of it,
-/// a ListenerSet attached to it or one of its, or a route of `routes` attached to it, or a
-/// rule of one; or an Ingress of `claimed`.
-pub(crate) fn reached(
-    target: &Target,
-    namespace: &str,
-    gateway: Option<&GatewayOutcome>,
-    routes: &[&RouteOutcome],
-    claimed: &[Object],
-) -> Option<Object> {
-    let is = |object: &Object| {
-        object.namespace == namespace && object.name == target.name && object.kind == target.kind
-    };
-    match (target.group.as_str(), target.kind.as_str()) {
-        (GATEWAY_GROUP, "Gateway") => gateway
-            .filter(|gateway| is(&gateway.gateway))
-            .map(|gateway| gateway.gateway.clone()),
-        (GATEWAY_GROUP, "ListenerSet") => gateway
-            .filter(|gateway| gateway.sets.iter().any(|set| set.attached && is(&set.set)))
-            .map(|gateway| gateway.gateway.clone()),
-        (GATEWAY_GROUP, "HTTPRoute" | "GRPCRoute") => gateway
-            .filter(|_| {
-                routes.iter().any(|route| {
-                    is(&route.route) && route.parents.iter().any(|p| p.attached.is_ok())
-                })
-            })
-            .map(|gateway| gateway.gateway.clone()),
-        (INGRESS_GROUP, "Ingress") => claimed.iter().find(|ingress| is(ingress)).cloned(),
-        _ => None,
+/// What of this data plane's a policy's target can reach, by kind, namespace and name.
+pub(crate) struct Reachable<'a> {
+    /// The data plane's Gateway, where it is one.
+    gateway: Option<&'a Object>,
+    /// The ListenerSets attached to it, and the routes.
+    attached: BTreeSet<(&'a str, &'a str, &'a str)>,
+    /// The Ingresses of the data plane's class.
+    claimed: BTreeMap<(&'a str, &'a str), &'a Object>,
+}
+
+impl<'a> Reachable<'a> {
+    /// Of `gateway`, the ListenerSets attached to it and those of `routes` that are; and
+    /// the Ingresses `claimed`.
+    pub(crate) fn of(
+        gateway: Option<&'a GatewayOutcome>,
+        routes: impl IntoIterator<Item = &'a RouteOutcome>,
+        claimed: &'a [Object],
+    ) -> Self {
+        let key = |object: &'a Object| {
+            let (namespace, name) = (object.namespace.as_str(), object.name.as_str());
+            (object.kind, namespace, name)
+        };
+        let sets = gateway.into_iter().flat_map(|gateway| &gateway.sets);
+        let routes = routes
+            .into_iter()
+            .filter(|route| route.parents.iter().any(|p| p.attached.is_ok()));
+        Self {
+            gateway: gateway.map(|gateway| &gateway.gateway),
+            attached: sets
+                .filter(|set| set.attached)
+                .map(|set| key(&set.set))
+                .chain(routes.map(|route| key(&route.route)))
+                .collect(),
+            claimed: claimed
+                .iter()
+                .map(|ingress| ((ingress.namespace.as_str(), ingress.name.as_str()), ingress))
+                .collect(),
+        }
+    }
+
+    /// The ancestor of this data plane `target`, of a policy of `namespace`, reaches, if it
+    /// reaches one: its Gateway, where the target is that Gateway or a listener of it, a
+    /// ListenerSet attached to it or one of its, or a route attached to it, or a rule of
+    /// one; or an Ingress.
+    pub(crate) fn reached(&self, target: &Target, namespace: &str) -> Option<&'a Object> {
+        let (kind, name) = (target.kind.as_str(), target.name.as_str());
+        match (target.group.as_str(), kind) {
+            (GATEWAY_GROUP, "Gateway") => self
+                .gateway
+                .filter(|gateway| gateway.namespace == namespace && gateway.name == name),
+            (GATEWAY_GROUP, "ListenerSet" | "HTTPRoute" | "GRPCRoute") => self
+                .gateway
+                .filter(|_| self.attached.contains(&(kind, namespace, name))),
+            (INGRESS_GROUP, "Ingress") => self.claimed.get(&(namespace, name)).copied(),
+            _ => None,
+        }
     }
 }
 

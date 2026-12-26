@@ -696,14 +696,20 @@ fn listener_conditions(listener: &ListenerOutcome) -> Vec<Condition> {
     conditions
 }
 
-/// What each route's status is to say for its parents that are the data plane's Gateway,
-/// as `report` says of it.
-pub(crate) fn routes(outcomes: &[RouteOutcome], report: &[Finding]) -> Vec<RouteStatus> {
+/// What `report` says of each object, in the order it says it.
+pub(crate) fn by_object(report: &[Finding]) -> BTreeMap<&Object, Vec<&Problem>> {
     let mut said_of: BTreeMap<&Object, Vec<&Problem>> = BTreeMap::new();
     for finding in report {
         let said = said_of.entry(&finding.object).or_default();
         said.push(&finding.problem);
     }
+    said_of
+}
+
+/// What each route's status is to say for its parents that are the data plane's Gateway,
+/// as `report` says of it.
+pub(crate) fn routes(outcomes: &[RouteOutcome], report: &[Finding]) -> Vec<RouteStatus> {
+    let said_of = by_object(report);
     outcomes
         .iter()
         .map(|outcome| {

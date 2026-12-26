@@ -13,7 +13,7 @@
 //! less specific policy states is not what its writer asked for, so their answers go as
 //! their backends sent them, and its status says why.
 
-use crate::auth::{Key, full_elsewhere, key, reached};
+use crate::auth::{Key, Reachable, full_elsewhere, key};
 use crate::cluster::Indexed;
 use crate::gateway::GatewayOutcome;
 use crate::http_route::RouteOutcome;
@@ -121,7 +121,7 @@ pub fn route_policy_refused_alone(spec: &RoutePolicySpec) -> Option<String> {
 impl RoutePolicies {
     /// Every RoutePolicy of `cluster`, judged, oldest first, then by namespace and name:
     /// what each states, which targets it holds, and the ancestors of this data plane it
-    /// reaches, as [`reached`] has them of `gateway`, `routes` and `claimed`. What keeps one
+    /// reaches, as [`Reachable`] has them of `gateway`, `routes` and `claimed`. What keeps one
     /// from applying is said in `report`.
     pub(crate) fn of(
         cluster: &Indexed<'_>,
@@ -143,6 +143,7 @@ impl RoutePolicies {
             gateway: gateway.map(|gateway| gateway.gateway.clone()),
             ..Self::default()
         };
+        let reachable = Reachable::of(gateway, routes.iter().copied(), claimed);
         for policy in policies {
             let at = all.judged.len();
             let object = Object::of("RoutePolicy", &policy.metadata);
@@ -187,10 +188,10 @@ impl RoutePolicies {
                         }
                     },
                 };
-                if let Some(reached) = reached(&target, &in_namespace, gateway, routes, claimed)
-                    && !ancestors.contains(&reached)
+                if let Some(reached) = reachable.reached(&target, &in_namespace)
+                    && !ancestors.contains(reached)
                 {
-                    ancestors.push(reached);
+                    ancestors.push(reached.clone());
                 }
                 targets.push((target, written, came_to));
             }
@@ -325,25 +326,36 @@ impl RoutePolicies {
         gateway: Option<&mut GatewayStatus>,
         routes: &mut [RouteStatus],
     ) {
-        // The policies that hold `object`, by the section each names.
+        // The policies that hold each object, and the section each names.
+        let mut holders = BTreeMap::<(&str, &str, &str), Vec<_>>::new();
+        for (at, judged) in self.judged.iter().enumerate() {
+            if judged.invalid.is_some() || judged.unimplementable.is_some() {
+                continue;
+            }
+            let nothing = judged.forwarding_nothing(rate_limits);
+            for (target, written, came_to) in &judged.targets {
+                if matches!(came_to, CameTo::Holds)
+                    && target.group == GATEWAY_GROUP
+                    && !nothing.contains(&written.as_str())
+                {
+                    let namespace = judged.object.namespace.as_str();
+                    let of = (target.kind.as_str(), namespace, target.name.as_str());
+                    let holding = holders.entry(of).or_default();
+                    holding.push((at, target.section.as_deref()));
+                }
+            }
+        }
+        // Those that hold `object`, of the sections `section` says.
         let holding = |object: &Object, section: &dyn Fn(Option<&str>) -> bool| {
-            let names: Vec<String> = self
-                .judged
+            let of = (object.kind, object.namespace.as_str(), object.name.as_str());
+            let held = holders.get(&of).into_iter().flatten();
+            let by: BTreeSet<usize> = held
+                .filter(|(_, named)| section(*named))
+                .map(|(at, _)| *at)
+                .collect();
+            let names: Vec<String> = by
                 .iter()
-                .filter(|judged| judged.invalid.is_none() && judged.unimplementable.is_none())
-                .filter(|judged| judged.object.namespace == object.namespace)
-                .filter(|judged| {
-                    let nothing = judged.forwarding_nothing(rate_limits);
-                    judged.targets.iter().any(|(target, written, came_to)| {
-                        matches!(came_to, CameTo::Holds)
-                            && target.group == GATEWAY_GROUP
-                            && target.kind == object.kind
-                            && target.name == object.name
-                            && section(target.section.as_deref())
-                            && !nothing.contains(&written.as_str())
-                    })
-                })
-                .map(|judged| judged.object.to_string())
+                .map(|&at| self.judged[at].object.to_string())
                 .collect();
             (!names.is_empty()).then(|| {
                 Condition::new(

@@ -11,6 +11,7 @@ use edgerush_gateway_api::reference_grant::ReferenceGrant;
 use edgerush_gateway_api::tcp_route::TCPRoute;
 use edgerush_gateway_api::tls_route::TLSRoute;
 use edgerush_gateway_api::udp_route::UDPRoute;
+use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use k8s_openapi::Metadata;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service};
 use k8s_openapi::api::networking::v1::Ingress;
@@ -55,6 +56,7 @@ pub(crate) struct Indexed<'a> {
     pub(crate) tls_route: ByName<'a, TLSRoute>,
     pub(crate) tcp_route: ByName<'a, TCPRoute>,
     pub(crate) udp_route: ByName<'a, UDPRoute>,
+    pub(crate) rate_limit_policy: ByName<'a, RateLimitPolicy>,
     /// The Namespaces, by name.
     namespace: BTreeMap<&'a str, &'a Namespace>,
     /// The ReferenceGrants of each namespace.
@@ -88,6 +90,7 @@ impl<'a> Indexed<'a> {
             tls_route: ByName::of(&cluster.tls_routes),
             tcp_route: ByName::of(&cluster.tcp_routes),
             udp_route: ByName::of(&cluster.udp_routes),
+            rate_limit_policy: ByName::of(&cluster.rate_limit_policies),
             namespace: namespaces,
             grants,
         }
