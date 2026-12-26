@@ -892,7 +892,8 @@ pub async fn issue(
                     // for the operator to register its webhook with (05 §2): the leader's
                     // to publish, again only once it changes, or its ControlPlane is seen
                     // to have been written since and to say another: what a leader before
-                    // this one had under way.
+                    // this one had under way. And only once its ControlPlane is read, as
+                    // published before, it would seem written since when first read.
                     let bundle = authority.trusted_pem();
                     let (version, says) = control_plane.map_or((None, None), |control_plane| {
                         let status = control_plane.status.as_ref();
@@ -906,7 +907,7 @@ pub async fn issue(
                     let stands = published.as_ref().is_some_and(|(last, read_at)| {
                         *last == bundle && (*read_at == version || says == Some(bundle.as_str()))
                     });
-                    if leads() && !stands {
+                    if leads() && control_planes_now.listed && !stands {
                         let status = serde_json::json!({ "authority": { "bundle": bundle } });
                         let control_plane =
                             format!("ControlPlane {}/{}", issuer.namespace, issuer.control_plane);
