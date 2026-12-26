@@ -1139,6 +1139,23 @@ impl Worker {
     }
 }
 
+/// Notes in a refused request's record, if it has one, the rule it was `routed` to, if it had
+/// reached one: which rule refused it is what its reader asks first. It went to no upstream.
+fn note_refused(
+    snapshot: &Snapshot,
+    routed: Option<edgerush_config::RuleId>,
+    logging: Option<&Logging>,
+) {
+    let (Some(logging), Some(id)) = (logging, routed) else {
+        return;
+    };
+    let route = snapshot.config.route_name(id.route);
+    logging.routed(route.unwrap_or_default(), id.rule, None);
+    if let Some(rule) = snapshot.config.rule(id) {
+        logging.matched(rule.path.as_deref());
+    }
+}
+
 /// What the refusal of a request says of CORS, where it was refused once it had reached a
 /// rule, `routed`, with CORS: the rule, and what its CORS makes of the request's origin,
 /// read from its `head`, which a refusal leaves as it came in what CORS reads of it.
@@ -1348,7 +1365,7 @@ impl Proxy {
             .ok_or(Answer::NoRoute)?;
         // The rule routed to, for the realm of basic credentials it refuses.
         let routed = Cell::new(None);
-        let decided = match decide_noting(
+        let deciding = decide_noting(
             &snapshot.config,
             &snapshot.jwt_keys,
             listener,
@@ -1359,7 +1376,11 @@ impl Proxy {
             id,
             &routed,
             bridged,
-        ) {
+        );
+        if deciding.is_err() {
+            note_refused(&snapshot, routed.get(), logging.as_deref());
+        }
+        let decided = match deciding {
             Err(Rejection::MaxForwards { options }) => {
                 return Ok(Directing::FinalRecipient { options });
             }

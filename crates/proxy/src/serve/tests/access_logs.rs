@@ -1757,6 +1757,8 @@ issuers:
             assert!(records[1].get("auth.principal").is_none(), "{:?}", records[1]);
             assert!(records[2].get("auth.principal").is_none(), "{:?}", records[2]);
             assert_eq!(records[2]["reason"], "auth_malformed", "{:?}", records[2]);
+            assert_eq!(records[2]["route"], "api", "{:?}", records[2]);
+            assert_eq!(records[2]["rule"], 0, "{:?}", records[2]);
         })
         .await;
 }
@@ -1805,6 +1807,8 @@ upstreams:
             assert!(!written.contains("partner-key"), "the key logged: {written}");
             assert!(records[1].get("auth.api_key").is_none(), "{:?}", records[1]);
             assert_eq!(records[1]["reason"], "auth_api_key_unknown", "{:?}", records[1]);
+            assert_eq!(records[1]["route"], "api", "{:?}", records[1]);
+            assert_eq!(records[1]["rule"], 0, "{:?}", records[1]);
         })
         .await;
 }
@@ -1853,6 +1857,8 @@ upstreams:
             assert!(!records[0].to_string().contains("Hello"), "the password logged");
             assert!(records[1].get("auth.user").is_none(), "{:?}", records[1]);
             assert_eq!(records[1]["reason"], "auth_basic_wrong_password", "{:?}", records[1]);
+            assert_eq!(records[1]["route"], "api", "{:?}", records[1]);
+            assert_eq!(records[1]["rule"], 0, "{:?}", records[1]);
         })
         .await;
 }
@@ -1897,6 +1903,8 @@ async fn a_request_that_passed_with_a_client_certificate_is_logged_with_its_name
                 "{:?}",
                 records[1]
             );
+            assert_eq!(records[1]["route"], records[0]["route"], "{:?}", records[1]);
+            assert_eq!(records[1]["rule"], records[0]["rule"], "{:?}", records[1]);
             assert_eq!(
                 records[2]["auth.certificate"], "device.acme.example",
                 "{:?}",
