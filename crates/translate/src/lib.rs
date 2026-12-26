@@ -1632,7 +1632,14 @@ fn translated(
     let served_on: BTreeMap<String, Listener> = bound
         .iter()
         .filter(|(_, listener)| matches!(listener.protocol, Protocol::Http | Protocol::Https))
-        .map(|(name, listener)| (name.clone(), listener.clone()))
+        .map(|(name, listener)| {
+            // Whether an `https` port passes a connection through, and so has a tunnel for
+            // the bound to be of, is known only once its sharers are: with it here, the
+            // data plane would refuse the listener, and nothing would be checked alone.
+            let mut listener = listener.clone();
+            listener.tunnel_idle_seconds = None;
+            (name.clone(), listener)
+        })
         .collect();
     let checked_alone = compile(&config_of(
         served_on.clone(),

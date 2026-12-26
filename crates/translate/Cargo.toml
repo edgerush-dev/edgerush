@@ -28,6 +28,8 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# Certificates made on the spot, one TLS cannot present among them.
+edgerush-certificates = { workspace = true, features = ["testing"] }
 # Golden tests read manifests and configs the way files hold them, and write each config
 # translated as the control plane does. The crate knows no format.
 serde-saphyr = { workspace = true, features = ["serialize"] }
