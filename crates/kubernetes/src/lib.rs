@@ -1003,9 +1003,13 @@ async fn read_whole(
     Ok(whole.freeze())
 }
 
+/// The longest [`retry_after`] heeds. The API server asks for 32 s at most; what asks for
+/// more is something else on the way to it, and may ask for more than a clock can hold.
+const MOST_RETRY_AFTER: Duration = Duration::from_secs(60);
+
 /// How long an answer of `status` with these headers asks to be left before it is asked
 /// again: its `Retry-After`, in seconds as the API server writes it, of a 429 or a 5xx, those
-/// Kubernetes' own clients heed it of.
+/// Kubernetes' own clients heed it of; [`MOST_RETRY_AFTER`] if it asks for longer.
 fn retry_after(status: StatusCode, headers: &HeaderMap) -> Option<Duration> {
     if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
         return None;
@@ -1017,7 +1021,7 @@ fn retry_after(status: StatusCode, headers: &HeaderMap) -> Option<Duration> {
         .trim()
         .parse()
         .ok()?;
-    Some(Duration::from_secs(seconds))
+    Some(Duration::from_secs(seconds).min(MOST_RETRY_AFTER))
 }
 
 mod connections;
