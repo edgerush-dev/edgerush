@@ -315,6 +315,12 @@ impl ApiServer {
         })
     }
 
+    /// The same, each answer waited for at most `most`.
+    pub(crate) fn answering_within(mut self, most: Duration) -> Self {
+        self.timing.answer = self.timing.answer.min(most);
+        self
+    }
+
     /// A page of `K`'s objects in `scope`, of at most `limit`: the first, or the one
     /// `continue_from` continues to, each object trimmed as [`Kind::trim`] keeps it.
     ///

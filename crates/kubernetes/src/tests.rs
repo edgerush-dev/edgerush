@@ -1619,7 +1619,7 @@ async fn a_replica_makes_the_lease_leads_renews_and_stops_when_it_cannot() {
     let (holding, holder) = watch::channel(None);
     let electing = tokio::spawn(async move {
         crate::lease::elect(
-            &api,
+            api,
             "edge",
             "edgerush",
             "me",
@@ -1664,6 +1664,160 @@ async fn a_replica_makes_the_lease_leads_renews_and_stops_when_it_cannot() {
         .unwrap();
     let created: Lease = serde_json::from_str(&created.body).unwrap();
     assert_eq!(created.spec.unwrap().holder_identity.as_deref(), Some("me"));
+}
+
+/// The Lease as the API server answers it, held by `me`.
+fn held_by_me() -> String {
+    serde_json::to_string(&lease("me", "2")).unwrap()
+}
+
+/// Runs an election as `me` against `fake`, held as `timing` says: whether it leads, and the
+/// task it runs on.
+fn electing(
+    fake: &Fake,
+    name: &str,
+    timing: crate::lease::Timing,
+) -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
+    let api = fake.client(&token(name, "secret"), Timing::default());
+    let (leading, leads) = watch::channel(false);
+    let electing = tokio::spawn(async move {
+        crate::lease::elect(
+            api,
+            "edge",
+            "edgerush",
+            "me",
+            timing,
+            &leading,
+            None,
+            |_| {},
+        )
+        .await;
+    });
+    (leads, electing)
+}
+
+/// Leading ends at the renew deadline by itself, not at the next look at the Lease: here a
+/// minute away, as it is behind a request the API server is slow to answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leading_ends_at_the_renew_deadline_whatever_the_election_waits_on() {
+    let fake = Fake::start_by_method(&["127.0.0.1"], |method, _| match method {
+        "GET" => answer(404, r#"{"kind":"Status","code":404}"#),
+        _ => answer(201, &held_by_me()),
+    })
+    .await;
+    let timing = crate::lease::Timing {
+        duration: Duration::from_secs(120),
+        renew_deadline: Duration::from_millis(500),
+        retry: Duration::from_secs(60),
+    };
+    let (mut leads, electing) = electing(&fake, "lease-deadline", timing);
+    for led in [true, false] {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            leads.wait_for(|leads| *leads == led),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("never: leading {led}"))
+        .unwrap();
+    }
+    electing.abort();
+}
+
+/// The renew deadline counts from when the renewal was sent: the API server may have taken
+/// it then, and another replica counts from there, however late the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_renew_deadline_counts_from_when_the_renewal_was_sent() {
+    let fake = Fake::start_by_method(&["127.0.0.1"], |method, _| match method {
+        "GET" => answer(404, r#"{"kind":"Status","code":404}"#),
+        _ => Answer {
+            pause: Duration::from_millis(1_200),
+            ..answer(201, &held_by_me())
+        },
+    })
+    .await;
+    let timing = crate::lease::Timing {
+        duration: Duration::from_secs(120),
+        renew_deadline: Duration::from_secs(3),
+        retry: Duration::from_secs(60),
+    };
+    let (mut leads, electing) = electing(&fake, "lease-sent", timing);
+    tokio::time::timeout(Duration::from_secs(5), leads.wait_for(|leads| *leads))
+        .await
+        .expect("never led")
+        .unwrap();
+    let led = Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), leads.wait_for(|leads| !*leads))
+        .await
+        .expect("led on")
+        .unwrap();
+    // 1.8 s are left of the three; from the answer, it would be all three.
+    assert!(
+        led.elapsed() < Duration::from_millis(2_500),
+        "led for {:?}",
+        led.elapsed()
+    );
+    electing.abort();
+}
+
+/// One request the API server never answers does not cost the lead: it is given up in time
+/// for another, on another connection, to renew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_request_never_answered_is_given_up_in_time_to_renew() {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let read = Arc::clone(&reads);
+    let fake = Fake::start_by_method(&["127.0.0.1"], move |method, _| match method {
+        // The third read hangs.
+        "GET" if read.fetch_add(1, Ordering::SeqCst) == 2 => silence(),
+        _ => answer(200, &held_by_me()),
+    })
+    .await;
+    let timing = crate::lease::Timing {
+        duration: Duration::from_secs(6),
+        renew_deadline: Duration::from_secs(4),
+        retry: Duration::from_millis(100),
+    };
+    let (mut leads, electing) = electing(&fake, "lease-hung", timing);
+    tokio::time::timeout(Duration::from_secs(5), leads.wait_for(|leads| *leads))
+        .await
+        .expect("never led")
+        .unwrap();
+    // Past the hung read, renewed again, and never without the lead meanwhile.
+    let renewed = until("renewed past the read that hung", || {
+        reads.load(Ordering::SeqCst) >= 6
+    });
+    tokio::select! {
+        () = renewed => {}
+        _ = leads.wait_for(|leads| !*leads) => panic!("lost the lead to one hung read"),
+    }
+    electing.abort();
+}
+
+/// What a leader does is given up as it stops leading, at whatever it waits on, and as the
+/// lead goes and comes back; without an election, it is done.
+#[tokio::test]
+async fn what_a_leader_does_is_given_up_as_it_stops_leading() {
+    use crate::lease::while_leading;
+    let (leads, mut leading) = watch::channel(true);
+    leading.mark_unchanged();
+    let some = Some(leading.clone());
+    assert_eq!(while_leading(some.as_ref(), async { 7 }).await, Some(7));
+    assert_eq!(while_leading(None, async { 7 }).await, Some(7));
+    let never = std::future::pending::<u8>;
+    let (gone, ()) = tokio::join!(while_leading(some.as_ref(), never()), async {
+        leads.send_replace(false);
+    });
+    assert_eq!(gone, None);
+    // Not leading to begin with: not begun.
+    let some = Some(leads.subscribe());
+    assert_eq!(while_leading(some.as_ref(), async { 7 }).await, None);
+    leads.send_replace(true);
+    // Lost and won again before it looks: another may have led between.
+    let some = Some(leads.subscribe());
+    let (gone, ()) = tokio::join!(while_leading(some.as_ref(), never()), async {
+        leads.send_replace(false);
+        leads.send_replace(true);
+    });
+    assert_eq!(gone, None);
 }
 
 /// A watch held open, saying nothing.

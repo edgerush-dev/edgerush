@@ -7,7 +7,7 @@ use super::*;
 use edgerush_certificates::authority::{AUTHORITY_SECONDS, LEAF_SECONDS};
 use edgerush_certificates::{Identity, spiffe_id as id_of};
 use edgerush_kubernetes::Timing;
-use edgerush_kubernetes::testing::{Answer, Fake, answer, token};
+use edgerush_kubernetes::testing::{Answer, Fake, answer, silence, token};
 use std::cell::RefCell;
 
 fn issuer(kind: Kind) -> Issuer {
@@ -1197,4 +1197,151 @@ async fn the_leader_makes_a_key_secret_once_for_each_data_plane_that_shares_coun
             KeySecret::Held("0123456789abcdef0123456789abcdef".to_owned())
         );
     }
+}
+
+/// Where the authority's Secret of [`issuer`] is, `authority`'s, as it is listed.
+fn stored(authority: &Authority) -> serde_json::Value {
+    json(&secret(
+        &issuer(Kind::Made),
+        "edgerush-controller-payments-authority",
+        "edge",
+        &authority.written(),
+        None,
+        Some("2".to_owned()),
+    ))
+}
+
+/// Runs [`issue`], leading as `leads` says, against `fake`, for as long as `test` takes.
+async fn issuing(
+    fake: &Fake,
+    name: &str,
+    leads: &watch::Sender<bool>,
+    test: impl Future<Output = ()>,
+) {
+    let timing = Timing {
+        answer: Duration::from_millis(500),
+        ..Timing::default()
+    };
+    let api = fake.client(&token(name, "secret"), timing);
+    let (own, _held) = watch::channel(None);
+    let (sharing_out, _shared) = watch::channel(Arc::new(Sharing::default()));
+    let leading = leads.subscribe();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let issuing = tokio::task::spawn_local(issue(
+                api,
+                issuer(Kind::Made),
+                Some(leading),
+                own,
+                sharing_out,
+                |_| {},
+            ));
+            test.await;
+            issuing.abort();
+        })
+        .await;
+}
+
+/// An empty list, of the kind `path` lists.
+fn none_of(path: &str) -> Answer {
+    let kind = if path.contains("/secrets?") {
+        "Secret"
+    } else if path.contains("/dataplanes?") {
+        "DataPlane"
+    } else {
+        "ControlPlane"
+    };
+    page(kind, &[])
+}
+
+/// Until `done`, or a panic naming `what` after ten seconds.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never: {what}"));
+}
+
+/// Once this replica no longer leads, no Secret is written after the one under way: neither
+/// the next DataPlane's key secret, nor any certificate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_secret_is_written_after_the_one_under_way_once_another_leads() {
+    let secrets = vec![stored(&Authority::make("payments", now()).unwrap())];
+    // With key secrets to make, and with none, the certificates alone.
+    for (name, counts) in [
+        ("issuing-deposed-keys", Some("Synchronous")),
+        ("issuing-deposed-certificates", None),
+    ] {
+        let secrets = secrets.clone();
+        let planes = vec![plane_json("api", counts), plane_json("web", counts)];
+        let fake = Fake::start_by_method(&["127.0.0.1"], move |method, path| match method {
+            "GET" if path.contains("watch=true") => open(),
+            "GET" if path.contains("/namespaces/edge/secrets?") => page("Secret", &secrets),
+            "GET" if path.contains("/namespaces/edge/dataplanes?") => page("DataPlane", &planes),
+            "GET" => none_of(path),
+            // Its bundle published; no Secret's write ever answered.
+            "PATCH" => answer(200, "{}"),
+            _ => silence(),
+        })
+        .await;
+        let (leads, _leading) = watch::channel(true);
+        let written = || {
+            fake.seen()
+                .iter()
+                .filter(|seen| seen.method == "POST" || seen.method == "PUT")
+                .count()
+        };
+        issuing(&fake, name, &leads, async {
+            until("the first asked for", || written() == 1).await;
+            leads.send_replace(false);
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+        })
+        .await;
+        assert_eq!(written(), 1, "{name}");
+    }
+}
+
+/// A bundle written over by what a leader before this one had under way is published again,
+/// once: its own is what the ControlPlane then says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bundle_written_over_by_another_is_published_again() {
+    let authority = Authority::make("payments", now()).unwrap();
+    let secrets = vec![stored(&authority)];
+    let says = |version: &str, bundle: &str| {
+        let mut plane = control_plane(false, Some(("True", 2)));
+        plane["metadata"]["resourceVersion"] = version.into();
+        plane["status"]["authority"] = serde_json::json!({ "bundle": bundle });
+        plane
+    };
+    let (listed, late) = (says("5", ""), says("9", "another's"));
+    let fake = Fake::start_by_method(&["127.0.0.1"], move |method, path| match method {
+        "GET" if path.contains("/controlplanes?") && path.contains("watch=true") => Answer {
+            status: 200,
+            chunks: vec![bytes::Bytes::from(format!(
+                "{}\n",
+                serde_json::json!({ "type": "MODIFIED", "object": late })
+            ))],
+            pause: Duration::from_millis(700),
+        },
+        "GET" if path.contains("watch=true") => open(),
+        "GET" if path.contains("/namespaces/edge/secrets?") => page("Secret", &secrets),
+        "GET" if path.contains("/controlplanes?") => {
+            page("ControlPlane", std::slice::from_ref(&listed))
+        }
+        "GET" => none_of(path),
+        _ => answer(200, "{}"),
+    })
+    .await;
+    let (leads, _leading) = watch::channel(true);
+    issuing(&fake, "issuing-written-over", &leads, async {
+        until("published again", || published(&fake).len() == 2).await;
+        // Seen again at the version it was last published over: not published again.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+    })
+    .await;
+    let bundle = authority.trusted_pem();
+    assert_eq!(published(&fake), [bundle.clone(), bundle]);
 }

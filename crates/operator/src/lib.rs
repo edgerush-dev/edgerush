@@ -26,7 +26,7 @@ pub use step::{Child, GatewayApi, Operator, Seen};
 use edgerush_gateway_api::gateway::Gateway;
 use edgerush_gateway_api::gateway_class::GatewayClass;
 use edgerush_kubernetes::gateway_api::{GatewayKind, Served};
-use edgerush_kubernetes::lease::{self, elect};
+use edgerush_kubernetes::lease::{self, elect, while_leading};
 use edgerush_kubernetes::{ApiServer, Kind, Listed, Retry, Scope, follow};
 use edgerush_planes::control_plane::ControlPlane;
 use edgerush_planes::data_plane::DataPlane;
@@ -301,12 +301,12 @@ pub async fn operate(
         ),
         gateways: WhileServed::start(GatewayKind::Gateway, &mut tasks, &api, &changed, &say),
     };
-    let (leading_out, leading) = watch::channel(false);
+    let (leading_out, mut leading) = watch::channel(false);
     {
         let (failing, settings) = (Rc::clone(&say), settings.clone());
         tasks.spawn_local(async move {
             elect(
-                &elector,
+                elector,
                 &settings.namespace,
                 &settings.lease,
                 &settings.identity,
@@ -340,13 +340,17 @@ pub async fn operate(
             None => changed.notified().await,
         }
         tokio::time::sleep(GATHER).await;
-        let leads = *leading.borrow();
-        if leads != led {
-            say(if leads {
-                "leading"
-            } else {
-                "no longer leading"
-            });
+        // Lost and won again since the last look, another may have led between.
+        let turned = leading.has_changed().unwrap_or(true);
+        let leads = *leading.borrow_and_update();
+        if turned || leads != led {
+            if leads != led {
+                say(if leads {
+                    "leading"
+                } else {
+                    "no longer leading"
+                });
+            }
             led = leads;
             operator.forget();
             again = None;
@@ -406,7 +410,11 @@ pub async fn operate(
             },
         };
         let now = Time(lease::wall_clock());
-        let done = operator.step(&api, &seen, &now, &*say).await;
+        // Given up where it is as this replica stops leading, which the next look finds.
+        let stepping = operator.step(&api, &seen, &now, &*say);
+        let Some(done) = while_leading(Some(&leading), stepping).await else {
+            continue;
+        };
         again = if done {
             None
         } else {
@@ -416,3 +424,6 @@ pub async fn operate(
         };
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1230,7 +1230,7 @@ async fn control_until(
             };
             electing.push(tokio::task::spawn_local(async move {
                 elect(
-                    &elector.api,
+                    elector.api,
                     &namespace,
                     &name,
                     &elector.identity,

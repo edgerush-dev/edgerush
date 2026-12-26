@@ -12,6 +12,7 @@ use crate::{ApiError, ApiServer};
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
 use k8s_openapi::jiff::Timestamp;
+use std::pin::pin;
 use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -21,7 +22,8 @@ use tokio::time::Instant;
 pub struct Timing {
     /// How long a Lease unrenewed is held.
     pub duration: Duration,
-    /// How long a leader goes on leading without a renewal written.
+    /// How long a leader goes on leading without a renewal written, from when the last one
+    /// that was written was sent.
     pub renew_deadline: Duration,
     /// How often the Lease is looked at, and renewed or tried.
     pub retry: Duration,
@@ -62,7 +64,8 @@ pub(crate) struct Election {
     timing: Timing,
     /// The holder and renew time last seen, and when they were first seen so.
     seen: Option<(Record, Instant)>,
-    /// When this replica last wrote the Lease held by itself, while it still holds it.
+    /// When this replica sent the last write of the Lease held by itself, while it still
+    /// holds it.
     renewed: Option<Instant>,
 }
 
@@ -135,18 +138,24 @@ impl Election {
         }
     }
 
-    /// `written`, held by this replica, was written at `now`.
-    pub(crate) fn written(&mut self, written: &Lease, now: Instant) {
+    /// `written`, held by this replica, was written, sent at `sent`.
+    pub(crate) fn written(&mut self, written: &Lease, sent: Instant) {
         let spec = written.spec.clone().unwrap_or_default();
-        self.seen = Some(((spec.holder_identity, spec.renew_time), now));
-        self.renewed = Some(now);
+        self.seen = Some(((spec.holder_identity, spec.renew_time), sent));
+        self.renewed = Some(sent);
     }
 
     /// Whether this replica leads at `now`: it holds the Lease, and wrote it so within the
     /// renew deadline.
     pub(crate) fn leads(&self, now: Instant) -> bool {
+        self.leads_until().is_some_and(|until| now < until)
+    }
+
+    /// Until when this replica leads, its Lease not renewed again: none where it does not
+    /// hold it.
+    fn leads_until(&self) -> Option<Instant> {
         self.renewed
-            .is_some_and(|renewed| now < renewed + self.timing.renew_deadline)
+            .map(|renewed| renewed + self.timing.renew_deadline)
     }
 }
 
@@ -182,9 +191,13 @@ fn seconds(duration: Duration) -> i32 {
 /// whom the Lease names as its holder as last read or written, none where it names none,
 /// and each failure to read or write the Lease handed to `failed`, the Lease tried again at
 /// the next try.
+///
+/// Leading ends at the renew deadline by itself, whatever is waited on then: past
+/// [`Timing::duration`] another replica may lead. Each request is given half the deadline,
+/// as client-go's callers give it, so that one never answered leaves time for another.
 #[allow(clippy::too_many_arguments)]
 pub async fn elect(
-    api: &ApiServer,
+    api: ApiServer,
     namespace: &str,
     name: &str,
     me: &str,
@@ -193,41 +206,94 @@ pub async fn elect(
     holding: Option<&watch::Sender<Option<String>>>,
     failed: impl Fn(&ApiError),
 ) {
+    let api = api.answering_within(timing.renew_deadline / 2);
+    let publish = |now: bool| {
+        leading.send_if_modified(|leads| std::mem::replace(leads, now) != now);
+    };
     let mut election = Election::new(me.to_owned(), namespace.to_owned(), name.to_owned(), timing);
     let mut ticks = tokio::time::interval(timing.retry);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        ticks.tick().await;
-        let wall = wall_clock();
-        match api.object::<Lease>(namespace, name).await {
-            Ok(current) => {
-                let mut held = current.as_ref().and_then(holder);
-                let written = match election.act(current.as_ref(), Instant::now(), wall) {
-                    Act::Create(lease) => Some(api.create(namespace, &lease).await),
-                    Act::Replace(lease) => Some(api.replace(namespace, name, &lease).await),
-                    Act::Wait => None,
-                };
-                if let Some(Ok(lease)) = &written {
-                    held = holder(lease);
+        let until = election.leads_until();
+        {
+            let mut trying = pin!(async {
+                ticks.tick().await;
+                try_once(&api, &mut election, holding, &failed).await;
+            });
+            let deadline = async {
+                match until {
+                    Some(until) => tokio::time::sleep_until(until).await,
+                    None => std::future::pending().await,
                 }
-                if let Some(holding) = holding {
-                    holding
-                        .send_if_modified(|holds| std::mem::replace(holds, held.clone()) != held);
-                }
-                match written {
-                    Some(Ok(lease)) => election.written(&lease, Instant::now()),
-                    // Another wrote it first: the next try reads what it wrote.
-                    Some(Err(error)) if error.is_conflict() => {}
-                    Some(Err(error)) => failed(&error),
-                    None => {}
+            };
+            tokio::select! {
+                () = &mut trying => {}
+                () = deadline => {
+                    publish(false);
+                    trying.await;
                 }
             }
-            Err(error) => failed(&error),
         }
-        leading.send_if_modified(|leads| {
-            let now = election.leads(Instant::now());
-            std::mem::replace(leads, now) != now
-        });
+        publish(election.leads(Instant::now()));
+    }
+}
+
+/// Looks at the Lease once, and writes it where `election` says to.
+async fn try_once(
+    api: &ApiServer,
+    election: &mut Election,
+    holding: Option<&watch::Sender<Option<String>>>,
+    failed: &impl Fn(&ApiError),
+) {
+    let (namespace, name) = (election.namespace.clone(), election.name.clone());
+    let current = match api.object::<Lease>(&namespace, &name).await {
+        Ok(current) => current,
+        Err(error) => return failed(&error),
+    };
+    let mut held = current.as_ref().and_then(holder);
+    // Before it is sent, not once it is answered: the API server may take it at once, and
+    // another replica counts from then.
+    let sent = Instant::now();
+    let written = match election.act(current.as_ref(), sent, wall_clock()) {
+        Act::Create(lease) => Some(api.create(&namespace, &lease).await),
+        Act::Replace(lease) => Some(api.replace(&namespace, &name, &lease).await),
+        Act::Wait => None,
+    };
+    if let Some(Ok(lease)) = &written {
+        held = holder(lease);
+    }
+    if let Some(holding) = holding {
+        holding.send_if_modified(|holds| std::mem::replace(holds, held.clone()) != held);
+    }
+    match written {
+        Some(Ok(lease)) => election.written(&lease, sent),
+        // Another wrote it first: the next try reads what it wrote.
+        Some(Err(error)) if error.is_conflict() => {}
+        Some(Err(error)) => failed(&error),
+        None => {}
+    }
+}
+
+/// What `work` comes to, done while this replica leads, as `leading` says (always, without
+/// it): none where it does not lead, or stops before `work` is done, which is then given up
+/// at whatever it waits on. The lead lost and won again counts as lost, as another may have
+/// led between.
+pub async fn while_leading<T>(
+    leading: Option<&watch::Receiver<bool>>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(leading) = leading else {
+        return Some(work.await);
+    };
+    let mut leading = leading.clone();
+    if !*leading.borrow_and_update() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        // The election gone, this replica no longer knows that it leads.
+        _ = leading.changed() => None,
+        done = work => Some(done),
     }
 }
 

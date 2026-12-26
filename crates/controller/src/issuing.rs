@@ -711,8 +711,9 @@ pub async fn issue(
     let mut said: Option<String> = None;
     // Until when its own certificate of a provided authority's predecessor is kept.
     let mut switch_at: Option<i64> = None;
-    // The bundle this replica last published while it led, if it leads still.
-    let mut published: Option<String> = None;
+    // The bundle this replica last published while it led, if it leads still, and the
+    // version its ControlPlane was read at then.
+    let mut published: Option<(String, Option<String>)> = None;
     // Whether its ControlPlane declares the rate-limiting service, as last found.
     let mut declaring: Option<bool> = None;
     loop {
@@ -742,8 +743,10 @@ pub async fn issue(
         }
         if let (true, Some(planes_now)) = (secrets_now.listed, planes_now) {
             let now = unix_now();
-            let leads = leading.as_ref().is_none_or(|leads| *leads.borrow());
-            if !leads {
+            // Asked again before each write: another may lead by the time one before it is
+            // answered.
+            let leads = || leading.as_ref().is_none_or(|leads| *leads.borrow());
+            if !leads() {
                 // Another may publish meanwhile: published again on leading again.
                 published = None;
             }
@@ -759,8 +762,11 @@ pub async fn issue(
                 |namespace: &str| secrets_now.listed_in(&Scope::Namespace(namespace.to_owned()));
             // Each key secret a DataPlane that shares counts has yet to have: made once, by
             // the leader, and never written again (05 §2).
-            if leads {
+            if leads() {
                 for data_plane in served(&issuer, &planes_now) {
+                    if !leads() {
+                        break;
+                    }
                     let metadata = &data_plane.metadata;
                     let (Some(namespace), Some(name)) =
                         (metadata.namespace.as_deref(), metadata.name.as_deref())
@@ -815,7 +821,7 @@ pub async fn issue(
                 }
                 changed
             });
-            let waiting = match step(&issuer, find(&issuer.authority), now, leads) {
+            let waiting = match step(&issuer, find(&issuer.authority), now, leads()) {
                 Step::Wait(why) => Some(why),
                 Step::Make(authority) => {
                     let made = secret(
@@ -884,9 +890,23 @@ pub async fn issue(
                     let authority = authority.trusting(&remembered, now);
                     // What its own certificate is trusted by, in its ControlPlane's status
                     // for the operator to register its webhook with (05 §2): the leader's
-                    // to publish, again only once it changes.
+                    // to publish, again only once it changes, or its ControlPlane is seen
+                    // to have been written since and to say another: what a leader before
+                    // this one had under way.
                     let bundle = authority.trusted_pem();
-                    if leads && published.as_deref() != Some(bundle.as_str()) {
+                    let (version, says) = control_plane.map_or((None, None), |control_plane| {
+                        let status = control_plane.status.as_ref();
+                        (
+                            control_plane.metadata.resource_version.clone(),
+                            status
+                                .and_then(|status| status.authority.as_ref())
+                                .and_then(|authority| authority.bundle.as_deref()),
+                        )
+                    });
+                    let stands = published.as_ref().is_some_and(|(last, read_at)| {
+                        *last == bundle && (*read_at == version || says == Some(bundle.as_str()))
+                    });
+                    if leads() && !stands {
                         let status = serde_json::json!({ "authority": { "bundle": bundle } });
                         let control_plane =
                             format!("ControlPlane {}/{}", issuer.namespace, issuer.control_plane);
@@ -903,7 +923,7 @@ pub async fn issue(
                                 say(&format!(
                                     "authority's bundle published in the status of {control_plane}"
                                 ));
-                                published = Some(bundle);
+                                published = Some((bundle, version));
                             }
                             Err(error) => say(&format!(
                                 "{control_plane}: its authority's bundle cannot be published: {error}"
@@ -937,7 +957,7 @@ pub async fn issue(
                             }
                         },
                     }
-                    if leads {
+                    if leads() {
                         // The rate-limiting service's, while its ControlPlane declares it:
                         // one left once it no longer does goes with the ControlPlane, and
                         // is signed again if the service is declared again.
@@ -962,6 +982,9 @@ pub async fn issue(
                         // Each DataPlane's, once its namespace's Secrets are listed: one not
                         // listed yet is not taken for missing.
                         for data_plane in served(&issuer, &planes_now) {
+                            if !leads() {
+                                break;
+                            }
                             let metadata = &data_plane.metadata;
                             let (Some(namespace), Some(name)) =
                                 (metadata.namespace.as_deref(), metadata.name.as_deref())
