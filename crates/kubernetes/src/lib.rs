@@ -154,6 +154,12 @@ pub enum ApiError {
     /// An answer that is not what was asked for.
     #[error("an answer that cannot be read: {0}")]
     Unreadable(String),
+    /// An object of a list or a watch that its type cannot read, by its kind, namespace and
+    /// name, and why. Nothing of the list, or after it in the watch, is taken: going on
+    /// without an object, a policy that guards a route say, would be to serve what no one
+    /// asked for.
+    #[error("{0} cannot be read, and no change to its kind is taken until it is mended: {1}")]
+    UnreadableObject(String, String),
     /// Objects asked for by label, of no label, which would be every object of a kind
     /// there.
     #[error("objects asked for by label, of no label")]
@@ -332,8 +338,8 @@ impl ApiServer {
         let deadline = Instant::now() + self.timing.answer;
         let body = self.get(&path, deadline).await?;
         let page = read_whole(body, MOST_PAGE_BYTES, "a list's page", deadline).await?;
-        let mut page: List<K> = serde_json::from_slice(&page)
-            .map_err(|error| ApiError::Unreadable(error.to_string()))?;
+        let mut page: List<K> =
+            serde_json::from_slice(&page).map_err(|error| unreadable::page::<K>(&page, &error))?;
         page.items.iter_mut().for_each(K::trim);
         Ok(page)
     }
@@ -875,7 +881,7 @@ impl<K: Kind> Events<K> {
                             }
                             event
                         })
-                        .map_err(|error| ApiError::Unreadable(error.to_string())),
+                        .map_err(|error| unreadable::event::<K>(&line, &error)),
                 );
             }
             if self.pending.len() > MOST_EVENT_BYTES {
@@ -1029,6 +1035,7 @@ mod follow;
 pub mod gateway_api;
 mod kind;
 pub mod lease;
+mod unreadable;
 mod watch;
 
 pub use follow::{Failure, Listed, Retry, follow};

@@ -215,6 +215,50 @@ async fn a_failure_is_said_and_retried_and_gone_lists_afresh() {
     assert_eq!(codes, [500, 410]);
 }
 
+/// An object the types cannot read holds up its kind, in a list as in a watch, and is named,
+/// so that whoever is to mend it can find it; once it is mended the kind is read on.
+#[tokio::test]
+async fn an_object_that_cannot_be_read_is_named_and_holds_up_its_kind_until_mended() {
+    // Its `addressType`, a string, a number here.
+    let unreadable = |name: &str, version| {
+        slice(name, version).replace(r#""addressType":"IPv4""#, r#""addressType":4"#)
+    };
+    let (lists, watches) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let fake = Fake::start(&["127.0.0.1"], move |path| {
+        if path.contains("watch=true") {
+            match watches.fetch_add(1, Ordering::SeqCst) {
+                0 => events(&[added(&unreadable("c", 6)), added(&slice("d", 7))]),
+                1 => events(&[added(&slice("c", 8))]),
+                _ => open(),
+            }
+        } else {
+            let second = match lists.fetch_add(1, Ordering::SeqCst) {
+                0 => unreadable("b", 4),
+                _ => slice("b", 5),
+            };
+            page("5", None, &[slice("a", 3), second])
+        }
+    })
+    .await;
+    let (mut published, failures, _task) = followed(&fake, "follow-unreadable");
+    assert_eq!(names(&*next(&mut published).await), ["a", "b"]);
+    assert_eq!(names(&*next(&mut published).await), ["a", "b", "c"]);
+    let said: Vec<String> = failures
+        .lock()
+        .unwrap()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let named = |name: &str| {
+        format!(
+            "EndpointSlice shop/{name} cannot be read, and no change to its kind is taken until it is mended: invalid type: integer `4`, expected a string"
+        )
+    };
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].starts_with(&named("b")), "{}", said[0]);
+    assert!(said[1].starts_with(&named("c")), "{}", said[1]);
+}
+
 #[tokio::test]
 async fn following_ends_while_failures_are_waited_out_once_no_one_looks() {
     let fake = Fake::start(&["127.0.0.1"], |_| status(500)).await;

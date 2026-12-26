@@ -27,7 +27,9 @@ h2.workspace = true
 http.workspace = true
 k8s-openapi.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# "raw_value": a list's items looked at one at a time where it cannot be read, to name the
+# one at fault, without a copy of a page of up to 32 MiB.
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }
 tokio-boring.workspace = true
