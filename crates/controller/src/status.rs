@@ -6,6 +6,7 @@
 //! each Ingress's status should say is a function of what was translated, what each says now
 //! and the addresses.
 
+use crate::writes::{Wanted, What};
 use edgerush_translate::{Object, class_of};
 use k8s_openapi::api::networking::v1::{Ingress, IngressLoadBalancerIngress};
 use std::collections::BTreeSet;
@@ -26,13 +27,6 @@ pub fn address(stated: &str) -> IngressLoadBalancerIngress {
     }
 }
 
-/// An Ingress whose status says other than it should, and what it should say.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Change {
-    pub(crate) ingress: Object,
-    pub(crate) addresses: Vec<IngressLoadBalancerIngress>,
-}
-
 /// Each Ingress of `claimed` whose status, as `ingresses` hold it now, says other than it
 /// should: `addresses` if it is `served`, none if not. In `claimed`'s order.
 pub(crate) fn changes(
@@ -40,7 +34,7 @@ pub(crate) fn changes(
     served: &[Object],
     ingresses: &[Ingress],
     addresses: &[IngressLoadBalancerIngress],
-) -> Vec<Change> {
+) -> Vec<Wanted> {
     claimed
         .iter()
         .filter_map(|object| {
@@ -62,9 +56,10 @@ pub(crate) fn changes(
                 Vec::new()
             };
             // Compared in an order of their own, written in the order given.
-            (now != sorted(wanted.clone())).then(|| Change {
-                ingress: object.clone(),
-                addresses: wanted,
+            (now != sorted(wanted.clone())).then(|| Wanted {
+                object: object.clone(),
+                version: ingress.metadata.resource_version.clone(),
+                what: What::Addresses(wanted),
             })
         })
         .collect()
@@ -78,7 +73,7 @@ pub(crate) fn released(
     control_plane: &str,
     kept: &BTreeSet<String>,
     ingresses: &[Ingress],
-) -> Vec<Change> {
+) -> Vec<Wanted> {
     let ours = |class: &str| {
         class.split_once('.').is_some_and(|(owner, data_plane)| {
             owner == control_plane && !data_plane.is_empty() && !data_plane.contains('.')
@@ -97,13 +92,14 @@ pub(crate) fn released(
                 .and_then(|balancer| balancer.ingress.as_ref())
                 .is_some_and(|held| !held.is_empty())
         })
-        .map(|ingress| Change {
-            ingress: Object {
+        .map(|ingress| Wanted {
+            object: Object {
                 kind: "Ingress",
                 namespace: ingress.metadata.namespace.clone().unwrap_or_default(),
                 name: ingress.metadata.name.clone().unwrap_or_default(),
             },
-            addresses: Vec::new(),
+            version: ingress.metadata.resource_version.clone(),
+            what: What::Addresses(Vec::new()),
         })
         .collect()
 }
