@@ -52,6 +52,11 @@ impl Taps {
         self.on.load(Ordering::Relaxed)
     }
 
+    /// How many are attached.
+    pub(crate) fn count(&self) -> usize {
+        self.attached.load().len()
+    }
+
     /// Changes which are attached as `change` does, if it does.
     fn change<E>(&self, change: impl FnOnce(&mut Vec<Arc<Tap>>) -> Result<(), E>) -> Result<(), E> {
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);

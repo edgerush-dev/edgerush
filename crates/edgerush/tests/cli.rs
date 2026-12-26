@@ -1498,6 +1498,105 @@ fn more_than_one_worker_does_not_start_where_a_port_cannot_be_shared() -> io::Re
     Ok(())
 }
 
+/// The real binary at both ends of the admin socket: a request shown as it ends, the tap
+/// said at both its ends, and one that asks for credentials refused before it asks.
+#[cfg(unix)]
+#[test]
+fn a_tap_is_shown_the_proxys_requests() -> io::Result<()> {
+    let file = scratch("tapped.yaml");
+    std::fs::write(&file, config("127.0.0.1:0", "up", Some(upstream("one")?)))?;
+    // Not in the target directory, whose path may be longer than a socket's may be.
+    let socket = std::env::temp_dir().join(format!("edgerush-tap-{}.sock", std::process::id()));
+    let socket = socket.to_str().expect("a path that is text");
+    let mut harness = Harness::start(&["--config", &file, "--workers", "1", "--admin", socket])?;
+    let web = harness.address_after("listener \"web\" is on ");
+    harness.wait_for("the admin socket is ");
+    harness.wait_for("1 worker, thread-per-core");
+    let mut tap = Command::new(env!("CARGO_BIN_EXE_edgerush"))
+        .args(["tap", "--socket", socket, "--path", "/seen", "--json"])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    harness.wait_for("a tap was attached: ");
+    for path in ["/unseen", "/seen?a=b"] {
+        assert!(get(web, path)?.contains("x-upstream: one"));
+    }
+    let mut line = String::new();
+    BufReader::new(tap.stdout.take().expect("stdout is piped")).read_line(&mut line)?;
+    assert!(
+        line.contains(r#""path":"/seen?a=<hidden, 1 byte>""#),
+        "{line}"
+    );
+    assert!(
+        line.contains(r#"{"name":"host","value":"harness.test"}"#),
+        "{line}"
+    );
+    assert!(
+        line.contains(r#"{"name":"x-upstream","bytes":3}"#),
+        "{line}"
+    );
+    tap.kill()?;
+    tap.wait()?;
+    harness.wait_for("a tap ended: its watcher left");
+
+    // What it was not shown it is told of; its time up, it says so and is done.
+    let tap = Command::new(env!("CARGO_BIN_EXE_edgerush"))
+        .args(["tap", "--socket", socket, "--for", "2s"])
+        .args(["--max-per-second", "1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    harness.wait_for("a tap was attached: ");
+    for _ in 0..8 {
+        assert!(get(web, "/")?.contains("x-upstream: one"));
+    }
+    let output = tap.wait_with_output()?;
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("GET harness.test/  200"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(" over the most shown a second"), "{stderr}");
+    assert!(stderr.contains("\n-- ended: its time was up"), "{stderr}");
+    std::fs::remove_file(socket)
+}
+
+/// Traffic does not wait on what watches it: with no admin socket to be had, the proxy says
+/// so and serves.
+#[cfg(unix)]
+#[test]
+fn proxy_serves_without_an_admin_socket_it_cannot_have() -> io::Result<()> {
+    let file = scratch("no-admin.yaml");
+    std::fs::write(&file, config("127.0.0.1:0", "up", Some(upstream("one")?)))?;
+    let nowhere = scratch("no-such-directory/admin.sock");
+    let mut harness = Harness::start(&["--config", &file, "--workers", "1", "--admin", &nowhere])?;
+    let web = harness.address_after("listener \"web\" is on ");
+    harness.wait_for("warning: no admin socket at ");
+    harness.wait_for("1 worker, thread-per-core");
+    assert!(get(web, "/")?.contains("x-upstream: one"));
+    Ok(())
+}
+
+/// With no data plane to ask it says where it looked, or, where there are no Unix sockets,
+/// that; and what can never be shown is a usage error.
+#[test]
+fn tap_says_why_it_cannot_ask() -> io::Result<()> {
+    let nowhere = scratch("nowhere.sock");
+    let output = edgerush(&["tap", "--socket", &nowhere])?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("error: ") && stderr.contains("nowhere.sock"),
+        "{stderr}"
+    );
+    let output = edgerush(&["tap", "--show-header", "Cookie"])?;
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("error: Cookie carries credentials"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 #[test]
 fn explain_says_where_a_request_goes_and_exits_0_or_2() -> io::Result<()> {
     let file = scratch("explain.yaml");

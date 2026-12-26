@@ -29,6 +29,8 @@ edgerush-planes.workspace = true
 # followed through.
 edgerush-kubernetes.workspace = true
 edgerush-proxy.workspace = true
+# What `edgerush tap` asks a data plane for, and how it is shown (08 §4).
+edgerush-tap.workspace = true
 edgerush-translate.workspace = true
 # What `dns` upstreams' names resolve to: the queries and answers (03 §6).
 edgerush-dns.workspace = true
@@ -44,6 +46,9 @@ mimalloc.workspace = true
 edgerush-allocator.workspace = true
 # "serialize": the config the control plane writes with `--write-config`.
 serde-saphyr = { workspace = true, features = ["serialize"] }
+# What goes over the admin socket: lines of JSON.
+serde.workspace = true
+serde_json.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 # "sync": the channels by which a worker is handed a connection. "signal": being told to
@@ -69,9 +74,9 @@ edgerush-config = { workspace = true, features = ["schema"] }
 edgerush-kubernetes = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 schemars.workspace = true
-serde_json.workspace = true
-# The fake API server answers on a runtime with threads of its own.
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# The fake API server answers on a runtime with threads of its own. "test-util": a tap's
+# minutes gone by at once.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 # The controller's open-file limit lowered, to see it raised as it starts.
 [target.'cfg(unix)'.dev-dependencies]

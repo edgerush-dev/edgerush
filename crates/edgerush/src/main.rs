@@ -7,6 +7,7 @@
 //! a request would go and why, `test`, which checks a file of such requests and what is
 //! expected of them, and `hash-password`, for a set of users.
 
+mod admin;
 mod bind;
 mod config_file;
 mod controller;
@@ -20,6 +21,7 @@ mod per_core;
 mod resolver;
 mod stream;
 mod system_authorities;
+mod tap;
 mod testing;
 
 use std::io::{self, Write};
@@ -37,6 +39,7 @@ Commands:
   controller  Run a control plane for its data planes, in a cluster
   explain     Say where a request to a listener goes, and why no other match took it
   test        Check where requests go against a file of tests, without running a data plane
+  tap         Show a data plane's requests as they end, from inside its pod
   hash-password
               Write a password's hash, as a set of users for basic authentication takes it
 
@@ -106,6 +109,7 @@ fn run(
         Some("controller") => return controller::command(args, stdout, stderr),
         Some("explain") => return explain::command(args, stdout, stderr),
         Some("test") => return testing::command(args, stdout, stderr),
+        Some("tap") => return tap::command(args, stdout, stderr),
         Some("hash-password") => {
             return hash_password::command(args, &mut io::stdin().lock(), stdout, stderr);
         }

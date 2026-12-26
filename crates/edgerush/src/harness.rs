@@ -85,6 +85,8 @@ Options:
       --health <ADDRESS>   Answer readiness probes at /ready there, as in 127.0.0.1:9091:
                            503 until the first config's listeners are accepted on, then
                            200 until told to stop [default: nowhere]
+      --admin <PATH>       Answer `edgerush tap` on a Unix socket there, for this user alone
+                           [default: nowhere]
       --accept <BY>        Whose a new connection is. balanced: the worker that holds the
                            fewest; kernel: the one the kernel gave it to, by its hash of
                            the addresses [default: balanced]
@@ -154,6 +156,8 @@ struct Options {
     metrics: Option<SocketAddr>,
     /// Where readiness probes are answered.
     health: Option<SocketAddr>,
+    /// Where its admin socket is, if it has one (08 §4).
+    admin: Option<PathBuf>,
     /// `None` is one for every CPU the process may use.
     workers: Option<NonZeroUsize>,
     accept: Accept,
@@ -198,6 +202,8 @@ enum UsageError {
     Idle(&'static str, String),
     #[error("'{0}' is not a number of connections to accept at once: 1 or more")]
     AcceptBatch(String),
+    #[error("'--admin' is a Unix socket, which this system has none of")]
+    Admin,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, UsageError> {
@@ -206,6 +212,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, UsageError> {
     let (mut certificate, mut key, mut authorities) = (None, None, None);
     let mut metrics: Option<SocketAddr> = None;
     let mut health: Option<SocketAddr> = None;
+    let mut admin = None;
     let mut workers = None;
     let mut accept = None;
     let mut limits = H1Limits::default();
@@ -254,6 +261,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, UsageError> {
                 let address = address.parse().map_err(|_| UsageError::Address(address))?;
                 if health.replace(address).is_some() {
                     return Err(UsageError::Twice("--health"));
+                }
+            }
+            "--admin" => {
+                let path = args.next().ok_or(UsageError::NoValue("--admin"))?;
+                if !cfg!(unix) {
+                    return Err(UsageError::Admin);
+                }
+                if admin.replace(PathBuf::from(path)).is_some() {
+                    return Err(UsageError::Twice("--admin"));
                 }
             }
             "--workers" => {
@@ -330,6 +346,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, UsageError> {
         source,
         metrics,
         health,
+        admin,
         workers,
         accept: accept.unwrap_or(Accept::Balanced),
         limits,
@@ -395,6 +412,7 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
         source,
         metrics,
         health,
+        admin,
         workers,
         accept,
         limits,
@@ -650,6 +668,9 @@ fn run(options: Options, stderr: &mut impl Write) -> Result<(), Failure> {
         let address = socket.local_addr().map_err(Failure::Runtime)?;
         scrapes(Arc::clone(&proxy), socket, &stopping).map_err(Failure::Runtime)?;
         say(stderr, format_args!("metrics are on {address}"));
+    }
+    if let Some(path) = admin {
+        administered(&proxy, &path, stderr);
     }
     let plural = if workers == NonZeroUsize::MIN {
         ""
@@ -1606,6 +1627,26 @@ fn scrapes(
     Ok(())
 }
 
+/// Answers `edgerush tap` on a socket at `path` ([`crate::admin`]), saying each tap as it
+/// begins and ends. One that cannot be had is said, and traffic served without: it does not
+/// wait on what watches it (08 §4).
+#[cfg(unix)]
+fn administered(proxy: &Arc<Proxy>, path: &std::path::Path, stderr: &mut impl Write) {
+    let shown = path.display();
+    let told = |line: &str| say(&mut io::stderr(), format_args!("{line}"));
+    match crate::admin::start(Arc::clone(proxy), path, told) {
+        Ok(()) => say(stderr, format_args!("the admin socket is {shown}")),
+        Err(error) => say(
+            stderr,
+            format_args!("warning: no admin socket at {shown}, so no `edgerush tap`: {error}"),
+        ),
+    }
+}
+
+/// None is asked for where there are no Unix sockets ([`UsageError::Admin`]).
+#[cfg(not(unix))]
+fn administered(_proxy: &Arc<Proxy>, _path: &std::path::Path, _stderr: &mut impl Write) {}
+
 /// Answers readiness probes on `socket` ([`edgerush_control_service::health`]), on a small
 /// runtime and a thread of their own, as scrapes are, so that a worker saturated with
 /// requests cannot make the data plane look unready; 503 until the sender returned says
@@ -2297,6 +2338,7 @@ upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
             source: Source::File(PathBuf::from("dev.yaml")),
             metrics: None,
             health: None,
+            admin: None,
             workers: None,
             accept: Accept::Balanced,
             limits: H1Limits::default(),
@@ -2315,6 +2357,7 @@ upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
             source: Source::File(PathBuf::from("dev.yaml")),
             metrics: None,
             health: None,
+            admin: None,
             workers: None,
             accept: Accept::Balanced,
             limits: H1Limits {
@@ -2362,6 +2405,7 @@ upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
             source: Source::File(PathBuf::from("dev.yaml")),
             metrics: None,
             health: None,
+            admin: None,
             workers: NonZeroUsize::new(4),
             accept: Accept::Balanced,
             limits: H1Limits::default(),
@@ -2378,6 +2422,7 @@ upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
             source: Source::File(PathBuf::from("dev.yaml")),
             metrics: Some("[::]:9090".parse().unwrap()),
             health: None,
+            admin: None,
             workers: None,
             accept: Accept::Balanced,
             limits: H1Limits::default(),
@@ -2388,12 +2433,36 @@ upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_admin_socket_is_where_the_command_line_says() {
+        let Ok(Parsed::Run(options)) = parsed(&["--admin", "a.sock", "--config", "dev.yaml"])
+        else {
+            panic!("not taken");
+        };
+        assert_eq!(options.admin, Some(PathBuf::from("a.sock")));
+        assert_eq!(
+            parsed(&["--config", "dev.yaml", "--admin", "a", "--admin", "b"]),
+            Err(UsageError::Twice("--admin"))
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn an_admin_socket_is_refused_where_there_are_none() {
+        assert_eq!(
+            parsed(&["--config", "dev.yaml", "--admin", "a.sock"]),
+            Err(UsageError::Admin)
+        );
+    }
+
     #[test]
     fn readiness_is_answered_where_the_command_line_says() {
         let options = Options {
             source: Source::File(PathBuf::from("dev.yaml")),
             metrics: None,
             health: Some("[::]:9091".parse().unwrap()),
+            admin: None,
             workers: None,
             accept: Accept::Balanced,
             limits: H1Limits::default(),

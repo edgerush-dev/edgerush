@@ -63,8 +63,6 @@ pub enum Word {
 pub enum Ended {
     /// It went on for as long as it was asked to.
     Time,
-    /// The data plane is stopping.
-    Stopping,
 }
 
 #[cfg(test)]

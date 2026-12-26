@@ -1777,6 +1777,16 @@ impl Metrics {
         slot
     }
 
+    /// How many are watching its requests (08 §4), so that a tap left on is seen.
+    pub(crate) fn render_taps(taps: usize) -> String {
+        let mut scrape = Exposition::new();
+        let name = "edgerush_taps";
+        let help = "Taps attached: who is being shown requests by `edgerush tap`.";
+        scrape.family(name, Kind::Gauge, help);
+        scrape.sample(name, &[], taps as u64);
+        scrape.finish()
+    }
+
     /// The scrape's refused endpoints: for each upstream of the current config with any, how
     /// many of its addresses discovered or resolved are not sent to, by why (03 §6).
     pub(crate) fn render_refused(refused: &[(&str, &'static str, usize)]) -> String {

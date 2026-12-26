@@ -1374,6 +1374,7 @@ impl Proxy {
             }
         }
         scrape.push_str(&Metrics::render_refused(&refused));
+        scrape.push_str(&Metrics::render_taps(self.taps.count()));
         // Read where the workers write them, at the moment of the scrape.
         let protected: Vec<(&str, usize, u64)> = snapshot
             .config

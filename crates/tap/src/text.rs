@@ -55,9 +55,6 @@ fn word(word: &Word) -> Option<String> {
         Word::Ended { why: Ended::Time } => {
             "ended: its time was up (--for makes it longer)".to_owned()
         }
-        Word::Ended {
-            why: Ended::Stopping,
-        } => "ended: the data plane is stopping".to_owned(),
     };
     Some(format!("-- {said}\n"))
 }
