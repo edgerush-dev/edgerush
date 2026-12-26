@@ -1836,6 +1836,13 @@ fn retry_after_is_read_in_seconds_of_a_busy_or_failing_answer() {
     assert_eq!(said(429, "1"), Some(Duration::from_secs(1)));
     assert_eq!(said(503, "30"), Some(Duration::from_secs(30)));
     assert_eq!(said(403, "30"), None);
+    // A minute is the most it is heeded for, however long it says.
+    assert_eq!(said(429, "60"), Some(Duration::from_secs(60)));
+    assert_eq!(said(429, "61"), Some(Duration::from_secs(60)));
+    assert_eq!(
+        said(503, "18446744073709551615"),
+        Some(Duration::from_secs(60))
+    );
     // A date, which the API server never writes, or anything else.
     assert_eq!(said(429, "Fri, 25 Dec 2026 00:00:00 GMT"), None);
     assert_eq!(said(429, "-1"), None);
