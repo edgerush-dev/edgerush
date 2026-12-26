@@ -5,6 +5,8 @@
 //! leader has merged every replica's. Pure: the versions offered and what each pod says are
 //! passed in.
 
+use crate::events::cut_to;
+use edgerush_config::MOST_LISTENERS;
 use edgerush_kubernetes::{ApiError, ApiServer};
 use k8s_openapi::api::core::v1::ConfigMap;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
@@ -33,6 +35,24 @@ pub struct Pod {
 /// How many of the versions offered last to a data plane are kept, though no pod says it
 /// runs them: a pod may take one, and say so, after later ones are offered.
 const KEPT: usize = 8;
+
+/// The most bytes kept of each reason a pod gives, and of each listener's name: what a pod
+/// says is its own to write, and is kept for as long as its stream lasts.
+const MOST_REASON: usize = 1024;
+
+/// The most bytes of reasons a report holds, shared among them all, so that however many
+/// pods refuse a config at once the report is one the API server takes: a ConfigMap holds
+/// 1 MiB, and written as JSON a reason is at most twice as long ([`kept`]).
+const MOST_REASONS: usize = 256 << 10;
+
+/// `said` as it is kept: at most [`MOST_REASON`] bytes, with no control character but a
+/// line's end or a tab, which JSON writes six bytes for.
+fn kept(said: &str) -> String {
+    cut_to(said, MOST_REASON).replace(
+        |c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t'),
+        " ",
+    )
+}
 
 /// What the pods a replica serves run, as they have said it.
 #[derive(Debug, Default)]
@@ -81,7 +101,8 @@ impl Runs {
     }
 
     /// `pod` says it runs `running`, serving none of it of `unserved` (by listener, with
-    /// why), and refused `refused` (the version, and why), if it did.
+    /// why), and refused `refused` (the version, and why), if it did. Kept as `kept` has
+    /// it, and of no more listeners than a config has.
     pub fn reported(
         &mut self,
         pod: IpAddr,
@@ -93,8 +114,12 @@ impl Runs {
             pod,
             Said {
                 running: running.map(str::to_owned),
-                refused: refused.map(|(version, why)| (version.to_owned(), why.to_owned())),
-                unserved,
+                refused: refused.map(|(version, why)| (version.to_owned(), kept(why))),
+                unserved: unserved
+                    .iter()
+                    .take(MOST_LISTENERS)
+                    .map(|(listener, why)| (kept(listener), kept(why)))
+                    .collect(),
             },
         );
         self.prune();
@@ -167,6 +192,25 @@ const PACE: Duration = Duration::from_secs(1);
 /// What each pod runs, by address.
 pub type Pods = BTreeMap<IpAddr, Pod>;
 
+/// `pods`, their reasons cut to the same length where together they are longer than
+/// [`MOST_REASONS`].
+fn shared(pods: &Pods) -> Pods {
+    let mut pods = pods.clone();
+    let mut reasons: Vec<&mut String> = pods
+        .values_mut()
+        .flat_map(|pod| pod.refused.iter_mut().chain(pod.unserved.values_mut()))
+        .collect();
+    let bytes: usize = reasons.iter().map(|reason| reason.len()).sum();
+    if bytes > MOST_REASONS {
+        let each = MOST_REASONS / reasons.len();
+        for reason in &mut reasons {
+            let end = cut_to(reason, each).len();
+            reason.truncate(end);
+        }
+    }
+    pods
+}
+
 /// A replica that reports what its pods run: in a ConfigMap of its namespace, owned by its
 /// Pod, so that the report goes with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,12 +232,14 @@ impl Reporter {
         format!("{}-acks-{}", self.lease, self.pod)
     }
 
-    /// Its report, saying `pods`.
+    /// Its report, saying `pods`, their reasons cut to share `MOST_REASONS` where they
+    /// are longer together.
     ///
     /// # Errors
     ///
     /// If `pods` cannot be written as JSON, which they always can.
     pub fn report(&self, pods: &Pods) -> Result<ConfigMap, serde_json::Error> {
+        let pods = &shared(pods);
         Ok(ConfigMap {
             metadata: ObjectMeta {
                 name: Some(self.name()),
@@ -270,12 +316,55 @@ pub fn read(report: &ConfigMap) -> Option<Pods> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pod, Pods, Reporter, Runs, read};
+    use super::{MOST_LISTENERS, MOST_REASON, Pod, Pods, Reporter, Runs, read};
     use std::collections::BTreeMap;
     use std::net::IpAddr;
 
     fn pod(last: u8) -> IpAddr {
         IpAddr::from([10, 0, 0, last])
+    }
+
+    /// What a pod says is kept no longer than a reason need be, of no more listeners than a
+    /// config has, and with nothing JSON writes at six bytes a byte.
+    #[test]
+    fn a_pods_reasons_are_kept_short() {
+        let mut runs = Runs::default();
+        runs.offered(None, "a-1", Some(3));
+        let long = "\u{1}é\n".repeat(1 << 18);
+        let unserved = (0..1000).map(|at| (format!("port-{at}"), long.clone()));
+        runs.reported(pod(1), None, Some(("a-1", &long)), unserved.collect());
+        let said = runs.pods().remove(&pod(1)).unwrap();
+        assert_eq!(said.refused.unwrap(), " é\n".repeat(256));
+        assert_eq!(said.unserved.len(), MOST_LISTENERS);
+        assert!(said.unserved.values().all(|why| why.len() <= MOST_REASON));
+    }
+
+    /// However many pods refuse a config at once, and however long the reason, their report
+    /// is one the API server takes, a reason still in it for each.
+    #[test]
+    fn a_report_of_many_refusals_is_one_the_api_server_takes() {
+        let reporter = Reporter {
+            namespace: "edge".to_owned(),
+            lease: "control".to_owned(),
+            pod: "one".to_owned(),
+            uid: "5e1f".to_owned(),
+        };
+        let mut runs = Runs::default();
+        runs.offered(None, "a-1", Some(3));
+        let why = "\"\n".repeat(4096);
+        for n in 0..3000u32 {
+            let pod = IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + n));
+            runs.reported(pod, None, Some(("a-1", &why)), BTreeMap::new());
+        }
+        let report = reporter.report(&runs.pods()).unwrap();
+        let bytes = report.data.as_ref().unwrap()["pods.json"].len();
+        assert!(bytes < 1 << 20, "{bytes} bytes");
+        let read = read(&report).unwrap();
+        assert_eq!(read.len(), 3000);
+        assert!(
+            read.values()
+                .all(|pod| pod.refused.as_ref().unwrap().starts_with("\"\n"))
+        );
     }
 
     #[test]

@@ -296,14 +296,19 @@ pub fn refresh(count: i32, now: &MicroTime) -> serde_json::Value {
 /// `note` as an Event takes it: at most [`MOST_NOTE`] bytes, cut at a character's start.
 #[must_use]
 pub fn cut(note: &str) -> &str {
-    if note.len() <= MOST_NOTE {
-        return note;
+    cut_to(note, MOST_NOTE)
+}
+
+/// `text` in at most `most` bytes, cut at a character's start.
+pub(crate) fn cut_to(text: &str, most: usize) -> &str {
+    if text.len() <= most {
+        return text;
     }
-    let mut end = MOST_NOTE;
-    while !note.is_char_boundary(end) {
+    let mut end = most;
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
-    &note[..end]
+    &text[..end]
 }
 
 /// The API version of the kinds told of.
