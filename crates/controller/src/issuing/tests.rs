@@ -1345,3 +1345,33 @@ async fn a_bundle_written_over_by_another_is_published_again() {
     let bundle = authority.trusted_pem();
     assert_eq!(published(&fake), [bundle.clone(), bundle]);
 }
+
+/// A bundle is published once its ControlPlane has been read, however late that is: published
+/// before, the ControlPlane as first read would pass for one written over since, and it would
+/// be published again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bundle_waits_for_its_control_plane_to_be_read() {
+    let authority = Authority::make("payments", now()).unwrap();
+    let secrets = vec![stored(&authority)];
+    let mut listed = control_plane(false, Some(("True", 2)));
+    listed["metadata"]["resourceVersion"] = "5".into();
+    let fake = Fake::start_by_method(&["127.0.0.1"], move |method, path| match method {
+        "GET" if path.contains("watch=true") => open(),
+        "GET" if path.contains("/namespaces/edge/secrets?") => page("Secret", &secrets),
+        "GET" if path.contains("/controlplanes?") => Answer {
+            // Within the client's wait for an answer.
+            pause: Duration::from_millis(250),
+            ..page("ControlPlane", std::slice::from_ref(&listed))
+        },
+        "GET" => none_of(path),
+        _ => answer(200, "{}"),
+    })
+    .await;
+    let (leads, _leading) = watch::channel(true);
+    issuing(&fake, "issuing-read-late", &leads, async {
+        until("published", || !published(&fake).is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+    })
+    .await;
+    assert_eq!(published(&fake), [authority.trusted_pem()]);
+}
