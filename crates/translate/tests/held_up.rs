@@ -10,8 +10,9 @@
 use boring::nid::Nid;
 use edgerush_certificates::testing::{certificate, certificate_on};
 use edgerush_certificates::{Identity, testing};
-use edgerush_config::{Certificate, compile};
-use edgerush_translate::{Cluster, Plane, Translation, translate};
+use edgerush_config::{Certificate, Rule, compile};
+use edgerush_planes::rate_limit_policy::RateLimitPolicy;
+use edgerush_translate::{AcceptedPolicy, Cluster, Plane, Translation, translate_from};
 use k8s_openapi::api::core::v1::Secret;
 use std::collections::BTreeMap;
 
@@ -65,6 +66,11 @@ fn taken(cluster: &Cluster) -> Translation {
 
 /// The same, for a data plane of these more settings.
 fn taken_with(cluster: &Cluster, more: &str) -> Translation {
+    taken_from(cluster, more, &[])
+}
+
+/// The same, for one served a config `accepted` applied in.
+fn taken_from(cluster: &Cluster, more: &str, accepted: &[AcceptedPolicy]) -> Translation {
     let plane: Plane = serde_saphyr::from_str(&format!(
         "gateway: edge/web
 cluster_domain: cluster.local
@@ -74,7 +80,7 @@ ingress_https_redirect_max_age: 30
 {more}"
     ))
     .unwrap();
-    let translation = translate(&plane, cluster);
+    let translation = translate_from(&plane, cluster, accepted);
     let config = &translation.config;
     let refused: Vec<String> = compile(config)
         .err()
@@ -223,4 +229,94 @@ spec:
             "{settings}: {said:?}"
         );
     }
+}
+
+/// Two policies accepted while each rule was under one of them, and a route's edit that
+/// brings a rule under both, past the most limits a rule takes: neither policy is a change
+/// to refuse, so that rule answers 500, saying why in the route's status, and the route's
+/// other rule is served as every other route is.
+#[test]
+fn a_rule_a_routes_change_puts_over_the_most_limits_is_answered_500_alone() {
+    let mut cluster = cluster();
+    let policy = |name: &str, section: &str| -> RateLimitPolicy {
+        let limits: String = (0..40)
+            .map(|at| {
+                format!(
+                    "    - {{ name: {name}-{at}, key: Client, \
+                     model: {{ bucket: {{ rate: 10/s, burst: 10 }} }} }}\n"
+                )
+            })
+            .collect();
+        serde_saphyr::from_str(&format!(
+            "metadata: {{ name: {name}, namespace: shop, generation: 1 }}
+spec:
+  targetRefs: [{{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: shop{section} }}]
+  limits:
+{limits}"
+        ))
+        .unwrap()
+    };
+    let policies = [
+        policy("whole", ""),
+        policy("checkout", ", sectionName: checkout"),
+    ];
+    let accepted: Vec<AcceptedPolicy> = policies.iter().map(AcceptedPolicy::of).collect();
+    cluster.rate_limit_policies.extend(policies);
+    cluster.services.push(
+        serde_saphyr::from_str(
+            "metadata: { name: shop, namespace: shop }\nspec: { ports: [{ port: 80 }] }",
+        )
+        .unwrap(),
+    );
+    cluster.http_routes.push(
+        serde_saphyr::from_str(
+            "metadata: { name: shop, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge }]
+  hostnames: [shop.example.com]
+  rules:
+    - name: checkout
+      matches: [{ path: { type: PathPrefix, value: /checkout } }]
+      backendRefs: [{ name: shop, port: 80 }]
+    - matches: [{ path: { type: PathPrefix, value: / } }]
+      backendRefs: [{ name: shop, port: 80 }]",
+        )
+        .unwrap(),
+    );
+    let translation = taken_from(&cluster, "rate_limiting: { mode: local }", &accepted);
+    let applied: Vec<&str> = translation
+        .rate_limit_policies
+        .iter()
+        .map(|policy| policy.name.as_str())
+        .collect();
+    assert_eq!(applied, ["checkout", "whole"], "neither refused");
+    let route = translation
+        .config
+        .routes
+        .iter()
+        .find(|route| route.name == "httproute/shop/shop/http")
+        .unwrap();
+    let [checkout, rest] = &route.rules[..] else {
+        panic!("{:?}", route.rules);
+    };
+    let backend = |rule: &Rule| rule.forward.as_ref().unwrap().backends[0].clone();
+    assert_eq!(backend(checkout).upstream, None);
+    assert!(backend(checkout).invalid.is_some());
+    assert_eq!(checkout.matches.len(), 1, "what it matched");
+    assert_eq!(backend(rest).upstream.as_deref(), Some("shop/shop/80"));
+    assert_eq!(rest.rate_limits.len(), 40);
+    let said: Vec<String> = translation
+        .route_statuses
+        .iter()
+        .map(ToString::to_string)
+        .filter(|said| said.contains("shop/shop"))
+        .collect();
+    assert!(
+        said.concat().contains(
+            "PartiallyInvalid=True/UnsupportedValue (Dropped Rule: rule 0 of route \
+             httproute/shop/shop/http answers 500 for all it matches: it is under 80 limits, \
+             more than the 64 a rule takes)"
+        ),
+        "{said:?}"
+    );
 }

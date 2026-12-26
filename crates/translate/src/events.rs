@@ -155,6 +155,7 @@ impl Problem {
             Self::LimitOnNoRoute(_) => "LimitOnNoRoute",
             Self::LastAcceptedApplies { .. } => "LastAcceptedApplies",
             Self::LimitsTooMany { .. } => "LimitsTooMany",
+            Self::RuleOverLimits { .. } => "RuleOverLimits",
             Self::LimitsMany { .. } => "LimitsMany",
             Self::AuthTargetNotFound { .. } => "AuthTargetNotFound",
             Self::AuthTargetsNoneThere => "AuthTargetsNoneThere",

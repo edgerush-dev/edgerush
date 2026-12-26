@@ -416,14 +416,23 @@ fn round(
 /// its version last accepted, or nothing.
 pub(crate) type Forced = BTreeMap<Object, Problem>;
 
-/// Refuses in `forced`, for each rule of `config` under more limits than the data plane
-/// takes, the specs of the policies of `applied` whose limits it is under that are changes,
-/// not their version in `accepted` as it is, the youngest first, until it would not be.
-/// Only a change is refused: a rule still over with none left, as a route's change brings
-/// it under more policies, is left so, and the config is refused whole. Whether it
-/// refused any.
+/// A rule under more limits than the data plane takes.
+pub(crate) struct Overfull {
+    /// The route, as the config names it.
+    pub(crate) route: String,
+    /// The rule's position among the route's.
+    pub(crate) rule: usize,
+    /// The limits it is under, by name.
+    pub(crate) limits: Vec<String>,
+}
+
+/// Refuses in `forced`, for each rule of `overfull`, the specs of the policies of `applied`
+/// whose limits it is under that are changes, not their version in `accepted` as it is, the
+/// youngest first, until it would be under no more than the data plane takes. Only a change
+/// is refused: a rule still over with none left, as a route's change brings it under more
+/// policies, is left so, answered 500. Whether it refused any.
 pub(crate) fn refuse_overfull(
-    config: &Config,
+    overfull: &[Overfull],
     applied: &[AcceptedPolicy],
     accepted: &[AcceptedPolicy],
     forced: &mut Forced,
@@ -439,42 +448,38 @@ pub(crate) fn refuse_overfull(
         changes.collect()
     });
     let mut refused = false;
-    for route in &config.routes {
-        for (at, rule) in route.rules.iter().enumerate() {
-            let count = rule.rate_limits.len();
-            let Some(mut over) = count.checked_sub(MOST_LIMITS).filter(|over| *over > 0) else {
-                continue;
-            };
-            // The changes whose limits the rule is under, the youngest first.
-            for policy in changed.iter() {
-                if over == 0 {
-                    break;
-                }
-                let on = policy
-                    .spec
-                    .limits
-                    .iter()
-                    .flatten()
-                    .filter(|limit| rule.rate_limits.contains(&limit.name))
-                    .count();
-                if on == 0 {
-                    continue;
-                }
-                let object = Object {
-                    kind: "RateLimitPolicy",
-                    namespace: policy.namespace.clone(),
-                    name: policy.name.clone(),
-                };
-                forced.entry(object).or_insert_with(|| {
-                    refused = true;
-                    Problem::LimitsTooMany {
-                        route: route.name.clone(),
-                        rule: at,
-                        count,
-                    }
-                });
-                over = over.saturating_sub(on);
+    for rule in overfull {
+        let count = rule.limits.len();
+        let mut over = count.saturating_sub(MOST_LIMITS);
+        // The changes whose limits the rule is under, the youngest first.
+        for policy in changed.iter() {
+            if over == 0 {
+                break;
             }
+            let on = policy
+                .spec
+                .limits
+                .iter()
+                .flatten()
+                .filter(|limit| rule.limits.contains(&limit.name))
+                .count();
+            if on == 0 {
+                continue;
+            }
+            let object = Object {
+                kind: "RateLimitPolicy",
+                namespace: policy.namespace.clone(),
+                name: policy.name.clone(),
+            };
+            forced.entry(object).or_insert_with(|| {
+                refused = true;
+                Problem::LimitsTooMany {
+                    route: rule.route.clone(),
+                    rule: rule.rule,
+                    count,
+                }
+            });
+            over = over.saturating_sub(on);
         }
     }
     refused
@@ -1613,7 +1618,7 @@ spec:
     fn noted(count: usize) -> String {
         format!(
             "Ingress shop/web: rule 0 of route ingress/shop/web/shop.example is under {count} \
-             limits; past 64 the config is refused"
+             limits; past 64 it is answered an error"
         )
     }
 
@@ -1665,35 +1670,50 @@ spec:
         assert!(taken);
     }
 
+    /// What is said of the Ingress's rule answered 500, under `count` limits, and of the
+    /// Ingress, whose one rule it is.
+    fn answered(count: usize) -> [String; 2] {
+        [
+            format!(
+                "Ingress shop/web: rule 0 of route ingress/shop/web/shop.example answers 500 \
+                 for all it matches: it is under {count} limits, more than the 64 a rule takes"
+            ),
+            "Ingress shop/web: no rule is served as written, so it is not accepted".to_owned(),
+        ]
+    }
+
     /// Policies that all apply as they were accepted, and put a rule over together, as a
-    /// change to a route can have them: none is refused, and the data plane refuses the
-    /// config whole, its last staying. So too where a change refused leaves its
-    /// version last accepted putting the rule over.
+    /// change to a route can have them: none is refused, and the rule answers 500, in a
+    /// config the data plane takes. So too where a change refused leaves its version last
+    /// accepted putting the rule over.
     #[test]
-    fn policies_unchanged_putting_a_rule_over_have_the_config_refused() {
+    fn policies_unchanged_putting_a_rule_over_have_the_rule_answered_500() {
         let first = on_ingress("first", 1, 1, 40);
         let second = on_ingress("second", 2, 1, 40);
         let (applied, under, report, taken) =
             on_the_rule(&[first.clone(), second.clone()], &[&first, &second]);
         assert_eq!(applied, [("first".to_owned(), 1), ("second".to_owned(), 1)]);
-        assert_eq!(under, 81);
-        assert_eq!(report, Vec::<String>::new());
-        assert!(!taken, "the config taken");
+        assert_eq!(under, 0, "answered, so under none");
+        assert_eq!(report, answered(81));
+        assert!(taken, "the config refused");
         let edited = on_ingress("second", 2, 2, 45);
         let (applied, under, report, taken) =
             on_the_rule(&[first.clone(), edited], &[&first, &second]);
         assert_eq!(applied, [("first".to_owned(), 1), ("second".to_owned(), 1)]);
-        assert_eq!(under, 81);
+        assert_eq!(under, 0, "answered, so under none");
+        let [rule, ingress] = answered(81);
         assert_eq!(
             report,
             [
                 too_many("second", 86),
                 "RateLimitPolicy shop/second: its version last accepted applies instead \
                  (generation 1)"
-                    .to_owned()
+                    .to_owned(),
+                rule,
+                ingress,
             ]
         );
-        assert!(!taken, "the config taken");
+        assert!(taken, "the config refused");
     }
 
     /// A change refused for the most limits says `TooManyLimits`, naming the rule and which

@@ -800,6 +800,7 @@ fn parent_conditions(parent: &ParentOutcome, said: &[&Problem]) -> Vec<Condition
             Problem::RuleAnswered { rule, .. } | Problem::RuleLeftOut { rule, .. } => {
                 Some((*rule, p.to_string()))
             }
+            Problem::RuleOverLimits { rule, .. } => Some((*rule, p.to_string())),
             _ => None,
         })
         .collect();

@@ -1092,14 +1092,11 @@ fn a_policy_refused_applies_what_the_last_config_handed_on_applied() {
         panic!("not translated");
     };
     assert_eq!(under(translation), ["per-client"]);
-    // Its edit renames the limit, translated for settings of 65 global limits, which no
-    // policy refused brings under the most a rule takes: the config is refused, so the edit
-    // never applied.
-    let names: Vec<String> = (0..65).map(|n| format!("global-{n}")).collect();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    // Its edit renames the limit, translated for settings the data plane refuses: the config
+    // is refused, so the edit never applied.
     let renamed = cluster(vec![rate_limit_policy("shop", 2, &[("renamed", "10/s")])]);
-    let Step::Refused { .. } = translator.step(&limiting(&names), &renamed) else {
-        panic!("a rule under 65 limits not refused");
+    let Step::Refused { .. } = translator.step(&refused_whole(), &renamed) else {
+        panic!("settings the data plane refuses taken");
     };
     // An edit the data plane would refuse: the version of the last config handed on applies.
     let refused = cluster(vec![rate_limit_policy(
@@ -1361,6 +1358,16 @@ fn limiting(names: &[&str]) -> Plane {
         "rate_limiting: {{ mode: local, global: [{}] }}",
         global.join(", ")
     ))
+}
+
+/// Local rate limiting, and a port's settings the data plane refuses, and so any config
+/// whole: a trusted proxy's range with bits past its length.
+fn refused_whole() -> Plane {
+    plane_with(
+        "rate_limiting: { mode: local }
+ports:
+  80: { forwarding: { trusted_proxies: [\"10.1.2.3/8\"], trusted_only_headers: [] } }",
+    )
 }
 
 /// A DataPlane's generation whose global limit takes a name a RateLimitPolicy holds is held
@@ -1834,15 +1841,16 @@ fn a_data_plane_held_back_is_taken_on_once_its_name_is_free() {
 }
 
 /// A generation whose global limits would put a rule over the most limits a rule takes,
-/// where the generation served does not, is held back: whether the config would be refused
-/// whole, as no policy's change is left to refuse, or a policy's change refused for it. One
-/// that fits is taken on, and so is one where a rule is over under the generation served.
+/// where the generation served does not, is held back: whether the rule would be answered
+/// 500, as no policy's change is left to refuse, or a policy's change refused for it. One
+/// that fits is taken on, and so is one where the rules over are those over under the
+/// generation served; not one that puts another over beside them.
 #[test]
 fn a_data_plane_putting_a_rule_over_the_most_limits_is_held_back() {
     let names: Vec<String> = (0..63).map(|n| format!("big-{n}")).collect();
     let limits: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "10/s")).collect();
     let too_many = Some(HeldBack::TooManyLimits);
-    // A policy as it was accepted: the config would be refused whole.
+    // A policy as it was accepted: the rule would be answered 500.
     let cluster = with_policy(rate_limit_policy("shop", 1, &limits));
     let mut served = Serving::new(harness(&limiting(&[])));
     let Step::Translated(translation) = served.translator.step(&served.settings.plane, &cluster)
@@ -1880,10 +1888,28 @@ fn a_data_plane_putting_a_rule_over_the_most_limits_is_held_back() {
     };
     let mut served = Serving::new(harness(&limiting(&[])));
     served.translator.accepted = both.iter().map(AcceptedPolicy::of).collect();
-    let Step::Refused { .. } = served.translator.step(&served.settings.plane, &crowded) else {
-        panic!("a rule under 81 limits not refused");
+    let Step::Translated(translation) = served.translator.step(&served.settings.plane, &crowded)
+    else {
+        panic!("a rule under 80 limits refused the config whole");
     };
+    let rule = &translation.config.routes[0].rules[0];
+    let forward = rule.forward.as_ref().unwrap();
+    assert!(forward.backends[0].upstream.is_none(), "answered 500");
     assert_eq!(served.judge(&fits, &crowded), None);
+    // Another Ingress's rule under 63 limits, beside it: put over, it is a reason, though a
+    // rule is over already.
+    let mut beside = crowded.clone();
+    beside
+        .ingresses
+        .push(ingress("shop", "beside", "beside.example"));
+    let names: Vec<String> = (0..63).map(|n| format!("beside-{n}")).collect();
+    let limits: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "10/s")).collect();
+    let mut filled = rate_limit_policy("filled", 1, &limits);
+    filled.spec.target_refs[0].name = "beside".to_owned();
+    served.translator.accepted.push(AcceptedPolicy::of(&filled));
+    beside.rate_limit_policies.push(filled);
+    assert_eq!(served.judge(&fits, &beside), None);
+    assert_eq!(served.judge(&over, &beside), too_many);
 }
 
 /// Settings that change are followed (05 §3): none, and nothing is followed; new settings
@@ -6185,13 +6211,11 @@ fn a_record_holds_the_config_handed_on_only_while_it_serves_in_anothers_place() 
         "the config translated is the one handed on"
     );
     assert_eq!(served.record(true).config.as_ref(), Some(&handed), "held");
-    // Settings of 65 global limits, which no policy refused brings under the most a rule
-    // takes: refused whole, the config handed on serves in its place.
-    let names: Vec<String> = (0..65).map(|n| format!("global-{n}")).collect();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    // Settings the data plane refuses: refused whole, the config handed on serves in its
+    // place.
     let renamed = with_policy(rate_limit_policy("shop", 2, &[("renamed", "10/s")]));
-    let Step::Refused { .. } = served.translator.step(&limiting(&names), &renamed) else {
-        panic!("a rule under 65 limits not refused");
+    let Step::Refused { .. } = served.translator.step(&refused_whole(), &renamed) else {
+        panic!("settings the data plane refuses taken");
     };
     let record = served.record(false);
     assert_eq!(record.config.as_ref(), Some(&handed), "refused whole");
@@ -6522,10 +6546,8 @@ async fn a_follower_translates_from_the_snapshot_and_counts_on_from_it_once_it_l
             });
             until("translated", || heard.borrow().translations.len() == 1).await;
             assert_eq!(under(&heard.borrow().translations[0]), ["per-client"]);
-            // Settings of 65 global limits: refused whole, the leader's config handed on.
-            let names: Vec<String> = (0..65).map(|n| format!("global-{n}")).collect();
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            settings.send_replace(only(harness(&limiting(&names))));
+            // Settings the data plane refuses: refused whole, the leader's config handed on.
+            settings.send_replace(only(harness(&refused_whole())));
             until("kept", || !heard.borrow().kept.is_empty()).await;
             assert_eq!(heard.borrow().kept, [(leaders_config.clone(), None)]);
             assert!(!taken.has_changed().unwrap(), "a follower took a snapshot");

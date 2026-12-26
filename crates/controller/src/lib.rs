@@ -594,7 +594,7 @@ pub enum HeldBack {
         by: Object,
     },
     /// Its `global` would put a rule over the most limits a rule takes where the generation
-    /// before does not: a policy's change refused for it, or the config refused whole.
+    /// before does not: a policy's change refused for it, or the rule answered 500.
     TooManyLimits,
 }
 
@@ -726,7 +726,7 @@ impl Serving {
     /// Why `wanted` is held back, translated from `cluster` beside the settings served; none
     /// where it may be taken on: its `global` takes no name a policy holds, and puts no rule
     /// over the most limits that the settings served do not, whether a policy's change is
-    /// refused for it or the config refused whole. `cluster` is what is followed for the
+    /// refused for it or the rule answered 500. `cluster` is what is followed for the
     /// settings served: a generation that would have more followed, a Gateway's kinds say,
     /// is judged without them, and a rule they bring over once it is taken on is as a
     /// route's change.
@@ -734,26 +734,27 @@ impl Serving {
         if let Some((limit, by)) = self.translator.held_by_policy(&wanted.plane) {
             return Some(HeldBack::NameHeld { limit, by });
         }
-        // The changes refused for the most limits, and whether a rule is over all the same.
-        let over = |plane: &Plane| -> (BTreeSet<Object>, bool) {
+        // The policies whose changes are refused for the most limits, and the rules over all
+        // the same, by their route's name in the config and their place in it.
+        let over = |plane: &Plane| -> (BTreeSet<Object>, BTreeSet<(String, usize)>) {
             let translation = translate_from(plane, cluster, &self.translator.accepted);
-            let still = translation
-                .config
-                .routes
-                .iter()
-                .flat_map(|route| &route.rules)
-                .any(|rule| rule.rate_limits.len() > edgerush_config::MOST_LIMITS);
-            let refused = translation
-                .report
-                .into_iter()
-                .filter(|finding| matches!(finding.problem, Problem::LimitsTooMany { .. }))
-                .map(|finding| finding.object)
-                .collect();
+            let (mut refused, mut still) = (BTreeSet::new(), BTreeSet::new());
+            for finding in translation.report {
+                match finding.problem {
+                    Problem::LimitsTooMany { .. } => {
+                        refused.insert(finding.object);
+                    }
+                    Problem::RuleOverLimits { route, rule, .. } => {
+                        still.insert((route, rule));
+                    }
+                    _ => {}
+                }
+            }
             (refused, still)
         };
         let (refused_before, over_before) = over(&self.settings.plane);
         let (refused, over) = over(&wanted.plane);
-        (!refused.is_subset(&refused_before) || (over && !over_before))
+        (!refused.is_subset(&refused_before) || !over.is_subset(&over_before))
             .then_some(HeldBack::TooManyLimits)
     }
 }

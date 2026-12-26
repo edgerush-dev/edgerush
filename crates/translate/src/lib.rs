@@ -1172,10 +1172,29 @@ pub enum Problem {
         /// How many limits it would be under.
         count: usize,
     },
-    /// A rule under more than half the most limits a rule takes: a note, so that one coming
-    /// to the most is seen before a change takes it over and the config is refused (04 §4).
+    /// A rule under more limits than the data plane takes, with no policy's change to refuse
+    /// for it, as a route's change brings it under more: it answers 500 for every request it
+    /// matches, a GRPCRoute's `UNAVAILABLE` for every call, never served with some of its
+    /// limits left off; every other rule is served (04 §4).
     #[error(
-        "rule {rule} of route {route} is under {count} limits; past {} the config is refused",
+        "rule {rule} of route {route} answers {answer} for all it matches: it is under {count} \
+         limits, more than the {} a rule takes",
+        edgerush_config::MOST_LIMITS
+    )]
+    RuleOverLimits {
+        /// The route, as the config names it.
+        route: String,
+        /// The rule's position among the route's.
+        rule: usize,
+        /// How many limits it is under.
+        count: usize,
+        /// What it answers: `500`, or `UNAVAILABLE`.
+        answer: &'static str,
+    },
+    /// A rule under more than half the most limits a rule takes: a note, so that one coming
+    /// to the most is seen before a change takes it over and it is answered 500 (04 §4).
+    #[error(
+        "rule {rule} of route {route} is under {count} limits; past {} it is answered an error",
         edgerush_config::MOST_LIMITS
     )]
     LimitsMany {
@@ -1451,8 +1470,9 @@ pub fn translate(plane: &Plane, cluster: &Cluster) -> Translation {
 /// A rule under more limits than the data plane takes refuses the changes of the policies
 /// that reach it until it is not, the youngest first, each pass translating again with
 /// those refused, a refused change applying its version last accepted. A rule still over
-/// with no change left to refuse, as a route's change brings it under more policies, is
-/// left so, and the config is refused whole; one past half the most is noted.
+/// with no change left to refuse, as a route's change brings it under more policies,
+/// answers 500 for all it matches, and every other is served; one past half the most is
+/// noted.
 #[must_use]
 pub fn translate_from(
     plane: &Plane,
@@ -1464,25 +1484,25 @@ pub fn translate_from(
     // Each pass leaves out or refuses the change of a policy more or is the last: one a
     // policy at most, and one more to translate with them all refused.
     for _ in 0..cluster.rate_limit_policies.len() {
-        let translation = translated(plane, cluster, accepted, &forced);
+        let (translation, overfull) = translated(plane, cluster, accepted, &forced);
         let applied = &translation.rate_limit_policies;
         let left_out = rate_limits::leave_out_unimplementable(&translation, cluster, &mut forced);
-        let refused =
-            rate_limits::refuse_overfull(&translation.config, applied, accepted, &mut forced);
+        let refused = rate_limits::refuse_overfull(&overfull, applied, accepted, &mut forced);
         if !left_out && !refused {
             return translation;
         }
     }
-    translated(plane, cluster, accepted, &forced)
+    translated(plane, cluster, accepted, &forced).0
 }
 
-/// One pass of [`translate_from`], the policies `forced` names refused as it says.
+/// One pass of [`translate_from`], the policies `forced` names refused as it says, and each
+/// rule it left under more limits than the data plane takes, answered 500 in its config.
 fn translated(
     plane: &Plane,
     cluster: &Indexed<'_>,
     accepted: &[AcceptedPolicy],
     forced: &rate_limits::Forced,
-) -> Translation {
+) -> (Translation, Vec<rate_limits::Overfull>) {
     let mut report = Vec::new();
     let gateway = gateway::outcome(plane, cluster, &mut report);
     let (http_routes, grpc_routes, tls_routes, tcp_routes, udp_routes) = gateway
@@ -2068,25 +2088,7 @@ fn translated(
         }
     }
     ranked.sort_by(|a, b| a.rank.cmp(&b.rank));
-    // A rule past half the most limits is noted, so that one coming to the most is seen
-    // before a change takes it over and the config is refused (04 §4).
-    for ranked in &ranked {
-        for route in &ranked.routes {
-            for (at, rule) in route.rules.iter().enumerate() {
-                let count = rule.rate_limits.len();
-                if count > MOST_LIMITS / 2 && count <= MOST_LIMITS {
-                    report.push(Finding {
-                        object: ranked.object.clone(),
-                        problem: Problem::LimitsMany {
-                            route: route.name.clone(),
-                            rule: at,
-                            count,
-                        },
-                    });
-                }
-            }
-        }
-    }
+    let overfull = answer_overfull(&mut ranked, &mut report);
     let (mut routes, shadowed) = in_order(ranked);
     // Each attached TLSRoute's passthrough routes, oldest first, then by namespace and
     // name: of two on one listener whose hostnames are the same, the first takes it, as
@@ -2600,7 +2602,7 @@ fn translated(
     let route_policy_statuses = route_policies.statuses(&rate_limits);
     // Of what the config sends, once it is whole.
     let traffic_policy_statuses = policies.traffic.statuses(&config, &mut report);
-    Translation {
+    let translation = Translation {
         config,
         report,
         passed_over: others.len(),
@@ -2626,7 +2628,75 @@ fn translated(
         global_on_no_route: rate_limits.global_on_no_route(),
         untraced,
         rate_limit_policies: rate_limits.accepted,
+    };
+    (translation, overfull)
+}
+
+/// Has each rule of `ranked` under more limits than the data plane takes answer 500 for all
+/// it matches, a GRPCRoute's `UNAVAILABLE`, and says so: the data plane would refuse the
+/// whole config over one, and a rule served without some of its limits would let through
+/// what they are there to stop. Notes in `report` a rule past half the most, so that one
+/// coming to the most is seen before a change takes it over (04 §4). Those answered so.
+fn answer_overfull(ranked: &mut [Ranked], report: &mut Vec<Finding>) -> Vec<rate_limits::Overfull> {
+    let mut overfull = Vec::new();
+    for ranked in ranked {
+        let answer = if ranked.object.kind == "GRPCRoute" {
+            "UNAVAILABLE"
+        } else {
+            "500"
+        };
+        let (mut rules, mut over) = (0, 0);
+        for route in &mut ranked.routes {
+            for (at, rule) in route.rules.iter_mut().enumerate() {
+                rules += 1;
+                let count = rule.rate_limits.len();
+                if count <= MOST_LIMITS / 2 {
+                    continue;
+                }
+                let problem = if count <= MOST_LIMITS {
+                    Problem::LimitsMany {
+                        route: route.name.clone(),
+                        rule: at,
+                        count,
+                    }
+                } else {
+                    over += 1;
+                    overfull.push(rate_limits::Overfull {
+                        route: route.name.clone(),
+                        rule: at,
+                        limits: std::mem::take(&mut rule.rate_limits),
+                    });
+                    let why = format!(
+                        "it is under {count} rate limits, more than the {MOST_LIMITS} a rule takes"
+                    );
+                    let auth = rule.auth.take();
+                    let matches = std::mem::take(&mut rule.matches);
+                    // Asked for what it was, as any rule answered 500 is.
+                    *rule = Rule {
+                        auth,
+                        ..http_route::answering(matches, &why)
+                    };
+                    Problem::RuleOverLimits {
+                        route: route.name.clone(),
+                        rule: at,
+                        count,
+                        answer,
+                    }
+                };
+                report.push(Finding {
+                    object: ranked.object.clone(),
+                    problem,
+                });
+            }
+        }
+        if over > 0 && over == rules {
+            report.push(Finding {
+                object: ranked.object.clone(),
+                problem: Problem::NoRuleServed,
+            });
+        }
     }
+    overfull
 }
 
 /// What became of the rules of a route of `rules` rules, translated as `translated` says,
