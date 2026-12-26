@@ -142,38 +142,43 @@ impl Hiding {
         }
     }
 
-    /// Appends `fields`, a head's headers in their order, as a JSON array: each its `name`,
-    /// in lower case, and either its `value` or how many `bytes` it had. `is_key` says
-    /// whether a header is one the running config takes API keys in, whose value is hidden
-    /// whatever else is said of it.
-    pub fn headers<'a>(
+    /// Appends a head's headers, which `each` hands over one by one in their order, as a JSON
+    /// array: each its `name`, in lower case, and either its `value` or how many `bytes` it
+    /// had. `is_key` says whether a header, by its name in lower case, is one the running
+    /// config takes API keys in, whose value is hidden whatever else is said of it.
+    pub fn headers(
         &self,
         out: &mut Vec<u8>,
-        fields: impl IntoIterator<Item = (&'a str, &'a [u8])>,
         is_key: impl Fn(&str) -> bool,
+        each: impl FnOnce(&mut dyn FnMut(&[u8], &[u8])),
     ) {
         out.push(b'[');
-        for (at, (name, value)) in fields.into_iter().enumerate() {
-            if at > 0 {
+        let mut first = true;
+        each(&mut |name, value| {
+            if !std::mem::take(&mut first) {
                 out.push(b',');
             }
-            let name = name.to_ascii_lowercase();
-            out.extend_from_slice(b"{\"name\":");
-            json_string(out, &name);
-            if is_credential(&name) || is_key(&name) {
-                hidden_bytes(out, value.len());
-            } else if self.headers.contains(&name) || SAFE.binary_search(&name.as_str()).is_ok() {
-                out.extend_from_slice(b",\"value\":");
-                json_string(out, &String::from_utf8_lossy(value));
-            } else if URLS.contains(&name.as_str()) {
-                out.extend_from_slice(b",\"value\":");
-                json_string(out, &self.url(&String::from_utf8_lossy(value)));
-            } else {
-                hidden_bytes(out, value.len());
-            }
-            out.push(b'}');
-        }
+            self.header(out, &is_key, name, value);
+        });
         out.push(b']');
+    }
+
+    fn header(&self, out: &mut Vec<u8>, is_key: &impl Fn(&str) -> bool, name: &[u8], value: &[u8]) {
+        let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+        out.extend_from_slice(b"{\"name\":");
+        json_string(out, &name);
+        if is_credential(&name) || is_key(&name) {
+            hidden_bytes(out, value.len());
+        } else if self.headers.contains(&name) || SAFE.binary_search(&name.as_str()).is_ok() {
+            out.extend_from_slice(b",\"value\":");
+            json_string(out, &String::from_utf8_lossy(value));
+        } else if URLS.contains(&name.as_str()) {
+            out.extend_from_slice(b",\"value\":");
+            json_string(out, &self.url(&String::from_utf8_lossy(value)));
+        } else {
+            hidden_bytes(out, value.len());
+        }
+        out.push(b'}');
     }
 
     /// A request's target, its path with any query, with what its query says hidden.
@@ -284,6 +289,21 @@ pub(crate) fn hidden(out: &mut String, bytes: usize) {
     out.push_str(if bytes == 1 { " byte>" } else { " bytes>" });
 }
 
+/// [`Hiding::headers`] of a list of them, as the tests have them.
+#[cfg(test)]
+pub(crate) fn listed<'a>(
+    hiding: &Hiding,
+    out: &mut Vec<u8>,
+    fields: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    is_key: impl Fn(&str) -> bool,
+) {
+    hiding.headers(out, is_key, |visit| {
+        for (name, value) in fields {
+            visit(name.as_bytes(), value);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,7 +311,7 @@ mod tests {
 
     fn shown(hiding: &Hiding, name: &str, value: &str) -> serde_json::Value {
         let mut out = Vec::new();
-        hiding.headers(&mut out, [(name, value.as_bytes())], |name| {
+        listed(hiding, &mut out, [(name, value.as_bytes())], |name| {
             name == "x-shop-key"
         });
         serde_json::from_slice::<serde_json::Value>(&out).unwrap()[0].clone()
@@ -350,7 +370,12 @@ mod tests {
         let asked = asking(&["x-shop-key"], &[]);
         assert!(shown(&asked, "X-Shop-Key", "k_93").get("value").is_none());
         let mut out = Vec::new();
-        Hiding::default().headers(&mut out, [("user-agent", &b"k_93"[..])], |_| true);
+        listed(
+            &Hiding::default(),
+            &mut out,
+            [("user-agent", &b"k_93"[..])],
+            |_| true,
+        );
         assert_eq!(out, br#"[{"name":"user-agent","bytes":4}]"#);
     }
 
@@ -371,7 +396,8 @@ mod tests {
     #[test]
     fn headers_keep_their_order_and_their_repeats() {
         let mut out = Vec::new();
-        Hiding::default().headers(
+        listed(
+            &Hiding::default(),
             &mut out,
             [
                 ("via", &b"1.1 a"[..]),
@@ -385,14 +411,19 @@ mod tests {
             r#"[{"name":"via","value":"1.1 a"},{"name":"x-a","bytes":2},{"name":"via","value":"1.1 b"}]"#
         );
         let mut out = Vec::new();
-        Hiding::default().headers(&mut out, [], |_| false);
+        listed(&Hiding::default(), &mut out, [], |_| false);
         assert_eq!(out, b"[]");
     }
 
     #[test]
     fn a_value_that_is_not_utf_8_is_shown_as_far_as_it_is() {
         let mut out = Vec::new();
-        Hiding::default().headers(&mut out, [("server", &b"a\xffb"[..])], |_| false);
+        listed(
+            &Hiding::default(),
+            &mut out,
+            [("server", &b"a\xffb"[..])],
+            |_| false,
+        );
         let read: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(read[0]["value"], "a\u{fffd}b");
     }
@@ -468,7 +499,7 @@ mod tests {
         ) {
             let value = format!("{before}S3CR3T{after}");
             let mut out = Vec::new();
-            Hiding::default().headers(
+            listed(&Hiding::default(),
                 &mut out,
                 [("authorization", value.as_bytes()), (&*format!("{name}-q"), value.as_bytes())],
                 |_| false,

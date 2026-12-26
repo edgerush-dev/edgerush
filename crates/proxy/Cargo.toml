@@ -52,6 +52,8 @@ edgerush-ratelimit.workspace = true
 edgerush-ratelimit-service.workspace = true
 edgerush-router.workspace = true
 edgerush-rules.workspace = true
+# What someone watching its requests is shown of them (08 §4).
+edgerush-tap.workspace = true
 edgerush-telemetry.workspace = true
 # Answers compressed in gzip, and zstd below (03 §5).
 flate2.workspace = true

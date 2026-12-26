@@ -201,6 +201,7 @@ fn plain(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hide::listed;
     use crate::{Ask, line};
     use edgerush_telemetry::access_log::{Kind, Protocol, Record};
     use proptest::prelude::*;
@@ -225,7 +226,8 @@ mod tests {
             ..Record::default()
         };
         let (mut request, mut response) = (Vec::new(), Vec::new());
-        hiding.headers(
+        listed(
+            &hiding,
             &mut request,
             [
                 ("authorization", &b"Bearer eyJ"[..]),
@@ -233,7 +235,8 @@ mod tests {
             ],
             |_| false,
         );
-        hiding.headers(
+        listed(
+            &hiding,
             &mut response,
             [("content-type", &b"text/plain"[..])],
             |_| false,
@@ -358,7 +361,7 @@ mod tests {
                 ..Record::default()
             };
             let mut headers = Vec::new();
-            crate::Hiding::default().headers(
+            listed(&crate::Hiding::default(),
                 &mut headers,
                 [("server", sent.as_bytes()), (&*sent, b"a")],
                 |_| false,

@@ -136,6 +136,8 @@ pub struct Compiled {
     unplaced: Vec<(String, edgerush_rules::Method)>,
     /// What two of its sets both hold, set aside in each.
     clashes: Vec<Clash>,
+    /// The headers its rules take API keys in, each once.
+    key_headers: Arc<[HeaderName]>,
 }
 
 /// How a data plane enforces its rate limits, checked: its mode, with what the mode needs
@@ -379,6 +381,19 @@ impl Compiled {
     #[must_use]
     pub fn route_name(&self, route: usize) -> Option<&str> {
         self.route_names.get(route).map(String::as_str)
+    }
+
+    /// Every route's name, each at the route's position.
+    #[must_use]
+    pub fn route_names(&self) -> &[String] {
+        &self.route_names
+    }
+
+    /// The headers its rules take API keys in, each once: whose values are never shown,
+    /// whatever route a request is of.
+    #[must_use]
+    pub fn key_headers(&self) -> &Arc<[HeaderName]> {
+        &self.key_headers
     }
 
     /// The rules of the route at `route`, in its order; none for a route there is not.
@@ -894,6 +909,22 @@ fn rule_limits(
         errors.push(place.problem(Problem::LimitsTooMany(limits.len())));
     }
     limits
+}
+
+/// The headers `rules` take API keys in, each once.
+fn key_headers(rules: &[Vec<Arc<CompiledRule>>]) -> Arc<[HeaderName]> {
+    let mut headers = Vec::new();
+    for rule in rules.iter().flatten() {
+        if let Some(CompiledAuth {
+            method: Some(CompiledMethod::ApiKey { header, .. }),
+            ..
+        }) = &rule.auth
+            && !headers.contains(header)
+        {
+            headers.push(header.clone());
+        }
+    }
+    headers.into()
 }
 
 /// The names of `field` that `limits`' keys read, each once, in the order they are first
@@ -2329,6 +2360,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                 }
             })
             .collect();
+        let key_headers = key_headers(&rules);
         let compiled = Compiled {
             listeners,
             upstreams,
@@ -2346,6 +2378,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
             issuer_names: issuers.names(),
             unplaced,
             clashes,
+            key_headers,
         };
         let sni = if keep {
             sni.into_iter()

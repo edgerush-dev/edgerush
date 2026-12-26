@@ -520,6 +520,7 @@ dependencies = [
  "edgerush-ratelimit-service",
  "edgerush-router",
  "edgerush-rules",
+ "edgerush-tap",
  "edgerush-telemetry",
  "flate2",
  "h2",
@@ -594,6 +595,17 @@ dependencies = [
 name = "edgerush-rules"
 version = "0.0.0"
 dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "edgerush-tap"
+version = "0.0.0"
+dependencies = [
+ "edgerush-filters",
+ "edgerush-telemetry",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

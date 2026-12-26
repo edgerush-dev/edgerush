@@ -724,7 +724,7 @@ pub(super) async fn recording_h3(test: &str, mut config: Config) -> Recording {
 }
 
 /// Reads `answer` to its end, so that its stream is done with.
-async fn drained(answer: ::h2::client::ResponseFuture) -> StatusCode {
+pub(super) async fn drained(answer: ::h2::client::ResponseFuture) -> StatusCode {
     let answer = within(answer).await.unwrap();
     let status = answer.status();
     let mut body = answer.into_body();
@@ -1031,7 +1031,7 @@ async fn recording_yaml(test: &str, yaml: impl FnOnce(&str) -> String) -> Record
 /// A plaintext WebSocket backend: a 101 with the Accept of the key it was sent, then, for
 /// each eight-byte frame that comes, a text frame `hello` for a text frame and a Close of
 /// its own for a Close; once its client has finished, it finishes too.
-async fn talking_websocket_backend() -> SocketAddr {
+pub(super) async fn talking_websocket_backend() -> SocketAddr {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = socket.local_addr().unwrap();
@@ -1079,7 +1079,7 @@ async fn talking_websocket_backend() -> SocketAddr {
 const HI: [u8; 8] = [0x81, 0x82, 0, 0, 0, 0, b'h', b'i'];
 
 /// A WebSocket's handshake to `front` for `/chat`, read up to the end of its 101's head.
-async fn websocket_to(front: SocketAddr) -> TcpStream {
+pub(super) async fn websocket_to(front: SocketAddr) -> TcpStream {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut client = TcpStream::connect(front).await.unwrap();
     client

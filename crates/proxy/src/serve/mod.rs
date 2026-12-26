@@ -26,8 +26,10 @@ mod passthrough;
 mod pinned;
 mod plane;
 pub use plane::{Changes, Opened, Slotted, Unkeyed};
+pub use tapped::{TapRefused, Watching};
 mod respond;
 mod spans;
+mod tapped;
 mod traced;
 mod tries;
 mod watched;
@@ -478,6 +480,8 @@ pub struct Proxy {
     /// What the listeners' access logs are written to, and the thread that writes them
     /// ([21 §4](../../docs/21-access-logs.md)).
     logs: Logs,
+    /// Who is watching its requests ([08 §4](../../docs/08-observability.md)).
+    taps: tapped::Taps,
     /// The endpoints discovered of the Kubernetes Services upstreams name
     /// ([`Proxy::rediscover`]): every snapshot takes its discovered upstreams' from here.
     discovered: std::sync::Mutex<plane::Discovered>,
@@ -641,6 +645,8 @@ pub struct Worker {
     /// What its sampled requests' spans are written into, until sent to the collector
     /// ([08 §3](../../docs/08-observability.md)).
     spans: spans::Spans,
+    /// What it keeps of its requests for those watching them (08 §4).
+    keeping: tapped::Keeping,
     /// What its sweep last said it holds.
     said: crate::metrics::Said,
     /// What its sweep last said its rate limiter's keys hold.

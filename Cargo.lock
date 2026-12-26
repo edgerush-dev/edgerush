@@ -667,6 +667,7 @@ dependencies = [
  "edgerush-ratelimit-service",
  "edgerush-router",
  "edgerush-rules",
+ "edgerush-tap",
  "edgerush-telemetry",
  "flate2",
  "h2",

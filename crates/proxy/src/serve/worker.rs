@@ -190,6 +190,7 @@ impl Worker {
             reloaded: RefCell::default(),
             batches,
             spans: super::spans::Spans::default(),
+            keeping: super::tapped::Keeping::default(),
             said: Said::default(),
             limiter_said: LimiterSaid::default(),
             watcher: Rc::default(),

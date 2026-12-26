@@ -2,8 +2,9 @@
 //! answered by its upstream or by the data plane itself.
 
 use super::external::Asked;
-use super::logged::{Logging, logged};
+use super::logged::{Logging, logged, requester};
 use super::pinned::{self, Pinning};
+use super::tapped::Tapped;
 use super::traced::{Sampled, Traced};
 use super::{
     Body, Called, Connection, Directed, Directing, Handshake, Looking, Mirrored, Others, Pending,
@@ -105,7 +106,8 @@ impl Worker {
 
     /// The record of a request that came in on `listener` from `client`, if its listener
     /// logs in `snapshot`, the config that routes it (03 §4), made from its head as it came
-    /// (21 §4), or if it is `sampled` (08 §3). Any other looks at one entry.
+    /// (21 §4), if it is `sampled` (08 §3), or if someone watching may take it (08 §4). Any
+    /// other looks at one entry and one flag.
     pub(super) fn logging<H: Forwarded>(
         &self,
         snapshot: &Snapshot,
@@ -114,11 +116,21 @@ impl Worker {
         head: &H,
         sampled: Option<Sampled>,
     ) -> Option<Rc<Logging>> {
-        if sampled.is_none() && !matches!(snapshot.logs.get(listener), Some(Some(_))) {
+        let tapped = if self.proxy.taps.on() {
+            snapshot.logged_listener(listener).and_then(|compiled| {
+                Tapped::of(self, snapshot, requester(compiled, client, head), head)
+            })
+        } else {
+            None
+        };
+        if sampled.is_none()
+            && tapped.is_none()
+            && !matches!(snapshot.logs.get(listener), Some(Some(_)))
+        {
             return None;
         }
         let worker = self.me.upgrade()?;
-        Logging::start(&worker, snapshot, listener, client, head, sampled)
+        Logging::start(&worker, snapshot, listener, client, head, sampled, tapped)
     }
 
     /// The same for a request's head of whatever kind: a map, or the raw head our own

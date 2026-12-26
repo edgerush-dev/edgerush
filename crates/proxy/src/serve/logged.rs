@@ -13,6 +13,7 @@
 //! the one task that carries it fills in and writes.
 
 use super::spans::{Sent, What, name_of, of_method};
+use super::tapped::{Tapped, show_refused};
 use super::traced::Sampled;
 use super::{Body, BodyError, Snapshot, Worker};
 use crate::access_log::Sink;
@@ -24,6 +25,7 @@ use crate::metrics::{Coded, SessionEnd, Tunnel};
 use crate::ratelimit::Established;
 use crate::request_body::Counts;
 use crate::tunnel::Tunneled;
+use edgerush_config::CompiledListener;
 use edgerush_filters::forwarding::client_address;
 use edgerush_filters::trace_context::TraceParent;
 use edgerush_otlp::{Name, Parent};
@@ -45,13 +47,16 @@ struct Span {
 }
 
 /// A request's record while it is served: what its listener logs of it, what its span says
-/// of it if it is sampled (08 §3), or both.
+/// of it if it is sampled (08 §3), what those watching are shown of it (08 §4), or any of
+/// them together.
 pub(super) struct Logging {
     worker: Rc<Worker>,
     /// Where its listener's log is written, if it logs.
     sink: Option<Sink>,
     /// Its trace, if it is sampled.
     sampled: Option<Sampled>,
+    /// Those watching who may be shown it, if there are any.
+    tapped: Option<Box<Tapped>>,
     /// The span of the try under way, or of the one whose answer is on its way back.
     trying: RefCell<Option<Sent>>,
     /// Whether its listener is an `https` one.
@@ -110,8 +115,9 @@ pub(super) struct Logging {
 }
 
 impl Logging {
-    /// A record for a request that came in on `listener` now, if the listener logs or the
-    /// request is `sampled`: what its head says, kept before routing changes any of it.
+    /// A record for a request that came in on `listener` now, if the listener logs, the
+    /// request is `sampled` or it is `tapped`: what its head says, kept before routing changes
+    /// any of it.
     pub(super) fn start<H: Forwarded>(
         worker: &Rc<Worker>,
         snapshot: &Snapshot,
@@ -119,6 +125,7 @@ impl Logging {
         client: &Rc<Client>,
         head: &H,
         sampled: Option<Sampled>,
+        tapped: Option<Box<Tapped>>,
     ) -> Option<Rc<Self>> {
         let came_in = Instant::now();
         let sink = snapshot.logs.get(listener).copied().flatten();
@@ -140,22 +147,12 @@ impl Logging {
             .path_and_query()
             .map(http::uri::PathAndQuery::as_str)
             .map(|path| keep(&mut texts, path));
-        // Who the client is, as forwarding works it out: whom a trusted proxy names
-        // (03 §11).
-        let trusted = &compiled.forwarding.trusted_proxies;
-        let address = if trusted.trusts(client.address()) {
-            client_address(
-                client.address(),
-                head.fields().values(&FORWARDED_FOR),
-                trusted,
-            )
-        } else {
-            client.address()
-        };
+        let address = requester(compiled, client, head);
         Some(Rc::new(Self {
             worker: Rc::clone(worker),
             sink,
             sampled,
+            tapped,
             trying: RefCell::new(None),
             https: compiled.protocol == edgerush_config::Protocol::Https,
             matched: Cell::new(None),
@@ -286,6 +283,9 @@ impl Logging {
     /// Notes where the request was routed: its route's name, the rule's position in it,
     /// and the upstream's name, if it has one.
     pub(super) fn routed(&self, route: &str, rule: usize, upstream: Option<&str>) {
+        if let Some(tapped) = &self.tapped {
+            tapped.routed(route);
+        }
         let Ok(mut texts) = self.texts.try_borrow_mut() else {
             return;
         };
@@ -347,6 +347,9 @@ impl Logging {
     /// a gRPC status its head carries, which a call the gateway answers itself has, and a
     /// trailers-only answer.
     pub(super) fn answered(&self, answered: &Answered<Body>) {
+        if let Some(tapped) = &self.tapped {
+            tapped.answered(answered);
+        }
         self.status.set(Some(answered.status().as_u16()));
         if let Answered::Map(response) = answered {
             if let Some(h1::Local(why)) = response.extensions().get::<h1::Local>() {
@@ -362,6 +365,9 @@ impl Logging {
     /// Notes that the server answered `status` in place of the answer noted: its body
     /// failed before any of its head went (14 §4).
     pub(super) fn replaced(&self, status: StatusCode) {
+        if let Some(tapped) = &self.tapped {
+            tapped.replaced();
+        }
         self.status.set(Some(status.as_u16()));
     }
 
@@ -529,9 +535,9 @@ impl Logging {
     /// first, or its second, which has its tunnel's outcome, bytes and life in place of the
     /// handshake's.
     fn write(&self, kind: Kind) {
-        let Some(sink) = self.sink else {
+        if self.sink.is_none() && self.tapped.is_none() {
             return;
-        };
+        }
         let Ok(texts) = self.texts.try_borrow() else {
             return;
         };
@@ -582,10 +588,15 @@ impl Logging {
             record.bytes_out = Some(tunneled.map_or(0, |tunneled| tunneled.down));
             record.duration_us = self.opened.get().map(microseconds);
         }
-        let worker = &self.worker;
-        worker
-            .batches
-            .record(&worker.proxy.logs, sink, |out| record.write(out));
+        if let Some(tapped) = &self.tapped {
+            tapped.show(&record);
+        }
+        if let Some(sink) = self.sink {
+            let worker = &self.worker;
+            worker
+                .batches
+                .record(&worker.proxy.logs, sink, |out| record.write(out));
+        }
     }
 }
 
@@ -608,6 +619,24 @@ impl Drop for Logging {
         self.set_aside();
         self.span();
     }
+}
+
+/// Who sent a request that came in on `listener` from `client`, as forwarding works it out:
+/// whom a trusted proxy names (03 §11).
+pub(super) fn requester<H: Forwarded>(
+    listener: &CompiledListener,
+    client: &Client,
+    head: &H,
+) -> IpAddr {
+    let trusted = &listener.forwarding.trusted_proxies;
+    if !trusted.trusts(client.address()) {
+        return client.address();
+    }
+    client_address(
+        client.address(),
+        head.fields().values(&FORWARDED_FOR),
+        trusted,
+    )
 }
 
 /// A host as a request names it, and the port after it, if it has one.
@@ -672,9 +701,9 @@ impl Drop for Logged {
 }
 
 /// Writes the record of a head refused before the core had a request, from `client` on
-/// `listener`, if the listener logs: what is known of it, which is who sent it, the
-/// `protocol` if that is known, the `status` it was answered and `why` (08 §2). It has no
-/// method, host or path, nothing having been read that could be believed.
+/// `listener`, if the listener logs or someone is watching: what is known of it, which is who
+/// sent it, the `protocol` if that is known, the `status` it was answered and `why` (08 §2).
+/// It has no method, host or path, nothing having been read that could be believed.
 pub(super) fn refused(
     worker: &Worker,
     listener: usize,
@@ -683,14 +712,16 @@ pub(super) fn refused(
     status: http::StatusCode,
     why: &'static str,
 ) {
-    if !worker.proxy.logs.on() {
+    let watched = worker.proxy.taps.on();
+    if !worker.proxy.logs.on() && !watched {
         return;
     }
     let snapshot = worker.proxy.current.load();
-    let (Some(Some(sink)), Some(compiled)) = (
-        snapshot.logs.get(listener),
-        snapshot.logged_listener(listener),
-    ) else {
+    let sink = snapshot.logs.get(listener).copied().flatten();
+    if sink.is_none() && !watched {
+        return;
+    }
+    let Some(compiled) = snapshot.logged_listener(listener) else {
         return;
     };
     let record = Record {
@@ -704,9 +735,14 @@ pub(super) fn refused(
         reason: Some(why),
         ..Record::default()
     };
-    worker
-        .batches
-        .record(&worker.proxy.logs, *sink, |out| record.write(out));
+    if watched {
+        show_refused(worker, &record, client.address());
+    }
+    if let Some(sink) = sink {
+        worker
+            .batches
+            .record(&worker.proxy.logs, sink, |out| record.write(out));
+    }
 }
 
 /// A `tcp` or `tls` listener's connection's record while it is carried: who it came

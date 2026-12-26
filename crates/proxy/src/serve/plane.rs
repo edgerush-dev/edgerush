@@ -811,6 +811,7 @@ impl Proxy {
             draining: AtomicBool::new(false),
             quic,
             logs,
+            taps: super::tapped::Taps::default(),
             discovered: Mutex::default(),
             named: Mutex::default(),
             making: Mutex::default(),

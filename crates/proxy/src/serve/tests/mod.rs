@@ -76,6 +76,7 @@ mod sockets;
 mod spans;
 mod stale;
 mod sync_limits;
+mod taps;
 mod timeouts;
 mod tls;
 mod tracing;
