@@ -160,6 +160,14 @@ pub enum TlsError {
         /// The certificate's name.
         name: String,
     },
+    /// TLS cannot present the certificate, for its key's kind or its key usage.
+    #[error("certificate `{name}`: {reason}")]
+    Unpresentable {
+        /// The certificate's name.
+        name: String,
+        /// Why, as [`CertificateError::Unpresentable`] says it.
+        reason: String,
+    },
     /// An authority trusted to vouch for clients, or for an upstream's endpoints, is not a
     /// certificate in PEM.
     #[error("authority {index}: not a PEM certificate: {reason}")]
@@ -636,15 +644,18 @@ fn present(
 ///
 /// # Errors
 ///
-/// A [`TlsError`] for a chain or key that cannot be read, or a key not the certificate's.
+/// A [`TlsError`] for a chain or key that cannot be read, a key not the certificate's, or a
+/// certificate TLS cannot present.
 pub(crate) fn identity(named: &NamedCertificate) -> Result<Identity, TlsError> {
     Identity::read(&named.certificate).map_err(|error| {
         let name = named.name.clone();
+        let reason = error.to_string();
         match error {
             CertificateError::Chain(reason) => TlsError::Chain { name, reason },
             CertificateError::Empty => TlsError::Empty { name },
             CertificateError::Key(reason) => TlsError::Key { name, reason },
             CertificateError::Mismatch => TlsError::Mismatch { name },
+            CertificateError::Unpresentable(_) => TlsError::Unpresentable { name, reason },
         }
     })
 }
@@ -976,11 +987,18 @@ mod tests {
             ..good.clone()
         };
         assert_eq!(
-            tls(vec![good, mismatched]),
+            tls(vec![good.clone(), mismatched]),
             Err(TlsError::Mismatch {
                 name: "bad".to_owned()
             })
         );
+        // An authority's own, for signing certificates and not handshakes.
+        let authority =
+            edgerush_certificates::testing::Authority::new("root").issue_authority("intermediate");
+        assert!(matches!(
+            tls(vec![good, authority]),
+            Err(TlsError::Unpresentable { name, .. }) if name == "bad"
+        ));
         let validated = |authorities: Vec<String>| {
             Tls::new(&CompiledTls {
                 certificates: vec![presented("a", certificate(&["a.test"]))],

@@ -11,8 +11,10 @@
 //! issuer's public keys are made BoringSSL's here too ([`jwt`]), for the same reason.
 
 use boring::asn1::{Asn1Time, Asn1TimeRef};
+use boring::error::ErrorStack;
 use boring::nid::Nid;
 use boring::pkey::{PKey, Private};
+use boring::ssl::{SslContextBuilder, SslMethod};
 use boring::x509::{X509, X509Ref};
 use edgerush_config::Certificate;
 
@@ -47,6 +49,15 @@ pub enum CertificateError {
     /// The key is not the one the certificate was issued for.
     #[error("the key is not the certificate's")]
     Mismatch,
+    /// TLS cannot present the certificate, though it and its key are read: its key is of a
+    /// kind or on a curve BoringSSL's TLS does not sign with, such as P-224, or is an
+    /// elliptic-curve one whose key usage leaves out `digitalSignature`, as a certificate
+    /// authority's own may.
+    #[error(
+        "TLS cannot present the certificate, for its key's kind or its key usage \
+         (`digitalSignature` is needed): {0}"
+    )]
+    Unpresentable(String),
 }
 
 /// Why the certificates of an authority to trust cannot be read.
@@ -85,13 +96,35 @@ pub fn authorities(pems: &[String]) -> Result<Vec<X509>, AuthorityError> {
 }
 
 impl Identity {
-    /// Reads `certificate`.
+    /// Reads `certificate`, to be presented in a handshake.
     ///
     /// # Errors
     ///
-    /// A [`CertificateError`] for a chain or key that cannot be read, or a key not the
-    /// certificate's.
+    /// A [`CertificateError`] for a chain or key that cannot be read, a key not the
+    /// certificate's, or a certificate TLS cannot present.
     pub fn read(certificate: &Certificate) -> Result<Self, CertificateError> {
+        let identity = Self::pair(certificate)?;
+        identity
+            .presentable()
+            .map_err(|error| CertificateError::Unpresentable(error.to_string()))?;
+        Ok(identity)
+    }
+
+    /// Whether BoringSSL's TLS takes the certificate and its key: asked of a context, as
+    /// the data plane's are made, so that no rule of BoringSSL's is written again here.
+    fn presentable(&self) -> Result<(), ErrorStack> {
+        let mut context = SslContextBuilder::new(SslMethod::tls())?;
+        context.set_certificate(&self.leaf)?;
+        context.set_private_key(&self.key)
+    }
+
+    /// Reads `certificate` and its key as a pair, whether or not TLS could present it: an
+    /// authority's own certificate signs others and is never presented.
+    ///
+    /// # Errors
+    ///
+    /// As [`Identity::read`], but for a certificate TLS cannot present.
+    pub(crate) fn pair(certificate: &Certificate) -> Result<Self, CertificateError> {
         let chain = X509::stack_from_pem(certificate.chain.as_bytes())
             .map_err(|error| CertificateError::Chain(error.to_string()))?;
         let mut chain = chain.into_iter();
@@ -193,7 +226,7 @@ pub fn common_name(certificate: &X509Ref) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{certificate, dated};
+    use super::testing::{Authority, certificate, certificate_on, dated, rsa_certificate};
     use super::*;
 
     #[test]
@@ -344,6 +377,32 @@ mod tests {
         };
         assert_eq!(error(mismatched), Some(CertificateError::Mismatch));
         assert!(error(good).is_none());
+    }
+
+    /// A certificate is read only if TLS can present it, as the data plane refuses its whole
+    /// config over one it cannot: not one on a curve TLS does not sign with, nor an
+    /// elliptic-curve one for signing certificates alone, an authority's own. Its pair is
+    /// read all the same, as an authority's is.
+    #[test]
+    fn a_certificate_tls_cannot_present_is_refused() {
+        for unpresentable in [
+            Authority::new("root").issue_authority("intermediate"),
+            certificate_on(&["a.test"], Nid::SECP224R1),
+        ] {
+            let error = Identity::read(&unpresentable).err();
+            assert!(
+                matches!(error, Some(CertificateError::Unpresentable(_))),
+                "{error:?}"
+            );
+            assert!(Identity::pair(&unpresentable).is_ok());
+        }
+        for presentable in [
+            certificate_on(&["a.test"], Nid::SECP384R1),
+            certificate_on(&["a.test"], Nid::SECP521R1),
+            rsa_certificate(&["a.test"]),
+        ] {
+            assert_eq!(Identity::read(&presentable).err(), None);
+        }
     }
 
     /// Authorities are each one certificate or more, read together; the first that is not

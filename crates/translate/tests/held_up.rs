@@ -7,8 +7,9 @@
     reason = "a test's own objects that do not read are a broken test"
 )]
 
-use edgerush_certificates::Identity;
-use edgerush_certificates::testing::certificate;
+use boring::nid::Nid;
+use edgerush_certificates::testing::{certificate, certificate_on};
+use edgerush_certificates::{Identity, testing};
 use edgerush_config::{Certificate, compile};
 use edgerush_translate::{Cluster, Plane, Translation, translate};
 use k8s_openapi::api::core::v1::Secret;
@@ -57,7 +58,12 @@ spec:
 }
 
 /// `cluster` translated, once the data plane takes its config and `blog/other` is served in
-/// it: that of a data plane of these more settings.
+/// it.
+fn taken(cluster: &Cluster) -> Translation {
+    taken_with(cluster, "")
+}
+
+/// The same, for a data plane of these more settings.
 fn taken_with(cluster: &Cluster, more: &str) -> Translation {
     let plane: Plane = serde_saphyr::from_str(&format!(
         "gateway: edge/web
@@ -130,6 +136,35 @@ spec:
         ))
         .unwrap(),
     );
+}
+
+/// A Secret whose certificate TLS cannot present, though it and its key are a pair, is said
+/// of the listener that names it, and the listener beside it is served.
+#[test]
+fn a_certificate_tls_cannot_present_is_left_out_alone() {
+    let authority = testing::Authority::new("root").issue_authority("intermediate");
+    let p224 = certificate_on(&["shop.example.com"], Nid::SECP224R1);
+    for unpresentable in [authority, p224] {
+        let mut cluster = cluster();
+        cluster.secrets.push(secret("bad", &unpresentable));
+        cluster
+            .secrets
+            .push(secret("good", &certificate(&["good.example.com"])));
+        let bad = ("shop.example.com".to_owned(), "bad");
+        let good = ("good.example.com".to_owned(), "good");
+        listener_set(&mut cluster, "team", &[bad, good]);
+        let translation = taken(&cluster);
+        let certificates: Vec<&String> = translation.config.certificates.keys().collect();
+        assert_eq!(certificates, ["shop/good"]);
+        let said: Vec<String> = translation.report.iter().map(ToString::to_string).collect();
+        assert!(
+            said.iter().any(|said| said.starts_with(
+                "ListenerSet shop/team: listener l0: a certificate cannot be used: \
+                 Secret shop/bad cannot be used: TLS cannot present the certificate"
+            )),
+            "{said:?}"
+        );
+    }
 }
 
 /// A route the data plane would refuse is dropped by itself whatever each port's settings

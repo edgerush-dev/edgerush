@@ -166,7 +166,7 @@ impl Authority {
     /// A [`ReadError`] for one that cannot be read, or that cannot issue what its bundle
     /// trusts at `now`.
     pub fn read(written: &Written, kind: Kind, now: i64) -> Result<Self, ReadError> {
-        let identity = Identity::read(&edgerush_config::Certificate {
+        let identity = Identity::pair(&edgerush_config::Certificate {
             chain: written.certificate.clone(),
             key: written.key.clone(),
         })

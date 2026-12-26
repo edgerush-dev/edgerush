@@ -24,7 +24,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// a SPIFFE ID, or else a DNS name.
 #[must_use]
 pub fn certificate(names: &[&str]) -> Certificate {
-    let key = key();
+    certificate_on(names, Nid::X9_62_PRIME256V1)
+}
+
+/// The same, its key on the curve `curve`: for tests of one TLS cannot present.
+#[must_use]
+pub fn certificate_on(names: &[&str], curve: Nid) -> Certificate {
+    let key = key_on(curve);
     let subject = subject(names.first().copied().unwrap_or("none"));
     let mut builder = builder(&subject, &subject, &key);
     alternatives(&mut builder, names, None);
@@ -146,7 +152,11 @@ impl Authority {
 }
 
 fn key() -> PKey<Private> {
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    key_on(Nid::X9_62_PRIME256V1)
+}
+
+fn key_on(curve: Nid) -> PKey<Private> {
+    let group = EcGroup::from_curve_name(curve).unwrap();
     PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
 }
 
