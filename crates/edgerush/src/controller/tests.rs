@@ -3198,3 +3198,89 @@ async fn two_servers_are_told_to_stop_before_either_is_waited_for() {
         .expect("not stopped");
     assert_eq!(ended, (None, Some("only")));
 }
+
+/// Told to stop, a leader gives up the Lease as its last write to it, for another replica to
+/// lead at once (02 §3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_told_to_stop_gives_up_the_lease() {
+    let fake = Fake::start_by_method(&["127.0.0.1"], |_, path| {
+        if path.contains("/leases/edgerush") {
+            return answer(
+                200,
+                r#"{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"edgerush","namespace":"edge","resourceVersion":"2"},"spec":{"holderIdentity":"control-0"}}"#,
+            );
+        }
+        cluster_answer(path)
+    })
+    .await;
+    let client = |name: &str| fake.client(&token(name, "secret"), Timing::default());
+    let plane: Plane = serde_saphyr::from_str(&plane()).unwrap();
+    let options = Options {
+        settings: Settings::File(PathBuf::new()),
+        scope: WatchScope::Parts(vec![Scope::Cluster]),
+        write_config: None,
+        stream: None,
+        leader: Some(("edge".to_owned(), "edgerush".to_owned())),
+        webhook: None,
+        metrics: None,
+        health: None,
+        peers: None,
+    };
+    let elector = Elector {
+        api: client("stop-lease"),
+        reports: client("stop-reports"),
+        pod: OwnPod {
+            name: "control-0".to_owned(),
+            uid: "uid-0".to_owned(),
+        },
+        identity: "control-0".to_owned(),
+        timing: lease::Timing::default(),
+    };
+    let lines: Rc<RefCell<Vec<String>>> = Rc::default();
+    let (heard, said) = (Rc::clone(&lines), Rc::clone(&lines));
+    let stop = async move {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !said
+                .borrow()
+                .iter()
+                .any(|line| line == "leading, by Lease edge/edgerush")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("never led");
+        Ok(())
+    };
+    tokio::task::LocalSet::new()
+        .run_until(control_until(
+            client("stop"),
+            options,
+            Source::Fixed(plane),
+            Listeners {
+                stream: None,
+                webhook: None,
+                metrics: None,
+                health: None,
+                peers: None,
+            },
+            Some(elector),
+            stop,
+            move |line| heard.borrow_mut().push(line.to_owned()),
+        ))
+        .await
+        .unwrap();
+    let holders: Vec<String> = fake
+        .seen()
+        .iter()
+        .filter(|seen| seen.method == "PUT" && seen.path.contains("/leases/"))
+        .map(|seen| {
+            let written: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
+            written["spec"]["holderIdentity"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(holders, ["control-0", ""], "{:?}", lines.borrow());
+}

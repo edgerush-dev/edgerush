@@ -1180,6 +1180,8 @@ async fn control_until(
     let say: Rc<dyn Fn(&str)> = Rc::new(say);
     let write_config = options.write_config;
     let mut electing = Vec::new();
+    // The election, told to stop once nothing this replica writes as the leader still runs.
+    let mut elected_by = None;
     // What each data plane this replica serves runs, as it says it (04 §6).
     let runs: Rc<RefCell<Runs>> = Rc::default();
     let (pods, running) = watch::channel(Pods::new());
@@ -1228,7 +1230,8 @@ async fn control_until(
             } else {
                 leads
             };
-            electing.push(tokio::task::spawn_local(async move {
+            let (stopping, stopped) = oneshot::channel::<()>();
+            let election = tokio::task::spawn_local(async move {
                 elect(
                     elector.api,
                     &namespace,
@@ -1238,9 +1241,13 @@ async fn control_until(
                     &elected_out,
                     sharing.then_some(&holding),
                     |error| telling(&format!("{failed}: {error}")),
+                    async {
+                        let _ = stopped.await;
+                    },
                 )
                 .await;
-            }));
+            });
+            elected_by = Some((stopping, election));
             let (mut told, telling) = (leading.clone(), Rc::clone(&say));
             electing.push(tokio::task::spawn_local(async move {
                 while told.changed().await.is_ok() {
@@ -1927,7 +1934,19 @@ async fn control_until(
         let _ = stopping.send(());
         let _ended = ended.await;
     }
-    for task in tasks.into_iter().chain(electing) {
+    // Whatever writes as the leader ends before the Lease is given up, as another may lead
+    // from then on (02 §3).
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
+        let _aborted = task.await;
+    }
+    if let Some((stopping, election)) = elected_by {
+        let _ = stopping.send(());
+        let _ended = election.await;
+    }
+    for task in electing {
         task.abort();
     }
     stopped

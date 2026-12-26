@@ -138,6 +138,22 @@ impl Election {
         }
     }
 
+    /// `current` given up at `wall`, for another replica to take at once, as client-go's
+    /// elector writes it: none where this replica does not hold it.
+    pub(crate) fn released(&self, current: &Lease, wall: Timestamp) -> Option<Lease> {
+        if holder(current).as_deref() != Some(self.me.as_str()) {
+            return None;
+        }
+        let mut released = current.clone();
+        let spec = released.spec.as_mut()?;
+        spec.holder_identity = Some(String::new());
+        // The least the API server takes.
+        spec.lease_duration_seconds = Some(1);
+        spec.acquire_time = Some(MicroTime(wall));
+        spec.renew_time = Some(MicroTime(wall));
+        Some(released)
+    }
+
     /// `written`, held by this replica, was written, sent at `sent`.
     pub(crate) fn written(&mut self, written: &Lease, sent: Instant) {
         let spec = written.spec.clone().unwrap_or_default();
@@ -186,8 +202,8 @@ fn seconds(duration: Duration) -> i32 {
     i32::try_from(duration.as_secs()).unwrap_or(i32::MAX)
 }
 
-/// Elects, through `api`, by Lease `name` in `namespace`, `me` among the replicas, for as
-/// long as it is polled: whether this one leads published on `leading`, with `holding`
+/// Elects, through `api`, by Lease `name` in `namespace`, `me` among the replicas, until
+/// `stop` is done: whether this one leads published on `leading`, with `holding`
 /// whom the Lease names as its holder as last read or written, none where it names none,
 /// and each failure to read or write the Lease handed to `failed`, the Lease tried again at
 /// the next try.
@@ -195,6 +211,11 @@ fn seconds(duration: Duration) -> i32 {
 /// Leading ends at the renew deadline by itself, whatever is waited on then: past
 /// [`Timing::duration`] another replica may lead. Each request is given half the deadline,
 /// as client-go's callers give it, so that one never answered leaves time for another.
+///
+/// Stopped, it gives up the Lease if this replica holds it, so that another leads at its
+/// next try and not after [`Timing::duration`], and ends once that is done, or has taken as
+/// long as a request may: `stop` is to be done only once whatever this replica writes as the
+/// leader has ended, as another may write from then on.
 #[allow(clippy::too_many_arguments)]
 pub async fn elect(
     api: ApiServer,
@@ -205,36 +226,66 @@ pub async fn elect(
     leading: &watch::Sender<bool>,
     holding: Option<&watch::Sender<Option<String>>>,
     failed: impl Fn(&ApiError),
+    stop: impl Future<Output = ()>,
 ) {
-    let api = api.answering_within(timing.renew_deadline / 2);
+    let most = timing.renew_deadline / 2;
+    let api = api.answering_within(most);
     let publish = |now: bool| {
         leading.send_if_modified(|leads| std::mem::replace(leads, now) != now);
     };
     let mut election = Election::new(me.to_owned(), namespace.to_owned(), name.to_owned(), timing);
-    let mut ticks = tokio::time::interval(timing.retry);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        let until = election.leads_until();
-        {
-            let mut trying = pin!(async {
-                ticks.tick().await;
-                try_once(&api, &mut election, holding, &failed).await;
-            });
-            let deadline = async {
-                match until {
-                    Some(until) => tokio::time::sleep_until(until).await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                () = &mut trying => {}
-                () = deadline => {
-                    publish(false);
-                    trying.await;
+    let electing = async {
+        let mut ticks = tokio::time::interval(timing.retry);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let until = election.leads_until();
+            {
+                let mut trying = pin!(async {
+                    ticks.tick().await;
+                    try_once(&api, &mut election, holding, &failed).await;
+                });
+                let deadline = async {
+                    match until {
+                        Some(until) => tokio::time::sleep_until(until).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    () = &mut trying => {}
+                    () = deadline => {
+                        publish(false);
+                        trying.await;
+                    }
                 }
             }
+            publish(election.leads(Instant::now()));
         }
-        publish(election.leads(Instant::now()));
+    };
+    tokio::select! {
+        () = electing => {}
+        () = stop => {}
+    }
+    publish(false);
+    let released = tokio::time::timeout(most, release(&api, &election)).await;
+    if let Err(error) = released.unwrap_or(Err(ApiError::TimedOut)) {
+        failed(&error);
+    }
+}
+
+/// Gives up the Lease, if it is `election`'s own replica's: read afresh, as a renewal under
+/// way when the election stopped may have been taken.
+async fn release(api: &ApiServer, election: &Election) -> Result<(), ApiError> {
+    let (namespace, name) = (&election.namespace, &election.name);
+    loop {
+        let current = api.object::<Lease>(namespace, name).await?;
+        let Some(released) = current.and_then(|current| election.released(&current, wall_clock()))
+        else {
+            return Ok(());
+        };
+        match api.replace(namespace, name, &released).await {
+            Err(error) if error.is_conflict() => {}
+            written => return written.map(|_lease| ()),
+        }
     }
 }
 
@@ -399,6 +450,31 @@ mod tests {
         assert_eq!(spec.lease_transitions, Some(4));
         assert_eq!(spec.acquire_time, Some(MicroTime(wall(29))));
         assert!(!election.leads(at(29)), "leads before it wrote the Lease");
+    }
+
+    #[test]
+    fn a_lease_given_up_is_its_holders_alone_to_give_and_anothers_at_once() {
+        let start = Instant::now();
+        let leader = election();
+        assert_eq!(leader.released(&lease("them", 0, "5"), wall(1)), None);
+        assert_eq!(leader.released(&lease("", 0, "5"), wall(1)), None);
+        let given = leader.released(&lease("me", 0, "5"), wall(1)).unwrap();
+        // As of the version read, and its transitions kept count of.
+        assert_eq!(given.metadata.resource_version.as_deref(), Some("5"));
+        let spec = given.spec.as_ref().unwrap();
+        assert_eq!(spec.holder_identity.as_deref(), Some(""));
+        assert_eq!(spec.lease_duration_seconds, Some(1));
+        assert_eq!(spec.lease_transitions, Some(3));
+        let mut next = Election {
+            me: "next".to_owned(),
+            ..election()
+        };
+        assert_eq!(
+            next.act(Some(&lease("me", 0, "4")), start, wall(0)),
+            Act::Wait
+        );
+        let taken = next.act(Some(&given), start, wall(1));
+        assert_eq!(holder(&taken).as_deref(), Some("next"));
     }
 
     #[test]

@@ -45,7 +45,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinSet;
 
 /// The field manager the operator applies under, the value of the label it marks what it
@@ -252,16 +252,52 @@ impl Children {
 }
 
 /// Runs the operator through `api`, and `elector`, a client of its own for the Lease, so
-/// that its writes never wait behind the follows', as `settings` say: what it does and what
-/// fails said to `say`. Runs for as long as it is polled. For a `LocalSet`.
+/// that its writes never wait behind the follows', as `settings` say, until `stop` is done:
+/// what it does and what fails said to `say`. Stopped, it gives up at once whatever it was
+/// doing, and only then the Lease, if it holds it. For a `LocalSet`.
 pub async fn operate(
     api: ApiServer,
     elector: ApiServer,
     settings: Settings,
+    stop: impl Future<Output = ()>,
     say: impl Fn(&str) + 'static,
 ) {
-    let api = Rc::new(api);
     let say: Rc<dyn Fn(&str)> = Rc::new(say);
+    let (leading_out, leading) = watch::channel(false);
+    let (stopping, stopped) = oneshot::channel::<()>();
+    let electing = elect(
+        elector,
+        &settings.namespace,
+        &settings.lease,
+        &settings.identity,
+        settings.timing,
+        &leading_out,
+        None,
+        |error| say(&format!("lease {}: {error}", settings.lease)),
+        async {
+            let _ = stopped.await;
+        },
+    );
+    let stepping = async {
+        // Dropped as `stop` is done, at whatever it waits on, before the Lease is given up.
+        tokio::select! {
+            () = stepped(api, &settings, leading, Rc::clone(&say)) => {}
+            () = stop => {}
+        }
+        let _ended = stopping.send(());
+    };
+    tokio::join!(electing, stepping);
+}
+
+/// [`operate`] but for the election: follows what it makes objects of, and steps while this
+/// replica leads, as `leading` says. Runs for as long as it is polled.
+async fn stepped(
+    api: ApiServer,
+    settings: &Settings,
+    mut leading: watch::Receiver<bool>,
+    say: Rc<dyn Fn(&str)>,
+) {
+    let api = Rc::new(api);
     let changed = Rc::new(Notify::new());
     let mut tasks = JoinSet::new();
     let made = BTreeMap::from([(MANAGED_BY_LABEL.to_owned(), MANAGED_BY.to_owned())]);
@@ -301,22 +337,7 @@ pub async fn operate(
         ),
         gateways: WhileServed::start(GatewayKind::Gateway, &mut tasks, &api, &changed, &say),
     };
-    let (leading_out, mut leading) = watch::channel(false);
     {
-        let (failing, settings) = (Rc::clone(&say), settings.clone());
-        tasks.spawn_local(async move {
-            elect(
-                elector,
-                &settings.namespace,
-                &settings.lease,
-                &settings.identity,
-                settings.timing,
-                &leading_out,
-                None,
-                |error| failing(&format!("lease {}: {error}", settings.lease)),
-            )
-            .await;
-        });
         let (mut told, notify) = (leading.clone(), Rc::clone(&changed));
         tasks.spawn_local(async move {
             while told.changed().await.is_ok() {

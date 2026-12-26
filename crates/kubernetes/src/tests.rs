@@ -1627,6 +1627,7 @@ async fn a_replica_makes_the_lease_leads_renews_and_stops_when_it_cannot() {
             &leading,
             Some(&holding),
             |_| {},
+            std::future::pending(),
         )
         .await;
     });
@@ -1690,6 +1691,7 @@ fn electing(
             &leading,
             None,
             |_| {},
+            std::future::pending(),
         )
         .await;
     });
@@ -1790,6 +1792,115 @@ async fn a_lease_request_never_answered_is_given_up_in_time_to_renew() {
         _ = leads.wait_for(|leads| !*leads) => panic!("lost the lead to one hung read"),
     }
     electing.abort();
+}
+
+/// Runs an election against `fake` until it leads, then stops it: how long it took to end,
+/// and what it failed at.
+async fn stopped_leading(fake: &Fake, name: &str) -> (Duration, Vec<ApiError>) {
+    let api = fake.client(&token(name, "secret"), Timing::default());
+    let timing = crate::lease::Timing {
+        duration: Duration::from_secs(6),
+        renew_deadline: Duration::from_secs(2),
+        retry: Duration::from_secs(60),
+    };
+    let (leading, mut leads) = watch::channel(false);
+    let failures = std::sync::Mutex::new(Vec::new());
+    let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
+    let electing = crate::lease::elect(
+        api,
+        "edge",
+        "edgerush",
+        "me",
+        timing,
+        &leading,
+        None,
+        |error| failures.lock().unwrap().push(error.clone()),
+        async {
+            let _ = stopped.await;
+        },
+    );
+    let (ended, told) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            async {
+                electing.await;
+                Instant::now()
+            },
+            async {
+                leads.wait_for(|leads| *leads).await.unwrap();
+                stopping.send(()).unwrap();
+                Instant::now()
+            }
+        )
+    })
+    .await
+    .expect("never ended");
+    assert!(!*leading.borrow(), "leads on, stopped");
+    (ended.duration_since(told), failures.into_inner().unwrap())
+}
+
+/// Stopped, a leader gives up the Lease, for another to take at once; written over
+/// meanwhile, it reads it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_stopped_gives_up_the_lease() {
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fake = Fake::start_by_method(&["127.0.0.1"], move |method, _| match method {
+        // The first renews; the second, giving it up, is refused.
+        "PUT" if writes.fetch_add(1, Ordering::SeqCst) == 1 => {
+            answer(409, r#"{"kind":"Status","code":409,"message":"modified"}"#)
+        }
+        _ => answer(200, &held_by_me()),
+    })
+    .await;
+    let (_, failures) = stopped_leading(&fake, "lease-given-up").await;
+    assert_eq!(failures, []);
+    let holders: Vec<Option<String>> = fake
+        .seen()
+        .iter()
+        .filter(|seen| seen.method == "PUT")
+        .map(|seen| {
+            let written: Lease = serde_json::from_str(&seen.body).unwrap();
+            written.spec.unwrap().holder_identity
+        })
+        .collect();
+    let holders: Vec<&str> = holders.iter().flatten().map(String::as_str).collect();
+    assert_eq!(holders, ["me", "", ""]);
+}
+
+/// Stopped with the Lease another's by then, a replica leaves it be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_stopped_leaves_anothers_lease_alone() {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fake = Fake::start_by_method(&["127.0.0.1"], move |method, _| match method {
+        "GET" if reads.fetch_add(1, Ordering::SeqCst) > 0 => {
+            answer(200, &serde_json::to_string(&lease("them", "3")).unwrap())
+        }
+        _ => answer(200, &held_by_me()),
+    })
+    .await;
+    let (_, failures) = stopped_leading(&fake, "lease-anothers").await;
+    assert_eq!(failures, []);
+    assert_eq!(
+        fake.seen()
+            .iter()
+            .filter(|seen| seen.method == "PUT")
+            .count(),
+        1
+    );
+}
+
+/// An API server that no longer answers does not hold up the stop past what a request is
+/// given: the Lease then runs out by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_that_cannot_be_given_up_holds_up_the_stop_no_longer_than_a_request() {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fake = Fake::start_by_method(&["127.0.0.1"], move |method, _| match method {
+        "GET" if reads.fetch_add(1, Ordering::SeqCst) > 0 => silence(),
+        _ => answer(200, &held_by_me()),
+    })
+    .await;
+    let (took, failures) = stopped_leading(&fake, "lease-kept").await;
+    assert_eq!(failures, [ApiError::TimedOut]);
+    assert!(took < Duration::from_secs(3), "took {took:?}");
 }
 
 /// What a leader does is given up as it stops leading, at whatever it waits on, and as the

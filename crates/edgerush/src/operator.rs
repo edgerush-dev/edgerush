@@ -131,12 +131,13 @@ pub(crate) fn command(
         retry: Retry::default(),
     };
     let stopped = tokio::task::LocalSet::new().block_on(&runtime, async move {
-        tokio::select! {
-            () = operate(api, elector, settings, |line: &str| {
-                let _nobody_reads = writeln!(io::stderr(), "{line}");
-            }) => Ok(()),
-            stopped = told_to_stop() => stopped,
-        }
+        let mut stopped = Ok(());
+        let stop = async { stopped = told_to_stop().await };
+        operate(api, elector, settings, stop, |line: &str| {
+            let _nobody_reads = writeln!(io::stderr(), "{line}");
+        })
+        .await;
+        stopped
     });
     match stopped {
         Ok(()) => 0,
