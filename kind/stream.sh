@@ -77,8 +77,9 @@
 #   - requests without pause to the Ingress and the HTTPRoute, through the control plane
 #     stopped and back, are every one answered 200;
 #   - with the control plane gone, the data plane serves on;
-#   - a data plane started while it is gone waits for its first config, serving nothing,
-#     and serves once the control plane is back;
+#   - a data plane started while it is gone waits for its first config, serving nothing and
+#     not Ready, the one it would replace serving on, and serves once the control plane is
+#     back;
 #   - the webhook turned on and registered by the operator, an Ingress of the class that
 #     would be left out is refused,
 #     with why, one that would not is admitted, and one of another class, however it is.
@@ -1450,11 +1451,11 @@ control() { k -n edge get pod -l "$CONTROL" --sort-by=.metadata.creationTimestam
 
 own=$(k -n edge get pod -l "$PROXY" -o jsonpath='{.items[0].status.podIP}')
 [ -n "$own" ] || fail "the data plane has no pod address"
-refused "$own" "one of the data plane's own"
+refused "$own" "one of the pod's own"
 pass "an EndpointSlice pointed at the data plane's own pod is not sent to, and that is said"
 peer=$(control)
 [ -n "$peer" ] || fail "the control plane has no pod address"
-refused "$peer" "one of the gateway's own pods"
+refused "$peer" "one of the gateway's own"
 pass "nor one pointed at a control-plane pod, named on the stream"
 
 # Two backend pods, by an EndpointSlice written by hand: the first hinted for zone-a, the
@@ -1557,7 +1558,7 @@ for _ in $(seq 1 150); do
 done
 newest=$(control)
 [ -n "$newest" ] && [ "$newest" != "$peer" ] || fail "no new control-plane pod took the deleted one's place"
-refused "$newest" "one of the gateway's own pods"
+refused "$newest" "one of the gateway's own"
 pass "a control-plane pod made since is not sent to either, named on the stream as it changed"
 
 echo "== an outage of the control plane"
@@ -1613,15 +1614,30 @@ said deploy/edgerush-proxy-web "dialled again in" 30 || fail "the data plane nev
 answers other.example 200 5 || fail "with the control plane gone, $(status other.example)"
 pass "with the control plane gone, the data plane serves on"
 
+# A pod is Ready once its first config serves (05 §5), so the rollout stalls on the new one,
+# the old one kept.
+old=$(pod)
 k -n edge rollout restart deploy/edgerush-proxy-web >/dev/null
-k -n edge rollout status deploy/edgerush-proxy-web --timeout=120s >/dev/null
-pod=$(pod)
+pod=
+for _ in $(seq 1 300); do
+    pod=$(k -n edge get pod -l "$PROXY" --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}')
+    [ -n "$pod" ] && [ "$pod" != "$old" ] && break
+    sleep 0.2
+done
+[ -n "$pod" ] && [ "$pod" != "$old" ] || fail "the restart made no new data-plane pod"
 said "$pod" "waiting for the first config from the control plane" 30 ||
     fail "a data plane started without its control plane did not say it waits"
 said "$pod" "dialled again in" 30 || fail "it never said why it cannot dial"
-k -n edge logs "$pod" | grep " is on " >/dev/null &&
+k -n edge logs "$pod" | grep 'listener ".*" is on ' >/dev/null &&
     fail "it bound a listener before its first config"
-pass "a data plane started while it is gone waits, serving nothing"
+# Whether pod $1 is Ready: True or False.
+ready() { k -n edge get pod "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'; }
+# Longer than its probe takes to be asked, every 2 s.
+sleep 5
+[ "$(ready "$pod")" = False ] || fail "with no config, the new pod's Ready is '$(ready "$pod")'"
+[ "$(ready "$old")" = True ] || fail "the pod it would replace is not kept: its Ready is '$(ready "$old")'"
+answers other.example 200 5 || fail "with the rollout stalled, $(status other.example)"
+pass "a data plane started while it is gone waits, serving nothing and not Ready, and the one it would replace serves on"
 
 # The operator back puts the control plane's replicas back.
 operator_start
@@ -1629,9 +1645,13 @@ k -n edge rollout status deploy/edgerush-controller-edge --timeout=120s >/dev/nu
 # Its waits are drawn below a bound that doubles up to 30 s.
 said "$pod" "config from the control plane runs" 45 ||
     fail "it never ran a config once the control plane was back"
+k -n edge rollout status deploy/edgerush-proxy-web --timeout=120s >/dev/null ||
+    fail "the rollout never finished once the control plane was back"
+# The old one gone, so that it is the new one that is reached.
+[ "$(pod)" = "$pod" ] || fail "the new pod is not the one left: $(pod)"
 forward
 answers other.example 200 30 || fail "once the control plane is back, $(status other.example)"
-pass "once the control plane is back, it serves"
+pass "once the control plane is back, it serves, and the rollout finishes"
 
 echo "== the admission webhook"
 # Turned on, the controller serves it and the operator registers it, once the control
