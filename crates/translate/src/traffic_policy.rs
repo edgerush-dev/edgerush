@@ -14,9 +14,10 @@
 //! its Services all the same, as a RoutePolicy does: its status says why.
 
 use crate::auth::full_elsewhere;
+use crate::cluster::Indexed;
 use crate::http_route::milliseconds;
 use crate::status::{Condition, TrafficPolicyStatus};
-use crate::{Cluster, Finding, Object, Problem, namespace};
+use crate::{Finding, Object, Problem, namespace};
 use edgerush_config::{
     Config, ConsistentHash, Endpoints, HashKey, SessionPersistence, session_persistence_problems,
 };
@@ -267,7 +268,7 @@ impl TrafficPolicies {
     /// Every TrafficPolicy of `cluster`, judged, oldest first, then by namespace and name:
     /// what each states and which Services it holds, their status said of `ancestors`, the
     /// data plane's Gateway and its IngressClass, those of the two it has.
-    pub(crate) fn of(cluster: &Cluster, ancestors: Vec<Object>) -> Self {
+    pub(crate) fn of(cluster: &Indexed<'_>, ancestors: Vec<Object>) -> Self {
         let mut policies: Vec<&TrafficPolicy> = cluster.traffic_policies.iter().collect();
         policies.sort_by_key(|policy| {
             let metadata = &policy.metadata;
@@ -291,10 +292,10 @@ impl TrafficPolicies {
                 .map(|target| {
                     let is_service = target.group.is_empty() && target.kind == "Service";
                     let there = is_service
-                        && cluster.services.iter().any(|service| {
-                            service.metadata.name.as_deref() == Some(target.name.as_str())
-                                && namespace(&service.metadata) == object.namespace
-                        });
+                        && cluster
+                            .service
+                            .get(&object.namespace, &target.name)
+                            .is_some();
                     let came_to = if there {
                         let holding = all
                             .holding

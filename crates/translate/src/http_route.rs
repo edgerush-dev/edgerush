@@ -9,11 +9,12 @@
 
 use crate::auth::Auth;
 use crate::backend_tls::Policies;
+use crate::cluster::Indexed;
 use crate::gateway::{GatewayOutcome, ListenerOutcome};
 use crate::protection::Unprotected;
 use crate::rate_limits::{Place, RateLimits};
 use crate::route_policy::RoutePolicies;
-use crate::{Calls, Cluster, Object, Plane, RefProblem, RefReason, backend_upstream, namespace};
+use crate::{Calls, Object, Plane, RefProblem, RefReason, backend_upstream, namespace};
 use edgerush_config::{
     Backend, BackendFilter, Cors, Filter, Forward, Fraction, Header, HeaderChanges, Hostname,
     Match, Mirror, PathChange, PathMatch, Query, Redirect, Retry, Route, Rule, Scheme, Timeouts,
@@ -237,7 +238,7 @@ impl<'a> Routed<'a> {
 pub(crate) fn attached(
     mut routes: Vec<Routed<'_>>,
     gateway: &GatewayOutcome,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
 ) -> Vec<RouteOutcome> {
     routes.sort_by_key(|route| {
         let metadata = route.metadata;
@@ -318,7 +319,7 @@ fn attach(
     parent: &ParentRef<'_>,
     kind: &Parent<'_>,
     gateway: &GatewayOutcome,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
 ) -> Result<Vec<Attachment>, NotAttached> {
     let accepted = |listener: &&ListenerOutcome| listener.accepted();
     // The direct parent's listeners alone: a route naming the Gateway attaches to its own,
@@ -556,15 +557,22 @@ fn described(route: &str) -> String {
     }
 }
 
+/// The API whose objects a config route is made from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Api {
+    Ingress,
+    Gateway,
+}
+
 /// Which API a config route is of, by its name.
-fn api(route: &Route) -> Option<&'static str> {
+fn api(route: &Route) -> Option<Api> {
     if route.name.starts_with("ingress/") {
-        Some("Ingress")
+        Some(Api::Ingress)
     } else if ["gateway/", "listenerset/", "httproute/", "grpcroute/"]
         .iter()
         .any(|prefix| route.name.starts_with(prefix))
     {
-        Some("Gateway API")
+        Some(Api::Gateway)
     } else {
         None
     }
@@ -574,38 +582,78 @@ fn api(route: &Route) -> Option<&'static str> {
 /// router ranks the two together: on a listener they share. Each taking is said once,
 /// though an object's config routes on several listeners may each take it.
 pub(crate) fn taken(routes: &[Route]) -> Vec<Taken> {
+    let apis: Vec<_> = routes.iter().map(api).collect();
+    if ![Api::Ingress, Api::Gateway]
+        .iter()
+        .all(|api| apis.contains(&Some(*api)))
+    {
+        return Vec::new();
+    }
+    // The claims a host can be taken from, by listener and what they cover ([`covering`]), each
+    // a route's place and its hostname's: looked up by all that covers a host, as comparing
+    // every claim with every other grows as their square.
+    let mut claims = BTreeMap::<(&str, Option<&str>), Vec<_>>::new();
+    for (at, from) in routes.iter().enumerate() {
+        for listener in &from.listeners {
+            for (nth, theirs) in from.hostnames.iter().enumerate() {
+                let suffix = wildcard(&theirs.name);
+                if !theirs.falls_through && (suffix.is_some() || theirs.name == "*") {
+                    claims
+                        .entry((listener, suffix))
+                        .or_default()
+                        .push((at, nth));
+                }
+            }
+        }
+    }
     let mut found = Vec::new();
     let mut said = BTreeSet::new();
-    for by in routes {
-        for from in routes {
-            if api(by).is_none() || api(from).is_none() || api(by) == api(from) {
-                continue;
-            }
-            if !by
-                .listeners
-                .iter()
-                .any(|listener| from.listeners.contains(listener))
-            {
-                continue;
-            }
-            for hostname in &by.hostnames {
-                for theirs in from.hostnames.iter().filter(|theirs| !theirs.falls_through) {
-                    if takes(hostname, theirs) {
-                        let taken = Taken {
-                            by: by.name.clone(),
-                            hostname: hostname.name.clone(),
-                            from: from.name.clone(),
-                            from_hostname: theirs.name.clone(),
-                        };
-                        if said.insert(taken.to_string()) {
-                            found.push(taken);
+    for (by, by_api) in routes.iter().zip(&apis) {
+        if by_api.is_none() {
+            continue;
+        }
+        // Each claim it takes a host from: the route, which of `by`'s hostnames takes it,
+        // and which of the route's it is taken from, in that order.
+        let mut takings = BTreeSet::new();
+        for (ours, hostname) in by.hostnames.iter().enumerate() {
+            for suffix in covering(&hostname.name) {
+                for listener in &by.listeners {
+                    let key = (listener.as_str(), suffix);
+                    for &(at, nth) in claims.get(&key).into_iter().flatten() {
+                        if apis[at].is_some() && apis[at] != *by_api {
+                            takings.insert((at, ours, nth));
                         }
                     }
                 }
             }
         }
+        for (at, ours, nth) in takings {
+            let (hostname, from) = (&by.hostnames[ours], &routes[at]);
+            let theirs = &from.hostnames[nth];
+            if takes(hostname, theirs) {
+                let taken = Taken {
+                    by: by.name.clone(),
+                    hostname: hostname.name.clone(),
+                    from: from.name.clone(),
+                    from_hostname: theirs.name.clone(),
+                };
+                if said.insert(taken.to_string()) {
+                    found.push(taken);
+                }
+            }
+        }
     }
     found
+}
+
+/// What the claims that can take in the hosts `name` claims cover: every host, none here, and
+/// the suffix of each wildcard it lies under. Which of them do, [`takes`] says.
+fn covering(name: &str) -> impl Iterator<Item = Option<&str>> {
+    let name = wildcard(name).unwrap_or(name);
+    let suffixes = name
+        .match_indices('.')
+        .map(|(dot, _)| Some(&name[dot + 1..]));
+    std::iter::once(None).chain(suffixes)
 }
 
 /// Whether the claim `ours` takes hosts from the claim `theirs`: `theirs` covers every host
@@ -660,7 +708,7 @@ pub(crate) fn translated(
     outcome: &RouteOutcome,
     gateway: &GatewayOutcome,
     plane: &Plane,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     policies: &Policies<'_>,
     unprotected: &Unprotected,
     rate_limits: &RateLimits,
@@ -1323,7 +1371,7 @@ pub(crate) fn filtered<'a>(
     written: impl Iterator<Item = Result<Written<'a>, String>>,
     route: (&str, &str),
     plane: &Plane,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     policies: &Policies<'_>,
     unprotected: &Unprotected,
     upstreams: &mut BTreeMap<String, Upstream>,
@@ -1600,7 +1648,7 @@ pub(crate) fn backends<'a>(
     written: impl Iterator<Item = (i32, Reference<'a>)>,
     route: (&str, &str),
     plane: &Plane,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     policies: &Policies<'_>,
     unprotected: &Unprotected,
     (upstreams, invalid): (&mut BTreeMap<String, Upstream>, &mut Vec<RefProblem>),
@@ -1682,7 +1730,7 @@ fn backend(
     written: &Reference<'_>,
     (route_kind, route_namespace): (&str, &str),
     plane: &Plane,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     policies: &Policies<'_>,
     unprotected: &Unprotected,
 ) -> Result<(String, Upstream), RefProblem> {
@@ -1712,7 +1760,7 @@ pub(crate) fn service_backend(
     (from_group, route_kind, route_namespace): (&str, &str, &str),
     calls: Calls,
     plane: &Plane,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     policies: &Policies<'_>,
     unprotected: &Unprotected,
 ) -> Result<(String, Upstream), RefProblem> {
@@ -1783,7 +1831,7 @@ pub(crate) fn service_backend(
 /// namespace the control plane does not watch, where no grant can be seen, said as such
 /// rather than as no grant there (04 §9).
 pub(crate) fn reachable(
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     (from_kind, from): (&str, &str),
     (kind, namespace, name): (&str, &str, &str),
 ) -> Result<(), String> {
@@ -1792,7 +1840,7 @@ pub(crate) fn reachable(
 
 /// [`reachable`], for an object of `from_group`'s kind `from_kind`.
 fn reachable_from(
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     (from_group, from_kind, from): (&str, &str, &str),
     (kind, namespace, name): (&str, &str, &str),
 ) -> Result<(), String> {
@@ -1828,31 +1876,30 @@ fn reachable_from(
 /// `from` names them and whose `to` names that object, or every object of its kind there.
 /// Entries of each list are either-or, as the spec has it.
 fn granted(
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     (from_group, from_kind, from): (&str, &str, &str),
     (kind, namespace, name): (&str, &str, &str),
 ) -> bool {
-    cluster
-        .reference_grants
-        .iter()
-        .filter(|grant| grant.metadata.namespace.as_deref() == Some(namespace))
-        .any(|grant| {
-            grant.spec.from.iter().any(|theirs| {
-                theirs.group == from_group && theirs.kind == from_kind && theirs.namespace == from
-            }) && grant.spec.to.iter().any(|ours| {
-                ours.group.is_empty()
-                    && ours.kind == kind
-                    && ours.name.as_deref().is_none_or(|theirs| theirs == name)
-            })
+    cluster.grants(namespace).iter().any(|grant| {
+        grant.spec.from.iter().any(|theirs| {
+            theirs.group == from_group && theirs.kind == from_kind && theirs.namespace == from
+        }) && grant.spec.to.iter().any(|ours| {
+            ours.group.is_empty()
+                && ours.kind == kind
+                && ours.name.as_deref().is_none_or(|theirs| theirs == name)
         })
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{claim, intersection, milliseconds, spelt, taken, takes, with_preflights, within};
+    use super::{
+        Taken, api, claim, intersection, milliseconds, spelt, taken, takes, with_preflights, within,
+    };
     use edgerush_config::{
         Hostname, Match, PathMatch, Route, ValueMatch, ValuePredicate, Wildcard,
     };
+    use proptest::prelude::*;
 
     #[test]
     fn durations_are_read_as_gep_2257_has_them() {
@@ -2030,6 +2077,80 @@ mod tests {
             ]),
             Vec::<String>::new()
         );
+    }
+
+    /// [`taken`], plainly: every claim compared with every other.
+    fn taken_plainly(routes: &[Route]) -> Vec<Taken> {
+        let mut found: Vec<Taken> = Vec::new();
+        for by in routes {
+            for from in routes {
+                let shared = by.listeners.iter().any(|on| from.listeners.contains(on));
+                let (Some(ours), Some(theirs)) = (api(by), api(from)) else {
+                    continue;
+                };
+                if ours == theirs || !shared {
+                    continue;
+                }
+                for hostname in &by.hostnames {
+                    for theirs in from.hostnames.iter().filter(|theirs| !theirs.falls_through) {
+                        let taken = Taken {
+                            by: by.name.clone(),
+                            hostname: hostname.name.clone(),
+                            from: from.name.clone(),
+                            from_hostname: theirs.name.clone(),
+                        };
+                        let said = found.iter().any(|f| f.to_string() == taken.to_string());
+                        if takes(hostname, theirs) && !said {
+                            found.push(taken);
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// A route of either API, or of neither, on some of two listeners, of hostnames close
+    /// enough to take from each other.
+    fn any_route() -> impl Strategy<Value = Route> {
+        let hostname = (
+            prop::sample::select(vec![
+                "*", "*.b", "*.a.b", "*.a.a.b", "b", "a.b", "a.a.b", "a.a.a.b", "xb", "x.xb",
+                "*.xb", ".b", "a.", "*.",
+            ]),
+            prop::option::of(prop::sample::select(vec![
+                Wildcard::OneLabel,
+                Wildcard::AnyLabels,
+            ])),
+            any::<bool>(),
+        )
+            .prop_map(|(name, wildcard, falls_through)| Hostname {
+                name: name.to_owned(),
+                wildcard,
+                falls_through,
+            });
+        (
+            prop::sample::select(vec!["ingress", "httproute", "gateway", "other"]),
+            0..3u8,
+            prop::sample::subsequence(vec!["port-80", "port-443"], 0..=2),
+            prop::collection::vec(hostname, 0..4),
+        )
+            .prop_map(|(kind, name, listeners, hostnames)| Route {
+                name: format!("{kind}/shop/{name}/x"),
+                listeners: listeners.into_iter().map(str::to_owned).collect(),
+                hostnames,
+                rules: Vec::new(),
+                rate_limits: Vec::new(),
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn hosts_are_taken_as_comparing_every_claim_with_every_other_has_it(
+            routes in prop::collection::vec(any_route(), 0..8),
+        ) {
+            prop_assert_eq!(taken(&routes), taken_plainly(&routes));
+        }
     }
 
     /// An origin is written into the config as a browser writes one: lower case, and

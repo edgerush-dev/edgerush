@@ -14,13 +14,14 @@
 //! their backends sent them, and its status says why.
 
 use crate::auth::{Key, full_elsewhere, key, reached};
+use crate::cluster::Indexed;
 use crate::gateway::GatewayOutcome;
 use crate::http_route::RouteOutcome;
 use crate::rate_limits::{
     GATEWAY_GROUP, INGRESS_GROUP, Place, RateLimits, Target, not_there, sections_of,
 };
 use crate::status::{Condition, GatewayStatus, RoutePolicyStatus, RouteStatus};
-use crate::{Cluster, Finding, Object, Problem, namespace};
+use crate::{Finding, Object, Problem, namespace};
 use edgerush_config::Compression;
 use edgerush_planes::route_policy::{RoutePolicy, RoutePolicyCompression, RoutePolicySpec};
 use std::cell::RefCell;
@@ -123,7 +124,7 @@ impl RoutePolicies {
     /// reaches, as [`reached`] has them of `gateway`, `routes` and `claimed`. What keeps one
     /// from applying is said in `report`.
     pub(crate) fn of(
-        cluster: &Cluster,
+        cluster: &Indexed<'_>,
         gateway: Option<&GatewayOutcome>,
         routes: &[&RouteOutcome],
         claimed: &[Object],

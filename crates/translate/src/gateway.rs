@@ -4,10 +4,10 @@
 //! routes each takes: of which kinds, from which namespaces. The ports its accepted
 //! listeners state are what the data plane binds.
 
+use crate::cluster::Indexed;
 use crate::http_route::reachable;
 use crate::{
-    Cluster, Finding, GATEWAY_CONTROLLER, Object, Plane, Problem, RefProblem, RefReason,
-    secret_certificate,
+    Finding, GATEWAY_CONTROLLER, Object, Plane, Problem, RefProblem, RefReason, secret_certificate,
 };
 use edgerush_config::{ClientValidation, ClientValidationMode, Protocol};
 use edgerush_gateway_api::gateway::{
@@ -185,18 +185,14 @@ pub enum Namespaces {
 impl Namespaces {
     /// Whether a route in `namespace`, whose labels are as `cluster` has them, may attach.
     #[must_use]
-    pub fn allow(&self, namespace: &str, cluster: &Cluster) -> bool {
+    pub(crate) fn allow(&self, namespace: &str, cluster: &Indexed<'_>) -> bool {
         match self {
             Self::Same(own) => own == namespace,
             Self::All => true,
-            Self::Selector(selector) => cluster
-                .namespaces
-                .iter()
-                .find(|object| object.metadata.name.as_deref() == Some(namespace))
-                .is_some_and(|object| {
-                    let none = BTreeMap::new();
-                    selector.matches(object.metadata.labels.as_ref().unwrap_or(&none))
-                }),
+            Self::Selector(selector) => cluster.namespace(namespace).is_some_and(|object| {
+                let none = BTreeMap::new();
+                selector.matches(object.metadata.labels.as_ref().unwrap_or(&none))
+            }),
             Self::None => false,
         }
     }
@@ -541,7 +537,7 @@ pub struct Authorities {
 /// for it; then whether it is a ConfigMap (`InvalidCACertificateKind`), the Core, as a
 /// BackendTLSPolicy's CA certificates are (04 §2); then whether its `ca.crt` holds
 /// certificates the data plane can read (`InvalidCACertificateRef`).
-fn authorities(validation: &Validation, namespace: &str, cluster: &Cluster) -> Authorities {
+fn authorities(validation: &Validation, namespace: &str, cluster: &Indexed<'_>) -> Authorities {
     let mut authorities = Authorities::default();
     for (group, kind, name, in_namespace) in &validation.refs {
         let in_namespace = in_namespace.as_deref().unwrap_or(namespace);
@@ -578,7 +574,7 @@ fn authorities(validation: &Validation, namespace: &str, cluster: &Cluster) -> A
 /// controller's; `None`, unsaid, where it names none.
 pub(crate) fn outcome(
     plane: &Plane,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     report: &mut Vec<Finding>,
 ) -> Option<GatewayOutcome> {
     let named = plane.gateway.as_ref()?;
@@ -744,7 +740,7 @@ fn validated(
     written: &[Written],
     frontend: &Frontend,
     (gateway, namespace): (&Object, &str),
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     report: &mut Vec<Finding>,
 ) -> BTreeMap<u16, ClientValidation> {
     let mut resolved: BTreeMap<u16, (Authorities, ClientValidationMode)> = BTreeMap::new();
@@ -835,7 +831,7 @@ fn unnamed(reason: crate::RefReason) -> String {
 fn client_certificate(
     gateway: &Gateway,
     namespace: &str,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
 ) -> Option<Result<String, RefProblem>> {
     let reference = gateway
         .spec
@@ -883,7 +879,7 @@ fn certificates(
     listener: &mut ListenerOutcome,
     written: &GatewayListeners,
     (kind, stater_namespace): (&'static str, &str),
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
 ) {
     let mode = tls_mode(written);
     if mode != "Terminate" {
@@ -946,7 +942,7 @@ fn certificates(
 fn attached_sets(
     gateway: &Gateway,
     object: &Object,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     report: &mut Vec<Finding>,
 ) -> (Vec<SetOutcome>, Vec<Written>) {
     let mut naming: Vec<&ListenerSet> = cluster
@@ -1007,7 +1003,7 @@ fn attached_sets(
 
 /// Whether `gateway` takes ListenerSets of `namespace`, as its `allowedListeners` says: none
 /// where it says nothing, or `None` (GEP-1713).
-fn takes_sets_of(gateway: &Gateway, namespace: &str, cluster: &Cluster) -> bool {
+fn takes_sets_of(gateway: &Gateway, namespace: &str, cluster: &Indexed<'_>) -> bool {
     let Some(allowed) = &gateway.spec.allowed_listeners else {
         return false;
     };
@@ -1027,7 +1023,7 @@ fn takes_sets_of(gateway: &Gateway, namespace: &str, cluster: &Cluster) -> bool 
 /// Whether the Gateway's GatewayClass is there, names this controller and, where a
 /// ControlPlane's control plane translates it, carries the labels its class is made with;
 /// said where not.
-fn class_ours(gateway: &Gateway, cluster: &Cluster, report: &mut Vec<Finding>) -> bool {
+fn class_ours(gateway: &Gateway, cluster: &Indexed<'_>, report: &mut Vec<Finding>) -> bool {
     let name = &gateway.spec.gateway_class_name;
     let object = Object {
         kind: "GatewayClass",
@@ -1436,6 +1432,7 @@ mod tests {
     use super::{
         Frontend, GatewayListeners, ListenerOutcome, Namespaces, Requirement, Selector, Written,
     };
+    use crate::cluster::Indexed;
     use crate::{Cluster, Object};
     use k8s_openapi::serde_json;
 
@@ -1501,7 +1498,7 @@ mod tests {
                 ..Cluster::default()
             };
             let mut report = Vec::new();
-            let taken = super::class_ours(&gateway, &cluster, &mut report);
+            let taken = super::class_ours(&gateway, &Indexed::of(&cluster), &mut report);
             (
                 taken,
                 report
@@ -1693,7 +1690,8 @@ spec:
             let frontend = Frontend::of(&gateway_of(&format!(
                 "{{ frontend: {{ default: {{ validation: {{ caCertificateRefs: [{reference}] }} }} }} }}"
             )));
-            let authorities = super::authorities(frontend.on(443).unwrap(), "edge", &cluster);
+            let authorities =
+                super::authorities(frontend.on(443).unwrap(), "edge", &Indexed::of(&cluster));
             match (authorities.pem.as_slice(), authorities.problems.as_slice()) {
                 ([read], []) => Ok(read.clone()),
                 ([], [problem]) => Err(problem.reason),
@@ -1751,7 +1749,8 @@ spec:
              { group: \"\", kind: Secret, name: ca }, \
              { group: \"\", kind: ConfigMap, name: ca, namespace: certs }] } } } }",
         ));
-        let authorities = super::authorities(frontend.on(443).unwrap(), "edge", &cluster);
+        let authorities =
+            super::authorities(frontend.on(443).unwrap(), "edge", &Indexed::of(&cluster));
         assert_eq!(authorities.pem, [pem.clone(), pem]);
         let reasons: Vec<crate::RefReason> = authorities
             .problems
@@ -2258,18 +2257,18 @@ spec:
             ..Cluster::default()
         };
         let same = Namespaces::Same("edge".to_owned());
-        assert!(same.allow("edge", &cluster));
-        assert!(!same.allow("shop", &cluster));
-        assert!(Namespaces::All.allow("anywhere", &cluster));
-        assert!(!Namespaces::None.allow("edge", &cluster));
+        assert!(same.allow("edge", &Indexed::of(&cluster)));
+        assert!(!same.allow("shop", &Indexed::of(&cluster)));
+        assert!(Namespaces::All.allow("anywhere", &Indexed::of(&cluster)));
+        assert!(!Namespaces::None.allow("edge", &Indexed::of(&cluster)));
         let selected = Namespaces::Selector(Selector {
             labels: labels(&[("team", "shop")]),
             requirements: Vec::new(),
         });
-        assert!(selected.allow("shop", &cluster));
-        assert!(!selected.allow("blog", &cluster));
+        assert!(selected.allow("shop", &Indexed::of(&cluster)));
+        assert!(!selected.allow("blog", &Indexed::of(&cluster)));
         assert!(
-            !selected.allow("unseen", &cluster),
+            !selected.allow("unseen", &Indexed::of(&cluster)),
             "a namespace not seen has no labels to match"
         );
     }
@@ -2317,7 +2316,7 @@ spec: {{ gatewayClassName: edgerush, listeners: []{tls} }}
 "
             ))
             .unwrap();
-            super::client_certificate(&gateway, "shop", cluster)
+            super::client_certificate(&gateway, "shop", &Indexed::of(cluster))
                 .map(|came_to| came_to.map_err(|problem| problem.reason))
         };
         let reference = |reference: &str| {

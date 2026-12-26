@@ -8,6 +8,7 @@ use crate::gateway::{GatewayOutcome, ListenerOutcome, ListenerProblem};
 use crate::http_route::{NotAttached, ParentOutcome, RouteOutcome};
 use crate::{Finding, Object, Problem, RefProblem, RefReason};
 use edgerush_config::ClientValidationMode;
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// A condition, as status says it.
@@ -698,14 +699,15 @@ fn listener_conditions(listener: &ListenerOutcome) -> Vec<Condition> {
 /// What each route's status is to say for its parents that are the data plane's Gateway,
 /// as `report` says of it.
 pub(crate) fn routes(outcomes: &[RouteOutcome], report: &[Finding]) -> Vec<RouteStatus> {
+    let mut said_of: BTreeMap<&Object, Vec<&Problem>> = BTreeMap::new();
+    for finding in report {
+        let said = said_of.entry(&finding.object).or_default();
+        said.push(&finding.problem);
+    }
     outcomes
         .iter()
         .map(|outcome| {
-            let said: Vec<&Problem> = report
-                .iter()
-                .filter(|finding| finding.object == outcome.route)
-                .map(|finding| &finding.problem)
-                .collect();
+            let said = said_of.get(&outcome.route).map_or(&[][..], Vec::as_slice);
             RouteStatus {
                 route: outcome.route.clone(),
                 generation: outcome.generation,
@@ -718,7 +720,7 @@ pub(crate) fn routes(outcomes: &[RouteOutcome], report: &[Finding]) -> Vec<Route
                         name: parent.name.clone(),
                         section_name: parent.section_name.clone(),
                         port: parent.port,
-                        conditions: parent_conditions(parent, &said),
+                        conditions: parent_conditions(parent, said),
                     })
                     .collect(),
             }

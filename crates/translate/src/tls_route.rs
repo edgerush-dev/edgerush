@@ -5,10 +5,11 @@
 //! weights, an invalid backend's share closed, as the spec has it.
 
 use crate::backend_tls::Policies;
+use crate::cluster::Indexed;
 use crate::gateway::GatewayOutcome;
 use crate::http_route::{Reference, RouteOutcome, attachment_name, backends, claim};
 use crate::protection::Unprotected;
-use crate::{Cluster, Plane, RefProblem, namespace};
+use crate::{Plane, RefProblem, namespace};
 use edgerush_config::{Backend, TlsRoute, Upstream};
 use edgerush_gateway_api::tls_route::TLSRoute;
 use std::collections::BTreeMap;
@@ -33,7 +34,7 @@ pub(crate) fn translated(
     outcome: &RouteOutcome,
     gateway: &GatewayOutcome,
     plane: &Plane,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     policies: &Policies<'_>,
     unprotected: &Unprotected,
 ) -> Translated {

@@ -7,6 +7,7 @@
 
 use crate::auth::Auth;
 use crate::backend_tls::Policies;
+use crate::cluster::Indexed;
 use crate::gateway::GatewayOutcome;
 use crate::http_route::{
     Filtered, Reference, RouteOutcome, Translated, Written, answering, backends, config_routes,
@@ -16,7 +17,7 @@ use crate::http_route::{
 use crate::protection::Unprotected;
 use crate::rate_limits::RateLimits;
 use crate::route_policy::RoutePolicies;
-use crate::{Cluster, Plane, namespace};
+use crate::{Plane, namespace};
 use edgerush_config::{
     BackendFilter, Filter, Forward, GrpcMethod, Match, PathMatch, Rule, Upstream,
 };
@@ -39,7 +40,7 @@ pub(crate) fn translated(
     outcome: &RouteOutcome,
     gateway: &GatewayOutcome,
     plane: &Plane,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     policies: &Policies<'_>,
     unprotected: &Unprotected,
     rate_limits: &RateLimits,

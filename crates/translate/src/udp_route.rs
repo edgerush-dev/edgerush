@@ -8,10 +8,11 @@
 //! is.
 
 use crate::backend_tls::Policies;
+use crate::cluster::Indexed;
 use crate::gateway::GatewayOutcome;
 use crate::http_route::{Reference, RouteOutcome, attachment_name, backends};
 use crate::protection::Unprotected;
-use crate::{Cluster, Plane, RefProblem, namespace};
+use crate::{Plane, RefProblem, namespace};
 use edgerush_config::{Backend, UdpRoute, Upstream};
 use edgerush_gateway_api::udp_route::UDPRoute;
 use std::collections::BTreeMap;
@@ -35,7 +36,7 @@ pub(crate) fn translated(
     outcome: &RouteOutcome,
     gateway: &GatewayOutcome,
     plane: &Plane,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     policies: &Policies<'_>,
     unprotected: &Unprotected,
 ) -> Translated {

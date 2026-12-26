@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Plane, Translation, translate};
+use crate::{Cluster, Plane, Translation, translate};
 use edgerush_config::Route;
 use edgerush_planes::platform_defaults::PlatformDefaultsKeyFetch;
 

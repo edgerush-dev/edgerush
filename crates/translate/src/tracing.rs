@@ -2,9 +2,10 @@
 //! its collector reached as a route's backend is.
 
 use crate::backend_tls::Policies;
+use crate::cluster::Indexed;
 use crate::http_route::{Reference, service_backend};
 use crate::protection::Unprotected;
-use crate::{Calls, Cluster, Plane};
+use crate::{Calls, Plane};
 use edgerush_config::{Fraction, Parents, Tracing, Upstream};
 use serde::Deserialize;
 
@@ -47,7 +48,7 @@ pub struct PlaneCollector {
 pub(crate) fn traced(
     asked: &PlaneTracing,
     plane: &Plane,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     policies: &Policies<'_>,
     unprotected: &Unprotected,
 ) -> Result<(Tracing, (String, Upstream)), String> {

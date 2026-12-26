@@ -33,6 +33,7 @@
 //! the data plane would set it aside, and said in their status.
 
 use crate::backend_tls::Policies;
+use crate::cluster::{ByName, Indexed};
 use crate::gateway::GatewayOutcome;
 use crate::http_route::{Reference, RouteOutcome, service_backend};
 use crate::key_fetch::KeyFetch;
@@ -40,8 +41,7 @@ use crate::protection::Unprotected;
 use crate::rate_limits::{GATEWAY_GROUP, INGRESS_GROUP, Place, Target, not_there, sections_of};
 use crate::status::{AuthPolicyStatus, Condition, GatewayStatus, RouteStatus};
 use crate::{
-    Calls, Cluster, Finding, GATEWAY_CONTROLLER, Object, Plane, Problem, RefProblem, RefReason,
-    namespace,
+    Calls, Finding, GATEWAY_CONTROLLER, Object, Plane, Problem, RefProblem, RefReason, namespace,
 };
 use edgerush_config::{
     ApiKeyAuth, BasicAuth, CertificateName, Clash, ClientCertificateAuth, CompiledApiKeys,
@@ -117,7 +117,7 @@ struct Asked {
 /// cluster, the data plane's settings, the BackendTLSPolicies chosen, and what keeps a
 /// Service's protection from being read. The webhook, judging a policy alone, has none.
 pub(crate) struct Reaching<'a> {
-    pub(crate) cluster: &'a Cluster,
+    pub(crate) cluster: &'a Indexed<'a>,
     pub(crate) plane: &'a Plane,
     pub(crate) policies: &'a Policies<'a>,
     pub(crate) unprotected: &'a Unprotected,
@@ -306,7 +306,7 @@ impl Auth {
                 &policy.spec,
                 &cluster.fetched,
                 &cluster.key_fetch,
-                Some(&cluster.secrets),
+                Some(&cluster.secret),
                 Some(reaching),
             );
             let unimplementable = unimplementable(policy, &ancestors);
@@ -824,7 +824,7 @@ fn asked(
     spec: &AuthPolicySpec,
     fetched: &BTreeMap<String, FetchedKeys>,
     platform: &KeyFetch,
-    secrets: Option<&[Secret]>,
+    secrets: Option<&ByName<'_, Secret>>,
     reaching: Option<&Reaching<'_>>,
 ) -> Asked {
     let invalid = |why: &str| Asked {
@@ -1190,7 +1190,11 @@ fn certificate_asked(asked: Asked, certificate: &AuthPolicyClientCertificate) ->
 /// `secrets`, where they are looked at. Its CRD has the header a field name and never
 /// `Authorization`; one that came otherwise would have the data plane refuse the whole
 /// config.
-fn api_key_asked(object: &Object, api_key: &AuthPolicyApiKey, secrets: Option<&[Secret]>) -> Asked {
+fn api_key_asked(
+    object: &Object,
+    api_key: &AuthPolicyApiKey,
+    secrets: Option<&ByName<'_, Secret>>,
+) -> Asked {
     let name = &api_key.secret_ref.name;
     let credentials = secrets.map(|secrets| Credentials {
         held: Held::ApiKeys,
@@ -1217,7 +1221,11 @@ fn api_key_asked(object: &Object, api_key: &AuthPolicyApiKey, secrets: Option<&[
 /// What a policy, `object`, asking a user as `basic` says asks: its Secret read from
 /// `secrets`, where they are looked at. Its CRD has the realm one a challenge can say; one
 /// that came otherwise would have the data plane refuse the whole config.
-fn basic_asked(object: &Object, basic: &AuthPolicyBasic, secrets: Option<&[Secret]>) -> Asked {
+fn basic_asked(
+    object: &Object,
+    basic: &AuthPolicyBasic,
+    secrets: Option<&ByName<'_, Secret>>,
+) -> Asked {
     let name = &basic.secret_ref.name;
     let credentials = secrets.map(|secrets| Credentials {
         held: Held::Users,
@@ -1269,17 +1277,13 @@ fn credentials_asked(
 /// written over `data` as the API server does when it stores one; or why it cannot be used:
 /// it is not there, or not labelled as holding `kind`.
 fn credentials_data<'a>(
-    secrets: &'a [Secret],
+    secrets: &ByName<'a, Secret>,
     namespace: &str,
     name: &str,
     kind: &str,
 ) -> Result<BTreeMap<&'a str, &'a [u8]>, String> {
     let secret = secrets
-        .iter()
-        .find(|secret| {
-            secret.metadata.name.as_deref() == Some(name)
-                && crate::namespace(&secret.metadata) == namespace
-        })
+        .get(namespace, name)
         .ok_or_else(|| format!("Secret {namespace}/{name} does not exist"))?;
     let label = secret
         .metadata
@@ -1323,7 +1327,7 @@ fn credentials_data<'a>(
 /// characters of visible ASCII, sent as its SHA-256 alone. Or why the Secret cannot be
 /// used, naming a caller and never a key.
 fn read_api_keys(
-    secrets: &[Secret],
+    secrets: &ByName<'_, Secret>,
     namespace: &str,
     name: &str,
 ) -> Result<(String, usize), String> {
@@ -1388,7 +1392,11 @@ fn read_api_keys(
 /// The set of users the Secret `name` of `namespace` holds under its data key `auth`, as
 /// the data plane reads it, and how many: htpasswd's lines, read by the data plane's own
 /// code. Or why the Secret cannot be used, naming a line and a user, never a hash.
-fn read_users(secrets: &[Secret], namespace: &str, name: &str) -> Result<(String, usize), String> {
+fn read_users(
+    secrets: &ByName<'_, Secret>,
+    namespace: &str,
+    name: &str,
+) -> Result<(String, usize), String> {
     let data = credentials_data(secrets, namespace, name, credentials::USERS)?;
     let said = format!("Secret {namespace}/{name}");
     let value = data

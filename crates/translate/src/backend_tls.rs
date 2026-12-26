@@ -13,9 +13,10 @@
 //! as many ancestors as it can, none of them that Gateway: the policy is then unimplementable
 //! there, and fails closed (04 §2).
 
+use crate::cluster::Indexed;
 use crate::status::{Condition, PolicyStatus};
 use crate::traffic_policy::TrafficPolicies;
-use crate::{Cluster, GATEWAY_CONTROLLER, Object, Plane, namespace};
+use crate::{GATEWAY_CONTROLLER, Object, Plane, namespace};
 use edgerush_config::{
     UpstreamTls, VerifiedName, WellKnownAuthorities, is_dns_name, is_host_name, is_uri,
 };
@@ -95,7 +96,7 @@ pub(crate) enum Target {
 
 impl<'a> Policies<'a> {
     /// The policies of `cluster`, each chosen where it covers, for the data plane `plane`.
-    pub(crate) fn of(plane: &Plane, cluster: &'a Cluster) -> Self {
+    pub(crate) fn of(plane: &Plane, cluster: &'a Indexed<'_>) -> Self {
         let mut policies: Vec<&BackendTLSPolicy> = cluster.backend_tls_policies.iter().collect();
         policies.sort_by(|a, b| {
             (
@@ -299,7 +300,7 @@ fn unimplementable(plane: &Plane, policy: &BackendTLSPolicy) -> Option<String> {
 /// Whether `target`, a target of a policy of `namespace`, is a Service there, and a port of
 /// it if it names one; or why not.
 fn covered(
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     namespace: &str,
     target: &edgerush_gateway_api::backend_tls_policy::BackendTLSPolicyTargetRefs,
 ) -> Result<(), String> {
@@ -309,10 +310,7 @@ fn covered(
             target.group, target.kind
         ));
     }
-    let Some(service) = cluster.services.iter().find(|service| {
-        service.metadata.name.as_deref() == Some(target.name.as_str())
-            && crate::namespace(&service.metadata) == namespace
-    }) else {
+    let Some(service) = cluster.service.get(namespace, &target.name) else {
         return Err("it does not exist".to_owned());
     };
     let Some(section) = &target.section_name else {
@@ -334,7 +332,7 @@ fn covered(
 /// certificates are those `plane` trusts, carried with the config.
 fn asked(
     plane: &Plane,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     policy: &BackendTLSPolicy,
 ) -> (Result<UpstreamTls, String>, Standing) {
     let validation = &policy.spec.validation;
@@ -403,7 +401,7 @@ fn asked(
 /// `namespace`, read as the data plane will read them; or why they cannot be used, with the
 /// reason `ResolvedRefs` says it by.
 fn authority(
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     namespace: &str,
     reference: &edgerush_gateway_api::backend_tls_policy::BackendTLSPolicyValidationCaCertificateRefs,
 ) -> Result<String, (&'static str, String)> {
@@ -426,14 +424,11 @@ fn authority(
 /// as the data plane will read them; or why they cannot be used: a BackendTLSPolicy's, and
 /// a Gateway's validation of its clients' (04 §2).
 pub(crate) fn config_map_authorities(
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     namespace: &str,
     name: &str,
 ) -> Result<String, String> {
-    let Some(config_map) = cluster.config_maps.iter().find(|config_map| {
-        config_map.metadata.name.as_deref() == Some(name)
-            && crate::namespace(&config_map.metadata) == namespace
-    }) else {
+    let Some(config_map) = cluster.config_map.get(namespace, name) else {
         return Err(format!("ConfigMap {namespace}/{name} does not exist"));
     };
     let Some(pem) = config_map.data.as_ref().and_then(|data| data.get(CA_KEY)) else {

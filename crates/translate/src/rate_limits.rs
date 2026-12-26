@@ -23,12 +23,12 @@
 //! is free for another in the same translation, whichever is judged first. Where neither
 //! held it, as after a restart, the older takes it, then by namespace and name.
 
+use crate::cluster::Indexed;
 use crate::gateway::GatewayOutcome;
 use crate::http_route::{Attachment, RouteOutcome};
 use crate::status::{Condition, GatewayStatus, LimitPolicyStatus, RouteStatus};
 use crate::{
-    Cluster, Finding, Object, Plane, PlaneRateLimitMode, PlaneRateLimiting, Problem, config_of,
-    namespace,
+    Finding, Object, Plane, PlaneRateLimitMode, PlaneRateLimiting, Problem, config_of, namespace,
 };
 use edgerush_config::{
     AuthMethod, Bucket, Config, Global, Limit, LimitMatch, Limits, MOST_LIMITS, Model, Rolling,
@@ -38,7 +38,6 @@ use edgerush_planes::data_plane::DataPlaneRateLimitingGlobal;
 use edgerush_planes::rate_limit_policy::{
     RateLimitPolicy, RateLimitPolicyLimits, RateLimitPolicySpec,
 };
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -453,7 +452,7 @@ pub(crate) fn refuse_overfull(
 /// Why `target`, of a policy of `namespace`, is not in `cluster`, if it is not: the object
 /// it names, or its `sectionName`, a listener of a Gateway or a ListenerSet, or a rule of a
 /// route, by name.
-pub(crate) fn not_there(cluster: &Cluster, namespace: &str, target: &Target) -> Option<String> {
+pub(crate) fn not_there(cluster: &Indexed<'_>, namespace: &str, target: &Target) -> Option<String> {
     let Some(sections) = sections_of(cluster, namespace, target) else {
         return Some("it is not there".to_owned());
     };
@@ -470,47 +469,40 @@ pub(crate) fn not_there(cluster: &Cluster, namespace: &str, target: &Target) -> 
 /// `cluster`, a Gateway's or a ListenerSet's listeners or a route's rules (none for a rule
 /// of no name, and none at all for an Ingress), if it is there.
 pub(crate) fn sections_of<'a>(
-    cluster: &'a Cluster,
+    cluster: &'a Indexed<'_>,
     namespace: &str,
     target: &Target,
 ) -> Option<Vec<Option<&'a str>>> {
-    let is = |metadata: &ObjectMeta| {
-        crate::namespace(metadata) == namespace && metadata.name.as_deref() == Some(&target.name)
-    };
     match (target.group.as_str(), target.kind.as_str()) {
-        (GATEWAY_GROUP, "Gateway") => cluster
-            .gateways
-            .iter()
-            .find(|gateway| is(&gateway.metadata))
-            .map(|gateway| {
-                let listeners = &gateway.spec.listeners;
-                listeners.iter().map(|l| Some(l.name.as_str())).collect()
-            }),
-        (GATEWAY_GROUP, "ListenerSet") => cluster
-            .listener_sets
-            .iter()
-            .find(|set| is(&set.metadata))
-            .map(|set| {
-                let listeners = &set.spec.listeners;
-                listeners.iter().map(|l| Some(l.name.as_str())).collect()
-            }),
+        (GATEWAY_GROUP, "Gateway") => cluster.gateway.get(namespace, &target.name).map(|gateway| {
+            let listeners = &gateway.spec.listeners;
+            listeners.iter().map(|l| Some(l.name.as_str())).collect()
+        }),
+        (GATEWAY_GROUP, "ListenerSet") => {
+            cluster
+                .listener_set
+                .get(namespace, &target.name)
+                .map(|set| {
+                    let listeners = &set.spec.listeners;
+                    listeners.iter().map(|l| Some(l.name.as_str())).collect()
+                })
+        }
         (GATEWAY_GROUP, "HTTPRoute") => cluster
-            .http_routes
-            .iter()
-            .find(|route| is(&route.metadata))
+            .http_route
+            .get(namespace, &target.name)
             .map(|route| route.spec.rules.iter().map(|r| r.name.as_deref()).collect()),
-        (GATEWAY_GROUP, "GRPCRoute") => cluster
-            .grpc_routes
-            .iter()
-            .find(|route| is(&route.metadata))
-            .map(|route| {
-                let rules = route.spec.rules.iter().flatten();
-                rules.map(|r| r.name.as_deref()).collect()
-            }),
+        (GATEWAY_GROUP, "GRPCRoute") => {
+            cluster
+                .grpc_route
+                .get(namespace, &target.name)
+                .map(|route| {
+                    let rules = route.spec.rules.iter().flatten();
+                    rules.map(|r| r.name.as_deref()).collect()
+                })
+        }
         (INGRESS_GROUP, "Ingress") => cluster
-            .ingresses
-            .iter()
-            .find(|ingress| is(&ingress.metadata))
+            .ingress
+            .get(namespace, &target.name)
             .map(|_| Vec::new()),
         _ => None,
     }
@@ -549,7 +541,7 @@ const MOST_ANCESTORS: usize = 16;
 /// Whether it left out any.
 pub(crate) fn leave_out_unimplementable(
     translation: &crate::Translation,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     forced: &mut Forced,
 ) -> bool {
     let mut left = false;
@@ -756,7 +748,7 @@ impl RateLimits {
     /// `report`.
     pub(crate) fn of(
         plane: &Plane,
-        cluster: &Cluster,
+        cluster: &Indexed<'_>,
         accepted: &[AcceptedPolicy],
         forced: &Forced,
         gateway: Option<&GatewayOutcome>,
@@ -973,7 +965,7 @@ impl RateLimits {
     /// Once every route is translated.
     pub(crate) fn mark_affected(
         &self,
-        cluster: &Cluster,
+        cluster: &Indexed<'_>,
         gateway: Option<&mut GatewayStatus>,
         routes: &mut [RouteStatus],
     ) {
@@ -1090,7 +1082,7 @@ impl RateLimits {
     /// `sectionName`, that `cluster` does not hold, and each rule it targets that redirects,
     /// or route none of whose rules forwards: the policy applies nothing there (04 §4); and
     /// a policy none of whose targets is there. Once every route is translated.
-    pub(crate) fn say_targets(&self, cluster: &Cluster, report: &mut Vec<Finding>) {
+    pub(crate) fn say_targets(&self, cluster: &Indexed<'_>, report: &mut Vec<Finding>) {
         if !self.limiting {
             return;
         }
@@ -1393,6 +1385,7 @@ impl RateLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Cluster;
 
     /// A data plane limiting locally under one global limit, `platform`.
     const PLANE: &str = "cluster_domain: cluster.local
@@ -1451,7 +1444,7 @@ spec:
         let mut report = Vec::new();
         let limits = RateLimits::of(
             &plane,
-            &cluster,
+            &Indexed::of(&cluster),
             &accepted,
             &Forced::new(),
             None,

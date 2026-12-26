@@ -34,6 +34,7 @@
 //! more specific one ignores, each named on the rule (`rate_limits`).
 
 use backend_tls::{Outcome, Policies};
+use cluster::Indexed;
 use edgerush_certificates::Identity;
 use edgerush_config::{
     Backend, Certificate, ClientValidationMode, Config, DataPlane, Endpoints, Filter, Forward,
@@ -71,6 +72,7 @@ use std::fmt;
 
 mod auth;
 mod backend_tls;
+mod cluster;
 mod events;
 pub mod gateway;
 mod grpc_route;
@@ -821,7 +823,7 @@ impl fmt::Display for TlsFinding {
 /// A match that never takes a request: an older Ingress or HTTPRoute, or an earlier rule of
 /// the same one, has it on the same listener and host, matched the same way, and the router
 /// ranks the older first, whichever API each is of (04 §1, 07 §1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Shadowed {
     /// The Ingress or HTTPRoute whose match it is.
     pub object: Object,
@@ -1457,6 +1459,7 @@ pub fn translate_from(
     cluster: &Cluster,
     accepted: &[AcceptedPolicy],
 ) -> Translation {
+    let cluster = &Indexed::of(cluster);
     let mut forced = rate_limits::Forced::new();
     // Each pass leaves out or refuses the change of a policy more or is the last: one a
     // policy at most, and one more to translate with them all refused.
@@ -1476,7 +1479,7 @@ pub fn translate_from(
 /// One pass of [`translate_from`], the policies `forced` names refused as it says.
 fn translated(
     plane: &Plane,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     accepted: &[AcceptedPolicy],
     forced: &rate_limits::Forced,
 ) -> Translation {
@@ -1646,6 +1649,8 @@ fn translated(
     // for first: a host two Secrets are stated for is the older Ingress's, as its paths are.
     let mut presented: Vec<(String, Certificate, Vec<String>)> = Vec::new();
     let mut stated: BTreeMap<String, (Object, bool, String)> = BTreeMap::new();
+    // Where each certificate, by name, is among those presented.
+    let mut presented_at: BTreeMap<String, usize> = BTreeMap::new();
     let mut accepted = Vec::new();
     let of_the_class: Vec<Object> = ingresses
         .iter()
@@ -1723,25 +1728,30 @@ fn translated(
         let mut taken = Vec::new();
         for (name, certificate, hosts) in &translated.certificates {
             for host in hosts {
-                let first = stated
-                    .entry(host.clone())
-                    .or_insert_with(|| (object(), dated, name.clone()));
-                if first.2 != *name {
-                    taken.push(TlsProblem::Taken {
-                        host: host.clone(),
-                        secret: name.clone(),
-                        by: first.0.clone(),
-                        by_secret: first.2.clone(),
-                        by_age: dated && first.1,
-                    });
-                    continue;
-                }
-                match presented.iter_mut().find(|(named, ..)| named == name) {
-                    Some((.., named_hosts)) if !named_hosts.contains(host) => {
-                        named_hosts.push(host.clone());
+                match stated.entry(host.clone()) {
+                    Entry::Occupied(first) => {
+                        let (by, by_dated, by_secret) = first.get();
+                        // Stated for the same certificate, it is among its hosts already.
+                        if by_secret != name {
+                            taken.push(TlsProblem::Taken {
+                                host: host.clone(),
+                                secret: name.clone(),
+                                by: by.clone(),
+                                by_secret: by_secret.clone(),
+                                by_age: dated && *by_dated,
+                            });
+                        }
                     }
-                    Some(_) => {}
-                    None => presented.push((name.clone(), certificate.clone(), vec![host.clone()])),
+                    Entry::Vacant(free) => {
+                        free.insert((object(), dated, name.clone()));
+                        let at = *presented_at.entry(name.clone()).or_insert_with(|| {
+                            presented.push((name.clone(), certificate.clone(), Vec::new()));
+                            presented.len() - 1
+                        });
+                        if let Some((.., hosts)) = presented.get_mut(at) {
+                            hosts.push(host.clone());
+                        }
+                    }
                 }
             }
         }
@@ -1794,11 +1804,12 @@ fn translated(
     let mut unresolved = Vec::new();
     let mut tls = Vec::new();
     let mut refused: Vec<String> = Vec::new();
+    let mut refused_once: BTreeSet<String> = BTreeSet::new();
     let mut served_ingresses = Vec::new();
     for (object, rank, translated, taken) in accepted {
         let mut routes = Vec::new();
-        let mut served = Vec::new();
-        let mut redirected = Vec::new();
+        let mut served = BTreeSet::new();
+        let mut redirected = BTreeSet::new();
         for mut route in translated.routes {
             let host = route
                 .hostnames
@@ -1830,9 +1841,9 @@ fn translated(
                 }
             } else {
                 if redirect.is_some() {
-                    redirected.push(host.clone());
+                    redirected.insert(host.clone());
                 }
-                if !host.starts_with('*') && !refused.contains(&host) {
+                if !host.starts_with('*') && refused_once.insert(host.clone()) {
                     refused.push(host.clone());
                 }
             }
@@ -1851,7 +1862,7 @@ fn translated(
             if route.listeners.is_empty() && redirect.is_none() {
                 continue;
             }
-            served.push(host);
+            served.insert(host);
             // A route whose host cannot be secured has nothing left but its redirect.
             if !route.listeners.is_empty() {
                 routes.push(route);
@@ -1982,9 +1993,8 @@ fn translated(
                 continue;
             }
             let Some(route) = cluster
-                .http_routes
-                .iter()
-                .find(|route| Object::of("HTTPRoute", &route.metadata) == outcome.route)
+                .http_route
+                .get(&outcome.route.namespace, &outcome.route.name)
             else {
                 continue;
             };
@@ -2022,9 +2032,8 @@ fn translated(
                 continue;
             }
             let Some(route) = cluster
-                .grpc_routes
-                .iter()
-                .find(|route| Object::of("GRPCRoute", &route.metadata) == outcome.route)
+                .grpc_route
+                .get(&outcome.route.namespace, &outcome.route.name)
             else {
                 continue;
             };
@@ -2084,9 +2093,8 @@ fn translated(
                 continue;
             }
             let Some(route) = cluster
-                .tls_routes
-                .iter()
-                .find(|route| Object::of("TLSRoute", &route.metadata) == outcome.route)
+                .tls_route
+                .get(&outcome.route.namespace, &outcome.route.name)
             else {
                 continue;
             };
@@ -2157,9 +2165,8 @@ fn translated(
                 continue;
             }
             let Some(route) = cluster
-                .tcp_routes
-                .iter()
-                .find(|route| Object::of("TCPRoute", &route.metadata) == outcome.route)
+                .tcp_route
+                .get(&outcome.route.namespace, &outcome.route.name)
             else {
                 continue;
             };
@@ -2230,9 +2237,8 @@ fn translated(
                 continue;
             }
             let Some(route) = cluster
-                .udp_routes
-                .iter()
-                .find(|route| Object::of("UDPRoute", &route.metadata) == outcome.route)
+                .udp_route
+                .get(&outcome.route.namespace, &outcome.route.name)
             else {
                 continue;
             };
@@ -2306,7 +2312,7 @@ fn translated(
     let taken = http_route::taken(&routes);
     // An upstream only routes served on no listener led to, or copied to, is left out with
     // them.
-    let used: Vec<String> = routes
+    let used: BTreeSet<&str> = routes
         .iter()
         .flat_map(|route| &route.rules)
         .flat_map(|rule| {
@@ -2314,15 +2320,15 @@ fn translated(
                 .forward
                 .iter()
                 .flat_map(|forward| &forward.backends)
-                .filter_map(|backend| backend.upstream.clone());
+                .filter_map(|backend| backend.upstream.as_deref());
             let mirrors = rule.filters.iter().filter_map(|filter| match filter {
-                Filter::RequestMirror(mirror) => Some(mirror.upstream.clone()),
+                Filter::RequestMirror(mirror) => Some(mirror.upstream.as_str()),
                 _ => None,
             });
             backends.chain(mirrors)
         })
         .collect();
-    upstreams.retain(|name, _| used.contains(name));
+    upstreams.retain(|name, _| used.contains(name.as_str()));
     // A passthrough route's upstreams, each led to by one of them.
     upstreams.extend(tunnel_upstreams);
     // A host a Gateway HTTPS listener names on the listener Ingress's TLS hosts share is
@@ -2480,19 +2486,18 @@ fn translated(
         if let Some(validation) = gateway.validated.get(&plane.ingress_https_port)
             && !ingress_https.is_empty()
         {
-            let passed_over: Vec<&str> = tls
+            let passed_over = tls.iter().filter_map(|finding| match &finding.problem {
+                TlsProblem::PassedOver { host, .. } => Some(host.as_str()),
+                _ => None,
+            });
+            let on_the_port: BTreeSet<&str> = presented
                 .iter()
-                .filter_map(|finding| match &finding.problem {
-                    TlsProblem::PassedOver { host, .. } => Some(host.as_str()),
-                    _ => None,
-                })
+                .flat_map(|(_, _, hosts)| hosts.iter().map(String::as_str))
+                .chain(passed_over)
                 .collect();
             let validated: Vec<TlsFinding> = stated
                 .iter()
-                .filter(|(host, _)| {
-                    presented.iter().any(|(_, _, hosts)| hosts.contains(host))
-                        || passed_over.contains(&host.as_str())
-                })
+                .filter(|(host, _)| on_the_port.contains(host.as_str()))
                 .map(|(host, (object, ..))| TlsFinding {
                     object: object.clone(),
                     problem: TlsProblem::ClientsValidated {
@@ -2711,6 +2716,8 @@ fn in_order(ranked: Vec<Ranked>) -> (Vec<Route>, Vec<Shadowed>) {
     // Under each key, the first object to have it with each kind of wildcard.
     let mut first: BTreeMap<String, Vec<(Option<Wildcard>, Object, bool)>> = BTreeMap::new();
     let mut shadowed = Vec::new();
+    // Each said once, however many listeners it is shadowed on.
+    let mut said: BTreeSet<Shadowed> = BTreeSet::new();
     let mut routes = Vec::new();
     for Ranked {
         rank,
@@ -2736,8 +2743,7 @@ fn in_order(ranked: Vec<Ranked>) -> (Vec<Route>, Vec<Shadowed>) {
                             by: by.clone(),
                             by_age: dated && *by_dated,
                         };
-                        // Said once, however many listeners it is shadowed on.
-                        if !shadowed.contains(&found) {
+                        if said.insert(found.clone()) {
                             shadowed.push(found);
                         }
                     }
@@ -2874,7 +2880,7 @@ fn value_said(name: &str, value: &ValueMatch) -> String {
 fn gateway_tls(
     config: &mut Config,
     gateway: &GatewayOutcome,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     report: &mut Vec<Finding>,
 ) {
     // By the data plane's listener: each certificate and the names stated for it.
@@ -2988,7 +2994,7 @@ fn gateway_tls(
 /// The data plane's Gateway's client certificate, `name`, shown by every upstream reached
 /// over TLS, whichever API's backend it is, Ingress's included, as the data plane is that
 /// Gateway to every backend (04 §2); carried with the config only while one is.
-fn client_certificate(config: &mut Config, name: &str, cluster: &Cluster) {
+fn client_certificate(config: &mut Config, name: &str, cluster: &Indexed<'_>) {
     let mut shown = false;
     for tls in config.upstreams.values_mut().filter_map(|u| u.tls.as_mut()) {
         tls.client_certificate = Some(name.to_owned());
@@ -3228,7 +3234,7 @@ fn namespace(metadata: &ObjectMeta) -> &str {
 
 /// Whether the data plane's class is this controller's, and if so whether it is the
 /// cluster's default; why not, in the report.
-fn class_claim(plane: &Plane, cluster: &Cluster, report: &mut Vec<Finding>) -> Option<bool> {
+fn class_claim(plane: &Plane, cluster: &Indexed<'_>, report: &mut Vec<Finding>) -> Option<bool> {
     // A data plane that does not serve Ingress has no class to claim, nor to say of.
     let name = plane.ingress_class.as_deref()?;
     let object = Object {
@@ -3332,7 +3338,7 @@ struct IngressRoutes {
 /// why none.
 fn ingress_routes(
     plane: &Plane,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     policies: &Policies<'_>,
     unprotected: &Unprotected,
     bound: &BTreeMap<String, Listener>,
@@ -3518,6 +3524,8 @@ fn ingress_routes(
     // (04 §5). One that cannot be secured stays on plain HTTP, and is said; one asked for
     // over plain HTTP where the Gateway has that port for HTTPS leaves the Ingress out.
     let mut certificates: Vec<(String, Certificate, Vec<String>)> = Vec::new();
+    // Where each Secret's certificate is among them.
+    let mut certificate_at: BTreeMap<&str, usize> = BTreeMap::new();
     let mut read: BTreeMap<&str, Result<(Certificate, Option<Identity>), String>> = BTreeMap::new();
     let mut unsecured = Vec::new();
     let mut unsecurable = Vec::new();
@@ -3563,12 +3571,13 @@ fn ingress_routes(
                         bound_for(bound, plane.ingress_https_port)
                     )),
                     Ok((certificate, _)) => {
-                        let name = format!("{namespace}/{secret}");
-                        match certificates.iter_mut().find(|(named, ..)| *named == name) {
-                            Some((.., hosts)) => hosts.push(host.clone()),
-                            None => {
-                                certificates.push((name, certificate.clone(), vec![host.clone()]))
-                            }
+                        let at = *certificate_at.entry(secret).or_insert_with(|| {
+                            let name = format!("{namespace}/{secret}");
+                            certificates.push((name, certificate.clone(), Vec::new()));
+                            certificates.len() - 1
+                        });
+                        if let Some((.., hosts)) = certificates.get_mut(at) {
+                            hosts.push(host.clone());
                         }
                         listeners.extend(https.iter().cloned());
                         None
@@ -3615,14 +3624,11 @@ fn ingress_routes(
 /// The certificate a Secret holds, in `tls.crt` and `tls.key` whatever its type, read and
 /// checked as the data plane will read it; or why it cannot be used.
 fn secret_certificate(
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     namespace: &str,
     name: &str,
 ) -> Result<(Certificate, Identity), String> {
-    let Some(secret) = cluster.secrets.iter().find(|secret| {
-        secret.metadata.name.as_deref() == Some(name)
-            && self::namespace(&secret.metadata) == namespace
-    }) else {
+    let Some(secret) = cluster.secret.get(namespace, name) else {
         return Err(format!("Secret {namespace}/{name} does not exist"));
     };
     let field = |key: &str| {
@@ -3743,7 +3749,7 @@ pub(crate) enum Calls {
 /// annotations ask (25 §2), and one whose annotations do not read is said in `unprotected`.
 fn backend_upstream(
     plane: &Plane,
-    cluster: &Cluster,
+    cluster: &Indexed<'_>,
     policies: &Policies<'_>,
     unprotected: &Unprotected,
     namespace: &str,
@@ -3981,7 +3987,7 @@ struct ServicePort<'a> {
 /// The Service port a backend names: its UDP one `over_udp`, its TCP one otherwise (04 §2).
 /// Or what is not there, or not over that protocol; or why the Ingress is left out.
 fn service_port<'a>(
-    cluster: &'a Cluster,
+    cluster: &'a Indexed<'_>,
     namespace: &str,
     backend: &IngressServiceBackend,
     over_udp: bool,
@@ -3992,10 +3998,7 @@ fn service_port<'a>(
         _ => return Err(Problem::Invalid("a Service backend without a port")),
     };
     let service_name = &backend.name;
-    let Some(service) = cluster.services.iter().find(|service| {
-        service.metadata.name.as_deref() == Some(service_name.as_str())
-            && self::namespace(&service.metadata) == namespace
-    }) else {
+    let Some(service) = cluster.service.get(namespace, service_name) else {
         return Ok(Err(RefProblem::new(
             RefReason::NotFound,
             format!("Service {namespace}/{service_name} does not exist"),
@@ -4543,12 +4546,12 @@ spec: { ports: [{ name: http, port: 80 }] }
         };
 
         let mut clear = config(plain);
-        client_certificate(&mut clear, "shop/client", &assumed);
+        client_certificate(&mut clear, "shop/client", &Indexed::of(&assumed));
         assert!(clear.upstreams["plain"].tls.is_none());
         assert!(clear.certificates.is_empty());
 
         let mut both = config(&format!("{plain}{secure}"));
-        client_certificate(&mut both, "shop/client", &assumed);
+        client_certificate(&mut both, "shop/client", &Indexed::of(&assumed));
         let shown = both.upstreams["secure"].tls.as_ref().unwrap();
         assert_eq!(shown.client_certificate.as_deref(), Some("shop/client"));
         assert!(both.upstreams["plain"].tls.is_none());
