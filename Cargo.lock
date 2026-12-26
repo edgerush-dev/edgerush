@@ -421,6 +421,7 @@ dependencies = [
  "edgerush-config",
  "proptest",
  "prost",
+ "serde",
  "serde-saphyr",
  "serde_json",
  "thiserror",

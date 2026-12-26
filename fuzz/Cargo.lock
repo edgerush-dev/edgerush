@@ -302,6 +302,7 @@ dependencies = [
  "bytes",
  "edgerush-config",
  "prost",
+ "serde",
  "serde_json",
  "thiserror",
 ]

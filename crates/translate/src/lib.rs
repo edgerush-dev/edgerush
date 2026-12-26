@@ -1061,6 +1061,15 @@ pub enum Problem {
     /// rules that answer 500 (or `UNAVAILABLE`) still answer.
     #[error("no rule is served as written, so it is not accepted")]
     NoRuleServed,
+    /// A route, or an Ingress, left out so that the config is one a data plane can be sent:
+    /// of all that would be in it, the routes of its namespace take the most, and it is
+    /// among the youngest of them (04 §2).
+    #[error(
+        "left out: the config of every route would be longer than a data plane can be sent, \
+         and the routes of its namespace take the most of it, so the youngest of them are \
+         left out until it fits"
+    )]
+    LeftOutForSize,
     /// A backend of a route's rule is invalid: its share of the rule's requests is answered
     /// 500, of a GRPCRoute's calls `UNAVAILABLE` (`ResolvedRefs` false).
     #[error("rule {rule}: a backend's share is answered {answer}: {why}")]
@@ -1479,12 +1488,25 @@ pub fn translate_from(
     cluster: &Cluster,
     accepted: &[AcceptedPolicy],
 ) -> Translation {
+    translate_without(plane, cluster, accepted, &BTreeSet::new())
+}
+
+/// Translates as [`translate_from`] does, but for the Ingresses, HTTPRoutes, GRPCRoutes and
+/// TLSRoutes of `left_out`: each is said to be left out for the config's size
+/// ([`Problem::LeftOutForSize`]), and nothing of it is in the config.
+#[must_use]
+pub fn translate_without(
+    plane: &Plane,
+    cluster: &Cluster,
+    accepted: &[AcceptedPolicy],
+    left_out: &BTreeSet<Object>,
+) -> Translation {
     let cluster = &Indexed::of(cluster);
     let mut forced = rate_limits::Forced::new();
     // Each pass leaves out or refuses the change of a policy more or is the last: one a
     // policy at most, and one more to translate with them all refused.
     for _ in 0..cluster.rate_limit_policies.len() {
-        let (translation, overfull) = translated(plane, cluster, accepted, &forced);
+        let (translation, overfull) = translated(plane, cluster, accepted, &forced, left_out);
         let applied = &translation.rate_limit_policies;
         let left_out = rate_limits::leave_out_unimplementable(&translation, cluster, &mut forced);
         let refused = rate_limits::refuse_overfull(&overfull, applied, accepted, &mut forced);
@@ -1492,16 +1514,17 @@ pub fn translate_from(
             return translation;
         }
     }
-    translated(plane, cluster, accepted, &forced).0
+    translated(plane, cluster, accepted, &forced, left_out).0
 }
 
-/// One pass of [`translate_from`], the policies `forced` names refused as it says, and each
+/// One pass of [`translate_without`], the policies `forced` names refused as it says, and each
 /// rule it left under more limits than the data plane takes, answered 500 in its config.
 fn translated(
     plane: &Plane,
     cluster: &Indexed<'_>,
     accepted: &[AcceptedPolicy],
     forced: &rate_limits::Forced,
+    left_out: &BTreeSet<Object>,
 ) -> (Translation, Vec<rate_limits::Overfull>) {
     let mut report = Vec::new();
     let gateway = gateway::outcome(plane, cluster, &mut report);
@@ -1715,6 +1738,13 @@ fn translated(
     };
     for ingress in ingresses {
         let object = || Object::of("Ingress", &ingress.metadata);
+        if left_out.contains(&object()) {
+            report.push(Finding {
+                object: object(),
+                problem: Problem::LeftOutForSize,
+            });
+            continue;
+        }
         let dated = ingress.metadata.creation_timestamp.is_some();
         let translated =
             match ingress_routes(plane, cluster, &policies, &unprotected, &bound, ingress) {
@@ -2019,6 +2049,13 @@ fn translated(
             if !outcome.parents.iter().any(|parent| parent.attached.is_ok()) {
                 continue;
             }
+            if left_out.contains(&outcome.route) {
+                report.push(Finding {
+                    object: outcome.route.clone(),
+                    problem: Problem::LeftOutForSize,
+                });
+                continue;
+            }
             let Some(route) = cluster
                 .http_route
                 .get(&outcome.route.namespace, &outcome.route.name)
@@ -2056,6 +2093,13 @@ fn translated(
         // answered `UNAVAILABLE`, as the spec has it, where a request is answered 500.
         for outcome in &grpc_routes {
             if !outcome.parents.iter().any(|parent| parent.attached.is_ok()) {
+                continue;
+            }
+            if left_out.contains(&outcome.route) {
+                report.push(Finding {
+                    object: outcome.route.clone(),
+                    problem: Problem::LeftOutForSize,
+                });
                 continue;
             }
             let Some(route) = cluster
@@ -2099,6 +2143,13 @@ fn translated(
         let mut ranked: Vec<(Rank, Object, Vec<TlsRoute>)> = Vec::new();
         for outcome in &tls_routes {
             if !outcome.parents.iter().any(|parent| parent.attached.is_ok()) {
+                continue;
+            }
+            if left_out.contains(&outcome.route) {
+                report.push(Finding {
+                    object: outcome.route.clone(),
+                    problem: Problem::LeftOutForSize,
+                });
                 continue;
             }
             let Some(route) = cluster

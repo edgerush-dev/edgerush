@@ -12,6 +12,8 @@ publish.workspace = true
 bytes.workspace = true
 edgerush-config.workspace = true
 prost.workspace = true
+# A part of a config measured as it is written.
+serde.workspace = true
 # A config travels as the model's own JSON (02 §4).
 serde_json.workspace = true
 thiserror.workspace = true

@@ -38,8 +38,12 @@ mod session;
 mod staging;
 pub mod wire;
 
+pub use encode::json_len;
 pub use encode::{CONFIG_VERSION, ConfigVersion, OLDEST_CONFIG_VERSION};
-pub use offer::{MAX_FROM_DATA_PLANE, MAX_MESSAGE, Offer, OfferError, Sent, Versioned, Versions};
+pub use offer::{
+    MAX_FROM_DATA_PLANE, MAX_MESSAGE, MOST_CONFIG, Offer, OfferError, Sent, Versioned, Versions,
+    offerable,
+};
 pub use session::{OpenError, Session};
 pub use staging::{Staging, Taken};
 

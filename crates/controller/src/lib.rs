@@ -22,7 +22,8 @@
 
 use acks::{Pods, REPORT_LABEL};
 use edgerush_config::ServiceName;
-use edgerush_config::{Config, ConfigError, compile};
+use edgerush_config::{Config, compile};
+use edgerush_control_stream::{MOST_CONFIG, offerable};
 use edgerush_gateway_api::backend_tls_policy::{BackendTLSPolicy, BackendTLSPolicyStatus};
 use edgerush_gateway_api::gateway::Gateway;
 use edgerush_gateway_api::gateway_class::GatewayClass;
@@ -73,6 +74,7 @@ pub mod admission;
 pub mod data_plane;
 pub mod events;
 pub mod expiry;
+mod fitting;
 pub mod forming;
 mod gateway_status;
 pub mod issuing;
@@ -252,14 +254,15 @@ pub enum Said<'a> {
     },
     /// A translation the data plane would refuse, which is not handed on: the last one
     /// stays. Each object is compiled alone as it is translated, and left out if it is
-    /// refused (04 §2), so only the data plane's own settings come to this.
+    /// refused (04 §2), so only the data plane's own settings come to this; or, with every
+    /// route left out that may be, more than a data plane can be sent.
     Refused {
         /// The data plane, as [`Planes`] names it.
         data_plane: &'a str,
         /// The translation.
         translation: &'a Translation,
-        /// Why the data plane would refuse it.
-        problems: &'a [ConfigError],
+        /// Why the data plane would refuse it, or cannot be sent it.
+        problems: &'a [String],
     },
     /// The leader's config last handed on, which a follower hands on in place of its own
     /// translation, refused whole, or of its data plane's Gateway, held (04 §2): of the
@@ -2984,10 +2987,11 @@ enum Step<'a> {
     Nothing,
     /// A translation that compiles, and differs from the last.
     Translated(&'a Translation),
-    /// A translation that differs from the last, which the data plane would refuse.
+    /// A translation that differs from the last, which the data plane would refuse, or
+    /// cannot be sent.
     Refused {
         translation: &'a Translation,
-        problems: Vec<ConfigError>,
+        problems: Vec<String>,
     },
 }
 
@@ -2996,11 +3000,18 @@ impl Translator {
     /// applied of their RateLimitPolicies; a translation that compiles is handed on, and
     /// what it applies of them is what the next translates from.
     fn step(&mut self, plane: &Plane, cluster: &Cluster) -> Step<'_> {
-        let translation = translate_from(plane, cluster, &self.accepted);
+        let translation = fitting::fitted(plane, cluster, &self.accepted, MOST_CONFIG);
         if self.last.as_ref() == Some(&translation) {
             return Step::Nothing;
         }
-        let refused = compile(&translation.config).err();
+        // One the data plane cannot be sent is not handed on either, so that no status says
+        // it is served.
+        let refused: Option<Vec<String>> = match compile(&translation.config) {
+            Err(problems) => Some(problems.iter().map(ToString::to_string).collect()),
+            Ok(_) => offerable(&translation.config)
+                .err()
+                .map(|error| vec![error.to_string()]),
+        };
         self.refused = refused.is_some();
         let translation = self.last.insert(translation);
         match refused {

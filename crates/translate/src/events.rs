@@ -139,6 +139,7 @@ impl Problem {
             Self::RuleAnswered { .. } => "RuleAnswered",
             Self::RuleLeftOut { .. } => "RuleLeftOut",
             Self::NoRuleServed => "NoRuleServed",
+            Self::LeftOutForSize => "LeftOutForSize",
             Self::BackendInvalid { .. } => "BackendInvalid",
             Self::RouteRefused { .. } => "RouteRefused",
             Self::ConnectionsClosed { .. } => "ConnectionsClosed",

@@ -892,6 +892,30 @@ fn a_config_a_data_plane_could_not_say_it_holds_is_not_offered() {
     }
 }
 
+/// What is told to be offerable is offered, of as many names as can be, by a control plane
+/// that starts in our time; one name more is told not to be.
+#[test]
+fn what_is_offerable_is_offered() {
+    let mut whole = config(80, &[]);
+    let certificate = Certificate {
+        chain: "C".to_owned(),
+        key: "K".to_owned(),
+    };
+    let name = |at: usize| format!("{:0>120}/secret-{at:05}", "shop");
+    // Each 133 bytes, 30 for its version and 12 of marks.
+    let most = (MAX_FROM_DATA_PLANE / 2 - 1024) / 175;
+    for at in 0..most {
+        whole.certificates.insert(name(at), certificate.clone());
+    }
+    offerable(&whole).unwrap();
+    Offer::new(&whole, None, &mut Versions::new(1_798_000_000_000_000_000)).unwrap();
+    whole.certificates.insert(name(most), certificate);
+    assert!(matches!(
+        offerable(&whole),
+        Err(OfferError::Unnameable { .. })
+    ));
+}
+
 /// Why twice over: a data plane taking an offer holds the last one's certificates and sets
 /// with this one's until it is told which are no longer offered, and says them all if it
 /// dials again meanwhile. Where a data plane's message is the least that has two offers

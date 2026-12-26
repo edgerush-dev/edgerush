@@ -13,6 +13,8 @@
 //! reads.
 
 use edgerush_config::Config;
+use serde::Serialize;
+use std::io;
 
 /// The config version this build writes and reads: raised by one whenever the encoding
 /// gains or loses something, the controller's snapshot's as well as the config's (04 §2),
@@ -55,9 +57,55 @@ impl ConfigVersion {
 /// `config`, without its certificates, as a data plane at `version` reads it.
 pub(crate) fn encode(
     config: &Config,
-    _version: ConfigVersion,
+    version: ConfigVersion,
 ) -> Result<Vec<u8>, serde_json::Error> {
+    let mut written = Vec::new();
+    write(config, version, &mut written)?;
+    Ok(written)
+}
+
+/// How long `config` is as [`encode`] writes it, at whichever version it is longest.
+pub(crate) fn config_len(config: &Config) -> Result<usize, serde_json::Error> {
+    let mut longest = 0;
+    for version in ConfigVersion::all() {
+        let mut counted = Counted(0);
+        write(config, version, &mut counted)?;
+        longest = longest.max(counted.0);
+    }
+    Ok(longest)
+}
+
+fn write(
+    config: &Config,
+    _version: ConfigVersion,
+    to: impl io::Write,
+) -> Result<(), serde_json::Error> {
     // No version has added or removed anything yet, so every one served reads the model as
     // it is written.
-    serde_json::to_vec(config)
+    serde_json::to_writer(to, config)
+}
+
+/// How long `value` is, written as a config's JSON is.
+///
+/// # Errors
+///
+/// If it cannot be written as JSON, which no part of a config is.
+pub fn json_len(value: &impl Serialize) -> Result<usize, serde_json::Error> {
+    let mut counted = Counted(0);
+    serde_json::to_writer(&mut counted, value)?;
+    Ok(counted.0)
+}
+
+/// A writer that keeps the count of what it is given, and nothing else.
+struct Counted(usize);
+
+impl io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }

@@ -1184,6 +1184,32 @@ fn a_config_the_data_plane_would_refuse_is_said_once_and_not_handed_on() {
     assert_eq!(translator.step(&plane, &cluster), Step::Nothing);
 }
 
+/// A config longer than a data plane can be sent, with no route to leave out for it, is not
+/// handed on, as one the data plane would refuse is not, so that no status says it is served.
+#[test]
+fn a_config_too_long_to_send_is_not_handed_on() {
+    let cluster = with_policy(rate_limit_policy("shop", 1, &[("per-client", "10/s")]));
+    let mut plane = plane_with(
+        "rate_limiting: { mode: local }
+ports: { 80: { access_log: { file: /var/log/a.log } } }",
+    );
+    let mut translator = Translator::default();
+    let Step::Translated(_) = translator.step(&plane, &cluster) else {
+        panic!("not translated");
+    };
+    let handed = translator.handed.clone();
+    let long = "/a".repeat(MOST_CONFIG / 2);
+    plane.ports.get_mut(&80).unwrap().access_log =
+        Some(edgerush_config::AccessLog::File(long.into()));
+    let Step::Refused { problems, .. } = translator.step(&plane, &cluster) else {
+        panic!("a config too long to send handed on");
+    };
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].starts_with("the config is "), "{problems:?}");
+    assert!(translator.refused);
+    assert_eq!(translator.handed, handed);
+}
+
 /// Every kind is followed in the cluster, nothing translated while one is not listed; once
 /// all are, the cluster is translated, and translated again when objects change: changes a
 /// moment apart, once.

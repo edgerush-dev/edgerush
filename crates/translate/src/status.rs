@@ -741,9 +741,11 @@ pub(crate) fn routes(outcomes: &[RouteOutcome], report: &[Finding]) -> Vec<Route
 /// references; a TCPRoute or a UDPRoute whose listener an older one serves stays accepted, as
 /// conformance has it.
 fn parent_conditions(parent: &ParentOutcome, said: &[&Problem]) -> Vec<Condition> {
-    let not_accepted = said
-        .iter()
-        .find(|p| matches!(p, Problem::NoRuleServed | Problem::RouteRefused(_)));
+    let not_accepted = said.iter().find_map(|p| match p {
+        Problem::NoRuleServed | Problem::RouteRefused(_) => Some((*p, "UnsupportedValue")),
+        Problem::LeftOutForSize => Some((*p, "ConfigTooLarge")),
+        _ => None,
+    });
     let accepted = match parent.attached {
         Err(why) => {
             let reason = match why {
@@ -753,8 +755,8 @@ fn parent_conditions(parent: &ParentOutcome, said: &[&Problem]) -> Vec<Condition
             };
             Condition::new("Accepted", false, reason, why.to_string())
         }
-        Ok(_) if let Some(refused) = not_accepted => {
-            Condition::new("Accepted", false, "UnsupportedValue", refused.to_string())
+        Ok(_) if let Some((refused, reason)) = not_accepted => {
+            Condition::new("Accepted", false, reason, refused.to_string())
         }
         Ok(_) => Condition::new("Accepted", true, "Accepted", String::new()),
     };

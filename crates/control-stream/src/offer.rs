@@ -1,6 +1,8 @@
 //! What the control plane offers, and the versions it names it by.
 
-use crate::encode::{CONFIG_VERSION, ConfigVersion, OLDEST_CONFIG_VERSION, encode};
+use crate::encode::{
+    CONFIG_VERSION, ConfigVersion, OLDEST_CONFIG_VERSION, config_len, encode, json_len,
+};
 use crate::{Held, Hidden, SetKind, SetName, split, wire};
 use bytes::Bytes;
 use edgerush_config::{Certificate, Config, Limits};
@@ -16,6 +18,71 @@ pub const MAX_MESSAGE: usize = 64 << 20;
 /// names what it holds and carries none of it (#858). A config whose names a data plane
 /// could not say back within it is not offered ([`OfferError::Unnameable`]).
 pub const MAX_FROM_DATA_PLANE: usize = 4 << 20;
+
+/// The longest a config is to be, written as JSON, for its message to be within
+/// [`MAX_MESSAGE`] whatever it names: beside it the message holds the names and versions of
+/// its certificates and sets, which are at most half of [`MAX_FROM_DATA_PLANE`], or it is not
+/// offered; and under 64 KiB of all else, its own version and its limits'.
+pub const MOST_CONFIG: usize = MAX_MESSAGE - MAX_FROM_DATA_PLANE / 2 - (64 << 10);
+
+/// The longest a version is, for a resource not named yet: when the control plane started,
+/// 19 digits until the year 2286, and a count of ten.
+const LONGEST_VERSION: usize = 30;
+
+/// Whether `config` can be offered, told without making its messages, so that nothing is
+/// said of it as served before it is: [`Offer::new`] refuses none this takes.
+///
+/// # Errors
+///
+/// An [`OfferError`] as [`Offer::new`]'s, the config judged by [`MOST_CONFIG`].
+pub fn offerable(config: &Config) -> Result<(), OfferError> {
+    let too_large = |what: &str, bytes, limit| {
+        Err(OfferError::TooLarge {
+            what: what.to_owned(),
+            bytes,
+            limit,
+        })
+    };
+    let bytes = config_len(config)?;
+    if bytes > MOST_CONFIG {
+        return too_large("the config", bytes, MOST_CONFIG);
+    }
+    // A version and the fields' own marks beside each: under 1 KiB.
+    let limit = MAX_MESSAGE - 1024;
+    if let Some(limits) = &config.limits {
+        let bytes = json_len(limits)?;
+        if bytes > limit {
+            return too_large("the limits", bytes, limit);
+        }
+    }
+    let sets = config.api_keys.iter().chain(&config.users);
+    for (name, bytes) in config
+        .certificates
+        .iter()
+        .map(|(name, held)| (name, held.chain.len() + held.key.len()))
+        .chain(sets.clone().map(|(name, text)| (name, text.len())))
+    {
+        if name.len() + bytes > limit {
+            return too_large(name, bytes, limit);
+        }
+    }
+    // Each name and version in an entry of a map, with at most 12 bytes of marks: two
+    // strings' and the entry's own, each a tag and a length.
+    let bytes = config
+        .certificates
+        .keys()
+        .chain(sets.map(|(name, _)| name))
+        .map(|name| name.len() + LONGEST_VERSION + 12)
+        .sum::<usize>()
+        + 1024;
+    if bytes.saturating_mul(2) > MAX_FROM_DATA_PLANE {
+        return Err(OfferError::Unnameable {
+            bytes,
+            limit: MAX_FROM_DATA_PLANE,
+        });
+    }
+    Ok(())
+}
 
 /// Names resources' versions: a count from the control plane's start, marked with when
 /// it started, so that two of its runs never name two resources alike (02 §4).
