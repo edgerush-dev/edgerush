@@ -208,6 +208,13 @@ counted in theirs. For the modes that
 keep the config they start with (`saturation`, `latency`); not with `passthrough`, nor for
 Envoy and Kong. After each turn the file's lines are counted into `access-log-lines`, its
 first line kept as `<turn>.access-log`, and the file removed.
+The variants `ours-traced` and `ours-unsampled` are EdgeRush tracing every request
+([08 §3](../../docs/08-observability.md)), all of them sampled or none, to an OpenTelemetry
+collector (`OTEL_IMAGE`, in Docker) that throws the spans away. Beside `ours`, which traces
+nothing, they show what tracing costs; what became of each turn's spans is kept in
+`trace-spans`. The collector runs on `OTEL_CPUS`, the backend's unless told, where it takes
+from the backend and so from the throughput: to compare that, give it CPUs of its own
+(`PROXY_CPUS=0,4 WORKERS=2 OTEL_CPUS=1,5`). For `saturation`, `latency` and `instructions`.
 `UPSTREAM_H2=1` has the proxy speak HTTP/2 to the backend by prior knowledge: EdgeRush
 and HAProxy. NGINX's proxy cannot, but its gRPC proxy (`grpc_pass`) does, and the `grpc`
 mode gives that the gRPC service. Compare with other runs at the same

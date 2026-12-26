@@ -88,6 +88,12 @@
 # same record each, for the modes that keep the config they start with (saturation,
 # latency); not with passthrough.
 #
+# The variants ours-traced and ours-unsampled are EdgeRush tracing every request, all sampled
+# or none, to an OpenTelemetry collector (OTEL_IMAGE, in Docker) on OTEL_CPUS, which throws
+# the spans away; beside ours, which traces nothing, for what tracing costs. On the backend's
+# CPUs, as it is unless told, it slows the backend: give it its own to compare throughput. How
+# many spans it took and how many were dropped, by why, is kept in trace-spans.
+#
 # The variants — EdgeRush, and NGINX, HAProxy, Envoy and Kong set up to do the same
 # — are run in turns, REPS times, so that whatever drifts, heat above all, drifts
 # for all of them.
@@ -203,6 +209,8 @@ repo=$(dirname "$here")
 # REDIS_IO_THREADS (Redis's I/O threads, 1).
 : "${RLS_IMAGE:=envoyproxy/ratelimit:8fe6ea42}"
 : "${REDIS_IMAGE:=redis:8.6.7}"
+: "${OTEL_IMAGE:=otel/opentelemetry-collector:latest}"
+: "${OTEL_CPUS:=$BACKEND_CPUS}"
 : "${RLS_PIPELINE_WINDOW:=}"
 : "${RLS_PIPELINE_LIMIT:=0}"
 : "${RLS_POOL:=10}"
@@ -522,6 +530,54 @@ apisix_config() { # variant
         "$RL_SYNC_TIMEOUT_MS" "$deny" "$WORKERS" "${TLS:-0}" "$tls"
 }
 
+# Where a tracing variant's metrics are read, and its config: the run's, with the collector.
+trace_metrics=127.0.0.1:9109
+trace_config() { # ours-traced or ours-unsampled
+    local rate=0
+    [ "$1" = ours-traced ] && rate=1
+    sed 's#^upstreams:$#&\n  otel: { load_balancer: p2c, protocol: http2, endpoints: { listed: ["127.0.0.1:4317"] } }#' \
+        "$config" >"$config.traced"
+    grep -q '^  otel: ' "$config.traced"
+    cat >>"$config.traced" <<YAML
+tracing:
+  collector: otel
+  service_name: bench
+  sampling_rate: { numerator: $rate, denominator: 1 }
+  parents: ignored
+YAML
+}
+
+# The collector the tracing variants send to, if any is to run: it takes every span and
+# keeps none.
+start_collector() {
+    case " $VARIANTS " in *" ours-traced "* | *" ours-unsampled "*) ;; *) return 0 ;; esac
+    cat >"$run-otel.yaml" <<'YAML'
+receivers: { otlp: { protocols: { grpc: { endpoint: "127.0.0.1:4317" } } } }
+exporters: { nop: {} }
+service: { pipelines: { traces: { receivers: [otlp], exporters: [nop] } } }
+YAML
+    docker run -d --rm --name bench-otel --network host --cpuset-cpus "$OTEL_CPUS" \
+        -v "$run-otel.yaml:/etc/otelcol/config.yaml:ro" "$OTEL_IMAGE" >/dev/null
+    local try
+    for try in $(seq 50); do
+        (exec 3<>/dev/tcp/127.0.0.1/4317) 2>/dev/null && return 0
+        sleep 0.2
+    done
+    echo "the collector did not start" >&2
+    docker logs bench-otel >&2 || true
+    exit 1
+}
+
+stop_collector() {
+    docker rm -f bench-otel >/dev/null 2>&1 || true
+}
+
+# What became of a tracing variant's spans in the turn `name`, before its proxy goes.
+spans_of() { # name
+    curl -s "http://$trace_metrics/metrics" |
+        awk -v turn="$1" '/^edgerush_trace_spans_/ { print turn, $0 }' >>"$OUT/trace-spans"
+}
+
 start_proxy() { # variant, or a name made of one: `ours@C1E` is ours under an idle policy
     set -- "${1%%@*}"
     local daemon=
@@ -762,6 +818,12 @@ CFG
         rl_config "${1#ours-rl-}"
         taskset -c "$PROXY_CPUS" "$edgerush" proxy --config "$config.rl" \
             --workers "$WORKERS" $idle ${METRICS:+--metrics "$METRICS"} 2>>"$OUT/proxy.log" &
+        ;;
+    ours-traced | ours-unsampled)
+        # EdgeRush tracing to the collector: every request sampled, or none.
+        trace_config "$1"
+        taskset -c "$PROXY_CPUS" "$edgerush" proxy --config "$config.traced" \
+            --workers "$WORKERS" $idle --metrics "$trace_metrics" 2>>"$OUT/proxy.log" &
         ;;
     ours-ab*)
         # EdgeRush accepting N connections before its other work goes first: ours-ab1.
@@ -1428,6 +1490,7 @@ each_variant() { # function, that is given: prefix of the names
                 [ "$policy" = normal ] || label="$variant@$policy"
                 start_proxy "$variant"
                 "$1" "$label.$rep"
+                case "$variant" in ours-traced | ours-unsampled) spans_of "$label.$rep" ;; esac
                 stop_proxy
                 [ "$ACCESS_LOG" = 1 ] && logged "$label.$rep"
                 sleep 5 # let it cool, and the sockets of the run go
@@ -1573,7 +1636,7 @@ restore_idle() {
         [ "$(cat "$path")" = "$value" ] || echo "$value" | sudo -n tee "$path" >/dev/null
     done <"$idle_saved"
 }
-trap 'stop_proxy; stop_rl_service; stop_rls; stop_backend; restore_mtu; restore_idle' EXIT
+trap 'stop_proxy; stop_rl_service; stop_rls; stop_collector; stop_backend; restore_mtu; restore_idle' EXIT
 trap 'exit 1' INT TERM HUP
 for policy in $IDLE; do
     python3 "$here/residency.py" plan "$policy" "$PROXY_CPUS" >/dev/null
@@ -1585,6 +1648,7 @@ fi
 environment
 set_idle "${IDLE%% *}"
 start_backend
+start_collector
 case "$command" in
 ceiling)
     saturation_h1 backend.saturation-h1 "$backend"
