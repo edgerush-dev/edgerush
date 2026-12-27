@@ -32,6 +32,7 @@ routes:
     hostnames: [{ name: grpc.example.com, falls_through: false }]
     rules:
       - matches: [{ path: { prefix: / } }]
+        auth: { external: { upstream: shop/authz/http, protocol: http, http: {} } }
         forward: { backends: [{ upstream: shop/search/grpc, weight: 1 }] }
   - name: ingress/shop/by-endpoints/shop.example.com
     listeners: [port-80]
@@ -39,8 +40,8 @@ routes:
     rules:
       - matches: [{ path: { prefix: / } }]
         forward: { backends: [{ upstream: shop/search/http, weight: 1 }] }
-      - matches: [{ path: { prefix: /typo } }]
-        forward: { backends: [{ upstream: shop/typo/http, weight: 1 }] }
+      - matches: [{ path: { prefix: /annotated } }]
+        forward: { backends: [{ upstream: shop/annotated/http, weight: 1 }] }
       - matches: [{ path: { prefix: /broken } }]
         forward: { backends: [{ upstream: shop/broken/http, weight: 1 }] }
   - name: ingress/shop/by-address/address.example.com
@@ -72,9 +73,14 @@ upstreams:
     load_balancer: p2c
     endpoints: { kubernetes: "cart.shop.svc.cluster.local:http" }
     protection: { max_in_flight: 5 }
+    consistent_hash: client
   shop/shadow/http:
     load_balancer: p2c
     endpoints: { kubernetes: "shadow.shop.svc.cluster.local:http" }
     protection: { max_in_flight: 2 }
+  shop/authz/http:
+    load_balancer: p2c
+    endpoints: { kubernetes: "authz.shop.svc.cluster.local:http" }
+    protection: { max_in_flight: 9 }
   shop/broken/http: { load_balancer: p2c, endpoints: { kubernetes: "broken.shop.svc.cluster.local:http" } }
-  shop/typo/http: { load_balancer: p2c, endpoints: { kubernetes: "typo.shop.svc.cluster.local:http" } }
+  shop/annotated/http: { load_balancer: p2c, endpoints: { kubernetes: "annotated.shop.svc.cluster.local:http" } }

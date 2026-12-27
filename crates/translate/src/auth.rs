@@ -37,7 +37,6 @@ use crate::cluster::{ByName, Indexed};
 use crate::gateway::GatewayOutcome;
 use crate::http_route::{Reference, RouteOutcome, service_backend};
 use crate::key_fetch::KeyFetch;
-use crate::protection::Unprotected;
 use crate::rate_limits::{GATEWAY_GROUP, INGRESS_GROUP, Place, Target, not_there, sections_of};
 use crate::status::{AuthPolicyStatus, Condition, GatewayStatus, RouteStatus};
 use crate::{
@@ -120,7 +119,6 @@ pub(crate) struct Reaching<'a> {
     pub(crate) cluster: &'a Indexed<'a>,
     pub(crate) plane: &'a Plane,
     pub(crate) policies: &'a Policies<'a>,
-    pub(crate) unprotected: &'a Unprotected,
 }
 
 /// What a policy's Secret of credentials holds, read.
@@ -1028,7 +1026,6 @@ fn external_asked(
             reaching.plane,
             reaching.cluster,
             reaching.policies,
-            reaching.unprotected,
         ) {
             Ok((name, upstream)) => {
                 written.upstream.clone_from(&name);

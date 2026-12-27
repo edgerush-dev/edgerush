@@ -4,7 +4,6 @@
 use crate::backend_tls::Policies;
 use crate::cluster::Indexed;
 use crate::http_route::{Reference, service_backend};
-use crate::protection::Unprotected;
 use crate::{Calls, Plane};
 use edgerush_config::{Fraction, Parents, Tracing, Upstream};
 use serde::Deserialize;
@@ -50,7 +49,6 @@ pub(crate) fn traced(
     plane: &Plane,
     cluster: &Indexed<'_>,
     policies: &Policies<'_>,
-    unprotected: &Unprotected,
 ) -> Result<(Tracing, (String, Upstream)), String> {
     let collector = &asked.collector;
     let reference = Reference {
@@ -67,7 +65,6 @@ pub(crate) fn traced(
         plane,
         cluster,
         policies,
-        unprotected,
     )
     .map_err(|problem| problem.why)?;
     let tracing = Tracing {

@@ -1,0 +1,172 @@
+# Backend protection from a TrafficPolicy (25 §2): every upstream of an HTTP or gRPC route
+# that reaches the Service is bounded alike, whichever API, port or mirror reaches it, or an
+# AuthPolicy whose external service it is, with a queue where one is asked for; one reached
+# by the Service's cluster IP is bounded as its one endpoint. A TCPRoute's upstream of a
+# protected port is named apart and unprotected, as a tunnel counts no requests. Of two
+# policies stating it on one Service the older holds it, the younger's other setting its own
+# still. A policy whose protection cannot be served, as its CRD would refuse first, leaves
+# its Service unprotected, and an annotation of the Service's bounds nothing. The status of
+# each is said wherever requests are sent to its Service, a mirror's and an external
+# service's among them.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: edgerush }
+spec:
+  controllerName: edgerush.dev/gateway-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: web, namespace: edge }
+spec:
+  gatewayClassName: edgerush
+  listeners:
+    - { name: http, port: 8080, protocol: HTTP, allowedRoutes: { namespaces: { from: All } } }
+    - { name: tcp, port: 9000, protocol: TCP, allowedRoutes: { namespaces: { from: All } } }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: search, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: http }]
+  hostnames: [search.example.com]
+  rules:
+    - backendRefs: [{ name: search, port: 80 }]
+    - matches: [{ path: { value: /cart } }]
+      filters: [{ type: RequestMirror, requestMirror: { backendRef: { name: shadow, port: 80 } } }]
+      backendRefs: [{ name: cart, port: 80 }]
+    - matches: [{ path: { value: /broken } }]
+      backendRefs: [{ name: broken, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata: { name: search, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: http }]
+  hostnames: [grpc.example.com]
+  rules:
+    - backendRefs: [{ name: search, port: 9090 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TCPRoute
+metadata: { name: raw, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: tcp }]
+  rules:
+    - backendRefs: [{ name: search, port: 80 }, { name: broken, port: 80 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: by-endpoints, namespace: shop, creationTimestamp: "2026-01-01T00:00:00Z" }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: shop.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: search, port: { name: http } } } }
+          - { path: /annotated, pathType: Prefix, backend: { service: { name: annotated, port: { number: 80 } } } }
+          - { path: /broken, pathType: Prefix, backend: { service: { name: broken, port: { number: 80 } } } }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: by-address
+  namespace: shop
+  creationTimestamp: "2026-02-01T00:00:00Z"
+  annotations: { gateway.edgerush.dev/service-upstream: "true" }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: address.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: search, port: { name: http } } } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AuthPolicy
+metadata: { name: asked, namespace: shop }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: GRPCRoute, name: search }]
+  external:
+    protocol: HTTP
+    backendRef: { name: authz, port: 80 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: search, namespace: shop, generation: 1, creationTimestamp: "2026-01-01T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: search }]
+  protection: { maxInFlightPerPod: 20, queue: { size: 100, timeout: 2s } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: cart, namespace: shop, generation: 1, creationTimestamp: "2026-01-02T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: cart }]
+  protection: { maxInFlightPerPod: 5 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: younger, namespace: shop, generation: 1, creationTimestamp: "2026-01-03T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: cart }]
+  protection: { maxInFlightPerPod: 50 }
+  loadBalancing: { consistentHash: { type: Client } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: sent-copies, namespace: shop, generation: 1, creationTimestamp: "2026-01-04T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: shadow }]
+  protection: { maxInFlightPerPod: 2 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: asked, namespace: shop, generation: 1, creationTimestamp: "2026-01-05T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: authz }]
+  protection: { maxInFlightPerPod: 9 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: broken, namespace: shop, generation: 1, creationTimestamp: "2026-01-06T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: broken }]
+  protection: { maxInFlightPerPod: 20, queue: { size: 10, timeout: 0s } }
+  loadBalancing: { consistentHash: { type: Client } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: search, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }, { name: grpc, port: 9090, appProtocol: kubernetes.io/h2c }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: cart, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: shadow, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: authz, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: broken, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: annotated, namespace: shop, annotations: { gateway.edgerush.dev/max-in-flight-per-pod: "20" } }
+spec:
+  ports: [{ name: http, port: 80 }]

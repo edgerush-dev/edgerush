@@ -102,7 +102,10 @@
 #     time and not Permanent, and of a time that is none, zero, in parts of a second or too
 #     long; one of a hash by a header, a query parameter or the client, alone or beside
 #     persistence, is admitted, and refused of no type or one it does not know, of a type
-#     without what it reads or beside what another reads, and of a name none can have;
+#     without what it reads or beside what another reads, and of a name none can have; one of
+#     protection, a bound alone or with a queue, alone or beside every other setting, is
+#     admitted, and refused of no bound or one that is no whole number from 1, of a queue
+#     without a size or a timeout above zero, and of a field mistyped;
 #   - a naming of the rate-limiting service's pods in a ControlPlane's status is read back
 #     as it was written, a member id of 64 bits among it, and is refused of no generation,
 #     of a member id that is no number or begins with a zero, or of no table;
@@ -1033,6 +1036,25 @@ refused "a TrafficPolicy's hash by a query parameter not named" "queryParameter 
 refused "a TrafficPolicy's hash by a header and a query parameter" "queryParameter must be stated with type QueryParameter" "$(hashed '{ type: Header, header: { name: a }, queryParameter: { name: a } }')"
 refused "a TrafficPolicy's hash by a header no request can have" "spec.loadBalancing.consistentHash.header.name" "$(hashed '{ type: Header, header: { name: "a b" } }')"
 refused "a TrafficPolicy's hash by a query parameter of no name" "spec.loadBalancing.consistentHash.queryParameter.name" "$(hashed '{ type: QueryParameter, queryParameter: { name: "" } }')"
+bounded() { sent "  targetRefs: [$(whole shop)]
+  protection: $1"; }
+admitted "a TrafficPolicy's protection of a bound alone" "$(bounded '{ maxInFlightPerPod: 1 }')"
+admitted "a TrafficPolicy's protection of the highest bound" "$(bounded '{ maxInFlightPerPod: 2147483647 }')"
+admitted "a TrafficPolicy's protection with a queue" "$(bounded '{ maxInFlightPerPod: 20, queue: { size: 100, timeout: 1m2s500ms } }')"
+admitted "a TrafficPolicy of every setting" "$(bounded '{ maxInFlightPerPod: 20 }')
+  loadBalancing: { consistentHash: { type: Client } }
+  sessionPersistence: { cookie: {} }"
+refused "a TrafficPolicy's protection of nothing" "spec.protection.maxInFlightPerPod" "$(bounded '{}')"
+refused "a TrafficPolicy's protection of no request at all" "spec.protection.maxInFlightPerPod" "$(bounded '{ maxInFlightPerPod: 0 }')"
+refused "a TrafficPolicy's protection of a bound too high" "spec.protection.maxInFlightPerPod" "$(bounded '{ maxInFlightPerPod: 2147483648 }')"
+refused "a TrafficPolicy's protection of a bound in words" "spec.protection.maxInFlightPerPod" "$(bounded '{ maxInFlightPerPod: lots }')"
+refused "a TrafficPolicy's queue without a bound" "spec.protection.maxInFlightPerPod" "$(bounded '{ queue: { size: 10, timeout: 2s } }')"
+refused "a TrafficPolicy's queue of no size" "spec.protection.queue.size" "$(bounded '{ maxInFlightPerPod: 20, queue: { timeout: 2s } }')"
+refused "a TrafficPolicy's queue of size 0" "spec.protection.queue.size" "$(bounded '{ maxInFlightPerPod: 20, queue: { size: 0, timeout: 2s } }')"
+refused "a TrafficPolicy's queue of no timeout" "spec.protection.queue.timeout" "$(bounded '{ maxInFlightPerPod: 20, queue: { size: 10 } }')"
+refused "a TrafficPolicy's queue of a timeout of zero" "timeout must be longer than zero" "$(bounded '{ maxInFlightPerPod: 20, queue: { size: 10, timeout: 0s } }')"
+refused "a TrafficPolicy's queue of a timeout that is none" "spec.protection.queue.timeout" "$(bounded '{ maxInFlightPerPod: 20, queue: { size: 10, timeout: soon } }')"
+refused "a TrafficPolicy's protection mistyped" "unknown field" "$(bounded '{ maxInFlightPerPod: 20, maxInflightPerPod: 20 }')"
 refused "a TrafficPolicy's persistence holding a field it does not know" "unknown field" "$(kept '{ sessionName: cart, cookie: {} }')"
 
 # A rule on a change: made, then changed.

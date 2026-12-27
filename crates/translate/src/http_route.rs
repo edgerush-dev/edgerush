@@ -11,7 +11,6 @@ use crate::auth::Auth;
 use crate::backend_tls::Policies;
 use crate::cluster::Indexed;
 use crate::gateway::{GatewayOutcome, ListenerOutcome};
-use crate::protection::Unprotected;
 use crate::rate_limits::{Place, RateLimits};
 use crate::route_policy::RoutePolicies;
 use crate::{Calls, Object, Plane, RefProblem, RefReason, backend_upstream, namespace};
@@ -710,7 +709,6 @@ pub(crate) fn translated(
     plane: &Plane,
     cluster: &Indexed<'_>,
     policies: &Policies<'_>,
-    unprotected: &Unprotected,
     rate_limits: &RateLimits,
     auth: &Auth,
     route_policies: &RoutePolicies,
@@ -737,7 +735,6 @@ pub(crate) fn translated(
             plane,
             cluster,
             policies,
-            unprotected,
             &mut upstreams,
             &mut left_off,
         )
@@ -792,7 +789,6 @@ pub(crate) fn translated(
                         plane,
                         cluster,
                         policies,
-                        unprotected,
                         (&mut upstreams, &mut invalid),
                     ),
                     timeouts: settings.timeouts.clone(),
@@ -1366,14 +1362,12 @@ pub(crate) fn give_own_filters(
 /// are left out, as nothing goes upstream for them to change and nothing a client sees
 /// differs; a mirror beside one cannot be, as its upstream would be sent nothing
 /// ([18 §2](../../../docs/18-redirects-and-rewrites.md)).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn filtered<'a>(
     written: impl Iterator<Item = Result<Written<'a>, String>>,
     route: (&str, &str),
     plane: &Plane,
     cluster: &Indexed<'_>,
     policies: &Policies<'_>,
-    unprotected: &Unprotected,
     upstreams: &mut BTreeMap<String, Upstream>,
     left_off: &mut Vec<RefProblem>,
 ) -> Result<Filtered, String> {
@@ -1386,7 +1380,7 @@ pub(crate) fn filtered<'a>(
             Written::Redirect(written) => redirect = Some(written),
             Written::Cors(written) => cors = Some(written),
             Written::Mirror(reference, fraction) => {
-                match backend(&reference, route, plane, cluster, policies, unprotected) {
+                match backend(&reference, route, plane, cluster, policies) {
                     Ok((name, upstream)) => {
                         upstreams.insert(name.clone(), upstream);
                         filters.push(Filter::RequestMirror(Mirror {
@@ -1650,14 +1644,13 @@ pub(crate) fn backends<'a>(
     plane: &Plane,
     cluster: &Indexed<'_>,
     policies: &Policies<'_>,
-    unprotected: &Unprotected,
     (upstreams, invalid): (&mut BTreeMap<String, Upstream>, &mut Vec<RefProblem>),
 ) -> Vec<Backend> {
     let mut backends = Vec::new();
     for (weight, reference) in written {
         // The schema holds a weight to 0–1,000,000.
         let weight = u32::try_from(weight).unwrap_or_default();
-        match backend(&reference, route, plane, cluster, policies, unprotected) {
+        match backend(&reference, route, plane, cluster, policies) {
             Ok((name, upstream)) => {
                 upstreams.insert(name.clone(), upstream);
                 backends.push(Backend {
@@ -1732,7 +1725,6 @@ fn backend(
     plane: &Plane,
     cluster: &Indexed<'_>,
     policies: &Policies<'_>,
-    unprotected: &Unprotected,
 ) -> Result<(String, Upstream), RefProblem> {
     let calls = match route_kind {
         "GRPCRoute" => Calls::Grpc,
@@ -1747,7 +1739,6 @@ fn backend(
         plane,
         cluster,
         policies,
-        unprotected,
     )
 }
 
@@ -1762,7 +1753,6 @@ pub(crate) fn service_backend(
     plane: &Plane,
     cluster: &Indexed<'_>,
     policies: &Policies<'_>,
-    unprotected: &Unprotected,
 ) -> Result<(String, Upstream), RefProblem> {
     if !(written.group.is_empty() && written.kind == "Service") {
         return Err(RefProblem {
@@ -1811,7 +1801,6 @@ pub(crate) fn service_backend(
         plane,
         cluster,
         policies,
-        unprotected,
         namespace,
         &reference,
         (calls, false),

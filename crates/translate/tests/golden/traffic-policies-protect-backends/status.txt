@@ -1,0 +1,15 @@
+Gateway, generation 0: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener http: HTTPRoute, GRPCRoute, attached 2: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener tcp: TCPRoute, attached 1: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/search, generation 0, parent web section http: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+GRPCRoute shop/search, generation 0, parent web section http: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AuthPolicyAffected=True/Accepted (affected by AuthPolicy shop/asked)
+TCPRoute shop/raw, generation 0, parent web section tcp: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+AuthPolicy shop/asked, generation 0, of Gateway edge/web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+TrafficPolicy shop/search, generation 1, of Gateway edge/web: Accepted=True/Accepted
+TrafficPolicy shop/search, generation 1, of IngressClass edge: Accepted=True/Accepted
+TrafficPolicy shop/cart, generation 1, of Gateway edge/web: Accepted=True/Accepted
+TrafficPolicy shop/younger, generation 1, of Gateway edge/web: Accepted=False/Conflicted (its protection applies nothing to Service shop/cart: TrafficPolicy shop/cart states it there, and is older)
+TrafficPolicy shop/sent-copies, generation 1, of Gateway edge/web: Accepted=True/Accepted
+TrafficPolicy shop/asked, generation 1, of Gateway edge/web: Accepted=True/Accepted
+TrafficPolicy shop/broken, generation 1, of Gateway edge/web: Accepted=False/Invalid (its protection's queue.timeout is `0s`: longer than zero)
+TrafficPolicy shop/broken, generation 1, of IngressClass edge: Accepted=False/Invalid (its protection's queue.timeout is `0s`: longer than zero)

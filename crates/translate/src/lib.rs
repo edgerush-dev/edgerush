@@ -80,7 +80,6 @@ mod grpc_route;
 pub mod http_route;
 pub mod key_fetch;
 pub mod listeners;
-mod protection;
 mod rate_limits;
 mod route_policy;
 pub mod status;
@@ -97,10 +96,6 @@ pub use gateway::{
     SetOutcome,
 };
 pub use http_route::{Attachment, NotAttached, ParentOutcome, RouteOutcome, Taken};
-use protection::Unprotected;
-pub use protection::{
-    MAX_IN_FLIGHT_PER_POD_ANNOTATION, QUEUE_SIZE_ANNOTATION, QUEUE_TIMEOUT_ANNOTATION,
-};
 pub use rate_limits::{
     AFFECTED, AcceptedPolicy, OnNoRoute, data_plane_limit, policy_refused_alone,
 };
@@ -1139,11 +1134,6 @@ pub enum Problem {
     /// connections.
     #[error("the connections it covers fail: {0}")]
     PolicyFailing(String),
-    /// A Service an HTTP or gRPC route reaches whose backend protection annotations do not
-    /// read: it is served unprotected, every pod taking what it is sent, until they do
-    /// ([25 §2](../../../docs/25-backend-protection.md)).
-    #[error("served unprotected, as its backend protection annotations do not read: {0}")]
-    Unprotected(String),
     /// A RateLimitPolicy's spec with a limit of a name another limit holds: the
     /// DataPlane's, or another policy's. The spec is refused whole, as one name is one count
     /// across the data plane (04 §4).
@@ -1789,7 +1779,6 @@ fn translated(
     // Each BackendTLSPolicy chosen where it covers, before any backend is translated; what
     // keeps one from covering, or what it asks from being had, is said.
     let mut policies = Policies::of(plane, cluster);
-    let unprotected = Unprotected::default();
     for outcome in &policies.outcomes {
         let object = Object::of("BackendTLSPolicy", &outcome.policy.metadata);
         let mut say = |problem| {
@@ -1939,7 +1928,6 @@ fn translated(
             cluster,
             plane,
             policies: &policies,
-            unprotected: &unprotected,
         };
         auth::Auth::of(
             &reaching,
@@ -1970,17 +1958,16 @@ fn translated(
             continue;
         }
         let dated = ingress.metadata.creation_timestamp.is_some();
-        let translated =
-            match ingress_routes(plane, cluster, &policies, &unprotected, &bound, ingress) {
-                Ok(translated) => translated,
-                Err(problem) => {
-                    report.push(Finding {
-                        object: object(),
-                        problem,
-                    });
-                    continue;
-                }
-            };
+        let translated = match ingress_routes(plane, cluster, &policies, &bound, ingress) {
+            Ok(translated) => translated,
+            Err(problem) => {
+                report.push(Finding {
+                    object: object(),
+                    problem,
+                });
+                continue;
+            }
+        };
         if checked_alone {
             // Checked on every listener it could come to be served on: whether another
             // Ingress secures its hosts is not known yet.
@@ -2306,7 +2293,6 @@ fn translated(
                 plane,
                 cluster,
                 &policies,
-                &unprotected,
                 &rate_limits,
                 &auth,
                 &route_policies,
@@ -2356,7 +2342,6 @@ fn translated(
                 plane,
                 cluster,
                 &policies,
-                &unprotected,
                 &rate_limits,
                 &auth,
                 &route_policies,
@@ -2404,15 +2389,8 @@ fn translated(
                 }
                 continue;
             }
-            let translated = tls_route::translated(
-                route,
-                outcome,
-                gateway,
-                plane,
-                cluster,
-                &policies,
-                &unprotected,
-            );
+            let translated =
+                tls_route::translated(route, outcome, gateway, plane, cluster, &policies);
             if let Some(why) = translated.refused {
                 report.push(Finding {
                     object: outcome.route.clone(),
@@ -2476,15 +2454,8 @@ fn translated(
             else {
                 continue;
             };
-            let translated = tcp_route::translated(
-                route,
-                outcome,
-                gateway,
-                plane,
-                cluster,
-                &policies,
-                &unprotected,
-            );
+            let translated =
+                tcp_route::translated(route, outcome, gateway, plane, cluster, &policies);
             if let Some(why) = translated.refused {
                 report.push(Finding {
                     object: outcome.route.clone(),
@@ -2548,15 +2519,8 @@ fn translated(
             else {
                 continue;
             };
-            let translated = udp_route::translated(
-                route,
-                outcome,
-                gateway,
-                plane,
-                cluster,
-                &policies,
-                &unprotected,
-            );
+            let translated =
+                udp_route::translated(route, outcome, gateway, plane, cluster, &policies);
             if let Some(why) = translated.refused {
                 report.push(Finding {
                     object: outcome.route.clone(),
@@ -2741,7 +2705,7 @@ fn translated(
     let mut untraced = None;
     let mut tracing = None;
     if let Some(asked) = &plane.tracing {
-        match tracing::traced(asked, plane, cluster, &policies, &unprotected) {
+        match tracing::traced(asked, plane, cluster, &policies) {
             Ok((traced, upstream)) => {
                 upstreams.extend([upstream]);
                 tracing = Some(traced);
@@ -2863,14 +2827,6 @@ fn translated(
     // it would be on asks for that authentication (04 §6).
     rate_limits.say_on_no_route(&mut report);
     route_policies.say_targets(&rate_limits, &mut report);
-    // Each Service reached whose protection does not read, once every route is translated
-    // (25 §2).
-    for (object, why) in unprotected.said() {
-        report.push(Finding {
-            object,
-            problem: Problem::Unprotected(why),
-        });
-    }
     // Every route's status, of whichever kind, HTTPRoutes first, then GRPCRoutes,
     // TLSRoutes, TCPRoutes and UDPRoutes; a listener counts them all.
     let routes: Vec<RouteOutcome> = http_routes
@@ -3716,7 +3672,6 @@ fn ingress_routes(
     plane: &Plane,
     cluster: &Indexed<'_>,
     policies: &Policies<'_>,
-    unprotected: &Unprotected,
     bound: &BTreeMap<String, Listener>,
     ingress: &Ingress,
 ) -> Result<IngressRoutes, Problem> {
@@ -3812,7 +3767,6 @@ fn ingress_routes(
                 plane,
                 cluster,
                 policies,
-                unprotected,
                 namespace,
                 backend,
                 (Calls::Http, service_upstream),
@@ -4121,13 +4075,12 @@ pub(crate) enum Calls {
 /// which resolves to its cluster IP; spoken to as `calls` and the port's `appProtocol` say.
 /// Or what is not there, when its Service, or that port of it, is not, or it has no cluster
 /// IP to be reached by, or its `appProtocol` is not one `calls` can be spoken in; or why the
-/// Ingress is left out. An HTTP or gRPC route's upstream is protected as the Service's
-/// annotations ask (25 §2), and one whose annotations do not read is said in `unprotected`.
+/// Ingress is left out. An HTTP or gRPC route's upstream has what the Service's
+/// TrafficPolicies ask (04 §4).
 fn backend_upstream(
     plane: &Plane,
     cluster: &Indexed<'_>,
     policies: &Policies<'_>,
-    unprotected: &Unprotected,
     namespace: &str,
     backend: &IngressBackend,
     (calls, by_address): (Calls, bool),
@@ -4141,7 +4094,7 @@ fn backend_upstream(
         number,
         app_protocol,
         headless,
-        service: found,
+        ..
     } = match service_port(cluster, namespace, backend, calls == Calls::Datagrams)? {
         Ok(port) => port,
         Err(missing) => return Ok(Err(missing)),
@@ -4186,7 +4139,7 @@ fn backend_upstream(
         // their pods, which a tunnel's never does (25 §1, 04 §4).
         (Calls::Tunnel, None | Some("kubernetes.io/ws"))
             if policy.is_some()
-                || matches!(protection::asked(found), Ok(Some(_)))
+                || policies.traffic.protection(namespace, service).is_some()
                 || policies.traffic.persistence(namespace, service).is_some()
                 || policies
                     .traffic
@@ -4336,7 +4289,7 @@ fn backend_upstream(
         // Requests are counted, which a tunnel's bytes and datagrams are not (25 §1): their
         // upstreams, named apart, take none, whatever the Service asks.
         protection: match calls {
-            Calls::Http | Calls::Grpc => unprotected.of(found),
+            Calls::Http | Calls::Grpc => policies.traffic.protection(namespace, service),
             Calls::Tunnel | Calls::Datagrams => None,
         },
     };
@@ -4356,8 +4309,6 @@ struct ServicePort<'a> {
     app_protocol: Option<&'a str>,
     /// Whether the Service has no cluster IP.
     headless: bool,
-    /// The Service.
-    service: &'a Service,
 }
 
 /// The Service port a backend names: its UDP one `over_udp`, its TCP one otherwise (04 §2).
@@ -4442,7 +4393,6 @@ fn service_port<'a>(
         number: port.port,
         app_protocol: port.app_protocol.as_deref(),
         headless: spec.and_then(|spec| spec.cluster_ip.as_deref()) == Some("None"),
-        service,
     }))
 }
 

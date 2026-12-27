@@ -1,7 +1,6 @@
 //! What a translation says of the objects with no status to say it in, which the control
 //! plane writes as Events on them ([04 §6](../../../docs/04-control-plane.md)): everything
-//! it says of an Ingress, whose status holds addresses alone; a Service served unprotected,
-//! whose status is not the control plane's; and a RateLimitPolicy, an AuthPolicy or a RoutePolicy none of
+//! it says of an Ingress, whose status holds addresses alone; and a RateLimitPolicy, an AuthPolicy or a RoutePolicy none of
 //! whose targets is there, which has no ancestor to be written under. An object with conditions of the
 //! control plane's has them say it, and is told nothing here.
 
@@ -149,7 +148,6 @@ impl Problem {
             Self::PolicyConflicted { .. } => "PolicyConflicted",
             Self::PolicyTargetNotFound { .. } => "PolicyTargetNotFound",
             Self::PolicyFailing { .. } => "PolicyFailing",
-            Self::Unprotected { .. } => "Unprotected",
             Self::LimitNameHeld { .. } => "LimitNameHeld",
             Self::LimitPolicyUnimplementable { .. } => "LimitPolicyUnimplementable",
             Self::LimitTargetNotFound { .. } => "LimitTargetNotFound",

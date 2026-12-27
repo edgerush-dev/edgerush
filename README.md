@@ -105,10 +105,8 @@ change takes over without dropping a request.
     Ingress;
   - `AuthPolicy`: the authentication above, on a Gateway, a route, a rule or an Ingress;
   - `RoutePolicy`: compression;
-  - `TrafficPolicy`: a Service's session persistence or consistent hashing.
-
-  A Service's cap on requests in flight and its queue are annotations on it,
-  `gateway.edgerush.dev/max-in-flight-per-pod` among them.
+  - `TrafficPolicy`: a Service's session persistence, consistent hashing, or cap on each
+    pod's requests in flight, with a queue where one is asked for.
 - **`edgerush proxy --control-plane`**, a data plane taking its config from that stream.
   Nothing is served until the first config runs; with the control plane gone, it serves
   on, and dials again.

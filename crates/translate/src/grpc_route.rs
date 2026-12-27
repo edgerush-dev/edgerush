@@ -14,7 +14,6 @@ use crate::http_route::{
     filtered, give_own_filters, header_changes, mirrored, no_extension, no_settings,
     not_a_backends, not_read, predicate,
 };
-use crate::protection::Unprotected;
 use crate::rate_limits::RateLimits;
 use crate::route_policy::RoutePolicies;
 use crate::{Plane, namespace};
@@ -42,7 +41,6 @@ pub(crate) fn translated(
     plane: &Plane,
     cluster: &Indexed<'_>,
     policies: &Policies<'_>,
-    unprotected: &Unprotected,
     rate_limits: &RateLimits,
     auth: &Auth,
     route_policies: &RoutePolicies,
@@ -69,7 +67,6 @@ pub(crate) fn translated(
             plane,
             cluster,
             policies,
-            unprotected,
             &mut upstreams,
             &mut left_off,
         );
@@ -99,7 +96,6 @@ pub(crate) fn translated(
                         plane,
                         cluster,
                         policies,
-                        unprotected,
                         (&mut upstreams, &mut invalid),
                     ),
                     timeouts: None,

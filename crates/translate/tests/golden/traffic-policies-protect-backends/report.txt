@@ -1,0 +1,2 @@
+TrafficPolicy shop/younger: its protection applies nothing to Service shop/cart: TrafficPolicy shop/cart states it there, and is older
+TrafficPolicy shop/broken: the Services it targets have none of its settings: its protection's queue.timeout is `0s`: longer than zero

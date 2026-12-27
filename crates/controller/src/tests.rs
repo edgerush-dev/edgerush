@@ -6712,9 +6712,8 @@ async fn a_replica_coming_to_lead_leads_from_the_snapshot_it_took() {
 
 /// The leader alone writes an Event of each thing translation tells of an object with no
 /// status to say it in, once however many data planes tell it, reported by its pod
-/// (04 §6): an Ingress left out for its annotations, a Service its routes reach whose
-/// protection does not read, and a RoutePolicy and a TrafficPolicy none of whose targets is
-/// there. A replica that follows writes none.
+/// (04 §6): an Ingress left out for its annotations, and a RoutePolicy and a TrafficPolicy
+/// none of whose targets is there. A replica that follows writes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_leader_writes_an_event_of_each_thing_told_once_for_every_data_plane() {
     const EVENTS: &str = "/apis/events.k8s.io/v1/namespaces/shop/events";
@@ -6742,8 +6741,8 @@ spec:
 ",
     )
     .unwrap();
-    let typo: Service = serde_saphyr::from_str(
-        "{ metadata: { name: web, namespace: shop, uid: uid-service, annotations: { gateway.edgerush.dev/max-inflight-per-pod: '3' } }, spec: { ports: [{ name: http, port: 80 }] } }",
+    let service: Service = serde_saphyr::from_str(
+        "{ metadata: { name: web, namespace: shop, uid: uid-service }, spec: { ports: [{ name: http, port: 80 }] } }",
     )
     .unwrap();
     let fake = Fake::start_by_method(&["127.0.0.1"], move |method, path| {
@@ -6761,7 +6760,7 @@ spec:
         } else if path.starts_with("/apis/networking.k8s.io/v1/ingresses?") {
             page(&[annotated.clone(), web.clone()])
         } else if path.starts_with("/api/v1/services?") {
-            page(std::slice::from_ref(&typo))
+            page(std::slice::from_ref(&service))
         } else if path.starts_with("/api/v1/secrets?") {
             page::<Secret>(&[])
         } else if path.starts_with("/apis/gateway.edgerush.dev/v1alpha1/routepolicies?") {
@@ -6821,7 +6820,7 @@ spec:
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(posted(&fake), Vec::<serde_json::Value>::new(), "following");
             leading.send_replace(true);
-            until("four Events", || posted(&fake).len() >= 4).await;
+            until("three Events", || posted(&fake).len() >= 3).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
             let mut told: Vec<(String, String, String, String)> = posted(&fake)
                 .iter()
@@ -6853,7 +6852,6 @@ spec:
                 [
                     owned("Ingress", "annotated", "uid-annotated", "NotSupportedYet"),
                     owned("RoutePolicy", "lost", "uid-lost", "RouteTargetsNoneThere"),
-                    owned("Service", "web", "uid-service", "Unprotected"),
                     owned(
                         "TrafficPolicy",
                         "lost",
@@ -6868,11 +6866,11 @@ spec:
             // more, it writes its own afresh, as a new leader does (04 §6).
             leading.send_replace(false);
             tokio::time::sleep(Duration::from_millis(300)).await;
-            assert_eq!(posted(&fake).len(), 4, "following again");
+            assert_eq!(posted(&fake).len(), 3, "following again");
             leading.send_replace(true);
-            until("four Events more", || posted(&fake).len() >= 8).await;
+            until("three Events more", || posted(&fake).len() >= 6).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
-            assert_eq!(posted(&fake).len(), 8, "{:?}", heard.borrow().lines);
+            assert_eq!(posted(&fake).len(), 6, "{:?}", heard.borrow().lines);
             controlling.abort();
         })
         .await;

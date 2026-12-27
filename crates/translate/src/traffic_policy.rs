@@ -1,16 +1,18 @@
 //! TrafficPolicies ([04 §4](../../../docs/04-control-plane.md)): how requests are sent to the
-//! pods of the Services they target, by `sessionPersistence` and `loadBalancing`.
+//! pods of the Services they target, by `sessionPersistence` and `loadBalancing`, and how
+//! many each pod has at once, by `protection` ([25](../../../docs/25-backend-protection.md)).
 //!
 //! **A setting is the Service's own**: every upstream an HTTPRoute, a GRPCRoute or an Ingress
-//! reaches the Service by has it, whichever port. Not one reached by the Service's cluster IP,
-//! behind which the gateway chooses no pod, nor a TLS, TCP or UDP route's, which sees no
-//! cookies and no keys.
+//! reaches the Service by has it, whichever port. Not a TLS, TCP or UDP route's, which sees
+//! no requests, so no cookies and no keys, and nothing to count. One reached by the
+//! Service's cluster IP, behind which the gateway chooses no pod, has `protection` alone, its
+//! one endpoint bounded as a pod is.
 //!
 //! **Each setting is held by itself.** Of two policies stating one setting on one Service the
 //! older holds it there, then the first by name; the other's other settings and Services are
 //! its own still.
 //!
-//! **One that cannot be served applies nothing**, neither of its settings, and holds them on
+//! **One that cannot be served applies nothing**, none of its settings, and holds them on
 //! its Services all the same, as a RoutePolicy does: its status says why.
 
 use crate::auth::full_elsewhere;
@@ -19,14 +21,16 @@ use crate::http_route::milliseconds;
 use crate::status::{Condition, TrafficPolicyStatus};
 use crate::{Finding, Object, Problem, namespace};
 use edgerush_config::{
-    Config, ConsistentHash, Endpoints, HashKey, SessionPersistence, session_persistence_problems,
+    Config, ConsistentHash, Endpoints, Filter, HashKey, Protection, ProtectionQueue, Rule,
+    SessionPersistence, session_persistence_problems,
 };
 use edgerush_planes::traffic_policy::{
-    TrafficPolicy, TrafficPolicyLoadBalancing, TrafficPolicySessionPersistence, TrafficPolicySpec,
+    TrafficPolicy, TrafficPolicyLoadBalancing, TrafficPolicyProtection,
+    TrafficPolicySessionPersistence, TrafficPolicySpec,
 };
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 
 /// How many hostnames, Services or Ingresses a message names before it counts the rest.
 const MOST_NAMED: usize = 5;
@@ -35,16 +39,22 @@ const MOST_NAMED: usize = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Setting {
     LoadBalancing,
+    Protection,
     SessionPersistence,
 }
 
 impl Setting {
-    const ALL: [Self; 2] = [Self::LoadBalancing, Self::SessionPersistence];
+    const ALL: [Self; 3] = [
+        Self::LoadBalancing,
+        Self::Protection,
+        Self::SessionPersistence,
+    ];
 
     /// As a policy writes it.
     fn written(self) -> &'static str {
         match self {
             Self::LoadBalancing => "loadBalancing",
+            Self::Protection => "protection",
             Self::SessionPersistence => "sessionPersistence",
         }
     }
@@ -53,6 +63,7 @@ impl Setting {
     fn stated_in(self, spec: &TrafficPolicySpec) -> bool {
         match self {
             Self::LoadBalancing => spec.load_balancing.is_some(),
+            Self::Protection => spec.protection.is_some(),
             Self::SessionPersistence => spec.session_persistence.is_some(),
         }
     }
@@ -63,6 +74,7 @@ impl Setting {
 struct Asked {
     persistence: Option<Persistence>,
     hash: Option<ConsistentHash>,
+    protection: Option<Protection>,
 }
 
 /// What a policy asks of `sessionPersistence`.
@@ -114,6 +126,37 @@ fn asked(spec: &TrafficPolicySpec) -> Result<Asked, String> {
             .map(asked_persistence)
             .transpose()?,
         hash: spec.load_balancing.as_ref().map(asked_hash).transpose()?,
+        protection: spec.protection.as_ref().map(asked_protection).transpose()?,
+    })
+}
+
+/// What `protection` asks.
+///
+/// # Errors
+///
+/// As [`asked`].
+fn asked_protection(protection: &TrafficPolicyProtection) -> Result<Protection, String> {
+    let count = |field: &str, stated: i32| {
+        u32::try_from(stated)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or_else(|| format!("its protection's {field} is {stated}: at least 1"))
+    };
+    let queue = protection.queue.as_ref().map(|queue| {
+        let timeout_ms = NonZeroU64::new(milliseconds(&queue.timeout)?).ok_or_else(|| {
+            format!(
+                "its protection's queue.timeout is `{}`: longer than zero",
+                queue.timeout
+            )
+        })?;
+        Ok::<_, String>(ProtectionQueue {
+            size: count("queue.size", queue.size)?,
+            timeout_ms,
+        })
+    });
+    Ok(Protection {
+        max_in_flight: count("maxInFlightPerPod", protection.max_in_flight_per_pod)?,
+        queue: queue.transpose()?,
     })
 }
 
@@ -256,7 +299,8 @@ type Service<'a> = (&'a str, &'a str);
 /// class's Ingresses.
 #[derive(Debug, Default)]
 struct Sends<'a> {
-    /// The Services sent any request.
+    /// The Services sent any request: a client's, a mirror's copy, or an external
+    /// authorization's check.
     reached: BTreeSet<Service<'a>>,
     /// The Ingresses that reach each by its cluster IP.
     by_address: BTreeMap<Service<'a>, BTreeSet<String>>,
@@ -373,6 +417,14 @@ impl TrafficPolicies {
             .clone()
     }
 
+    /// The `protection` of an upstream that reaches the Service `service` of `namespace` for
+    /// an HTTP or gRPC route, by its endpoints or by its cluster IP: none without a policy
+    /// that holds it there and can be served.
+    pub(crate) fn protection(&self, namespace: &str, service: &str) -> Option<Protection> {
+        self.asked(Setting::Protection, namespace, service)?
+            .protection
+    }
+
     /// What is asked by the policy that holds `setting` on the Service `service` of
     /// `namespace`, if one does and can be served.
     fn asked(&self, setting: Setting, namespace: &str, service: &str) -> Option<&Asked> {
@@ -473,6 +525,17 @@ fn service_of(upstream: &str) -> Option<Service<'_>> {
     Some((parts.next()?, parts.next()?))
 }
 
+/// The upstreams `rule` sends requests to beside the backends that answer its clients: its
+/// mirrors', and its external authorization's.
+fn beside(rule: &Rule) -> impl Iterator<Item = &str> {
+    let mirrors = rule.filters.iter().filter_map(|filter| match filter {
+        Filter::RequestMirror(mirror) => Some(mirror.upstream.as_str()),
+        _ => None,
+    });
+    let external = rule.auth.as_ref().and_then(|auth| auth.external.as_ref());
+    mirrors.chain(external.map(|external| external.upstream.as_str()))
+}
+
 /// What the routes of `config` send to Services: its Ingresses', where `of_ingresses`, else
 /// its Gateway's.
 fn sent(config: &Config, of_ingresses: bool) -> Sends<'_> {
@@ -482,6 +545,9 @@ fn sent(config: &Config, of_ingresses: bool) -> Sends<'_> {
         if ingress.is_some() != of_ingresses {
             continue;
         }
+        sends
+            .reached
+            .extend(route.rules.iter().flat_map(beside).filter_map(service_of));
         let backends = route
             .rules
             .iter()
@@ -759,6 +825,56 @@ mod tests {
             (
                 "{ type: QueryParameter, queryParameter: { name: '' } }",
                 "`consistent_hash.query_parameter` is empty: the parameter's name",
+            ),
+        ] {
+            assert_eq!(of(refused), Err(why.to_owned()), "{refused}");
+        }
+    }
+
+    /// Protection is a bound alone, or with a queue, whose size and wait are both stated:
+    /// each at least one, whatever the CRD has let through.
+    #[test]
+    fn protection_is_a_bound_and_a_queue_where_one_is_asked() {
+        let of = |protection: &str| {
+            asked(&spec(&format!("protection: {protection}"))).map(|asked| {
+                assert_eq!((asked.persistence, asked.hash), (None, None));
+                let Protection {
+                    max_in_flight,
+                    queue,
+                } = asked.protection.unwrap();
+                let queue = queue.map(|queue| (queue.size.get(), queue.timeout_ms.get()));
+                (max_in_flight.get(), queue)
+            })
+        };
+        assert_eq!(of("{ maxInFlightPerPod: 20 }"), Ok((20, None)));
+        assert_eq!(
+            of("{ maxInFlightPerPod: 2147483647, queue: { size: 100, timeout: 1m2s500ms } }"),
+            Ok((2_147_483_647, Some((100, 62_500))))
+        );
+        for (refused, why) in [
+            (
+                "{ maxInFlightPerPod: 0 }",
+                "its protection's maxInFlightPerPod is 0: at least 1",
+            ),
+            (
+                "{ maxInFlightPerPod: -1 }",
+                "its protection's maxInFlightPerPod is -1: at least 1",
+            ),
+            (
+                "{ queue: { size: 10, timeout: 2s } }",
+                "its protection's maxInFlightPerPod is 0: at least 1",
+            ),
+            (
+                "{ maxInFlightPerPod: 20, queue: { size: 0, timeout: 2s } }",
+                "its protection's queue.size is 0: at least 1",
+            ),
+            (
+                "{ maxInFlightPerPod: 20, queue: { size: 10, timeout: 0s } }",
+                "its protection's queue.timeout is `0s`: longer than zero",
+            ),
+            (
+                "{ maxInFlightPerPod: 20, queue: { size: 10, timeout: 2 } }",
+                "a duration of `2` is not one translation reads",
             ),
         ] {
             assert_eq!(of(refused), Err(why.to_owned()), "{refused}");

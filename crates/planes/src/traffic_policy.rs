@@ -5,7 +5,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, ObjectMeta};
 use serde::{Deserialize, Serialize};
 
 /// TrafficPolicy says how requests are sent to the Services it targets: which pod of
-/// a Service each goes to. It applies to every HTTP and gRPC request sent to them,
+/// a Service each goes to, and how many a pod has at once. It applies to every HTTP and gRPC request sent to them,
 /// whichever Gateway's route or Ingress sends it. Of two policies stating one setting
 /// on one Service, the older holds it there, then the first by name.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -32,11 +32,20 @@ pub struct TrafficPolicySpec {
     #[serde(rename = "loadBalancing")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_balancing: Option<TrafficPolicyLoadBalancing>,
+    /// Protection bounds the requests each pod of a Service has in flight, so that one
+    /// that slows down is not buried under work it cannot finish. A pod at its bound
+    /// is passed over for one with room; with every pod at its bound a request is
+    /// answered 503, or waits in the queue, where there is one. Each pod of the
+    /// gateway counts its own requests, so a pod of the Service has at most the bound
+    /// times the gateway's pods. An Ingress that reaches the Service by its cluster IP
+    /// bounds the whole Service so, as if it were one pod. Left out, there is no bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection: Option<TrafficPolicyProtection>,
     /// SessionPersistence keeps each client on the pod that answered it first, by a
     /// cookie that names the pod, given with that answer; its fields are Gateway
     /// API's of the same name (GEP-1619). A client is moved to another pod, and kept
     /// there, once its own has gone, fails its checks, cannot be connected to or is
-    /// at its `max-in-flight-per-pod`; a pod told to stop keeps its clients while it
+    /// at its `maxInFlightPerPod`; a pod told to stop keeps its clients while it
     /// still serves, and is given no others. A session a pod holds in its memory
     /// does not move with the client. Where a route shares its requests out between
     /// Services by weight, a client goes between them, kept on one pod of each. The
@@ -63,7 +72,7 @@ pub struct TrafficPolicyLoadBalancing {
     /// to another, which sessionPersistence avoids for clients that keep a
     /// cookie; with both, a client's cookie comes first and the key chooses the
     /// pod it is first given. While a key's pod fails its checks or is at its
-    /// `max-in-flight-per-pod`, its requests go to another, always the same one.
+    /// `maxInFlightPerPod`, its requests go to another, always the same one.
     /// One far busier than the rest is spread by that limit alone. A key has one
     /// pod among every zone's, whatever the Service's `trafficDistribution`. A
     /// request without the key, or with an empty one, is balanced as any other.
@@ -78,7 +87,7 @@ pub struct TrafficPolicyLoadBalancing {
 /// to another, which sessionPersistence avoids for clients that keep a
 /// cookie; with both, a client's cookie comes first and the key chooses the
 /// pod it is first given. While a key's pod fails its checks or is at its
-/// `max-in-flight-per-pod`, its requests go to another, always the same one.
+/// `maxInFlightPerPod`, its requests go to another, always the same one.
 /// One far busier than the rest is spread by that limit alone. A key has one
 /// pod among every zone's, whatever the Service's `trafficDistribution`. A
 /// request without the key, or with an empty one, is balanced as any other.
@@ -124,11 +133,48 @@ pub struct TrafficPolicyLoadBalancingConsistentHashQueryParameter {
     pub name: String,
 }
 
+/// Protection bounds the requests each pod of a Service has in flight, so that one
+/// that slows down is not buried under work it cannot finish. A pod at its bound
+/// is passed over for one with room; with every pod at its bound a request is
+/// answered 503, or waits in the queue, where there is one. Each pod of the
+/// gateway counts its own requests, so a pod of the Service has at most the bound
+/// times the gateway's pods. An Ingress that reaches the Service by its cluster IP
+/// bounds the whole Service so, as if it were one pod. Left out, there is no bound.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct TrafficPolicyProtection {
+    /// MaxInFlightPerPod is how many requests from one pod of the gateway a pod may
+    /// have in flight, each until its answer ends: a WebSocket or a gRPC stream
+    /// counts for as long as it is open.
+    #[serde(rename = "maxInFlightPerPod")]
+    #[serde(default)]
+    pub max_in_flight_per_pod: i32,
+    /// Queue is where requests wait while every pod is at its bound, first come,
+    /// first served, one for the Service in each pod of the gateway. Left out, such a
+    /// request is answered 503 at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<TrafficPolicyProtectionQueue>,
+}
+
+/// Queue is where requests wait while every pod is at its bound, first come,
+/// first served, one for the Service in each pod of the gateway. Left out, such a
+/// request is answered 503 at once.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct TrafficPolicyProtectionQueue {
+    /// Size is how many requests may wait at once. One that finds the queue full
+    /// is answered 503.
+    #[serde(default)]
+    pub size: i32,
+    /// Timeout is how long a request may wait, such as `2s` or `500ms`, before it
+    /// is answered 503. The wait counts towards its route's own request timeout.
+    #[serde(default)]
+    pub timeout: String,
+}
+
 /// SessionPersistence keeps each client on the pod that answered it first, by a
 /// cookie that names the pod, given with that answer; its fields are Gateway
 /// API's of the same name (GEP-1619). A client is moved to another pod, and kept
 /// there, once its own has gone, fails its checks, cannot be connected to or is
-/// at its `max-in-flight-per-pod`; a pod told to stop keeps its clients while it
+/// at its `maxInFlightPerPod`; a pod told to stop keeps its clients while it
 /// still serves, and is given no others. A session a pod holds in its memory
 /// does not move with the client. Where a route shares its requests out between
 /// Services by weight, a client goes between them, kept on one pod of each. The

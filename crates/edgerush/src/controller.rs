@@ -33,7 +33,6 @@ use edgerush_controller::keys::{Fetching, Metrics as KeyMetrics};
 use edgerush_controller::own_pods::{Replica, follow_own_pods};
 use edgerush_controller::snapshot::Snapshot;
 use edgerush_controller::unimplementable::Unimplementable;
-use edgerush_controller::unprotected::Unprotected;
 use edgerush_controller::{
     Acks, Classes, Debounce, Membership, Planes, Reports, Said, ServiceNow, SettingsOf, Snapshots,
     WatchScope, control,
@@ -1412,22 +1411,17 @@ async fn control_until(
     // The RateLimitPolicies each data plane leaves out, of every replica's translations
     // (04 §6): served beside the certificates'.
     let unimplementable = RefCell::new(Unimplementable::new());
-    // The Services each data plane serves unprotected, their protection annotations not
-    // read (25 §2): served beside them.
-    let unprotected = RefCell::new(Unprotected::new());
     // The Events the leader writes (04 §6, 08 §1), by outcome.
     let events_written = RefCell::new(EventsWritten::new());
     // The key sets fetched (04 §4, 08 §1): the leader's fetches, and every replica's keys.
     let key_metrics = RefCell::new(KeyMetrics::new());
     let exposed_text = |expiry: &Expiry,
                         unimplementable: &Unimplementable,
-                        unprotected: &Unprotected,
                         events_written: &EventsWritten,
                         key_metrics: &KeyMetrics| {
         Bytes::from(
             expiry.exposition()
                 + &unimplementable.exposition()
-                + &unprotected.exposition()
                 + &events_written.exposition()
                 + &key_metrics.exposition(),
         )
@@ -1435,7 +1429,6 @@ async fn control_until(
     let (exposed, exposition) = watch::channel(exposed_text(
         &expiry.borrow(),
         &unimplementable.borrow(),
-        &unprotected.borrow(),
         &events_written.borrow(),
         &key_metrics.borrow(),
     ));
@@ -1826,7 +1819,6 @@ async fn control_until(
                     exposed.send_replace(exposed_text(
                         &expiry.borrow(),
                         &unimplementable.borrow(),
-                        &unprotected.borrow(),
                         &events_written.borrow(),
                         &key_metrics.borrow(),
                     ));
@@ -1837,7 +1829,6 @@ async fn control_until(
                     exposed.send_replace(exposed_text(
                         &expiry.borrow(),
                         &unimplementable.borrow(),
-                        &unprotected.borrow(),
                         &events_written.borrow(),
                         &key_metrics.borrow(),
                     ));
@@ -1849,7 +1840,6 @@ async fn control_until(
                     exposed.send_replace(exposed_text(
                         &expiry.borrow(),
                         &unimplementable.borrow(),
-                        &unprotected.borrow(),
                         &events_written.borrow(),
                         &key_metrics.borrow(),
                     ));
@@ -1886,7 +1876,6 @@ async fn control_until(
                         ..
                     } => {
                         unimplementable.borrow_mut().take(data_plane, translation);
-                        unprotected.borrow_mut().take(data_plane, translation);
                         Some(&translation.config)
                     }
                     Said::Kept { config, .. } => Some(*config),
@@ -1902,7 +1891,6 @@ async fn control_until(
                     exposed.send_replace(exposed_text(
                         &expiry.borrow(),
                         &unimplementable.borrow(),
-                        &unprotected.borrow(),
                         &events_written.borrow(),
                         &key_metrics.borrow(),
                     ));
