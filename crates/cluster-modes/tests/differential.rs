@@ -400,3 +400,63 @@ fn a_key_of_the_other_modes_is_never_served_nor_held() {
     assert!(matches!(pod.value(mine), Some(Value::Synchronous(_))));
     assert_eq!(pod.store().keys_by_kind().map(|(count, _)| count), [1, 1]);
 }
+
+/// Entries another pod forwards under keys of the synchronous mode's are not served, whatever
+/// that pod let through: the key's own count stands, and they are answered unserved through
+/// that pod, the rest of the batch as the mode takes it.
+#[test]
+fn entries_forwarded_under_the_other_modes_keys_are_not_served() {
+    let mut pod = both();
+    let now = ms(2);
+    let (mine, theirs) = (Kind::Synchronous.key(7), Kind::Asynchronous.key(5));
+    let _ = pod.receive(CLIENT, request::<Value>(1, mine, None, false, 0), now);
+    let held = pod.value(mine);
+    assert!(matches!(held, Some(Value::Synchronous(_))));
+    let entry = |key| Entry {
+        key,
+        contract: contract(),
+        report: Report::Hits {
+            sequence: 1,
+            count: 1,
+            seen: 0,
+            age: 0,
+        },
+    };
+    let forwarded = asynchronous::Message::Forwarded {
+        client: CLIENT,
+        via: 2,
+        batch: Batch {
+            from: 100,
+            stamp: (1, 1),
+            made: now,
+            cycle: CYCLE,
+            entries: vec![entry(mine), entry(theirs)],
+        },
+    };
+    let out = pod.receive(2, Message::Asynchronous(forwarded), now);
+    let [
+        (
+            2,
+            Message::Asynchronous(asynchronous::Message::Relayed {
+                client: CLIENT,
+                owner: 1,
+                answers,
+            }),
+        ),
+    ] = &out[..]
+    else {
+        panic!("one batch, one answer, through its forwarder: {out:?}");
+    };
+    let served: Vec<_> = answers.entries.iter().map(|answer| answer.key).collect();
+    assert_eq!(served, [theirs]);
+    assert_eq!(
+        answers.unserved,
+        [asynchronous::Unserved {
+            key: mine,
+            why: asynchronous::Why::NotServing,
+        }]
+    );
+    assert_eq!(pod.wrong_kind(), 1);
+    assert_eq!(pod.value(mine), held);
+    assert!(matches!(pod.value(theirs), Some(Value::Asynchronous(_))));
+}

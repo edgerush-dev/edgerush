@@ -241,21 +241,23 @@ impl Pod {
         wrong
     }
 
-    /// An asynchronous message: a data plane's batch with its entries under keys of the
-    /// synchronous mode's taken out and answered unserved, the rest as the mode takes them.
+    /// An asynchronous message: a data plane's batch, from it or forwarded by another pod,
+    /// with its entries under keys of the synchronous mode's taken out and answered unserved,
+    /// the rest as the mode takes them. A forwarder has taken them out itself; one that had not
+    /// would have a value of the wrong kind held here, and every copy of its shard refused.
     fn receive_asynchronous(
         &mut self,
         from: NodeId,
-        message: asynchronous::Message<Value>,
+        mut message: asynchronous::Message<Value>,
         now: Time,
     ) -> Outbox {
-        let mut wrong = Vec::new();
-        let message = match message {
-            asynchronous::Message::Batch(mut batch) => {
-                wrong = self.wrong_kind_out(&mut batch);
-                asynchronous::Message::Batch(batch)
+        // Whom its answers go to: the data plane that sent it, or the pod that forwarded it.
+        let (answered, wrong) = match &mut message {
+            asynchronous::Message::Batch(batch) => (from, self.wrong_kind_out(batch)),
+            asynchronous::Message::Forwarded { via, batch, .. } => {
+                (*via, self.wrong_kind_out(batch))
             }
-            message => message,
+            _ => (from, Vec::new()),
         };
         let mut out: Outbox = self
             .applier
@@ -264,11 +266,12 @@ impl Pod {
             .map(|(to, message)| (to, message.into()))
             .collect();
         if !wrong.is_empty() {
-            // The batch's answers, to the data plane that sent it, say them unserved.
+            // The batch's answers say them unserved.
             if let Some(answers) = out.iter_mut().find_map(|(to, message)| match message {
-                Message::Asynchronous(asynchronous::Message::Answers(answers)) if *to == from => {
-                    Some(answers)
-                }
+                Message::Asynchronous(
+                    asynchronous::Message::Answers(answers)
+                    | asynchronous::Message::Relayed { answers, .. },
+                ) if *to == answered => Some(answers),
                 _ => None,
             }) {
                 answers.unserved.extend(not_serving(wrong));
