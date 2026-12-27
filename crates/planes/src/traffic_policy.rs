@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 /// TrafficPolicy says how requests are sent to the Services it targets: which pod of
 /// a Service each goes to, and how many a pod has at once. It applies to every HTTP
 /// and gRPC request sent to them, whichever Gateway's route or Ingress sends it, and
-/// loadBalancing's slowStart to what TCP, TLS and UDP routes send them too. Of two
-/// policies stating one setting on one Service, the older holds it there, then the
-/// first by name.
+/// loadBalancing's slowStart to what TCP, TLS and UDP routes send them too;
+/// proxyProtocol is for TCP and TLS routes alone. Of two policies stating one setting
+/// on one Service, the older holds it there, then the first by name.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct TrafficPolicy {
     /// The object's metadata.
@@ -45,6 +45,16 @@ pub struct TrafficPolicySpec {
     /// bounds the whole Service so, as if it were one pod. Left out, there is no bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection: Option<TrafficPolicyProtection>,
+    /// ProxyProtocol tells a Service's pods who the client is, by a PROXY protocol
+    /// header ahead of the bytes of each connection a TCP or TLS route sends them:
+    /// the client's address and port, and those it connected to. Every port of the
+    /// Service such a route reaches is sent it, and must expect it: a pod that does
+    /// not takes the header for the client's first bytes. Requests of HTTP and gRPC
+    /// routes and Ingresses are never sent one, as their connections carry many
+    /// clients', nor are a UDP route's datagrams. Left out, none is sent.
+    #[serde(rename = "proxyProtocol")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_protocol: Option<TrafficPolicyProxyProtocol>,
     /// SessionPersistence keeps each client on the pod that answered it first, by a
     /// cookie that names the pod, given with that answer; its fields are Gateway
     /// API's of the same name (GEP-1619). A client is moved to another pod, and kept
@@ -200,6 +210,22 @@ pub struct TrafficPolicyProtectionQueue {
     /// is answered 503. The wait counts towards its route's own request timeout.
     #[serde(default)]
     pub timeout: String,
+}
+
+/// ProxyProtocol tells a Service's pods who the client is, by a PROXY protocol
+/// header ahead of the bytes of each connection a TCP or TLS route sends them:
+/// the client's address and port, and those it connected to. Every port of the
+/// Service such a route reaches is sent it, and must expect it: a pod that does
+/// not takes the header for the client's first bytes. Requests of HTTP and gRPC
+/// routes and Ingresses are never sent one, as their connections carry many
+/// clients', nor are a UDP route's datagrams. Left out, none is sent.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct TrafficPolicyProxyProtocol {
+    /// Version is the header's form, V1, a line of text, or V2, binary.
+    ///
+    /// The schema's values: `V1`, `V2`. Another is read as it is.
+    #[serde(default)]
+    pub version: String,
 }
 
 /// SessionPersistence keeps each client on the pod that answered it first, by a

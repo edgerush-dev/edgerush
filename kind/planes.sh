@@ -104,7 +104,8 @@
 #     persistence, is admitted, and refused of no type or one it does not know, of a type
 #     without what it reads or beside what another reads, and of a name none can have; one of
 #     slow start is admitted, and refused of no window or one not above zero, and beside a
-#     hash; one of
+#     hash; one of a PROXY protocol header of version 1 or 2 is admitted, and refused of
+#     none or another; one of
 #     protection, a bound alone or with a queue, alone or beside every other setting, is
 #     admitted, and refused of no bound or one that is no whole number from 1, of a queue
 #     without a size or a timeout above zero, and of a field mistyped;
@@ -1047,6 +1048,12 @@ refused "a TrafficPolicy's slow start of a window of zero" "window must be longe
 refused "a TrafficPolicy's slow start of a window that is none" "spec.loadBalancing.slowStart.window" "$(slowed '{ window: soon }')"
 refused "a TrafficPolicy's slow start beside a hash" "slowStart cannot be stated beside consistentHash" "$(sent "  targetRefs: [$(whole shop)]
   loadBalancing: { slowStart: { window: 30s }, consistentHash: { type: Client } }")"
+headed() { sent "  targetRefs: [$(whole shop)]
+  proxyProtocol: $1"; }
+admitted "a TrafficPolicy's PROXY protocol header of version 1" "$(headed '{ version: V1 }')"
+admitted "a TrafficPolicy's PROXY protocol header of version 2" "$(headed '{ version: V2 }')"
+refused "a TrafficPolicy's PROXY protocol header of no version" "spec.proxyProtocol.version" "$(headed '{}')"
+refused "a TrafficPolicy's PROXY protocol header of a version there is not" "spec.proxyProtocol.version" "$(headed '{ version: V3 }')"
 bounded() { sent "  targetRefs: [$(whole shop)]
   protection: $1"; }
 admitted "a TrafficPolicy's protection of a bound alone" "$(bounded '{ maxInFlightPerPod: 1 }')"
@@ -1054,6 +1061,7 @@ admitted "a TrafficPolicy's protection of the highest bound" "$(bounded '{ maxIn
 admitted "a TrafficPolicy's protection with a queue" "$(bounded '{ maxInFlightPerPod: 20, queue: { size: 100, timeout: 1m2s500ms } }')"
 admitted "a TrafficPolicy of every setting" "$(bounded '{ maxInFlightPerPod: 20 }')
   loadBalancing: { consistentHash: { type: Client } }
+  proxyProtocol: { version: V2 }
   sessionPersistence: { cookie: {} }"
 refused "a TrafficPolicy's protection of nothing" "spec.protection.maxInFlightPerPod" "$(bounded '{}')"
 refused "a TrafficPolicy's protection of no request at all" "spec.protection.maxInFlightPerPod" "$(bounded '{ maxInFlightPerPod: 0 }')"

@@ -5,8 +5,10 @@
 //! **A setting is the Service's own**: every upstream an HTTPRoute, a GRPCRoute or an Ingress
 //! reaches the Service by has it, whichever port. A TLS, TCP or UDP route's, which sees no
 //! requests, so no cookies and no keys, and nothing to count, has `loadBalancing`'s
-//! `slowStart` alone. One reached by the Service's cluster IP, behind which the gateway
-//! chooses no pod, has `protection` alone, its one endpoint bounded as a pod is.
+//! `slowStart`, and a TLS or TCP route's `proxyProtocol`
+//! ([20](../../../docs/20-proxy-protocol.md)), which no other has. One reached by the
+//! Service's cluster IP, behind which the gateway chooses no pod, has `protection` alone, its
+//! one endpoint bounded as a pod is.
 //!
 //! **Each setting is held by itself.** Of two policies stating one setting on one Service the
 //! older holds it there, then the first by name; the other's other settings and Services are
@@ -21,13 +23,13 @@ use crate::http_route::milliseconds;
 use crate::status::{Condition, TrafficPolicyStatus};
 use crate::{Finding, Object, Problem, namespace};
 use edgerush_config::{
-    Config, ConsistentHash, Endpoints, Filter, HashKey, Protection, ProtectionQueue, Rule,
-    SessionPersistence, SlowStart, session_persistence_problems,
+    Backend, Config, ConsistentHash, Endpoints, Filter, HashKey, Protection, ProtectionQueue,
+    ProxyProtocolVersion, Rule, SessionPersistence, SlowStart, session_persistence_problems,
 };
 use edgerush_planes::traffic_policy::{
     TrafficPolicy, TrafficPolicyLoadBalancing, TrafficPolicyLoadBalancingConsistentHash,
-    TrafficPolicyLoadBalancingSlowStart, TrafficPolicyProtection, TrafficPolicySessionPersistence,
-    TrafficPolicySpec,
+    TrafficPolicyLoadBalancingSlowStart, TrafficPolicyProtection, TrafficPolicyProxyProtocol,
+    TrafficPolicySessionPersistence, TrafficPolicySpec,
 };
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,13 +43,15 @@ const MOST_NAMED: usize = 5;
 enum Setting {
     LoadBalancing,
     Protection,
+    ProxyProtocol,
     SessionPersistence,
 }
 
 impl Setting {
-    const ALL: [Self; 3] = [
+    const ALL: [Self; 4] = [
         Self::LoadBalancing,
         Self::Protection,
+        Self::ProxyProtocol,
         Self::SessionPersistence,
     ];
 
@@ -56,6 +60,7 @@ impl Setting {
         match self {
             Self::LoadBalancing => "loadBalancing",
             Self::Protection => "protection",
+            Self::ProxyProtocol => "proxyProtocol",
             Self::SessionPersistence => "sessionPersistence",
         }
     }
@@ -65,6 +70,7 @@ impl Setting {
         match self {
             Self::LoadBalancing => spec.load_balancing.is_some(),
             Self::Protection => spec.protection.is_some(),
+            Self::ProxyProtocol => spec.proxy_protocol.is_some(),
             Self::SessionPersistence => spec.session_persistence.is_some(),
         }
     }
@@ -76,6 +82,7 @@ struct Asked {
     persistence: Option<Persistence>,
     balancing: Option<Balancing>,
     protection: Option<Protection>,
+    proxy_protocol: Option<ProxyProtocolVersion>,
 }
 
 /// What a policy asks of `loadBalancing`: one or the other, as a key's pod is not drawn, and
@@ -140,6 +147,11 @@ fn asked(spec: &TrafficPolicySpec) -> Result<Asked, String> {
             .map(asked_balancing)
             .transpose()?,
         protection: spec.protection.as_ref().map(asked_protection).transpose()?,
+        proxy_protocol: spec
+            .proxy_protocol
+            .as_ref()
+            .map(asked_proxy_protocol)
+            .transpose()?,
     })
 }
 
@@ -171,6 +183,21 @@ fn asked_protection(protection: &TrafficPolicyProtection) -> Result<Protection, 
         max_in_flight: count("maxInFlightPerPod", protection.max_in_flight_per_pod)?,
         queue: queue.transpose()?,
     })
+}
+
+/// What `proxy_protocol` asks.
+///
+/// # Errors
+///
+/// As [`asked`].
+fn asked_proxy_protocol(
+    proxy_protocol: &TrafficPolicyProxyProtocol,
+) -> Result<ProxyProtocolVersion, String> {
+    match proxy_protocol.version.as_str() {
+        "V1" => Ok(ProxyProtocolVersion::V1),
+        "V2" => Ok(ProxyProtocolVersion::V2),
+        other => Err(format!("its proxyProtocol's version is {other}: V1 or V2")),
+    }
 }
 
 /// What `balancing` asks.
@@ -347,12 +374,24 @@ struct Sends<'a> {
     /// The Services sent any request: a client's, a mirror's copy, or an external
     /// authorization's check.
     requests: BTreeSet<Service<'a>>,
-    /// Those a TCP, TLS or UDP route sends its connections or datagrams.
-    carried: BTreeSet<Service<'a>>,
+    /// Those a TCP or TLS route sends its connections.
+    connections: BTreeSet<Service<'a>>,
+    /// Those a UDP route sends its datagrams.
+    datagrams: BTreeSet<Service<'a>>,
     /// The Ingresses that reach each by its cluster IP.
     by_address: BTreeMap<Service<'a>, BTreeSet<String>>,
     /// The hostnames each persistent one is reached on.
     hosts: BTreeMap<Service<'a>, BTreeSet<String>>,
+}
+
+/// The Services sent what some of a policy's settings are for, by the data plane's routes and
+/// Ingresses together.
+#[derive(Debug)]
+struct Everywhere<'a> {
+    /// Those sent any request.
+    requests: BTreeSet<Service<'a>>,
+    /// Those a TCP or TLS route sends its connections.
+    connections: BTreeSet<Service<'a>>,
 }
 
 impl TrafficPolicies {
@@ -488,6 +527,17 @@ impl TrafficPolicies {
             .protection
     }
 
+    /// The `proxy_protocol` of an upstream that reaches the Service `service` of `namespace`
+    /// for a TCP or TLS route, likewise.
+    pub(crate) fn proxy_protocol(
+        &self,
+        namespace: &str,
+        service: &str,
+    ) -> Option<ProxyProtocolVersion> {
+        self.asked(Setting::ProxyProtocol, namespace, service)?
+            .proxy_protocol
+    }
+
     /// What is asked by the policy that holds `setting` on the Service `service` of
     /// `namespace`, if one does and can be served.
     fn asked(&self, setting: Setting, namespace: &str, service: &str) -> Option<&Asked> {
@@ -526,10 +576,16 @@ impl TrafficPolicies {
             .collect();
         let given = given(config);
         // Whichever of the data plane's routes and Ingresses sends them.
-        let requested: BTreeSet<Service<'_>> = sends
-            .iter()
-            .flat_map(|(_, sends)| sends.requests.iter().copied())
-            .collect();
+        let everywhere = Everywhere {
+            requests: sends
+                .iter()
+                .flat_map(|(_, sends)| sends.requests.iter().copied())
+                .collect(),
+            connections: sends
+                .iter()
+                .flat_map(|(_, sends)| sends.connections.iter().copied())
+                .collect(),
+        };
         let mut statuses = Vec::new();
         for judged in &self.judged {
             let mut say = |problem| {
@@ -563,12 +619,14 @@ impl TrafficPolicies {
                 let reached = judged.targets.iter().any(|target| {
                     let service = (namespace, target.service.as_str());
                     !matches!(target.came_to, CameTo::NotFound(_))
-                        && (sends.requests.contains(&service) || sends.carried.contains(&service))
+                        && [&sends.requests, &sends.connections, &sends.datagrams]
+                            .iter()
+                            .any(|sent| sent.contains(&service))
                 });
                 if !reached || judged.unimplementable.is_some() {
                     continue;
                 }
-                let notes = judged.notes(sends, &given, &requested);
+                let notes = judged.notes(sends, &given, &everywhere);
                 statuses.push(TrafficPolicyStatus {
                     policy: judged.object.clone(),
                     generation: judged.generation,
@@ -605,7 +663,7 @@ fn beside(rule: &Rule) -> impl Iterator<Item = &str> {
 
 /// What the routes of `config` send to Services: its Ingresses', where `of_ingresses`, else
 /// its Gateway's.
-fn sent(config: &Config, of_ingresses: bool) -> Sends<'_> {
+fn sent<'a>(config: &'a Config, of_ingresses: bool) -> Sends<'a> {
     let mut sends = Sends::default();
     for route in &config.routes {
         let ingress = crate::events::ingress_of(&route.name);
@@ -644,12 +702,11 @@ fn sent(config: &Config, of_ingresses: bool) -> Sends<'_> {
         let tcp = config.tcp_routes.iter().map(|route| &route.backends);
         let tls = config.tls_routes.iter().map(|route| &route.backends);
         let udp = config.udp_routes.iter().map(|route| &route.backends);
-        let upstreams = tcp
-            .chain(tls)
-            .chain(udp)
-            .flatten()
-            .filter_map(|backend| backend.upstream.as_deref());
-        sends.carried.extend(upstreams.filter_map(service_of));
+        let of = |backend: &'a Backend| backend.upstream.as_deref().and_then(service_of);
+        sends
+            .connections
+            .extend(tcp.chain(tls).flatten().filter_map(of));
+        sends.datagrams.extend(udp.flatten().filter_map(of));
     }
     sends
 }
@@ -741,14 +798,14 @@ impl Target {
 
 impl Judged {
     /// What it does not do for some of what `sends` sends to the Services it holds: choose a
-    /// pod for an Ingress that reaches one by its cluster IP; what it does to requests, for a
-    /// Service the data plane sends none, which `requested` does not hold; and keep a client of
-    /// one whose cookie, as `given` has them, is another Service's too.
+    /// pod for an Ingress that reaches one by its cluster IP; what it does to requests, or to
+    /// connections, for a Service the data plane sends none of `everywhere`; and keep a client
+    /// of one whose cookie, as `given` has them, is another Service's too.
     fn notes(
         &self,
         sends: &Sends<'_>,
         given: &BTreeMap<(String, &str, &str), BTreeSet<Service<'_>>>,
-        requested: &BTreeSet<Service<'_>>,
+        everywhere: &Everywhere<'_>,
     ) -> Vec<String> {
         let Ok(asked) = &self.asked else {
             return Vec::new();
@@ -790,11 +847,20 @@ impl Judged {
             }
             let bounds = bounds.then_some("bounds no pod");
             let of_requests: Vec<_> = keeps.into_iter().chain(hashes).chain(bounds).collect();
-            if !requested.contains(&service)
+            if !everywhere.requests.contains(&service)
                 && let Some(done) = listed(&of_requests)
             {
                 notes.push(format!(
                     "{done} of {}, which no HTTPRoute, GRPCRoute or Ingress reaches",
+                    target.written
+                ));
+            }
+            if asked.proxy_protocol.is_some()
+                && target.holds(Setting::ProxyProtocol)
+                && !everywhere.connections.contains(&service)
+            {
+                notes.push(format!(
+                    "sends no PROXY protocol header to {}, which no TCPRoute or TLSRoute reaches",
                     target.written
                 ));
             }
@@ -981,6 +1047,21 @@ mod tests {
         ] {
             assert_eq!(of(refused), Err(why.to_owned()), "{refused}");
         }
+    }
+
+    /// A PROXY protocol header is of one of its two versions.
+    #[test]
+    fn a_proxy_protocol_header_is_of_version_1_or_2() {
+        let of = |version: &str| {
+            let spec = spec(&format!("proxyProtocol: {{ version: {version} }}"));
+            asked(&spec).map(|asked| asked.proxy_protocol.unwrap())
+        };
+        assert_eq!(of("V1"), Ok(ProxyProtocolVersion::V1));
+        assert_eq!(of("V2"), Ok(ProxyProtocolVersion::V2));
+        assert_eq!(
+            of("v2"),
+            Err("its proxyProtocol's version is v2: V1 or V2".to_owned())
+        );
     }
 
     /// Protection is a bound alone, or with a queue, whose size and wait are both stated:

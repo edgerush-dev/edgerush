@@ -30,9 +30,9 @@ spec:
           TrafficPolicy says how requests are sent to the Services it targets: which pod of
           a Service each goes to, and how many a pod has at once. It applies to every HTTP
           and gRPC request sent to them, whichever Gateway's route or Ingress sends it, and
-          loadBalancing's slowStart to what TCP, TLS and UDP routes send them too. Of two
-          policies stating one setting on one Service, the older holds it there, then the
-          first by name.
+          loadBalancing's slowStart to what TCP, TLS and UDP routes send them too;
+          proxyProtocol is for TCP and TLS routes alone. Of two policies stating one setting
+          on one Service, the older holds it there, then the first by name.
         properties:
           apiVersion:
             description: |-
@@ -197,6 +197,25 @@ spec:
                 required:
                 - maxInFlightPerPod
                 type: object
+              proxyProtocol:
+                description: |-
+                  ProxyProtocol tells a Service's pods who the client is, by a PROXY protocol
+                  header ahead of the bytes of each connection a TCP or TLS route sends them:
+                  the client's address and port, and those it connected to. Every port of the
+                  Service such a route reaches is sent it, and must expect it: a pod that does
+                  not takes the header for the client's first bytes. Requests of HTTP and gRPC
+                  routes and Ingresses are never sent one, as their connections carry many
+                  clients', nor are a UDP route's datagrams. Left out, none is sent.
+                properties:
+                  version:
+                    description: Version is the header's form, V1, a line of text, or V2, binary.
+                    enum:
+                    - V1
+                    - V2
+                    type: string
+                required:
+                - version
+                type: object
               sessionPersistence:
                 description: |-
                   SessionPersistence keeps each client on the pod that answered it first, by a
@@ -312,7 +331,7 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: a policy states at least one setting
-              rule: has(self.loadBalancing) || has(self.protection) || has(self.sessionPersistence)
+              rule: has(self.loadBalancing) || has(self.protection) || has(self.proxyProtocol) || has(self.sessionPersistence)
           status:
             description: |-
               Status is what each controller reports of the policy, by ancestor, as Gateway

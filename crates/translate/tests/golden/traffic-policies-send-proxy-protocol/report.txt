@@ -1,0 +1,3 @@
+TrafficPolicy shop/database-late: its proxyProtocol applies nothing to Service shop/db: TrafficPolicy shop/database states it there, and is older
+TrafficPolicy shop/of-requests-alone: sends no PROXY protocol header to Service shop/web, which no TCPRoute or TLSRoute reaches
+TrafficPolicy shop/odd: the Services it targets have none of its settings: its proxyProtocol's version is V3: V1 or V2

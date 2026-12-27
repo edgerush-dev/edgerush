@@ -1,0 +1,30 @@
+listeners:
+  port-8080: { address: "0.0.0.0:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }, request_id: generate }
+  port-9000: { address: "0.0.0.0:9000", protocol: tcp, proxy_protocol: off }
+  port-8443: { address: "0.0.0.0:8443", protocol: tls, proxy_protocol: off }
+  port-5353-udp: { address: "0.0.0.0:5353", protocol: udp }
+routes:
+  - name: httproute/shop/web/http
+    listeners: [port-8080]
+    hostnames: [{ name: "*", falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/db/http, weight: 1 }, { upstream: shop/web/http, weight: 1 }] }
+tcp_routes:
+  - name: tcproute/shop/raw/tcp
+    listeners: [port-9000]
+    backends: [{ upstream: shop/db/http/tcp, weight: 1 }, { upstream: shop/odd/http, weight: 1 }]
+tls_routes:
+  - name: tlsroute/shop/secure/tls
+    listeners: [port-8443]
+    hostnames: [{ name: mail.example.com, falls_through: false }]
+    backends: [{ upstream: shop/mail/tls/tcp, weight: 1 }]
+udp_routes:
+  - { name: udproute/shop/names/udp, listeners: [port-5353-udp], backends: [{ upstream: shop/db/dns/udp, weight: 1 }] }
+upstreams:
+  shop/db/http: { load_balancer: p2c, endpoints: { kubernetes: "db.shop.svc.cluster.local:http" } }
+  shop/db/http/tcp: { load_balancer: p2c, endpoints: { kubernetes: "db.shop.svc.cluster.local:http" }, proxy_protocol: v2 }
+  shop/db/dns/udp: { load_balancer: p2c, protocol: udp, endpoints: { kubernetes: "db.shop.svc.cluster.local:dns" } }
+  shop/web/http: { load_balancer: p2c, endpoints: { kubernetes: "web.shop.svc.cluster.local:http" } }
+  shop/odd/http: { load_balancer: p2c, endpoints: { kubernetes: "odd.shop.svc.cluster.local:http" } }
+  shop/mail/tls/tcp: { load_balancer: p2c, endpoints: { kubernetes: "mail.shop.svc.cluster.local:tls" }, proxy_protocol: v1 }

@@ -1,0 +1,113 @@
+# TrafficPolicies that tell a Service's pods who the client is by a PROXY protocol header:
+# a TCPRoute's upstream and a TLSRoute's send one of the version asked, named apart from an
+# HTTPRoute's of the same port, which never does, nor a UDPRoute's. Of two policies the older
+# holds it. A policy whose Service no TCPRoute or TLSRoute reaches says in its status that it
+# sends none; one of a version there is not, which its CRD refuses first, sends none.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: edgerush }
+spec:
+  controllerName: edgerush.dev/gateway-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: web, namespace: edge }
+spec:
+  gatewayClassName: edgerush
+  listeners:
+    - { name: http, port: 8080, protocol: HTTP, allowedRoutes: { namespaces: { from: All } } }
+    - { name: tcp, port: 9000, protocol: TCP, allowedRoutes: { namespaces: { from: All } } }
+    - { name: tls, port: 8443, protocol: TLS, tls: { mode: Passthrough }, allowedRoutes: { namespaces: { from: All } } }
+    - { name: udp, port: 5353, protocol: UDP, allowedRoutes: { namespaces: { from: All } } }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: web, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: http }]
+  rules:
+    - backendRefs: [{ name: db, port: 80 }, { name: web, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TCPRoute
+metadata: { name: raw, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: tcp }]
+  rules:
+    - backendRefs: [{ name: db, port: 80 }, { name: odd, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TLSRoute
+metadata: { name: secure, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: tls }]
+  hostnames: [mail.example.com]
+  rules:
+    - backendRefs: [{ name: mail, port: 443 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: UDPRoute
+metadata: { name: names, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: udp }]
+  rules:
+    - backendRefs: [{ name: db, port: 53 }]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: database, namespace: shop, generation: 1, creationTimestamp: "2026-01-01T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: db }]
+  proxyProtocol: { version: V2 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: database-late, namespace: shop, generation: 1, creationTimestamp: "2026-01-02T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: db }]
+  proxyProtocol: { version: V1 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: mail, namespace: shop, generation: 1, creationTimestamp: "2026-01-03T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: mail }]
+  proxyProtocol: { version: V1 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: of-requests-alone, namespace: shop, generation: 1, creationTimestamp: "2026-01-04T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: web }]
+  proxyProtocol: { version: V2 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: odd, namespace: shop, generation: 1, creationTimestamp: "2026-01-05T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: odd }]
+  proxyProtocol: { version: V3 }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: db, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }, { name: dns, port: 53, protocol: UDP }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: mail, namespace: shop }
+spec:
+  ports: [{ name: tls, port: 443 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: web, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: odd, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]

@@ -4136,7 +4136,8 @@ fn backend_upstream(
         // Named apart from the HTTP upstream of the same port wherever that one speaks
         // HTTP/2 or TLS, or the port says a protocol HTTP routes cannot reach it by: a
         // policy's TLS among them. And wherever the HTTP one is protected, or keeps clients on
-        // their pods, which a tunnel's never does (25 §1, 04 §4).
+        // their pods, which a tunnel's never does (25 §1, 04 §4), or this one is sent a PROXY
+        // header, which an HTTP one never is (20 §2).
         (Calls::Tunnel, None | Some("kubernetes.io/ws"))
             if policy.is_some()
                 || policies.traffic.protection(namespace, service).is_some()
@@ -4144,6 +4145,10 @@ fn backend_upstream(
                 || policies
                     .traffic
                     .consistent_hash(namespace, service)
+                    .is_some()
+                || policies
+                    .traffic
+                    .proxy_protocol(namespace, service)
                     .is_some() =>
         {
             tunnel_apart = true;
@@ -4291,7 +4296,10 @@ fn backend_upstream(
             }
             _ => None,
         },
-        proxy_protocol: None,
+        proxy_protocol: match calls {
+            Calls::Tunnel => policies.traffic.proxy_protocol(namespace, service),
+            Calls::Http | Calls::Grpc | Calls::Datagrams => None,
+        },
         // Requests are counted, which a tunnel's bytes and datagrams are not (25 §1): their
         // upstreams, named apart, take none, whatever the Service asks.
         protection: match calls {
