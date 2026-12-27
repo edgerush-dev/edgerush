@@ -146,6 +146,8 @@ spec:
         - /etc/edgerush/identity/ca.crt
         - --health
         - 0.0.0.0:19081
+        - --admin
+        - /run/edgerush/admin.sock
         env:
         - name: POD_IPS
           valueFrom:
@@ -177,6 +179,8 @@ spec:
         - mountPath: /etc/edgerush/identity
           name: identity
           readOnly: true
+        - mountPath: /run/edgerush
+          name: admin
       securityContext:
         runAsGroup: 65534
         runAsNonRoot: true
@@ -206,6 +210,10 @@ spec:
       - name: identity
         secret:
           secretName: edgerush-proxy-web-identity
+      - emptyDir:
+          medium: Memory
+          sizeLimit: 1Mi
+        name: admin
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
@@ -456,6 +464,8 @@ spec:
         - /etc/edgerush/identity/ca.crt
         - --health
         - 0.0.0.0:19081
+        - --admin
+        - /run/edgerush/admin.sock
         env:
         - name: POD_IPS
           valueFrom:
@@ -487,6 +497,8 @@ spec:
         - mountPath: /etc/edgerush/identity
           name: identity
           readOnly: true
+        - mountPath: /run/edgerush
+          name: admin
       securityContext:
         runAsGroup: 65534
         runAsNonRoot: true
@@ -516,6 +528,10 @@ spec:
       - name: identity
         secret:
           secretName: edgerush-proxy-api-identity
+      - emptyDir:
+          medium: Memory
+          sizeLimit: 1Mi
+        name: admin
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

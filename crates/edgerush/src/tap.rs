@@ -5,7 +5,7 @@
 
 #[cfg(any(unix, test))]
 use crate::admin::Asked;
-use crate::admin::SOCKET;
+use edgerush_planes::objects::ADMIN_SOCKET;
 use edgerush_tap::{Ask, AskError, seconds};
 #[cfg(any(unix, test))]
 use edgerush_tap::{Word, text};
@@ -132,7 +132,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Usag
     Ok(Some(Options {
         ask,
         json,
-        socket: socket.map_or_else(|| PathBuf::from(SOCKET), PathBuf::from),
+        socket: socket.map_or_else(|| PathBuf::from(ADMIN_SOCKET), PathBuf::from),
     }))
 }
 

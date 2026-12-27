@@ -28,9 +28,6 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
-/// Where a data plane's pod has its socket, which `edgerush tap` asks unless told another.
-pub(crate) const SOCKET: &str = "/run/edgerush/admin.sock";
-
 /// What a data plane is asked.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

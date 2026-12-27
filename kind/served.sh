@@ -38,6 +38,11 @@
 #     `Basic realm="staff"`, and ann's is served; both policies accepted. A key added to the
 #     Secret is served from the next config; the Secret's label taken off, its policy
 #     answers 500, its status saying InvalidCredentials;
+#   - `edgerush tap`, run in the data plane's pod with `kubectl exec`, asked for Ingress
+#     `keyed`'s requests, is shown one its AuthPolicy refuses, with its route, status and
+#     headers, the key hidden, and none of another Ingress's; asked to show the key's header
+#     it is refused; and the tap of a watcher whose `kubectl` is killed is over by the end of
+#     its time;
 #   - RoutePolicy `packed` compresses Ingress `packed`'s answers: 3,000 bytes of text are
 #     answered in gzip and in zstd to a client that takes each, the same bytes once
 #     decompressed, and as they are to one that takes neither, the policy accepted.
@@ -509,6 +514,49 @@ until_true '[ "$(answered staff.example)" = "$challenge" ]' 60 ||
 [ "$(answered staff.example -u 'ann:Hello world!')" = "200 " ] ||
     fail "ann's password is not served: $(answered staff.example -u 'ann:Hello world!')"
 pass "ann's password is served; none, or a wrong one, is answered $challenge"
+
+echo "== requests tapped"
+# `tap <arguments>`: edgerush tap in the data plane's pod.
+tap() { k -n edge exec deploy/edgerush-proxy-web -- edgerush tap "$@"; }
+proxy_said() { k -n edge logs deploy/edgerush-proxy-web | grep -c "$1" || true; }
+seen=$(mktemp)
+attached=$(proxy_said "^a tap was attached")
+ended=$(proxy_said "^a tap ended")
+# kubectl itself, by no function, whose shell would be what is killed below.
+kubectl --kubeconfig "$kubeconfig" -n edge exec deploy/edgerush-proxy-web -- \
+    edgerush tap --route ingress/edge/keyed --json --for 20s >"$seen" 2>&1 &
+tapping=$!
+until_true '[ "$(proxy_said "^a tap was attached")" -gt "$attached" ]' 20 ||
+    fail "no tap was attached: $(cat "$seen")"
+answered staff.example >/dev/null
+answered keyed.example -H 'x-api-key: wrong-key-0123456789' >/dev/null
+until_true '[ -s "$seen" ]' 10 || fail "the tap is shown nothing"
+[ "$(wc -l <"$seen")" = 1 ] || fail "the tap is not shown the one request alone: $(cat "$seen")"
+python3 - "$seen" <<'EOF' || fail "the tap does not show the request as it was: $(cat "$seen")"
+import json, sys
+line = json.load(open(sys.argv[1]))
+assert line["route"].startswith("ingress/edge/keyed/"), line["route"]
+assert line["status"] == 401, line["status"]
+sent = {field["name"]: field for field in line["request_headers"]}
+assert sent["x-api-key"] == {"name": "x-api-key", "bytes": 20}, sent
+assert sent["host"]["value"] == "keyed.example", sent
+got = {field["name"] for field in line["response_headers"]}
+assert "www-authenticate" in got, got
+EOF
+# As a watcher whose machine went: its kubectl gone, with no word to the pod.
+[ "$(cat "/proc/$tapping/comm")" = kubectl ] || fail "what is to be killed is not kubectl"
+kill -9 "$tapping"
+wait "$tapping" 2>/dev/null || true
+until_true '[ "$(proxy_said "^a tap ended")" -gt "$ended" ]' 30 ||
+    fail "the tap of a watcher that vanished goes on past its time"
+why=$(k -n edge logs deploy/edgerush-proxy-web | grep "^a tap ended" | tail -1)
+if refused=$(tap --show-header X-Api-Key --for 1s 2>&1); then
+    fail "a tap asking for the API key's header is not refused: $refused"
+fi
+grep -q "X-Api-Key carries credentials" <<<"$refused" || fail "refused for another reason: $refused"
+rm -f "$seen"
+pass "edgerush tap shows a refused request of Ingress keyed, its key hidden, and is over once its watcher vanished ($why)"
+
 # `said <policy> <type>`: the status and reason of condition `type` of AuthPolicy `policy`.
 said() {
     k -n edge get authpolicy "$1" -o jsonpath="{.status.ancestors[0].conditions[?(@.type==\"$2\")].status} {.status.ancestors[0].conditions[?(@.type==\"$2\")].reason}"

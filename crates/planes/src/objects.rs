@@ -35,11 +35,11 @@ use k8s_openapi::api::autoscaling::v2::{
     CrossVersionObjectReference, HorizontalPodAutoscaler, HorizontalPodAutoscalerSpec,
 };
 use k8s_openapi::api::core::v1::{
-    Capabilities, ConfigMap, Container, ContainerPort, EnvVar, EnvVarSource, HTTPGetAction,
-    Lifecycle, LifecycleHandler, ObjectFieldSelector, PodSecurityContext, PodSpec, PodTemplateSpec,
-    Probe, ResourceRequirements, SeccompProfile, SecretVolumeSource, SecurityContext, Service,
-    ServiceAccount, ServicePort, ServiceSpec, SleepAction, Sysctl, TopologySpreadConstraint,
-    Volume, VolumeMount,
+    Capabilities, ConfigMap, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, EnvVarSource,
+    HTTPGetAction, Lifecycle, LifecycleHandler, ObjectFieldSelector, PodSecurityContext, PodSpec,
+    PodTemplateSpec, Probe, ResourceRequirements, SeccompProfile, SecretVolumeSource,
+    SecurityContext, Service, ServiceAccount, ServicePort, ServiceSpec, SleepAction, Sysctl,
+    TopologySpreadConstraint, Volume, VolumeMount,
 };
 use k8s_openapi::api::networking::v1::{Ingress, IngressClass, IngressClassSpec};
 use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec};
@@ -450,6 +450,14 @@ pub fn data_plane_id(
 
 /// Where a data plane's pods mount their certificate.
 const IDENTITY_MOUNT: &str = "/etc/edgerush/identity";
+
+/// Where a data plane's pods have their admin socket, in a directory of its own, the one
+/// thing on their file system they write: what `edgerush tap` asks, run in the pod
+/// (08 §4).
+const ADMIN_MOUNT: &str = "/run/edgerush";
+
+/// The admin socket of a data plane's pod.
+pub const ADMIN_SOCKET: &str = "/run/edgerush/admin.sock";
 
 /// The name of a data plane's bindings, in namespaces other DataPlanes' may share, and of
 /// its ClusterRoleBinding: `edgerush-proxy-<controlplane>.<dataplane>` for one of its
@@ -1120,6 +1128,9 @@ pub fn for_data_plane(
             // Its readiness, which its probe asks (03 §10).
             "--health".to_owned(),
             format!("{any}:{PROXY_HEALTH_PORT}"),
+            // Where `edgerush tap` asks it for its requests (08 §4).
+            "--admin".to_owned(),
+            ADMIN_SOCKET.to_owned(),
         ]),
         ports: Some(vec![port("health", i32::from(PROXY_HEALTH_PORT))]),
         // In its Service once it serves its first config, out of it once it stops (05 §5):
@@ -1146,12 +1157,19 @@ pub fn for_data_plane(
         }),
         // The pod's own addresses, which it never sends a request to (03 §6).
         env: Some(vec![from_field("POD_IPS", "status.podIPs")]),
-        volume_mounts: Some(vec![VolumeMount {
-            name: "identity".to_owned(),
-            mount_path: IDENTITY_MOUNT.to_owned(),
-            read_only: Some(true),
-            ..VolumeMount::default()
-        }]),
+        volume_mounts: Some(vec![
+            VolumeMount {
+                name: "identity".to_owned(),
+                mount_path: IDENTITY_MOUNT.to_owned(),
+                read_only: Some(true),
+                ..VolumeMount::default()
+            },
+            VolumeMount {
+                name: "admin".to_owned(),
+                mount_path: ADMIN_MOUNT.to_owned(),
+                ..VolumeMount::default()
+            },
+        ]),
         resources: resources.map(|r| requirements(r.limits.as_ref(), r.requests.as_ref())),
         security_context: Some(locked_down()),
         ..Container::default()
@@ -1210,14 +1228,28 @@ pub fn for_data_plane(
                     containers: vec![container],
                     // Its certificate, which the control plane writes: a pod waits for it,
                     // as it can serve nothing without the stream (05 §2).
-                    volumes: Some(vec![Volume {
-                        name: "identity".to_owned(),
-                        secret: Some(SecretVolumeSource {
-                            secret_name: Some(identity_secret(dp.name)),
-                            ..SecretVolumeSource::default()
-                        }),
-                        ..Volume::default()
-                    }]),
+                    volumes: Some(vec![
+                        Volume {
+                            name: "identity".to_owned(),
+                            secret: Some(SecretVolumeSource {
+                                secret_name: Some(identity_secret(dp.name)),
+                                ..SecretVolumeSource::default()
+                            }),
+                            ..Volume::default()
+                        },
+                        // Its admin socket's, a directory it can write to beside a root
+                        // file system it cannot. In memory, and small: a socket is no
+                        // bytes, and nothing else goes there.
+                        Volume {
+                            name: "admin".to_owned(),
+                            empty_dir: Some(EmptyDirVolumeSource {
+                                medium: Some("Memory".to_owned()),
+                                size_limit: Some(Quantity("1Mi".to_owned())),
+                                ..EmptyDirVolumeSource::default()
+                            }),
+                            ..Volume::default()
+                        },
+                    ]),
                     ..PodSpec::default()
                 }),
             },

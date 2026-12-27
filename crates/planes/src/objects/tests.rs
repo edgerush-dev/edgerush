@@ -73,6 +73,43 @@ fn a_resource_without_a_uid_makes_nothing() {
     );
 }
 
+/// The admin socket is in a directory mounted for it, the one its pod may write to.
+#[test]
+fn a_data_planes_admin_socket_is_where_its_pod_may_write() {
+    let objects = for_data_plane(
+        &data_plane(),
+        &control_plane(),
+        &BTreeSet::new(),
+        &install(),
+    )
+    .unwrap();
+    let pod = objects
+        .iter()
+        .find_map(|object| match object {
+            Object::Deployment(deployment) => deployment.spec.template.spec.as_ref(),
+            _ => None,
+        })
+        .unwrap();
+    let container = &pod.containers[0];
+    let args = container.args.as_ref().unwrap();
+    let at = args.iter().position(|arg| arg == "--admin").unwrap();
+    let directory = args[at + 1].rsplit_once('/').unwrap().0;
+    let writable: Vec<(&str, &str)> = container
+        .volume_mounts
+        .iter()
+        .flatten()
+        .filter(|mount| mount.read_only != Some(true))
+        .map(|mount| (mount.name.as_str(), mount.mount_path.as_str()))
+        .collect();
+    assert_eq!(writable, [("admin", directory)]);
+    let volumes = pod.volumes.as_ref().unwrap();
+    let volume = volumes
+        .iter()
+        .find(|volume| volume.name == "admin")
+        .unwrap();
+    assert!(volume.empty_dir.is_some());
+}
+
 #[test]
 fn a_data_plane_of_another_control_plane_makes_nothing() {
     let mut dp = data_plane();

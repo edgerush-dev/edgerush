@@ -154,6 +154,8 @@ spec:
         - /etc/edgerush/identity/ca.crt
         - --health
         - 0.0.0.0:19081
+        - --admin
+        - /run/edgerush/admin.sock
         env:
         - name: POD_IPS
           valueFrom:
@@ -189,6 +191,8 @@ spec:
         - mountPath: /etc/edgerush/identity
           name: identity
           readOnly: true
+        - mountPath: /run/edgerush
+          name: admin
       securityContext:
         runAsGroup: 65534
         runAsNonRoot: true
@@ -218,6 +222,10 @@ spec:
       - name: identity
         secret:
           secretName: edgerush-proxy-web-edge-identity
+      - emptyDir:
+          medium: Memory
+          sizeLimit: 1Mi
+        name: admin
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
@@ -436,6 +444,8 @@ spec:
         - /etc/edgerush/identity/ca.crt
         - --health
         - 0.0.0.0:19081
+        - --admin
+        - /run/edgerush/admin.sock
         env:
         - name: POD_IPS
           valueFrom:
@@ -471,6 +481,8 @@ spec:
         - mountPath: /etc/edgerush/identity
           name: identity
           readOnly: true
+        - mountPath: /run/edgerush
+          name: admin
       securityContext:
         runAsGroup: 65534
         runAsNonRoot: true
@@ -500,6 +512,10 @@ spec:
       - name: identity
         secret:
           secretName: edgerush-proxy-long-gateway-name-long-gateway-name-lon-8b3fb21b-identity
+      - emptyDir:
+          medium: Memory
+          sizeLimit: 1Mi
+        name: admin
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
@@ -702,6 +718,8 @@ spec:
         - /etc/edgerush/identity/ca.crt
         - --health
         - 0.0.0.0:19081
+        - --admin
+        - /run/edgerush/admin.sock
         env:
         - name: POD_IPS
           valueFrom:
@@ -737,6 +755,8 @@ spec:
         - mountPath: /etc/edgerush/identity
           name: identity
           readOnly: true
+        - mountPath: /run/edgerush
+          name: admin
       securityContext:
         runAsGroup: 65534
         runAsNonRoot: true
@@ -766,6 +786,10 @@ spec:
       - name: identity
         secret:
           secretName: edgerush-proxy-web-edge-identity
+      - emptyDir:
+          medium: Memory
+          sizeLimit: 1Mi
+        name: admin
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
