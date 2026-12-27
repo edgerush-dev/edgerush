@@ -743,7 +743,7 @@ pub(crate) fn routes(outcomes: &[RouteOutcome], report: &[Finding]) -> Vec<Route
 fn parent_conditions(parent: &ParentOutcome, said: &[&Problem]) -> Vec<Condition> {
     let not_accepted = said.iter().find_map(|p| match p {
         Problem::NoRuleServed | Problem::RouteRefused(_) => Some((*p, "UnsupportedValue")),
-        Problem::LeftOutForSize => Some((*p, "ConfigTooLarge")),
+        Problem::LeftOutForSize(_) => Some((*p, "ConfigTooLarge")),
         _ => None,
     });
     let accepted = match parent.attached {

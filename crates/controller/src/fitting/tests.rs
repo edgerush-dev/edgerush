@@ -1,7 +1,9 @@
 use super::{fitted, written};
-use edgerush_config::{Config, compile};
+use edgerush_config::{Config, Route, compile};
 use edgerush_control_stream::{MOST_CONFIG, Offer, Versions, offerable};
 use edgerush_translate::{Cluster, Plane, Translation, translate_from};
+use k8s_openapi::api::core::v1::Secret;
+use std::collections::BTreeMap;
 
 fn plane() -> Plane {
     serde_saphyr::from_str(
@@ -284,4 +286,321 @@ spec:
         told[0].starts_with("Warning Ingress big/many LeftOutForSize: left out: "),
         "{told:?}"
     );
+}
+
+/// The HTTPRoute `big/name`, created on day `day`, of `hostname` and the path prefix `path`,
+/// which adds a header of `long` bytes to its answers.
+fn on_path(
+    cluster: &mut Cluster,
+    name: &str,
+    day: u8,
+    (hostname, path): (&str, &str),
+    long: usize,
+) {
+    let value = "v".repeat(long);
+    cluster.http_routes.push(
+        serde_saphyr::from_str(&format!(
+            "metadata: {{ name: {name}, namespace: big, creationTimestamp: 2026-01-{day:02}T00:00:00Z }}
+spec:
+  parentRefs: [{{ {ON_THE_GATEWAY} }}]
+  hostnames: ['{hostname}']
+  rules:
+    - matches: [{{ path: {{ type: PathPrefix, value: {path} }} }}]
+      filters: [{{ type: ResponseHeaderModifier, responseHeaderModifier: {{ add: [{{ name: x-long, value: {value} }}] }} }}]
+      backendRefs: [{{ name: web, port: 80 }}]"
+        ))
+        .unwrap(),
+    );
+}
+
+/// Whether `route` answers an error and no more: it leads nowhere, and asks and does
+/// nothing first.
+fn answers_an_error(route: &Route) -> bool {
+    route.rules.iter().all(|rule| {
+        let nowhere = rule.forward.as_ref().is_some_and(|forward| {
+            let mut backends = forward.backends.iter();
+            backends.all(|backend| backend.invalid.is_some())
+        });
+        nowhere && rule.auth.is_none() && rule.filters.is_empty()
+    })
+}
+
+/// What each route of `config` is: its name, and whether it only answers an error.
+fn standing(config: &Config) -> Vec<(&str, bool)> {
+    let routes = config.routes.iter();
+    routes
+        .filter(|route| !route.name.starts_with("gateway/"))
+        .map(|route| (route.name.as_str(), answers_an_error(route)))
+        .collect()
+}
+
+/// A route left out whose requests another of its namespace could take keeps its matches,
+/// answering 500: `/admin`, which asks a key, is not served by `/`, which asks none. Once
+/// that other is left out too, nothing of either is kept.
+#[test]
+fn a_route_left_out_is_not_served_by_another_of_its_namespace() {
+    let mut cluster = cluster();
+    on_path(&mut cluster, "site", 1, ("shop.example.com", "/"), 4000);
+    on_path(
+        &mut cluster,
+        "admin",
+        2,
+        ("shop.example.com", "/admin"),
+        4000,
+    );
+    route(&mut cluster, ("small", "web"), 3, 1, ON_THE_GATEWAY);
+    cluster.auth_policies.push(
+        serde_saphyr::from_str(
+            "metadata: { name: admin, namespace: big }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: admin }]
+  apiKey: { secretRefs: [{ name: keys }] }",
+        )
+        .unwrap(),
+    );
+    let whole = translate_from(&plane(), &cluster, &[]);
+    let bytes = written(&whole.config);
+    let translation = fitted(&plane(), &cluster, &[], bytes - 1);
+    assert_eq!(
+        standing(&translation.config),
+        [
+            ("httproute/big/site/http", false),
+            ("httproute/big/admin/http", true),
+            ("httproute/small/web/http", false),
+        ]
+    );
+    let matches = |config: &Config| config.routes[1].rules[0].matches.clone();
+    assert_eq!(matches(&translation.config), matches(&whole.config));
+    compile(&translation.config).unwrap();
+    let said = left_out(&translation);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("big/admin"), "{said:?}");
+    assert!(
+        said[0].contains("its requests are answered 500, as another route of its namespace"),
+        "{said:?}"
+    );
+    let translation = fitted(&plane(), &cluster, &[], bytes - 5000);
+    assert_eq!(
+        standing(&translation.config),
+        [("httproute/small/web/http", false)]
+    );
+    let said = left_out(&translation);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said.iter().all(|said| !said.contains("500")), "{said:?}");
+}
+
+/// One left out that no other of its namespace could stand in for goes whole: of a path or
+/// a hostname apart from theirs. One whose hostname a wildcard of theirs takes in does not.
+/// Another namespace's route is as it would be were the one left out not there.
+#[test]
+fn a_route_left_out_goes_whole_where_no_other_could_take_its_requests() {
+    for (on, keeps) in [
+        (("shop.example.com", "/cart"), false),
+        (("shop.example.com", "/shopping"), false),
+        (("shop.example.com", "/shop/new"), true),
+        (("shop.example.com", "/%73hop"), true),
+        (("other.example.com", "/shop"), false),
+        (("a.wild.example.com", "/cart"), true),
+        (("wild.example.com", "/cart"), false),
+        (("small.example.com", "/cart"), false),
+    ] {
+        let mut cluster = cluster();
+        on_path(&mut cluster, "a", 1, ("shop.example.com", "/shop"), 1);
+        on_path(&mut cluster, "b", 2, ("*.wild.example.com", "/shop"), 1);
+        on_path(&mut cluster, "last", 3, on, 4000);
+        on_path(&mut cluster, "theirs", 4, ("small.example.com", "/"), 1);
+        let theirs = cluster.http_routes.last_mut().unwrap();
+        theirs.metadata.namespace = Some("small".to_owned());
+        let bytes = written(&translate_from(&plane(), &cluster, &[]).config);
+        let translation = fitted(&plane(), &cluster, &[], bytes - 1);
+        let mut expected = vec![
+            ("httproute/big/a/http", false),
+            ("httproute/big/b/http", false),
+        ];
+        expected.extend(keeps.then_some(("httproute/big/last/http", true)));
+        expected.push(("httproute/small/theirs/http", false));
+        assert_eq!(standing(&translation.config), expected, "{on:?}");
+        compile(&translation.config).unwrap();
+    }
+}
+
+/// A GRPCRoute's calls are answered as a route's requests are, and a TLSRoute's connections
+/// closed, where a wildcard of its namespace would take them.
+#[test]
+fn a_grpc_route_and_a_tls_route_left_out_are_not_served_by_another() {
+    let mut cluster = cluster();
+    let listeners = "- { name: tls, port: 443, protocol: TLS, tls: { mode: Passthrough }, allowedRoutes: { namespaces: { from: All } } }";
+    let gateway = &mut cluster.gateways[0];
+    gateway
+        .spec
+        .listeners
+        .extend(serde_saphyr::from_str::<Vec<_>>(listeners).unwrap());
+    let of = |name: &str, day: u8, hostname: &str, more: &str| {
+        format!(
+            "metadata: {{ name: {name}, namespace: big, creationTimestamp: 2026-01-{day:02}T00:00:00Z }}
+spec:
+  parentRefs: [{{ {ON_THE_GATEWAY}, sectionName: {more} }}]
+  hostnames: ['{hostname}']
+  rules: [{{ backendRefs: [{{ name: web, port: 80 }}, {{ name: web, port: 80 }}, {{ name: web, port: 80 }}] }}]"
+        )
+    };
+    for (name, day, hostname) in [("wide", 1, "*.example.com"), ("one", 4, "a.example.com")] {
+        let tls = of(name, day, hostname, "tls");
+        cluster
+            .tls_routes
+            .push(serde_saphyr::from_str(&tls).unwrap());
+        let grpc = of(name, day - 1 + day % 2, hostname, "http");
+        cluster
+            .grpc_routes
+            .push(serde_saphyr::from_str(&grpc).unwrap());
+    }
+    let bytes = written(&translate_from(&plane(), &cluster, &[]).config);
+    let translation = fitted(&plane(), &cluster, &[], bytes - 1);
+    let tls = |config: &Config| -> Vec<(String, bool)> {
+        let routes = config.tls_routes.iter();
+        routes
+            .filter(|route| route.name.starts_with("tlsroute/"))
+            .map(|route| {
+                let closed = route.backends.iter().all(|b| b.invalid.is_some());
+                (route.name.clone(), closed)
+            })
+            .collect()
+    };
+    assert_eq!(
+        tls(&translation.config),
+        [
+            ("tlsroute/big/wide/tls".to_owned(), false),
+            ("tlsroute/big/one/tls".to_owned(), true)
+        ]
+    );
+    assert!(left_out(&translation)[0].contains("its connections are closed"));
+    let translation = fitted(&plane(), &cluster, &[], bytes - 200);
+    assert_eq!(
+        standing(&translation.config),
+        [
+            ("grpcroute/big/wide/http", false),
+            ("grpcroute/big/one/http", true)
+        ]
+    );
+    let said = left_out(&translation);
+    assert!(
+        said.iter()
+            .any(|said| said.contains("answered UNAVAILABLE")),
+        "{said:?}"
+    );
+    compile(&translation.config).unwrap();
+}
+
+/// An Ingress left out that holds the certificate of a host another of its namespace serves
+/// keeps its claims, whatever their paths, and the certificate with them: the other is
+/// served over HTTPS as it was, and sent there, never in the clear.
+#[test]
+fn an_ingress_left_out_leaves_its_hosts_certificate() {
+    let mut cluster = cluster();
+    cluster.ingress_classes.push(
+        serde_saphyr::from_str(
+            "{ metadata: { name: edge }, spec: { controller: edgerush.dev/ingress-controller } }",
+        )
+        .unwrap(),
+    );
+    let certificate = edgerush_certificates::testing::certificate(&["shop.example.com"]);
+    let mut secret: Secret = serde_saphyr::from_str(
+        "{ metadata: { name: shop, namespace: big }, type: kubernetes.io/tls }",
+    )
+    .unwrap();
+    secret.string_data = Some(BTreeMap::from([
+        ("tls.crt".to_owned(), certificate.chain),
+        ("tls.key".to_owned(), certificate.key),
+    ]));
+    cluster.secrets.push(secret);
+    for (name, day, path, tls) in [
+        ("site", 1, "/site", ""),
+        (
+            "cart",
+            2,
+            "/cart",
+            "tls: [{ hosts: [shop.example.com], secretName: shop }]",
+        ),
+    ] {
+        cluster.ingresses.push(
+            serde_saphyr::from_str(&format!(
+                "metadata: {{ name: {name}, namespace: big, creationTimestamp: 2026-01-{day:02}T00:00:00Z }}
+spec:
+  ingressClassName: edge
+  {tls}
+  rules:
+    - host: shop.example.com
+      http: {{ paths: [{{ path: {path}, pathType: Prefix, backend: {{ service: {{ name: web, port: {{ number: 80 }} }} }} }}] }}"
+            ))
+            .unwrap(),
+        );
+    }
+    let mut plane = plane();
+    plane.ingress_https_redirect = true;
+    let whole = translate_from(&plane, &cluster, &[]);
+    let listeners = |config: &Config| {
+        let site = config.routes.iter();
+        site.filter(|route| route.name.starts_with("ingress/big/site/"))
+            .map(|route| (route.name.clone(), route.listeners.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        listeners(&whole.config).len(),
+        2,
+        "{:?}",
+        whole.config.routes
+    );
+    let translation = fitted(&plane, &cluster, &[], written(&whole.config) - 1);
+    assert_eq!(listeners(&translation.config), listeners(&whole.config));
+    assert_eq!(translation.config.listeners, whole.config.listeners);
+    let cart: Vec<bool> = standing(&translation.config)
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("ingress/big/cart/"))
+        .map(|(_, error)| error)
+        .collect();
+    assert_eq!(cart, [true, true]);
+    assert_eq!(translation.served.len(), 1);
+    compile(&translation.config).unwrap();
+}
+
+/// Routes left out on one hostname, all of whose requests its `/` would take, are kept as
+/// one route of all their matches, so that no more of them go than make the config fit,
+/// and `/` is served on.
+#[test]
+fn the_claims_kept_on_one_hostname_are_one_route() {
+    let mut cluster = cluster();
+    let shop = |path| ("shop.example.com", path);
+    on_path(&mut cluster, "site", 1, shop("/"), 1);
+    let paths: Vec<String> = (2..28).map(|at| format!("/p{at}")).collect();
+    for (day, path) in (2..).zip(&paths) {
+        on_path(&mut cluster, &format!("r{day:02}"), day, shop(path), 1);
+    }
+    let whole = translate_from(&plane(), &cluster, &[]).config;
+    let bytes = written(&whole);
+    let each = written(&whole.routes[1]);
+    let translation = fitted(&plane(), &cluster, &[], bytes - 4 * each);
+    assert!(written(&translation.config) <= bytes - 4 * each);
+    let standing = standing(&translation.config);
+    let answered: Vec<&str> = standing
+        .iter()
+        .filter_map(|(name, error)| error.then_some(*name))
+        .collect();
+    assert_eq!(answered, ["httproute/big/r27/http"]);
+    assert_eq!(standing[0], ("httproute/big/site/http", false));
+    let left = left_out(&translation).len();
+    assert!(
+        (5..9).contains(&left),
+        "{left} left out for four routes' bytes"
+    );
+    let kept = translation.config.routes.iter();
+    let kept = kept.filter(|route| route.name == answered[0]);
+    let matches = kept.flat_map(|route| &route.rules[0].matches).count();
+    assert_eq!(matches, left);
+    assert_eq!(standing.len() - 1 + left, whole_routes(&whole));
+    compile(&translation.config).unwrap();
+}
+
+/// How many routes of `config` are of objects.
+fn whole_routes(config: &Config) -> usize {
+    standing(config).len()
 }

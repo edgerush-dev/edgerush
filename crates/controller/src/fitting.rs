@@ -7,19 +7,30 @@
 //! whose routes take the most, the youngest first, so that what others may write takes
 //! nothing from a namespace that takes little. A config that fits is measured and no more.
 //!
+//! One left out goes whole, but where another route of its namespace, still served, could
+//! take its requests ([`covering`]): `/admin` under an AuthPolicy would be served by `/`
+//! under none. Such a one keeps what it claims and answers it an error, for as long as that
+//! other is served.
+//!
 //! Only routes are left out, so only where routes are what makes it long: where all else, the
 //! data plane's settings and its listeners, takes more than half of what may be sent, routes
 //! that did nothing to it would pay for it, and the config is left too long, for the last to
 //! be kept.
 
-use edgerush_config::{Backend, Config, Filter, RuleMethod};
+use claims::Places;
+use covering::Covering;
+use edgerush_config::{Backend, Config, Filter, Route, RuleMethod, TlsRoute};
 use edgerush_control_stream::json_len;
 use edgerush_translate::{
-    AcceptedPolicy, Cluster, Object, Plane, Translation, translate_from, translate_without,
+    AcceptedPolicy, Cluster, LeftOut, Object, Plane, Translation, translate_from, translate_without,
 };
+use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod claims;
+mod covering;
 
 /// `cluster` translated for `plane`, from the versions of RateLimitPolicies `accepted`, with
 /// the routes left out that must be for its config to be at most `most` bytes of JSON. One
@@ -30,21 +41,25 @@ pub(crate) fn fitted(
     accepted: &[AcceptedPolicy],
     most: usize,
 ) -> Translation {
-    let mut translation = translate_from(plane, cluster, accepted);
-    let mut left_out = BTreeSet::new();
+    let whole = translate_from(plane, cluster, accepted);
+    let bytes = written(&whole.config);
+    if bytes <= most {
+        return whole;
+    }
     // Each pass leaves out as much as it is over by, as near as can be told from what each
-    // route is written as, and one route at least, or is the last.
+    // route is written as, and one route more than the last, or is the last itself.
+    let mut wanted = most;
     loop {
-        let bytes = written(&translation.config);
-        if bytes <= most {
+        let (left_out, left) = to_leave_out(&whole.config, cluster, bytes, wanted, most);
+        if left_out.is_empty() {
+            return whole;
+        }
+        let translation = translate_without(plane, cluster, accepted, &left_out);
+        let over = written(&translation.config).saturating_sub(most);
+        if over == 0 || left > wanted {
             return translation;
         }
-        let more = to_leave_out(&translation.config, cluster, bytes, most);
-        if more.is_empty() {
-            return translation;
-        }
-        left_out.extend(more);
-        translation = translate_without(plane, cluster, accepted, &left_out);
+        wanted = left.saturating_sub(over);
     }
 }
 
@@ -57,7 +72,9 @@ fn written(value: &impl serde::Serialize) -> usize {
 /// What an object's routes write into the config.
 #[derive(Default)]
 struct Writes<'a> {
-    /// Its own routes' bytes.
+    /// Its own routes, and their bytes.
+    routes: Vec<&'a Route>,
+    tls_routes: Vec<&'a TlsRoute>,
     own: usize,
     /// What they name of what routes share, an upstream or an issuer, each written once
     /// however many name it.
@@ -77,15 +94,28 @@ struct Namespace<'a> {
     bytes: usize,
     /// How many of its objects name each shared part.
     naming: BTreeMap<Shared<'a>, usize>,
-    /// Its objects, the oldest first.
-    objects: Vec<Object>,
+    /// Its objects still served, the oldest first.
+    objects: Vec<&'a Object>,
+    /// For each of its objects, the oldest first, the oldest of those older that could take
+    /// its requests, by its place among them. Found once one of them is to be left out.
+    covers: Option<Vec<Option<usize>>>,
+    /// The objects left out whose claims are kept until the one at each place is left out
+    /// too, as it is the last served that could take their requests; and the bytes of each.
+    kept: BTreeMap<usize, Vec<(&'a Object, usize)>>,
 }
 
 /// The objects of `cluster` to leave out of `config`, of `bytes`, for it to be no longer than
-/// `most`: one at a time the youngest of the namespace whose objects write the most, until
-/// so much is no longer written, or no object is left. None where what no object that may be
-/// left out writes takes more than half of `most`.
-fn to_leave_out(config: &Config, cluster: &Cluster, bytes: usize, most: usize) -> BTreeSet<Object> {
+/// `wanted`, each with what is kept of it, and how long it is then: one at a time the
+/// youngest of the namespace whose objects write the most, until so much is no longer
+/// written, or no object is left. None where what no object that may be left out writes
+/// takes more than half of `most`, what may be sent.
+fn to_leave_out(
+    config: &Config,
+    cluster: &Cluster,
+    bytes: usize,
+    wanted: usize,
+    most: usize,
+) -> (BTreeMap<Object, LeftOut>, usize) {
     let writes = writes(config);
     let created = created(cluster);
     let size = |shared: &Shared<'_>| match shared {
@@ -98,7 +128,7 @@ fn to_leave_out(config: &Config, cluster: &Cluster, bytes: usize, most: usize) -
     for (object, writes) in &writes {
         let namespace = namespaces.entry(&object.namespace).or_default();
         namespace.bytes += writes.own;
-        namespace.objects.push(object.clone());
+        namespace.objects.push(object);
         for shared in &writes.shared {
             let (bytes, naming) = parts.entry(*shared).or_insert_with(|| (size(shared), 0));
             *naming += 1;
@@ -112,31 +142,39 @@ fn to_leave_out(config: &Config, cluster: &Cluster, bytes: usize, most: usize) -
     let own: usize = writes.values().map(|writes| writes.own).sum();
     let shared: usize = parts.values().map(|(bytes, _)| bytes).sum();
     if bytes.saturating_sub(own + shared) > most / 2 {
-        return BTreeSet::new();
+        return (BTreeMap::new(), bytes);
     }
-    let over = bytes.saturating_sub(most);
+    let securing = securing(cluster);
     for namespace in namespaces.values_mut() {
         // As routes are ranked, so that the last is the one that gives way to every other.
         namespace
             .objects
-            .sort_by_key(|object| (created.get(object).cloned().flatten(), object.clone()));
+            .sort_by_key(|object| (created.get(*object).cloned().flatten(), *object));
     }
     // By how much each writes; of two alike, the first by name.
     let mut by_bytes: BTreeSet<(usize, Reverse<&str>)> = namespaces
         .iter()
         .map(|(name, namespace)| (namespace.bytes, Reverse(*name)))
         .collect();
-    let (mut left_out, mut freed) = (BTreeSet::new(), 0);
-    while freed < over
+    // Each left out, in turn, and those of them that keep what they claim.
+    let (mut left_out, mut keeping) = (Vec::new(), BTreeSet::new());
+    let mut places = Places::default();
+    let mut left = bytes;
+    while left > wanted
         && let Some((_, Reverse(name))) = by_bytes.pop_last()
     {
         let Some(namespace) = namespaces.get_mut(name) else {
             continue;
         };
+        if namespace.covers.is_none() {
+            namespace.covers = Some(covers(&namespace.objects, &writes, &securing));
+        }
         let Some(object) = namespace.objects.pop() else {
             continue;
         };
-        if let Some(writes) = writes.get(&object) {
+        let place = namespace.objects.len();
+        let mut freed = 0;
+        if let Some(writes) = writes.get(object) {
             freed += writes.own;
             namespace.bytes = namespace.bytes.saturating_sub(writes.own);
             for shared in &writes.shared {
@@ -155,10 +193,66 @@ fn to_leave_out(config: &Config, cluster: &Cluster, bytes: usize, most: usize) -
                 }
             }
         }
-        left_out.insert(object);
+        left = left.saturating_sub(freed);
+        // Those that kept their claims from it alone need them no longer.
+        for (kept, claims) in namespace.kept.remove(&place).unwrap_or_default() {
+            keeping.remove(kept);
+            left = left.saturating_sub(claims);
+            namespace.bytes = namespace.bytes.saturating_sub(claims);
+        }
+        let covers = namespace.covers.as_deref().unwrap_or_default();
+        if let (Some(last), Some(writes)) =
+            (covers.get(place).copied().flatten(), writes.get(object))
+        {
+            let claims = places.cost(object, writes);
+            keeping.insert(object);
+            let kept = namespace.kept.entry(last).or_default();
+            kept.push((object, claims));
+            left += claims;
+            namespace.bytes += claims;
+        }
+        left_out.push(object);
         by_bytes.insert((namespace.bytes, Reverse(name)));
     }
-    left_out
+    let left_out: Vec<(&Object, bool)> = left_out
+        .into_iter()
+        .map(|object| (object, keeping.contains(object)))
+        .collect();
+    (claims::kept(&left_out, &writes), left)
+}
+
+/// For each of a namespace's `objects`, the oldest first, the place of the oldest of those
+/// before it that could take its requests, were it not there. One of `securing` is taken to
+/// be covered by any that shares a hostname with it: it holds the certificate that has the
+/// other served over HTTPS and sent there.
+fn covers(
+    objects: &[&Object],
+    writes: &BTreeMap<Object, Writes<'_>>,
+    securing: &BTreeSet<Object>,
+) -> Vec<Option<usize>> {
+    let mut covering = Covering::default();
+    let of = |(place, object): (usize, &&Object)| {
+        let writes = writes.get(*object)?;
+        let whole_hosts = securing.contains(*object);
+        let oldest = covering.oldest(&writes.routes, &writes.tls_routes, whole_hosts);
+        covering.add(place, &writes.routes, &writes.tls_routes);
+        oldest
+    };
+    objects.iter().enumerate().map(of).collect()
+}
+
+/// The Ingresses of `cluster` that state a certificate for a host.
+fn securing(cluster: &Cluster) -> BTreeSet<Object> {
+    let secures = |ingress: &&Ingress| {
+        let tls = ingress.spec.as_ref().and_then(|spec| spec.tls.as_ref());
+        tls.is_some_and(|tls| !tls.is_empty())
+    };
+    cluster
+        .ingresses
+        .iter()
+        .filter(secures)
+        .map(|ingress| object("Ingress", &ingress.metadata))
+        .collect()
 }
 
 /// What each object that may be left out writes into `config`: those whose names its routes
@@ -171,6 +265,7 @@ fn writes(config: &Config) -> BTreeMap<Object, Writes<'_>> {
         };
         let entry = writes.entry(object).or_default();
         entry.own += written(route);
+        entry.routes.push(route);
         for rule in &route.rules {
             let backends = rule.forward.iter().flat_map(|forward| &forward.backends);
             entry.shared.extend(backends.filter_map(upstream));
@@ -200,6 +295,7 @@ fn writes(config: &Config) -> BTreeMap<Object, Writes<'_>> {
         };
         let entry = writes.entry(object).or_default();
         entry.own += written(route);
+        entry.tls_routes.push(route);
         entry
             .shared
             .extend(route.backends.iter().filter_map(upstream));
@@ -230,15 +326,19 @@ fn object_of(route: &str) -> Option<Object> {
     })
 }
 
+/// The object of `kind` whose metadata is `metadata`.
+fn object(kind: &'static str, metadata: &ObjectMeta) -> Object {
+    Object {
+        kind,
+        namespace: metadata.namespace.clone().unwrap_or_default(),
+        name: metadata.name.clone().unwrap_or_default(),
+    }
+}
+
 /// When each object of `cluster` that may be left out was created, where it says.
 fn created(cluster: &Cluster) -> BTreeMap<Object, Option<Time>> {
     let of = |kind: &'static str, metadata: &ObjectMeta| {
-        let object = Object {
-            kind,
-            namespace: metadata.namespace.clone().unwrap_or_default(),
-            name: metadata.name.clone().unwrap_or_default(),
-        };
-        (object, metadata.creation_timestamp.clone())
+        (object(kind, metadata), metadata.creation_timestamp.clone())
     };
     let ingresses = cluster.ingresses.iter();
     let http = cluster.http_routes.iter();

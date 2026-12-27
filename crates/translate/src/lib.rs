@@ -1063,13 +1063,14 @@ pub enum Problem {
     NoRuleServed,
     /// A route, or an Ingress, left out so that the config is one a data plane can be sent:
     /// of all that would be in it, the routes of its namespace take the most, and it is
-    /// among the youngest of them (04 §2).
+    /// among the youngest of them (04 §2). With what becomes of its requests, where they are
+    /// not left to whatever else there is ([`LeftOut`]).
     #[error(
         "left out: the config of every route would be longer than a data plane can be sent, \
          and the routes of its namespace take the most of it, so the youngest of them are \
-         left out until it fits"
+         left out until it fits{0}"
     )]
-    LeftOutForSize,
+    LeftOutForSize(&'static str),
     /// A backend of a route's rule is invalid: its share of the rule's requests is answered
     /// 500, of a GRPCRoute's calls `UNAVAILABLE` (`ResolvedRefs` false).
     #[error("rule {rule}: a backend's share is answered {answer}: {why}")]
@@ -1488,18 +1489,94 @@ pub fn translate_from(
     cluster: &Cluster,
     accepted: &[AcceptedPolicy],
 ) -> Translation {
-    translate_without(plane, cluster, accepted, &BTreeSet::new())
+    translate_without(plane, cluster, accepted, &BTreeMap::new())
+}
+
+/// What is kept in the config of a route, or an Ingress, left out of it for its size
+/// (04 §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeftOut {
+    /// Nothing: its requests go where they would were it not there.
+    Whole,
+    /// Its claims, so that no other route takes its requests: these, each as
+    /// [`answering_in_place`] has it, answer them an error. An Ingress's are made again as
+    /// it is translated, on the listeners that serve its hosts by then.
+    Answering(Vec<Route>),
+    /// A TLSRoute's claims: these, each as [`closing_in_place`] has it, close its
+    /// connections.
+    Closing(Vec<TlsRoute>),
+}
+
+impl LeftOut {
+    /// The finding that says so on `object`.
+    fn said(&self, object: Object) -> Finding {
+        let requests = match self {
+            Self::Whole => "",
+            Self::Answering(_) if object.kind == "GRPCRoute" => {
+                "; its calls are answered UNAVAILABLE, as another route of its namespace \
+                 could take them"
+            }
+            Self::Answering(_) => {
+                "; its requests are answered 500, as another route of its namespace could \
+                 take them"
+            }
+            Self::Closing(_) => {
+                "; its connections are closed, as another route of its namespace could take \
+                 them"
+            }
+        };
+        Finding {
+            object,
+            problem: Problem::LeftOutForSize(requests),
+        }
+    }
+}
+
+/// What a data plane is told of a request to a route left out for the config's size.
+const LEFT_OUT_FOR_SIZE: &str = "left out for the config's size";
+
+/// `route` with nothing kept but what it claims, its listeners, hostnames and matches: every
+/// request it would take is answered 500, a call `UNAVAILABLE`, and goes to no other route.
+#[must_use]
+pub fn answering_in_place(route: &Route) -> Route {
+    let rules = route.rules.iter();
+    let matches: Vec<Match> = rules.flat_map(|rule| rule.matches.clone()).collect();
+    Route {
+        name: route.name.clone(),
+        listeners: route.listeners.clone(),
+        hostnames: route.hostnames.clone(),
+        rules: vec![http_route::answering(matches, LEFT_OUT_FOR_SIZE)],
+        rate_limits: Vec::new(),
+    }
+}
+
+/// `route` with nothing kept but what it claims, its listeners and hostnames: every
+/// connection it would take is closed, and goes to no other route.
+#[must_use]
+pub fn closing_in_place(route: &TlsRoute) -> TlsRoute {
+    TlsRoute {
+        name: route.name.clone(),
+        listeners: route.listeners.clone(),
+        hostnames: route.hostnames.clone(),
+        backends: vec![Backend {
+            upstream: None,
+            invalid: Some(LEFT_OUT_FOR_SIZE.to_owned()),
+            weight: 1,
+            filters: Vec::new(),
+        }],
+    }
 }
 
 /// Translates as [`translate_from`] does, but for the Ingresses, HTTPRoutes, GRPCRoutes and
 /// TLSRoutes of `left_out`: each is said to be left out for the config's size
-/// ([`Problem::LeftOutForSize`]), and nothing of it is in the config.
+/// ([`Problem::LeftOutForSize`]), and nothing of it is in the config but what `left_out`
+/// says is kept.
 #[must_use]
 pub fn translate_without(
     plane: &Plane,
     cluster: &Cluster,
     accepted: &[AcceptedPolicy],
-    left_out: &BTreeSet<Object>,
+    left_out: &BTreeMap<Object, LeftOut>,
 ) -> Translation {
     let cluster = &Indexed::of(cluster);
     let mut forced = rate_limits::Forced::new();
@@ -1524,7 +1601,7 @@ fn translated(
     cluster: &Indexed<'_>,
     accepted: &[AcceptedPolicy],
     forced: &rate_limits::Forced,
-    left_out: &BTreeSet<Object>,
+    left_out: &BTreeMap<Object, LeftOut>,
 ) -> (Translation, Vec<rate_limits::Overfull>) {
     let mut report = Vec::new();
     let gateway = gateway::outcome(plane, cluster, &mut report);
@@ -1738,11 +1815,10 @@ fn translated(
     };
     for ingress in ingresses {
         let object = || Object::of("Ingress", &ingress.metadata);
-        if left_out.contains(&object()) {
-            report.push(Finding {
-                object: object(),
-                problem: Problem::LeftOutForSize,
-            });
+        // One that keeps its claims is translated as ever, its certificates among it, for
+        // its hosts to be served as they were, and gives way below.
+        if left_out.get(&object()) == Some(&LeftOut::Whole) {
+            report.push(LeftOut::Whole.said(object()));
             continue;
         }
         let dated = ingress.metadata.creation_timestamp.is_some();
@@ -1954,6 +2030,15 @@ fn translated(
                     problem,
                 }),
         );
+        if let Some(left) = left_out.get(&object) {
+            report.push(left.said(object.clone()));
+            ranked.push(Ranked {
+                rank,
+                object,
+                routes: routes.iter().map(answering_in_place).collect(),
+            });
+            continue;
+        }
         unresolved.extend(
             translated
                 .missing
@@ -2049,19 +2134,23 @@ fn translated(
             if !outcome.parents.iter().any(|parent| parent.attached.is_ok()) {
                 continue;
             }
-            if left_out.contains(&outcome.route) {
-                report.push(Finding {
-                    object: outcome.route.clone(),
-                    problem: Problem::LeftOutForSize,
-                });
-                continue;
-            }
             let Some(route) = cluster
                 .http_route
                 .get(&outcome.route.namespace, &outcome.route.name)
             else {
                 continue;
             };
+            if let Some(left) = left_out.get(&outcome.route) {
+                report.push(left.said(outcome.route.clone()));
+                if let LeftOut::Answering(claims) = left {
+                    ranked.push(Ranked {
+                        rank: rank(&route.metadata, 0),
+                        object: outcome.route.clone(),
+                        routes: claims.clone(),
+                    });
+                }
+                continue;
+            }
             let translated = http_route::translated(
                 route,
                 outcome,
@@ -2095,19 +2184,23 @@ fn translated(
             if !outcome.parents.iter().any(|parent| parent.attached.is_ok()) {
                 continue;
             }
-            if left_out.contains(&outcome.route) {
-                report.push(Finding {
-                    object: outcome.route.clone(),
-                    problem: Problem::LeftOutForSize,
-                });
-                continue;
-            }
             let Some(route) = cluster
                 .grpc_route
                 .get(&outcome.route.namespace, &outcome.route.name)
             else {
                 continue;
             };
+            if let Some(left) = left_out.get(&outcome.route) {
+                report.push(left.said(outcome.route.clone()));
+                if let LeftOut::Answering(claims) = left {
+                    ranked.push(Ranked {
+                        rank: rank(&route.metadata, 1),
+                        object: outcome.route.clone(),
+                        routes: claims.clone(),
+                    });
+                }
+                continue;
+            }
             let translated = grpc_route::translated(
                 route,
                 outcome,
@@ -2145,19 +2238,23 @@ fn translated(
             if !outcome.parents.iter().any(|parent| parent.attached.is_ok()) {
                 continue;
             }
-            if left_out.contains(&outcome.route) {
-                report.push(Finding {
-                    object: outcome.route.clone(),
-                    problem: Problem::LeftOutForSize,
-                });
-                continue;
-            }
             let Some(route) = cluster
                 .tls_route
                 .get(&outcome.route.namespace, &outcome.route.name)
             else {
                 continue;
             };
+            if let Some(left) = left_out.get(&outcome.route) {
+                report.push(left.said(outcome.route.clone()));
+                if let LeftOut::Closing(claims) = left {
+                    ranked.push((
+                        rank(&route.metadata, 0),
+                        outcome.route.clone(),
+                        claims.clone(),
+                    ));
+                }
+                continue;
+            }
             let translated = tls_route::translated(
                 route,
                 outcome,
