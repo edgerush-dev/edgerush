@@ -1,0 +1,6 @@
+TrafficPolicy shop/web: checks no pod of Service shop/web for Ingress shop/by-address, which reaches it by its cluster IP
+TrafficPolicy shop/web: checks no pod of Service shop/web for a GRPCRoute or TCPRoute, which an http probe checks only on a port of its own
+TrafficPolicy shop/web-late: its healthCheck applies nothing to Service shop/web: TrafficPolicy shop/web states it there, and is older
+TrafficPolicy shop/rpc: checks no pod of Service shop/rpc for an HTTPRoute, which a grpc probe checks only on a port of its own
+TrafficPolicy shop/open: checks no pod of Service shop/open for a UDPRoute, which a tcp probe checks only on a port of its own
+TrafficPolicy shop/late: the Services it targets have none of its settings: a health check's timeout is longer than its interval

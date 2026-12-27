@@ -4130,6 +4130,8 @@ fn backend_upstream(
     // upstream an HTTPRoute or an Ingress reaches the same port by.
     let mut apart = false;
     let mut tunnel_apart = false;
+    // A check for HTTP routes alone, of a port others reach too (04 §4).
+    let http_checked = policies.traffic.checks_http_alone(namespace, service);
     let (protocol, tls) = match (calls, app_protocol) {
         // A `udp` upstream is named apart wherever: no other route's backend is one (24 §2).
         (Calls::Datagrams, _) => (UpstreamProtocol::Udp, None),
@@ -4137,9 +4139,10 @@ fn backend_upstream(
         // HTTP/2 or TLS, or the port says a protocol HTTP routes cannot reach it by: a
         // policy's TLS among them. And wherever the HTTP one is protected, or keeps clients on
         // their pods, which a tunnel's never does (25 §1, 04 §4), or this one is sent a PROXY
-        // header, which an HTTP one never is (20 §2).
+        // header, which an HTTP one never is (20 §2), or the HTTP one's check is not for it.
         (Calls::Tunnel, None | Some("kubernetes.io/ws"))
             if policy.is_some()
+                || http_checked
                 || policies.traffic.protection(namespace, service).is_some()
                 || policies.traffic.persistence(namespace, service).is_some()
                 || policies
@@ -4261,6 +4264,9 @@ fn backend_upstream(
     if apart {
         name.push_str(if tls.is_some() { "/h2" } else { "/h2c" });
     }
+    if calls == Calls::Grpc && !apart && http_checked {
+        name.push_str("/grpc");
+    }
     if tunnel_apart {
         name.push_str("/tcp");
     }
@@ -4272,7 +4278,14 @@ fn backend_upstream(
         protocol,
         tls,
         keepalive: None,
-        health_check: None,
+        // Behind the cluster IP a probe would ask whichever pod kube-proxy chose.
+        health_check: if by_address {
+            None
+        } else {
+            policies
+                .traffic
+                .health_check((namespace, service), calls, protocol)
+        },
         load_balancer: LoadBalancer::P2c,
         // Every kind of route draws its pod (03 §6), but behind the cluster IP there is one
         // endpoint, which never ramps.

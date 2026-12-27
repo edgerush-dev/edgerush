@@ -1,0 +1,5 @@
+HTTPRoute shop/web, section http: attached to http (web.example.com)
+GRPCRoute shop/calls, section http: attached to http (rpc.example.com)
+TLSRoute shop/secure, section tls: attached to tls (apart.example.com)
+TCPRoute shop/raw, section tcp: attached to tcp (*)
+UDPRoute shop/names, section udp: attached to udp (*)

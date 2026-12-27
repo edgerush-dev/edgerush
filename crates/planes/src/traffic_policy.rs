@@ -5,7 +5,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, ObjectMeta};
 use serde::{Deserialize, Serialize};
 
 /// TrafficPolicy says how requests are sent to the Services it targets: which pod of
-/// a Service each goes to, and how many a pod has at once. It applies to every HTTP
+/// a Service each goes to, how many a pod has at once, and which pods are well. It applies to every HTTP
 /// and gRPC request sent to them, whichever Gateway's route or Ingress sends it, and
 /// loadBalancing's slowStart to what TCP, TLS and UDP routes send them too;
 /// proxyProtocol is for TCP and TLS routes alone. Of two policies stating one setting
@@ -29,6 +29,16 @@ pub struct TrafficPolicy {
 /// Spec is the Services the policy applies to and what it states of them, at least one setting.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct TrafficPolicySpec {
+    /// HealthCheck has each pod of the gateway ask each pod of a Service whether it is
+    /// well, beside the readiness probe Kubernetes asks it: one that fails so many
+    /// times in a row is sent nothing more until it passes again. With fewer than half
+    /// of the pods well, all are sent requests, as a check that is wrong would
+    /// otherwise stop everything. It states one of http, grpc and tcp. Left out, a pod
+    /// is sent requests while Kubernetes says it is ready, but for one that cannot be
+    /// connected to, which is passed over until it can be, with a check or without.
+    #[serde(rename = "healthCheck")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<TrafficPolicyHealthCheck>,
     /// LoadBalancing is which pod of a Service each request is sent to. Left out, two
     /// pods are drawn at random and the one with fewer requests under way is taken.
     /// It states consistentHash or slowStart, not both: a key's pod is not drawn, so
@@ -76,6 +86,82 @@ pub struct TrafficPolicySpec {
     pub target_refs: Vec<TrafficPolicyTargetRefs>,
 }
 
+/// HealthCheck has each pod of the gateway ask each pod of a Service whether it is
+/// well, beside the readiness probe Kubernetes asks it: one that fails so many
+/// times in a row is sent nothing more until it passes again. With fewer than half
+/// of the pods well, all are sent requests, as a check that is wrong would
+/// otherwise stop everything. It states one of http, grpc and tcp. Left out, a pod
+/// is sent requests while Kubernetes says it is ready, but for one that cannot be
+/// connected to, which is passed over until it can be, with a check or without.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct TrafficPolicyHealthCheck {
+    /// Grpc asks by the gRPC health checking protocol, which answers SERVING. It
+    /// goes where requests are spoken in HTTP/2, a GRPCRoute's among them, or to
+    /// port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc: Option<TrafficPolicyHealthCheckGrpc>,
+    /// HealthyThreshold is how many times in a row a pod must pass to be sent requests again, 2 where left out.
+    #[serde(rename = "healthyThreshold")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthy_threshold: Option<i32>,
+    /// Http is a GET, which an answer of any 2xx status passes. It goes where
+    /// HTTPRoutes and Ingresses send their requests, or to port. Its Host is the
+    /// pod's address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<TrafficPolicyHealthCheckHttp>,
+    /// Interval is how often each pod is asked, in whole seconds, such as `5s` or
+    /// `1m`, 5s where left out. Each pod of the gateway asks for itself, and for
+    /// each port and protocol its routes reach the Service by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
+    /// Port is the pod's own port that is asked, which need not be one of the
+    /// Service's; left out, it is the one requests go to. It is always asked in the
+    /// clear, whatever TLS requests use, and what it says holds for every route to
+    /// the Service, of whichever kind. A flood on the port requests go to does not
+    /// fail a check of another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<i32>,
+    /// Tcp is a connection made, and its TLS handshake where requests use TLS;
+    /// nothing is asked. It goes where requests and the connections of TCP and TLS
+    /// routes do, or to port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<TrafficPolicyHealthCheckTcp>,
+    /// Timeout is how long an answer is waited for, in whole seconds, no longer
+    /// than interval; 2s where left out, or interval if that is shorter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
+    /// UnhealthyThreshold is how many times in a row a pod must fail to be sent nothing more, 3 where left out.
+    #[serde(rename = "unhealthyThreshold")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unhealthy_threshold: Option<i32>,
+}
+
+/// Grpc asks by the gRPC health checking protocol, which answers SERVING. It
+/// goes where requests are spoken in HTTP/2, a GRPCRoute's among them, or to
+/// port.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct TrafficPolicyHealthCheckGrpc {
+    /// Service is the gRPC service asked about; left out, the server as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+}
+
+/// Http is a GET, which an answer of any 2xx status passes. It goes where
+/// HTTPRoutes and Ingresses send their requests, or to port. Its Host is the
+/// pod's address.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct TrafficPolicyHealthCheckHttp {
+    /// Path is the path asked for, and its query, if any, such as `/healthz`.
+    #[serde(default)]
+    pub path: String,
+}
+
+/// Tcp is a connection made, and its TLS handshake where requests use TLS;
+/// nothing is asked. It goes where requests and the connections of TCP and TLS
+/// routes do, or to port.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct TrafficPolicyHealthCheckTcp {}
+
 /// LoadBalancing is which pod of a Service each request is sent to. Left out, two
 /// pods are drawn at random and the one with fewer requests under way is taken.
 /// It states consistentHash or slowStart, not both: a key's pod is not drawn, so
@@ -96,13 +182,14 @@ pub struct TrafficPolicyLoadBalancing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consistent_hash: Option<TrafficPolicyLoadBalancingConsistentHash>,
     /// SlowStart gives a pod that joins a Service the gateway already sends to, or
-    /// one that can be connected to again, a small part of the requests at first: a
-    /// tenth of the part it would have, rising to all of it over the window, for an
-    /// application that is slow until it has warmed up. Its `maxInFlightPerPod`
-    /// rises with it. Pods that all begin together, as the Service's first do, have
-    /// their whole part at once. It holds for the connections of TCP and TLS routes
-    /// and the sessions of UDP routes too. Not for an Ingress that reaches the
-    /// Service by its cluster IP, behind which the gateway chooses no pod.
+    /// one that passes its healthCheck or can be connected to again, a small part
+    /// of the requests at first: a tenth of the part it would have, rising to all
+    /// of it over the window, for an application that is slow until it has warmed
+    /// up. Its `maxInFlightPerPod` rises with it. Pods that all begin together, as
+    /// the Service's first do, have their whole part at once. It holds for the
+    /// connections of TCP and TLS routes and the sessions of UDP routes too. Not
+    /// for an Ingress that reaches the Service by its cluster IP, behind which the
+    /// gateway chooses no pod.
     #[serde(rename = "slowStart")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slow_start: Option<TrafficPolicyLoadBalancingSlowStart>,
@@ -161,13 +248,14 @@ pub struct TrafficPolicyLoadBalancingConsistentHashQueryParameter {
 }
 
 /// SlowStart gives a pod that joins a Service the gateway already sends to, or
-/// one that can be connected to again, a small part of the requests at first: a
-/// tenth of the part it would have, rising to all of it over the window, for an
-/// application that is slow until it has warmed up. Its `maxInFlightPerPod`
-/// rises with it. Pods that all begin together, as the Service's first do, have
-/// their whole part at once. It holds for the connections of TCP and TLS routes
-/// and the sessions of UDP routes too. Not for an Ingress that reaches the
-/// Service by its cluster IP, behind which the gateway chooses no pod.
+/// one that passes its healthCheck or can be connected to again, a small part
+/// of the requests at first: a tenth of the part it would have, rising to all
+/// of it over the window, for an application that is slow until it has warmed
+/// up. Its `maxInFlightPerPod` rises with it. Pods that all begin together, as
+/// the Service's first do, have their whole part at once. It holds for the
+/// connections of TCP and TLS routes and the sessions of UDP routes too. Not
+/// for an Ingress that reaches the Service by its cluster IP, behind which the
+/// gateway chooses no pod.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct TrafficPolicyLoadBalancingSlowStart {
     /// Window is how long a pod takes to come to its whole part, such as `30s` or `2m`.

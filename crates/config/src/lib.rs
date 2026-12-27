@@ -53,7 +53,7 @@ pub use compile::{
     L4Route, MOST_ATTEMPTS, MOST_LIMITS, MOST_LISTENERS, MOST_REGEX_BYTES, MatchId, Matches,
     NamedCertificate, Object, Outcome, Place, PodsOf, PresentedCertificate, Problem, RuleId, Share,
     SharedListeners, SniRouter, Step, Timeout, asynchronous_most_burst, check, compile,
-    compile_with_matches, is_dns_name, is_host_name, is_spiffe_id, is_uri,
+    compile_with_matches, health_check_problem, is_dns_name, is_host_name, is_spiffe_id, is_uri,
     session_persistence_problems,
 };
 pub use config::{

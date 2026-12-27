@@ -1,0 +1,51 @@
+listeners:
+  port-80: { address: "0.0.0.0:80", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }, request_id: generate }
+  port-8080: { address: "0.0.0.0:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }, request_id: generate }
+  port-9000: { address: "0.0.0.0:9000", protocol: tcp, proxy_protocol: off }
+  port-8443: { address: "0.0.0.0:8443", protocol: tls, proxy_protocol: off }
+  port-5353-udp: { address: "0.0.0.0:5353", protocol: udp }
+routes:
+  - name: ingress/shop/by-address/address.example.com
+    listeners: [port-80]
+    hostnames: [{ name: address.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/web/http/service, weight: 1 }] }
+  - name: grpcroute/shop/calls/http
+    listeners: [port-8080]
+    hostnames: [{ name: rpc.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/web/rpc/grpc, weight: 1 }, { upstream: shop/rpc/rpc, weight: 1 }] }
+  - name: httproute/shop/web/http
+    listeners: [port-8080]
+    hostnames: [{ name: web.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/web/http, weight: 1 }, { upstream: shop/web/rpc, weight: 1 }, { upstream: shop/rpc/http, weight: 1 }, { upstream: shop/rpc/rpc, weight: 1 }, { upstream: shop/open/http, weight: 1 }, { upstream: shop/late/http, weight: 1 }] }
+tcp_routes:
+  - name: tcproute/shop/raw/tcp
+    listeners: [port-9000]
+    backends: [{ upstream: shop/web/http/tcp, weight: 1 }, { upstream: shop/open/http, weight: 1 }, { upstream: shop/apart/http, weight: 1 }]
+tls_routes:
+  - name: tlsroute/shop/secure/tls
+    listeners: [port-8443]
+    hostnames: [{ name: apart.example.com, falls_through: false }]
+    backends: [{ upstream: shop/apart/http, weight: 1 }]
+udp_routes:
+  - name: udproute/shop/names/udp
+    listeners: [port-5353-udp]
+    backends: [{ upstream: shop/open/dns/udp, weight: 1 }, { upstream: shop/apart/dns/udp, weight: 1 }]
+upstreams:
+  shop/web/http: { load_balancer: p2c, endpoints: { kubernetes: "web.shop.svc.cluster.local:http" }, health_check: { interval_seconds: 5, timeout_seconds: 2, healthy_threshold: 2, unhealthy_threshold: 3, probe: { http: { path: /healthz } } } }
+  shop/web/http/service: { load_balancer: p2c, endpoints: { dns: "web.shop.svc.cluster.local:80" } }
+  shop/web/http/tcp: { load_balancer: p2c, endpoints: { kubernetes: "web.shop.svc.cluster.local:http" } }
+  shop/web/rpc: { load_balancer: p2c, protocol: http2, endpoints: { kubernetes: "web.shop.svc.cluster.local:rpc" }, health_check: { interval_seconds: 5, timeout_seconds: 2, healthy_threshold: 2, unhealthy_threshold: 3, probe: { http: { path: /healthz } } } }
+  shop/web/rpc/grpc: { load_balancer: p2c, protocol: http2, endpoints: { kubernetes: "web.shop.svc.cluster.local:rpc" } }
+  shop/rpc/http: { load_balancer: p2c, endpoints: { kubernetes: "rpc.shop.svc.cluster.local:http" } }
+  shop/rpc/rpc: { load_balancer: p2c, protocol: http2, endpoints: { kubernetes: "rpc.shop.svc.cluster.local:rpc" }, health_check: { interval_seconds: 1, timeout_seconds: 1, healthy_threshold: 2, unhealthy_threshold: 3, probe: { grpc: { service: shop.Orders } } } }
+  shop/open/http: { load_balancer: p2c, endpoints: { kubernetes: "open.shop.svc.cluster.local:http" }, health_check: { interval_seconds: 60, timeout_seconds: 10, healthy_threshold: 1, unhealthy_threshold: 5, probe: tcp } }
+  shop/open/dns/udp: { load_balancer: p2c, protocol: udp, endpoints: { kubernetes: "open.shop.svc.cluster.local:dns" } }
+  shop/apart/http: { load_balancer: p2c, endpoints: { kubernetes: "apart.shop.svc.cluster.local:http" }, health_check: { interval_seconds: 5, timeout_seconds: 2, healthy_threshold: 2, unhealthy_threshold: 3, port: 8081, probe: { http: { path: /healthz } } } }
+  shop/apart/dns/udp: { load_balancer: p2c, protocol: udp, endpoints: { kubernetes: "apart.shop.svc.cluster.local:dns" }, health_check: { interval_seconds: 5, timeout_seconds: 2, healthy_threshold: 2, unhealthy_threshold: 3, port: 8081, probe: { http: { path: /healthz } } } }
+  shop/late/http: { load_balancer: p2c, endpoints: { kubernetes: "late.shop.svc.cluster.local:http" } }

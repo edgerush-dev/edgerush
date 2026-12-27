@@ -1,0 +1,152 @@
+# TrafficPolicies that check a Service's pods. With no port of its own an HTTP probe is for
+# what HTTPRoutes and Ingresses reach, so that a GRPCRoute's and a TCPRoute's upstreams of the
+# same port are named apart, with none; a gRPC one for what is spoken to in HTTP/2, an
+# HTTPRoute's upstream among it; and a TCP one for all but a UDPRoute's. With a port of its
+# own it is for every route's. Never for an Ingress's that reaches the Service by its cluster
+# IP. The status says what is not checked. Of two policies the older holds the check, and one
+# the data plane would refuse checks nothing.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: edgerush }
+spec:
+  controllerName: edgerush.dev/gateway-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: web, namespace: edge }
+spec:
+  gatewayClassName: edgerush
+  listeners:
+    - { name: http, port: 8080, protocol: HTTP, allowedRoutes: { namespaces: { from: All } } }
+    - { name: tcp, port: 9000, protocol: TCP, allowedRoutes: { namespaces: { from: All } } }
+    - { name: tls, port: 8443, protocol: TLS, tls: { mode: Passthrough }, allowedRoutes: { namespaces: { from: All } } }
+    - { name: udp, port: 5353, protocol: UDP, allowedRoutes: { namespaces: { from: All } } }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: web, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: http }]
+  hostnames: [web.example.com]
+  rules:
+    - backendRefs: [{ name: web, port: 80 }, { name: web, port: 9090 }, { name: rpc, port: 80 }, { name: rpc, port: 9090 }, { name: open, port: 80 }, { name: late, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata: { name: calls, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: http }]
+  hostnames: [rpc.example.com]
+  rules:
+    - backendRefs: [{ name: web, port: 9090 }, { name: rpc, port: 9090 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TCPRoute
+metadata: { name: raw, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: tcp }]
+  rules:
+    - backendRefs: [{ name: web, port: 80 }, { name: open, port: 80 }, { name: apart, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TLSRoute
+metadata: { name: secure, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: tls }]
+  hostnames: [apart.example.com]
+  rules:
+    - backendRefs: [{ name: apart, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: UDPRoute
+metadata: { name: names, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: udp }]
+  rules:
+    - backendRefs: [{ name: open, port: 53 }, { name: apart, port: 53 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: by-address
+  namespace: shop
+  annotations: { gateway.edgerush.dev/service-upstream: "true" }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: address.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: web, namespace: shop, generation: 1, creationTimestamp: "2026-01-01T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: web }]
+  healthCheck: { http: { path: /healthz } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: web-late, namespace: shop, generation: 1, creationTimestamp: "2026-01-02T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: web }]
+  healthCheck: { tcp: {} }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: rpc, namespace: shop, generation: 1, creationTimestamp: "2026-01-03T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: rpc }]
+  healthCheck: { interval: 1s, grpc: { service: shop.Orders } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: open, namespace: shop, generation: 1, creationTimestamp: "2026-01-04T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: open }]
+  healthCheck: { interval: 1m, timeout: 10s, unhealthyThreshold: 5, healthyThreshold: 1, tcp: {} }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: apart, namespace: shop, generation: 1, creationTimestamp: "2026-01-05T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: apart }]
+  healthCheck: { port: 8081, http: { path: /healthz } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: late, namespace: shop, generation: 1, creationTimestamp: "2026-01-06T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: late }]
+  healthCheck: { timeout: 10s, tcp: {} }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: web, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }, { name: rpc, port: 9090, appProtocol: kubernetes.io/h2c }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: rpc, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }, { name: rpc, port: 9090, appProtocol: kubernetes.io/h2c }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: open, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }, { name: dns, port: 53, protocol: UDP }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: apart, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }, { name: dns, port: 53, protocol: UDP }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: late, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]

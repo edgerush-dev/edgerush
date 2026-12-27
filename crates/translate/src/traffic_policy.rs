@@ -21,19 +21,21 @@ use crate::auth::full_elsewhere;
 use crate::cluster::Indexed;
 use crate::http_route::milliseconds;
 use crate::status::{Condition, TrafficPolicyStatus};
-use crate::{Finding, Object, Problem, namespace};
+use crate::{Calls, Finding, Object, Problem, namespace};
 use edgerush_config::{
-    Backend, Config, ConsistentHash, Endpoints, Filter, HashKey, Protection, ProtectionQueue,
-    ProxyProtocolVersion, Rule, SessionPersistence, SlowStart, session_persistence_problems,
+    Backend, Config, ConsistentHash, Endpoints, Filter, HashKey, HealthCheck, Probe, Protection,
+    ProtectionQueue, ProxyProtocolVersion, Rule, SessionPersistence, SlowStart, UpstreamProtocol,
+    health_check_problem, session_persistence_problems,
 };
 use edgerush_planes::traffic_policy::{
-    TrafficPolicy, TrafficPolicyLoadBalancing, TrafficPolicyLoadBalancingConsistentHash,
-    TrafficPolicyLoadBalancingSlowStart, TrafficPolicyProtection, TrafficPolicyProxyProtocol,
-    TrafficPolicySessionPersistence, TrafficPolicySpec,
+    TrafficPolicy, TrafficPolicyHealthCheck, TrafficPolicyLoadBalancing,
+    TrafficPolicyLoadBalancingConsistentHash, TrafficPolicyLoadBalancingSlowStart,
+    TrafficPolicyProtection, TrafficPolicyProxyProtocol, TrafficPolicySessionPersistence,
+    TrafficPolicySpec,
 };
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 /// How many hostnames, Services or Ingresses a message names before it counts the rest.
 const MOST_NAMED: usize = 5;
@@ -41,6 +43,7 @@ const MOST_NAMED: usize = 5;
 /// A setting a policy may state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Setting {
+    HealthCheck,
     LoadBalancing,
     Protection,
     ProxyProtocol,
@@ -48,7 +51,8 @@ enum Setting {
 }
 
 impl Setting {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
+        Self::HealthCheck,
         Self::LoadBalancing,
         Self::Protection,
         Self::ProxyProtocol,
@@ -58,6 +62,7 @@ impl Setting {
     /// As a policy writes it.
     fn written(self) -> &'static str {
         match self {
+            Self::HealthCheck => "healthCheck",
             Self::LoadBalancing => "loadBalancing",
             Self::Protection => "protection",
             Self::ProxyProtocol => "proxyProtocol",
@@ -68,6 +73,7 @@ impl Setting {
     /// Whether `spec` states it, whether or not it can be served.
     fn stated_in(self, spec: &TrafficPolicySpec) -> bool {
         match self {
+            Self::HealthCheck => spec.health_check.is_some(),
             Self::LoadBalancing => spec.load_balancing.is_some(),
             Self::Protection => spec.protection.is_some(),
             Self::ProxyProtocol => spec.proxy_protocol.is_some(),
@@ -83,6 +89,7 @@ struct Asked {
     balancing: Option<Balancing>,
     protection: Option<Protection>,
     proxy_protocol: Option<ProxyProtocolVersion>,
+    health_check: Option<HealthCheck>,
 }
 
 /// What a policy asks of `loadBalancing`: one or the other, as a key's pod is not drawn, and
@@ -152,6 +159,11 @@ fn asked(spec: &TrafficPolicySpec) -> Result<Asked, String> {
             .as_ref()
             .map(asked_proxy_protocol)
             .transpose()?,
+        health_check: spec
+            .health_check
+            .as_ref()
+            .map(asked_health_check)
+            .transpose()?,
     })
 }
 
@@ -183,6 +195,91 @@ fn asked_protection(protection: &TrafficPolicyProtection) -> Result<Protection, 
         max_in_flight: count("maxInFlightPerPod", protection.max_in_flight_per_pod)?,
         queue: queue.transpose()?,
     })
+}
+
+/// How often a pod is asked whether it is well, in seconds, where a policy does not say.
+const CHECK_INTERVAL: u64 = 5;
+/// How long its answer is waited for, in seconds, where a policy does not say, or the
+/// interval if that is shorter.
+const CHECK_TIMEOUT: u64 = 2;
+/// How many failures in a row take it out, and passes bring it back, where a policy does not
+/// say.
+const CHECK_UNHEALTHY: i32 = 3;
+const CHECK_HEALTHY: i32 = 2;
+
+/// What `check` asks.
+///
+/// # Errors
+///
+/// As [`asked`].
+fn asked_health_check(check: &TrafficPolicyHealthCheck) -> Result<HealthCheck, String> {
+    let seconds = |field: &str, written: &Option<String>| {
+        let Some(written) = written else {
+            return Ok(None);
+        };
+        let stated = milliseconds(written)?;
+        if stated == 0 || stated % 1_000 != 0 {
+            return Err(format!(
+                "its healthCheck's {field} `{written}` is not a whole number of seconds from 1"
+            ));
+        }
+        Ok(Some(stated / 1_000))
+    };
+    let count = |field: &str, stated: i32| match u32::try_from(stated) {
+        Ok(count) if count > 0 => Ok(count),
+        _ => Err(format!("its healthCheck's {field} is {stated}: at least 1")),
+    };
+    let port = check
+        .port
+        .map(|stated| {
+            u16::try_from(stated)
+                .ok()
+                .and_then(NonZeroU16::new)
+                .ok_or_else(|| format!("its healthCheck's port is {stated}: from 1 to 65535"))
+        })
+        .transpose()?;
+    let probe = match (&check.http, &check.grpc, &check.tcp) {
+        (Some(http), None, None) => Probe::Http {
+            path: http.path.clone(),
+        },
+        (None, Some(grpc), None) => Probe::Grpc {
+            service: grpc.service.clone().unwrap_or_default(),
+        },
+        (None, None, Some(_)) => Probe::Tcp,
+        _ => return Err("its healthCheck states not one of http, grpc and tcp".to_owned()),
+    };
+    let interval_seconds = seconds("interval", &check.interval)?.unwrap_or(CHECK_INTERVAL);
+    let asked = HealthCheck {
+        interval_seconds,
+        timeout_seconds: seconds("timeout", &check.timeout)?
+            .unwrap_or(CHECK_TIMEOUT.min(interval_seconds)),
+        healthy_threshold: count(
+            "healthyThreshold",
+            check.healthy_threshold.unwrap_or(CHECK_HEALTHY),
+        )?,
+        unhealthy_threshold: count(
+            "unhealthyThreshold",
+            check.unhealthy_threshold.unwrap_or(CHECK_UNHEALTHY),
+        )?,
+        port,
+        probe,
+    };
+    match health_check_problem(&asked) {
+        Some(problem) => Err(problem.to_string()),
+        None => Ok(asked),
+    }
+}
+
+/// Whether `check` is for an upstream spoken to in `protocol` for `calls`: one with a port of
+/// its own is for any; else an HTTP probe is for what HTTPRoutes and Ingresses reach, a gRPC
+/// one for what is spoken to in HTTP/2, and a TCP one for all but datagrams.
+fn suits(check: &HealthCheck, calls: Calls, protocol: UpstreamProtocol) -> bool {
+    check.port.is_some()
+        || match check.probe {
+            Probe::Http { .. } => calls == Calls::Http,
+            Probe::Grpc { .. } => protocol == UpstreamProtocol::Http2,
+            Probe::Tcp => calls != Calls::Datagrams,
+        }
 }
 
 /// What `proxy_protocol` asks.
@@ -382,6 +479,21 @@ struct Sends<'a> {
     by_address: BTreeMap<Service<'a>, BTreeSet<String>>,
     /// The hostnames each persistent one is reached on.
     hosts: BTreeMap<Service<'a>, BTreeSet<String>>,
+    /// The kinds of what reaches each by its endpoints with no check of them.
+    unchecked: BTreeMap<Service<'a>, BTreeSet<&'static str>>,
+}
+
+impl<'a> Sends<'a> {
+    /// Notes that the upstream `name` of `config` is reached by an object of `kind`: with no
+    /// check of its endpoints, if it has none.
+    fn reached_by(&mut self, config: &'a Config, name: &'a str, kind: &'static str) {
+        let (Some(service), Some(upstream)) = (service_of(name), config.upstreams.get(name)) else {
+            return;
+        };
+        if upstream.health_check.is_none() && !matches!(upstream.endpoints, Endpoints::Dns(_)) {
+            self.unchecked.entry(service).or_default().insert(kind);
+        }
+    }
 }
 
 /// The Services sent what some of a policy's settings are for, by the data plane's routes and
@@ -538,6 +650,29 @@ impl TrafficPolicies {
             .proxy_protocol
     }
 
+    /// The `health_check` of an upstream spoken to in `protocol` that reaches the Service
+    /// `service` of `namespace` by its endpoints for `calls`: none, too, where the check asked
+    /// is not for what is sent there.
+    pub(crate) fn health_check(
+        &self,
+        (namespace, service): (&str, &str),
+        calls: Calls,
+        protocol: UpstreamProtocol,
+    ) -> Option<HealthCheck> {
+        self.asked(Setting::HealthCheck, namespace, service)?
+            .health_check
+            .clone()
+            .filter(|check| suits(check, calls, protocol))
+    }
+
+    /// Whether the Service's check is for what HTTPRoutes and Ingresses send it alone, so that
+    /// an upstream another route reaches the same port by is not theirs.
+    pub(crate) fn checks_http_alone(&self, namespace: &str, service: &str) -> bool {
+        self.asked(Setting::HealthCheck, namespace, service)
+            .and_then(|asked| asked.health_check.as_ref())
+            .is_some_and(|check| check.port.is_none() && matches!(check.probe, Probe::Http { .. }))
+    }
+
     /// What is asked by the policy that holds `setting` on the Service `service` of
     /// `namespace`, if one does and can be served.
     fn asked(&self, setting: Setting, namespace: &str, service: &str) -> Option<&Asked> {
@@ -650,15 +785,15 @@ fn service_of(upstream: &str) -> Option<Service<'_>> {
     Some((parts.next()?, parts.next()?))
 }
 
-/// The upstreams `rule` sends requests to beside the backends that answer its clients: its
-/// mirrors', and its external authorization's.
-fn beside(rule: &Rule) -> impl Iterator<Item = &str> {
-    let mirrors = rule.filters.iter().filter_map(|filter| match filter {
-        Filter::RequestMirror(mirror) => Some(mirror.upstream.as_str()),
+/// The upstreams `rule`, of a route of `kind`, sends requests to beside the backends that
+/// answer its clients: its mirrors', and its external authorization's, an AuthPolicy's.
+fn beside<'a>(rule: &'a Rule, kind: &'static str) -> impl Iterator<Item = (&'a str, &'static str)> {
+    let mirrors = rule.filters.iter().filter_map(move |filter| match filter {
+        Filter::RequestMirror(mirror) => Some((mirror.upstream.as_str(), kind)),
         _ => None,
     });
     let external = rule.auth.as_ref().and_then(|auth| auth.external.as_ref());
-    mirrors.chain(external.map(|external| external.upstream.as_str()))
+    mirrors.chain(external.map(|external| (external.upstream.as_str(), "AuthPolicy")))
 }
 
 /// What the routes of `config` send to Services: its Ingresses', where `of_ingresses`, else
@@ -670,9 +805,15 @@ fn sent<'a>(config: &'a Config, of_ingresses: bool) -> Sends<'a> {
         if ingress.is_some() != of_ingresses {
             continue;
         }
-        sends
-            .requests
-            .extend(route.rules.iter().flat_map(beside).filter_map(service_of));
+        let kind = match route.name.split('/').next() {
+            Some("ingress") => "Ingress",
+            Some("grpcroute") => "GRPCRoute",
+            _ => "HTTPRoute",
+        };
+        for (name, kind) in route.rules.iter().flat_map(|rule| beside(rule, kind)) {
+            sends.requests.extend(service_of(name));
+            sends.reached_by(config, name, kind);
+        }
         let backends = route
             .rules
             .iter()
@@ -687,6 +828,7 @@ fn sent<'a>(config: &'a Config, of_ingresses: bool) -> Sends<'a> {
                 continue;
             };
             sends.requests.insert(service);
+            sends.reached_by(config, name, kind);
             if let (Endpoints::Dns(_), Some(ingress)) = (&upstream.endpoints, &ingress) {
                 let by = sends.by_address.entry(service).or_default();
                 by.insert(ingress.to_string());
@@ -702,11 +844,17 @@ fn sent<'a>(config: &'a Config, of_ingresses: bool) -> Sends<'a> {
         let tcp = config.tcp_routes.iter().map(|route| &route.backends);
         let tls = config.tls_routes.iter().map(|route| &route.backends);
         let udp = config.udp_routes.iter().map(|route| &route.backends);
-        let of = |backend: &'a Backend| backend.upstream.as_deref().and_then(service_of);
-        sends
-            .connections
-            .extend(tcp.chain(tls).flatten().filter_map(of));
-        sends.datagrams.extend(udp.flatten().filter_map(of));
+        let of = |backend: &'a Backend| backend.upstream.as_deref();
+        let tcp = tcp.flatten().filter_map(of).map(|name| (name, "TCPRoute"));
+        let tls = tls.flatten().filter_map(of).map(|name| (name, "TLSRoute"));
+        for (name, kind) in tcp.chain(tls) {
+            sends.connections.extend(service_of(name));
+            sends.reached_by(config, name, kind);
+        }
+        for name in udp.flatten().filter_map(of) {
+            sends.datagrams.extend(service_of(name));
+            sends.reached_by(config, name, "UDPRoute");
+        }
     }
     sends
 }
@@ -757,6 +905,22 @@ fn listed(done: &[&str]) -> Option<String> {
     }
 }
 
+/// `kinds` of object as one phrase, `an HTTPRoute or Ingress`: none for none.
+fn any_of(kinds: &BTreeSet<&'static str>) -> Option<String> {
+    let kinds: Vec<&str> = kinds.iter().copied().collect();
+    let first = kinds.first()?;
+    let article = if first.starts_with(['A', 'H', 'I']) {
+        "an"
+    } else {
+        "a"
+    };
+    Some(match kinds.as_slice() {
+        [one] => format!("{article} {one}"),
+        [first @ .., last] => format!("{article} {} or {last}", first.join(", ")),
+        [] => return None,
+    })
+}
+
 /// `names`, the first few of them, and how many more there are.
 fn some(names: &BTreeSet<String>) -> String {
     let first: Vec<&str> = names.iter().take(MOST_NAMED).map(String::as_str).collect();
@@ -799,7 +963,8 @@ impl Target {
 impl Judged {
     /// What it does not do for some of what `sends` sends to the Services it holds: choose a
     /// pod for an Ingress that reaches one by its cluster IP; what it does to requests, or to
-    /// connections, for a Service the data plane sends none of `everywhere`; and keep a client
+    /// connections, for a Service the data plane sends none of `everywhere`; check the pods
+    /// that what its probe is not for goes to; and keep a client
     /// of one whose cookie, as `given` has them, is another Service's too.
     fn notes(
         &self,
@@ -829,7 +994,32 @@ impl Judged {
                 Some(Balancing::SlowStart(_)) => (None, true),
                 None => (None, false),
             };
+            let check = asked
+                .health_check
+                .as_ref()
+                .filter(|_| target.holds(Setting::HealthCheck));
+            if let Some(check) = check
+                && let Some(kinds) = sends.unchecked.get(&service).and_then(any_of)
+            {
+                let probe = match check.probe {
+                    Probe::Http { .. } => "an http",
+                    Probe::Grpc { .. } => "a grpc",
+                    Probe::Tcp => "a tcp",
+                };
+                notes.push(format!(
+                    "checks no pod of {} for {kinds}, which {probe} probe checks only on a port \
+                     of its own",
+                    target.written
+                ));
+            }
             if let Some(by) = sends.by_address.get(&service) {
+                if check.is_some() {
+                    notes.push(format!(
+                        "checks no pod of {} for {}, which reaches it by its cluster IP",
+                        target.written,
+                        some(by)
+                    ));
+                }
                 if let Some(done) = listed(&keeps.into_iter().chain(hashes).collect::<Vec<_>>()) {
                     notes.push(format!(
                         "{done} of {}, which reaches {} by its cluster IP",
@@ -1047,6 +1237,98 @@ mod tests {
         ] {
             assert_eq!(of(refused), Err(why.to_owned()), "{refused}");
         }
+    }
+
+    /// A health check has what it leaves out filled in, its timeout never longer than its
+    /// interval, and is one probe, of what the data plane would take.
+    #[test]
+    fn a_health_check_is_one_probe_with_the_rest_filled_in() {
+        let of = |check: &str| {
+            let spec = spec(&format!("healthCheck: {check}"));
+            asked(&spec).map(|asked| {
+                let check = asked.health_check.unwrap();
+                let every = (check.interval_seconds, check.timeout_seconds);
+                let turns = (check.unhealthy_threshold, check.healthy_threshold);
+                (every, turns, check.port.map(NonZeroU16::get), check.probe)
+            })
+        };
+        let http = || Probe::Http {
+            path: "/healthz".to_owned(),
+        };
+        let grpc = |service: &str| Probe::Grpc {
+            service: service.to_owned(),
+        };
+        assert_eq!(
+            of("{ http: { path: /healthz } }"),
+            Ok(((5, 2), (3, 2), None, http()))
+        );
+        assert_eq!(
+            of(
+                "{ interval: 1m30s, timeout: 10s, unhealthyThreshold: 1, healthyThreshold: 4, port: 65535, http: { path: /healthz } }"
+            ),
+            Ok(((90, 10), (1, 4), Some(65_535), http()))
+        );
+        assert_eq!(of("{ grpc: {} }"), Ok(((5, 2), (3, 2), None, grpc(""))));
+        assert_eq!(
+            of("{ interval: 1s, grpc: { service: a.B } }"),
+            Ok(((1, 1), (3, 2), None, grpc("a.B")))
+        );
+        assert_eq!(of("{ tcp: {} }"), Ok(((5, 2), (3, 2), None, Probe::Tcp)));
+        let one = "its healthCheck states not one of http, grpc and tcp";
+        for (refused, why) in [
+            ("{}", one),
+            ("{ tcp: {}, grpc: {} }", one),
+            (
+                "{ interval: 0s, tcp: {} }",
+                "its healthCheck's interval `0s` is not a whole number of seconds from 1",
+            ),
+            (
+                "{ timeout: 1500ms, tcp: {} }",
+                "its healthCheck's timeout `1500ms` is not a whole number of seconds from 1",
+            ),
+            (
+                "{ timeout: 6s, tcp: {} }",
+                "a health check's timeout is longer than its interval",
+            ),
+            (
+                "{ interval: 99999h1s, tcp: {} }",
+                "`health_check.interval_seconds` is 359996401: at most 359996400, 99,999 hours",
+            ),
+            (
+                "{ unhealthyThreshold: 0, tcp: {} }",
+                "its healthCheck's unhealthyThreshold is 0: at least 1",
+            ),
+            (
+                "{ healthyThreshold: -1, tcp: {} }",
+                "its healthCheck's healthyThreshold is -1: at least 1",
+            ),
+            (
+                "{ port: 0, tcp: {} }",
+                "its healthCheck's port is 0: from 1 to 65535",
+            ),
+            (
+                "{ port: 65536, tcp: {} }",
+                "its healthCheck's port is 65536: from 1 to 65535",
+            ),
+            (
+                "{ http: { path: healthz } }",
+                "health check path `healthz` is not one: from `/`, visible ASCII without `#`",
+            ),
+        ] {
+            assert_eq!(of(refused), Err(why.to_owned()), "{refused}");
+        }
+    }
+
+    /// Kinds are listed as a sentence has them.
+    #[test]
+    fn kinds_are_listed_with_their_article() {
+        let of = |kinds: &[&'static str]| any_of(&kinds.iter().copied().collect());
+        assert_eq!(of(&[]), None);
+        assert_eq!(of(&["TCPRoute"]).as_deref(), Some("a TCPRoute"));
+        assert_eq!(
+            of(&["UDPRoute", "Ingress", "HTTPRoute"]).as_deref(),
+            Some("an HTTPRoute, Ingress or UDPRoute")
+        );
     }
 
     /// A PROXY protocol header is of one of its two versions.

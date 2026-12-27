@@ -1,0 +1,18 @@
+Gateway, generation 0: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener http: HTTPRoute, GRPCRoute, attached 2: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener tcp: TCPRoute, attached 1: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener tls: TLSRoute, attached 1: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener udp: UDPRoute, attached 1: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/web, generation 0, parent web section http: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+GRPCRoute shop/calls, generation 0, parent web section http: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+TLSRoute shop/secure, generation 0, parent web section tls: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+TCPRoute shop/raw, generation 0, parent web section tcp: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+UDPRoute shop/names, generation 0, parent web section udp: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+TrafficPolicy shop/web, generation 1, of Gateway edge/web: Accepted=True/Accepted (checks no pod of Service shop/web for a GRPCRoute or TCPRoute, which an http probe checks only on a port of its own)
+TrafficPolicy shop/web, generation 1, of IngressClass edge: Accepted=True/Accepted (checks no pod of Service shop/web for Ingress shop/by-address, which reaches it by its cluster IP)
+TrafficPolicy shop/web-late, generation 1, of Gateway edge/web: Accepted=False/Conflicted (its healthCheck applies nothing to Service shop/web: TrafficPolicy shop/web states it there, and is older)
+TrafficPolicy shop/web-late, generation 1, of IngressClass edge: Accepted=False/Conflicted (its healthCheck applies nothing to Service shop/web: TrafficPolicy shop/web states it there, and is older)
+TrafficPolicy shop/rpc, generation 1, of Gateway edge/web: Accepted=True/Accepted (checks no pod of Service shop/rpc for an HTTPRoute, which a grpc probe checks only on a port of its own)
+TrafficPolicy shop/open, generation 1, of Gateway edge/web: Accepted=True/Accepted (checks no pod of Service shop/open for a UDPRoute, which a tcp probe checks only on a port of its own)
+TrafficPolicy shop/apart, generation 1, of Gateway edge/web: Accepted=True/Accepted
+TrafficPolicy shop/late, generation 1, of Gateway edge/web: Accepted=False/Invalid (a health check's timeout is longer than its interval)

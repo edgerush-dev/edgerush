@@ -105,7 +105,9 @@
 #     without what it reads or beside what another reads, and of a name none can have; one of
 #     slow start is admitted, and refused of no window or one not above zero, and beside a
 #     hash; one of a PROXY protocol header of version 1 or 2 is admitted, and refused of
-#     none or another; one of
+#     none or another; one of a health check by HTTP, gRPC or TCP, alone or with everything
+#     stated, is admitted, and refused of none of them or two, of a path that is none, of a
+#     port, a threshold or a time out of range, and of a timeout past its interval; one of
 #     protection, a bound alone or with a queue, alone or beside every other setting, is
 #     admitted, and refused of no bound or one that is no whole number from 1, of a queue
 #     without a size or a timeout above zero, and of a field mistyped;
@@ -1054,6 +1056,29 @@ admitted "a TrafficPolicy's PROXY protocol header of version 1" "$(headed '{ ver
 admitted "a TrafficPolicy's PROXY protocol header of version 2" "$(headed '{ version: V2 }')"
 refused "a TrafficPolicy's PROXY protocol header of no version" "spec.proxyProtocol.version" "$(headed '{}')"
 refused "a TrafficPolicy's PROXY protocol header of a version there is not" "spec.proxyProtocol.version" "$(headed '{ version: V3 }')"
+checked() { sent "  targetRefs: [$(whole shop)]
+  healthCheck: $1"; }
+admitted "a TrafficPolicy's check by HTTP" "$(checked '{ http: { path: /healthz } }')"
+admitted "a TrafficPolicy's check by gRPC, of the server and of a service" "$(checked '{ grpc: {} }')
+---
+$(checked '{ grpc: { service: helloworld.Greeter } }')"
+admitted "a TrafficPolicy's check by TCP" "$(checked '{ tcp: {} }')"
+admitted "a TrafficPolicy's check with everything stated" "$(checked '{ interval: 1m, timeout: 1m, unhealthyThreshold: 1, healthyThreshold: 1, port: 65535, http: { path: "/up?deep=1" } }')"
+admitted "a TrafficPolicy's check more often than its timeout left out" "$(checked '{ interval: 1s, tcp: {} }')"
+refused "a TrafficPolicy's check of nothing" "states one of http, grpc and tcp" "$(checked '{}')"
+refused "a TrafficPolicy's check by HTTP and TCP" "states one of http, grpc and tcp" "$(checked '{ http: { path: / }, tcp: {} }')"
+refused "a TrafficPolicy's check by HTTP of no path" "spec.healthCheck.http.path" "$(checked '{ http: {} }')"
+refused "a TrafficPolicy's check of a path that is none" "spec.healthCheck.http.path" "$(checked '{ http: { path: healthz } }')"
+refused "a TrafficPolicy's check of a path with a space" "spec.healthCheck.http.path" "$(checked '{ http: { path: "/a b" } }')"
+refused "a TrafficPolicy's check of a port of 0" "spec.healthCheck.port" "$(checked '{ port: 0, tcp: {} }')"
+refused "a TrafficPolicy's check of a port there is not" "spec.healthCheck.port" "$(checked '{ port: 65536, tcp: {} }')"
+refused "a TrafficPolicy's check at an interval of zero" "interval must be longer than zero" "$(checked '{ interval: 0s, tcp: {} }')"
+refused "a TrafficPolicy's check at an interval in parts of a second" "spec.healthCheck.interval" "$(checked '{ interval: 500ms, tcp: {} }')"
+refused "a TrafficPolicy's check with a timeout of zero" "timeout must be longer than zero" "$(checked '{ timeout: 0s, tcp: {} }')"
+refused "a TrafficPolicy's check with a timeout past its interval" "timeout cannot be longer than interval" "$(checked '{ interval: 5s, timeout: 6s, tcp: {} }')"
+refused "a TrafficPolicy's check with a timeout past the interval left out" "timeout cannot be longer than interval" "$(checked '{ timeout: 6s, tcp: {} }')"
+refused "a TrafficPolicy's check of a threshold of 0" "spec.healthCheck.unhealthyThreshold" "$(checked '{ unhealthyThreshold: 0, tcp: {} }')"
+refused "a TrafficPolicy's check over TLS" "unknown field" "$(checked '{ port: 8443, scheme: HTTPS, http: { path: / } }')"
 bounded() { sent "  targetRefs: [$(whole shop)]
   protection: $1"; }
 admitted "a TrafficPolicy's protection of a bound alone" "$(bounded '{ maxInFlightPerPod: 1 }')"
@@ -1061,6 +1086,7 @@ admitted "a TrafficPolicy's protection of the highest bound" "$(bounded '{ maxIn
 admitted "a TrafficPolicy's protection with a queue" "$(bounded '{ maxInFlightPerPod: 20, queue: { size: 100, timeout: 1m2s500ms } }')"
 admitted "a TrafficPolicy of every setting" "$(bounded '{ maxInFlightPerPod: 20 }')
   loadBalancing: { consistentHash: { type: Client } }
+  healthCheck: { port: 8081, http: { path: /healthz } }
   proxyProtocol: { version: V2 }
   sessionPersistence: { cookie: {} }"
 refused "a TrafficPolicy's protection of nothing" "spec.protection.maxInFlightPerPod" "$(bounded '{}')"

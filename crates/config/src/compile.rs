@@ -1811,37 +1811,11 @@ fn compiled(
             }
         }
         if let Some(check) = &upstream.health_check {
-            let problem = if check.interval_seconds == 0
-                || check.timeout_seconds == 0
-                || check.healthy_threshold == 0
-                || check.unhealthy_threshold == 0
-            {
-                Some(Problem::HealthCheckZero)
-            } else if let Some(problem) =
-                too_long("health_check.interval_seconds", check.interval_seconds)
-                    .or_else(|| too_long("health_check.timeout_seconds", check.timeout_seconds))
-            {
-                Some(problem)
-            } else if check.timeout_seconds > check.interval_seconds {
-                Some(Problem::HealthCheckOverlaps)
-            } else {
-                match &check.probe {
-                    // Written into a request line as it is.
-                    Probe::Http { path }
-                        if !path.starts_with('/')
-                            || path.contains('#')
-                            || !path.bytes().all(|byte| byte.is_ascii_graphic()) =>
-                    {
-                        Some(Problem::HealthCheckPath(path.clone()))
-                    }
-                    Probe::Grpc { .. }
-                        if check.port.is_none() && upstream.protocol != UpstreamProtocol::Http2 =>
-                    {
-                        Some(Problem::GrpcCheckNeedsHttp2)
-                    }
-                    _ => None,
-                }
-            };
+            let unasked = matches!(check.probe, Probe::Grpc { .. })
+                && check.port.is_none()
+                && upstream.protocol != UpstreamProtocol::Http2;
+            let problem =
+                health_check_problem(check).or(unasked.then_some(Problem::GrpcCheckNeedsHttp2));
             if let Some(problem) = problem {
                 errors.push(Place::upstream(name).problem(problem));
             }
@@ -2944,6 +2918,37 @@ pub fn session_persistence_problems(persistence: &SessionPersistence) -> Vec<Pro
     problems
         .extend(age.and_then(|seconds| too_long("session_persistence.max_age_seconds", seconds)));
     problems
+}
+
+/// Why the data plane would refuse `check`, whatever its upstream, if it would.
+#[must_use]
+pub fn health_check_problem(check: &HealthCheck) -> Option<Problem> {
+    if check.interval_seconds == 0
+        || check.timeout_seconds == 0
+        || check.healthy_threshold == 0
+        || check.unhealthy_threshold == 0
+    {
+        return Some(Problem::HealthCheckZero);
+    }
+    let long = too_long("health_check.interval_seconds", check.interval_seconds)
+        .or_else(|| too_long("health_check.timeout_seconds", check.timeout_seconds));
+    if long.is_some() {
+        return long;
+    }
+    if check.timeout_seconds > check.interval_seconds {
+        return Some(Problem::HealthCheckOverlaps);
+    }
+    match &check.probe {
+        // Written into a request line as it is.
+        Probe::Http { path }
+            if !path.starts_with('/')
+                || path.contains('#')
+                || !path.bytes().all(|byte| byte.is_ascii_graphic()) =>
+        {
+            Some(Problem::HealthCheckPath(path.clone()))
+        }
+        _ => None,
+    }
 }
 
 /// Whether `path` can be a cookie's `Path`: absolute, and visible ASCII without the `;` that
