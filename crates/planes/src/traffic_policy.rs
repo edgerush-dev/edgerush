@@ -5,9 +5,11 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, ObjectMeta};
 use serde::{Deserialize, Serialize};
 
 /// TrafficPolicy says how requests are sent to the Services it targets: which pod of
-/// a Service each goes to, and how many a pod has at once. It applies to every HTTP and gRPC request sent to them,
-/// whichever Gateway's route or Ingress sends it. Of two policies stating one setting
-/// on one Service, the older holds it there, then the first by name.
+/// a Service each goes to, and how many a pod has at once. It applies to every HTTP
+/// and gRPC request sent to them, whichever Gateway's route or Ingress sends it, and
+/// loadBalancing's slowStart to what TCP, TLS and UDP routes send them too. Of two
+/// policies stating one setting on one Service, the older holds it there, then the
+/// first by name.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct TrafficPolicy {
     /// The object's metadata.
@@ -29,6 +31,8 @@ pub struct TrafficPolicy {
 pub struct TrafficPolicySpec {
     /// LoadBalancing is which pod of a Service each request is sent to. Left out, two
     /// pods are drawn at random and the one with fewer requests under way is taken.
+    /// It states consistentHash or slowStart, not both: a key's pod is not drawn, so
+    /// there is no draw for a new pod to have a smaller part of.
     #[serde(rename = "loadBalancing")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_balancing: Option<TrafficPolicyLoadBalancing>,
@@ -64,6 +68,8 @@ pub struct TrafficPolicySpec {
 
 /// LoadBalancing is which pod of a Service each request is sent to. Left out, two
 /// pods are drawn at random and the one with fewer requests under way is taken.
+/// It states consistentHash or slowStart, not both: a key's pod is not drawn, so
+/// there is no draw for a new pod to have a smaller part of.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct TrafficPolicyLoadBalancing {
     /// ConsistentHash sends requests of one key to one pod, whichever pod of the
@@ -77,8 +83,19 @@ pub struct TrafficPolicyLoadBalancing {
     /// pod among every zone's, whatever the Service's `trafficDistribution`. A
     /// request without the key, or with an empty one, is balanced as any other.
     #[serde(rename = "consistentHash")]
-    #[serde(default)]
-    pub consistent_hash: TrafficPolicyLoadBalancingConsistentHash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistent_hash: Option<TrafficPolicyLoadBalancingConsistentHash>,
+    /// SlowStart gives a pod that joins a Service the gateway already sends to, or
+    /// one that can be connected to again, a small part of the requests at first: a
+    /// tenth of the part it would have, rising to all of it over the window, for an
+    /// application that is slow until it has warmed up. Its `maxInFlightPerPod`
+    /// rises with it. Pods that all begin together, as the Service's first do, have
+    /// their whole part at once. It holds for the connections of TCP and TLS routes
+    /// and the sessions of UDP routes too. Not for an Ingress that reaches the
+    /// Service by its cluster IP, behind which the gateway chooses no pod.
+    #[serde(rename = "slowStart")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_start: Option<TrafficPolicyLoadBalancingSlowStart>,
 }
 
 /// ConsistentHash sends requests of one key to one pod, whichever pod of the
@@ -131,6 +148,21 @@ pub struct TrafficPolicyLoadBalancingConsistentHashQueryParameter {
     /// Name is the parameter's name, decoded, in its own case.
     #[serde(default)]
     pub name: String,
+}
+
+/// SlowStart gives a pod that joins a Service the gateway already sends to, or
+/// one that can be connected to again, a small part of the requests at first: a
+/// tenth of the part it would have, rising to all of it over the window, for an
+/// application that is slow until it has warmed up. Its `maxInFlightPerPod`
+/// rises with it. Pods that all begin together, as the Service's first do, have
+/// their whole part at once. It holds for the connections of TCP and TLS routes
+/// and the sessions of UDP routes too. Not for an Ingress that reaches the
+/// Service by its cluster IP, behind which the gateway chooses no pod.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct TrafficPolicyLoadBalancingSlowStart {
+    /// Window is how long a pod takes to come to its whole part, such as `30s` or `2m`.
+    #[serde(default)]
+    pub window: String,
 }
 
 /// Protection bounds the requests each pod of a Service has in flight, so that one

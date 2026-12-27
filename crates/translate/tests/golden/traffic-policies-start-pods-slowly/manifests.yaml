@@ -1,0 +1,127 @@
+# TrafficPolicies that have a new pod start slowly: every upstream of the Service has it that
+# is reached by its endpoints, a TCPRoute's and a UDPRoute's as an HTTPRoute's, so that a
+# TCPRoute's of one port is the HTTPRoute's own; not one reached by its cluster IP, which has
+# one endpoint, as the status says. It is `loadBalancing`'s, held whole: the older policy's
+# slow start stands against a younger one's hash. Beside a hash in one policy it is refused.
+# And a policy on a Service that TCP and UDP routes alone reach has a status, which says what
+# of it is for requests and so does nothing there.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: edgerush }
+spec:
+  controllerName: edgerush.dev/gateway-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: web, namespace: edge }
+spec:
+  gatewayClassName: edgerush
+  listeners:
+    - { name: http, port: 8080, protocol: HTTP, allowedRoutes: { namespaces: { from: All } } }
+    - { name: tcp, port: 9000, protocol: TCP, allowedRoutes: { namespaces: { from: All } } }
+    - { name: udp, port: 5353, protocol: UDP, allowedRoutes: { namespaces: { from: All } } }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: web, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: http }]
+  rules:
+    - backendRefs: [{ name: web, port: 80 }, { name: both, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TCPRoute
+metadata: { name: raw, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: tcp }]
+  rules:
+    - backendRefs: [{ name: web, port: 80 }, { name: db, port: 80 }, { name: plain, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: UDPRoute
+metadata: { name: names, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: udp }]
+  rules:
+    - backendRefs: [{ name: names, port: 53 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: by-address
+  namespace: shop
+  annotations: { gateway.edgerush.dev/service-upstream: "true" }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: address.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: slow, namespace: shop, generation: 1, creationTimestamp: "2026-01-01T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: web }, { group: '', kind: Service, name: names }]
+  loadBalancing: { slowStart: { window: 1m30s } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: hashed-late, namespace: shop, generation: 1, creationTimestamp: "2026-01-02T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: web }]
+  loadBalancing: { consistentHash: { type: Client } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: of-requests, namespace: shop, generation: 1, creationTimestamp: "2026-01-03T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: db }]
+  loadBalancing: { consistentHash: { type: Client } }
+  protection: { maxInFlightPerPod: 5 }
+  sessionPersistence: { cookie: {} }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: bounded, namespace: shop, generation: 1, creationTimestamp: "2026-01-04T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: names }]
+  protection: { maxInFlightPerPod: 5 }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: TrafficPolicy
+metadata: { name: at-odds, namespace: shop, generation: 1, creationTimestamp: "2026-01-05T00:00:00Z" }
+spec:
+  targetRefs: [{ group: '', kind: Service, name: both }]
+  loadBalancing: { consistentHash: { type: Client }, slowStart: { window: 30s } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: web, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: both, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: db, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: plain, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: names, namespace: shop }
+spec:
+  ports: [{ name: dns, port: 53, protocol: UDP }]

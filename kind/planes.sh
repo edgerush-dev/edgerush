@@ -103,6 +103,8 @@
 #     long; one of a hash by a header, a query parameter or the client, alone or beside
 #     persistence, is admitted, and refused of no type or one it does not know, of a type
 #     without what it reads or beside what another reads, and of a name none can have; one of
+#     slow start is admitted, and refused of no window or one not above zero, and beside a
+#     hash; one of
 #     protection, a bound alone or with a queue, alone or beside every other setting, is
 #     admitted, and refused of no bound or one that is no whole number from 1, of a queue
 #     without a size or a timeout above zero, and of a field mistyped;
@@ -1026,7 +1028,7 @@ admitted "a TrafficPolicy's hash by a query parameter" "$(hashed '{ type: QueryP
 admitted "a TrafficPolicy's hash by the client" "$(hashed '{ type: Client }')"
 admitted "a TrafficPolicy of a hash and persistence" "$(hashed '{ type: Client }')
   sessionPersistence: { cookie: {} }"
-refused "a TrafficPolicy's load balancing of nothing" "spec.loadBalancing.consistentHash" "$(sent "  targetRefs: [$(whole shop)]
+refused "a TrafficPolicy's load balancing of nothing" "loadBalancing states consistentHash or slowStart" "$(sent "  targetRefs: [$(whole shop)]
   loadBalancing: {}")"
 refused "a TrafficPolicy's hash of no type" "spec.loadBalancing.consistentHash.type" "$(hashed '{ header: { name: a } }')"
 refused "a TrafficPolicy's hash by a cookie" "spec.loadBalancing.consistentHash.type" "$(hashed '{ type: Cookie }')"
@@ -1036,6 +1038,15 @@ refused "a TrafficPolicy's hash by a query parameter not named" "queryParameter 
 refused "a TrafficPolicy's hash by a header and a query parameter" "queryParameter must be stated with type QueryParameter" "$(hashed '{ type: Header, header: { name: a }, queryParameter: { name: a } }')"
 refused "a TrafficPolicy's hash by a header no request can have" "spec.loadBalancing.consistentHash.header.name" "$(hashed '{ type: Header, header: { name: "a b" } }')"
 refused "a TrafficPolicy's hash by a query parameter of no name" "spec.loadBalancing.consistentHash.queryParameter.name" "$(hashed '{ type: QueryParameter, queryParameter: { name: "" } }')"
+slowed() { sent "  targetRefs: [$(whole shop)]
+  loadBalancing: { slowStart: $1 }"; }
+admitted "a TrafficPolicy's slow start" "$(slowed '{ window: 30s }')"
+admitted "a TrafficPolicy's slow start of the finest window" "$(slowed '{ window: 1h2m3s4ms }')"
+refused "a TrafficPolicy's slow start of no window" "spec.loadBalancing.slowStart.window" "$(slowed '{}')"
+refused "a TrafficPolicy's slow start of a window of zero" "window must be longer than zero" "$(slowed '{ window: 0s }')"
+refused "a TrafficPolicy's slow start of a window that is none" "spec.loadBalancing.slowStart.window" "$(slowed '{ window: soon }')"
+refused "a TrafficPolicy's slow start beside a hash" "slowStart cannot be stated beside consistentHash" "$(sent "  targetRefs: [$(whole shop)]
+  loadBalancing: { slowStart: { window: 30s }, consistentHash: { type: Client } }")"
 bounded() { sent "  targetRefs: [$(whole shop)]
   protection: $1"; }
 admitted "a TrafficPolicy's protection of a bound alone" "$(bounded '{ maxInFlightPerPod: 1 }')"

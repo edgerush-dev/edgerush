@@ -3,10 +3,10 @@
 //! many each pod has at once, by `protection` ([25](../../../docs/25-backend-protection.md)).
 //!
 //! **A setting is the Service's own**: every upstream an HTTPRoute, a GRPCRoute or an Ingress
-//! reaches the Service by has it, whichever port. Not a TLS, TCP or UDP route's, which sees
-//! no requests, so no cookies and no keys, and nothing to count. One reached by the
-//! Service's cluster IP, behind which the gateway chooses no pod, has `protection` alone, its
-//! one endpoint bounded as a pod is.
+//! reaches the Service by has it, whichever port. A TLS, TCP or UDP route's, which sees no
+//! requests, so no cookies and no keys, and nothing to count, has `loadBalancing`'s
+//! `slowStart` alone. One reached by the Service's cluster IP, behind which the gateway
+//! chooses no pod, has `protection` alone, its one endpoint bounded as a pod is.
 //!
 //! **Each setting is held by itself.** Of two policies stating one setting on one Service the
 //! older holds it there, then the first by name; the other's other settings and Services are
@@ -22,11 +22,12 @@ use crate::status::{Condition, TrafficPolicyStatus};
 use crate::{Finding, Object, Problem, namespace};
 use edgerush_config::{
     Config, ConsistentHash, Endpoints, Filter, HashKey, Protection, ProtectionQueue, Rule,
-    SessionPersistence, session_persistence_problems,
+    SessionPersistence, SlowStart, session_persistence_problems,
 };
 use edgerush_planes::traffic_policy::{
-    TrafficPolicy, TrafficPolicyLoadBalancing, TrafficPolicyProtection,
-    TrafficPolicySessionPersistence, TrafficPolicySpec,
+    TrafficPolicy, TrafficPolicyLoadBalancing, TrafficPolicyLoadBalancingConsistentHash,
+    TrafficPolicyLoadBalancingSlowStart, TrafficPolicyProtection, TrafficPolicySessionPersistence,
+    TrafficPolicySpec,
 };
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,8 +74,16 @@ impl Setting {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Asked {
     persistence: Option<Persistence>,
-    hash: Option<ConsistentHash>,
+    balancing: Option<Balancing>,
     protection: Option<Protection>,
+}
+
+/// What a policy asks of `loadBalancing`: one or the other, as a key's pod is not drawn, and
+/// slow start thins out a draw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Balancing {
+    Hash(ConsistentHash),
+    SlowStart(SlowStart),
 }
 
 /// What a policy asks of `sessionPersistence`.
@@ -125,7 +134,11 @@ fn asked(spec: &TrafficPolicySpec) -> Result<Asked, String> {
             .as_ref()
             .map(asked_persistence)
             .transpose()?,
-        hash: spec.load_balancing.as_ref().map(asked_hash).transpose()?,
+        balancing: spec
+            .load_balancing
+            .as_ref()
+            .map(asked_balancing)
+            .transpose()?,
         protection: spec.protection.as_ref().map(asked_protection).transpose()?,
     })
 }
@@ -165,8 +178,40 @@ fn asked_protection(protection: &TrafficPolicyProtection) -> Result<Protection, 
 /// # Errors
 ///
 /// As [`asked`].
-fn asked_hash(balancing: &TrafficPolicyLoadBalancing) -> Result<ConsistentHash, String> {
-    let hash = &balancing.consistent_hash;
+fn asked_balancing(balancing: &TrafficPolicyLoadBalancing) -> Result<Balancing, String> {
+    match (&balancing.consistent_hash, &balancing.slow_start) {
+        (Some(hash), None) => asked_hash(hash).map(Balancing::Hash),
+        (None, Some(slow_start)) => asked_slow_start(slow_start).map(Balancing::SlowStart),
+        (Some(_), Some(_)) => {
+            Err("its loadBalancing states both consistentHash and slowStart: one alone".to_owned())
+        }
+        (None, None) => {
+            Err("its loadBalancing states neither consistentHash nor slowStart".to_owned())
+        }
+    }
+}
+
+/// What `slow_start` asks.
+///
+/// # Errors
+///
+/// As [`asked`].
+fn asked_slow_start(slow_start: &TrafficPolicyLoadBalancingSlowStart) -> Result<SlowStart, String> {
+    match milliseconds(&slow_start.window)? {
+        0 => Err(format!(
+            "its slowStart's window is `{}`: longer than zero",
+            slow_start.window
+        )),
+        window_ms => Ok(SlowStart { window_ms }),
+    }
+}
+
+/// What `hash` asks.
+///
+/// # Errors
+///
+/// As [`asked`].
+fn asked_hash(hash: &TrafficPolicyLoadBalancingConsistentHash) -> Result<ConsistentHash, String> {
     let (header, parameter) = (hash.header.as_ref(), hash.query_parameter.as_ref());
     let asked = match (hash.r#type.as_str(), header, parameter) {
         ("Header", Some(header), None) => ConsistentHash::Header(header.name.clone()),
@@ -301,7 +346,9 @@ type Service<'a> = (&'a str, &'a str);
 struct Sends<'a> {
     /// The Services sent any request: a client's, a mirror's copy, or an external
     /// authorization's check.
-    reached: BTreeSet<Service<'a>>,
+    requests: BTreeSet<Service<'a>>,
+    /// Those a TCP, TLS or UDP route sends its connections or datagrams.
+    carried: BTreeSet<Service<'a>>,
     /// The Ingresses that reach each by its cluster IP.
     by_address: BTreeMap<Service<'a>, BTreeSet<String>>,
     /// The hostnames each persistent one is reached on.
@@ -412,9 +459,25 @@ impl TrafficPolicies {
 
     /// The `consistent_hash` of such an upstream, likewise.
     pub(crate) fn consistent_hash(&self, namespace: &str, service: &str) -> Option<ConsistentHash> {
-        self.asked(Setting::LoadBalancing, namespace, service)?
-            .hash
-            .clone()
+        match &self
+            .asked(Setting::LoadBalancing, namespace, service)?
+            .balancing
+        {
+            Some(Balancing::Hash(hash)) => Some(hash.clone()),
+            Some(Balancing::SlowStart(_)) | None => None,
+        }
+    }
+
+    /// The `slow_start` of an upstream that reaches the Service `service` of `namespace` by
+    /// its endpoints, for a route of any kind, likewise.
+    pub(crate) fn slow_start(&self, namespace: &str, service: &str) -> Option<SlowStart> {
+        match self
+            .asked(Setting::LoadBalancing, namespace, service)?
+            .balancing
+        {
+            Some(Balancing::SlowStart(slow_start)) => Some(slow_start),
+            Some(Balancing::Hash(_)) | None => None,
+        }
     }
 
     /// The `protection` of an upstream that reaches the Service `service` of `namespace` for
@@ -462,6 +525,11 @@ impl TrafficPolicies {
             .map(|ancestor| (ancestor, sent(config, ancestor.kind == "IngressClass")))
             .collect();
         let given = given(config);
+        // Whichever of the data plane's routes and Ingresses sends them.
+        let requested: BTreeSet<Service<'_>> = sends
+            .iter()
+            .flat_map(|(_, sends)| sends.requests.iter().copied())
+            .collect();
         let mut statuses = Vec::new();
         for judged in &self.judged {
             let mut say = |problem| {
@@ -493,15 +561,14 @@ impl TrafficPolicies {
             for (ancestor, sends) in &sends {
                 let namespace = judged.object.namespace.as_str();
                 let reached = judged.targets.iter().any(|target| {
+                    let service = (namespace, target.service.as_str());
                     !matches!(target.came_to, CameTo::NotFound(_))
-                        && sends
-                            .reached
-                            .contains(&(namespace, target.service.as_str()))
+                        && (sends.requests.contains(&service) || sends.carried.contains(&service))
                 });
                 if !reached || judged.unimplementable.is_some() {
                     continue;
                 }
-                let notes = judged.notes(sends, &given);
+                let notes = judged.notes(sends, &given, &requested);
                 statuses.push(TrafficPolicyStatus {
                     policy: judged.object.clone(),
                     generation: judged.generation,
@@ -546,7 +613,7 @@ fn sent(config: &Config, of_ingresses: bool) -> Sends<'_> {
             continue;
         }
         sends
-            .reached
+            .requests
             .extend(route.rules.iter().flat_map(beside).filter_map(service_of));
         let backends = route
             .rules
@@ -561,7 +628,7 @@ fn sent(config: &Config, of_ingresses: bool) -> Sends<'_> {
             else {
                 continue;
             };
-            sends.reached.insert(service);
+            sends.requests.insert(service);
             if let (Endpoints::Dns(_), Some(ingress)) = (&upstream.endpoints, &ingress) {
                 let by = sends.by_address.entry(service).or_default();
                 by.insert(ingress.to_string());
@@ -571,6 +638,18 @@ fn sent(config: &Config, of_ingresses: bool) -> Sends<'_> {
                 hosts.extend(route.hostnames.iter().map(|host| host.name.clone()));
             }
         }
+    }
+    // An Ingress has none of these.
+    if !of_ingresses {
+        let tcp = config.tcp_routes.iter().map(|route| &route.backends);
+        let tls = config.tls_routes.iter().map(|route| &route.backends);
+        let udp = config.udp_routes.iter().map(|route| &route.backends);
+        let upstreams = tcp
+            .chain(tls)
+            .chain(udp)
+            .flatten()
+            .filter_map(|backend| backend.upstream.as_deref());
+        sends.carried.extend(upstreams.filter_map(service_of));
     }
     sends
 }
@@ -609,6 +688,16 @@ fn given(config: &Config) -> BTreeMap<(String, &str, &str), BTreeSet<Service<'_>
         }
     }
     given
+}
+
+/// `done`, what a policy does not do, as one phrase to go before what it is not done to: none
+/// for nothing.
+fn listed(done: &[&str]) -> Option<String> {
+    match done {
+        [] => None,
+        [one] => Some((*one).to_owned()),
+        [first @ .., last] => Some(format!("{}, and {last},", first.join(", "))),
+    }
 }
 
 /// `names`, the first few of them, and how many more there are.
@@ -651,13 +740,15 @@ impl Target {
 }
 
 impl Judged {
-    /// What it does not do for some of what `sends` sends to the Services it holds: nothing
-    /// for an Ingress that reaches one by its cluster IP; and keep no client of one whose
-    /// cookie, as `given` has them, is another Service's too.
+    /// What it does not do for some of what `sends` sends to the Services it holds: choose a
+    /// pod for an Ingress that reaches one by its cluster IP; what it does to requests, for a
+    /// Service the data plane sends none, which `requested` does not hold; and keep a client of
+    /// one whose cookie, as `given` has them, is another Service's too.
     fn notes(
         &self,
         sends: &Sends<'_>,
         given: &BTreeMap<(String, &str, &str), BTreeSet<Service<'_>>>,
+        requested: &BTreeSet<Service<'_>>,
     ) -> Vec<String> {
         let Ok(asked) = &self.asked else {
             return Vec::new();
@@ -666,21 +757,44 @@ impl Judged {
         let mut notes = Vec::new();
         for target in &self.targets {
             let service = (namespace, target.service.as_str());
-            let hashes = asked.hash.is_some() && target.holds(Setting::LoadBalancing);
+            let balancing = asked
+                .balancing
+                .as_ref()
+                .filter(|_| target.holds(Setting::LoadBalancing));
+            let bounds = asked.protection.is_some() && target.holds(Setting::Protection);
             let persistence = asked
                 .persistence
                 .as_ref()
                 .filter(|_| target.holds(Setting::SessionPersistence));
+            let keeps = persistence.map(|_| "keeps no client");
+            let (hashes, starts) = match balancing {
+                Some(Balancing::Hash(_)) => (Some("hashes no request"), false),
+                Some(Balancing::SlowStart(_)) => (None, true),
+                None => (None, false),
+            };
             if let Some(by) = sends.by_address.get(&service) {
-                let done = match (persistence.is_some(), hashes) {
-                    (true, true) => "keeps no client, and hashes no request,",
-                    (true, false) => "keeps no client",
-                    (false, true) => "hashes no request",
-                    (false, false) => continue,
-                };
+                if let Some(done) = listed(&keeps.into_iter().chain(hashes).collect::<Vec<_>>()) {
+                    notes.push(format!(
+                        "{done} of {}, which reaches {} by its cluster IP",
+                        some(by),
+                        target.written
+                    ));
+                }
+                if starts {
+                    notes.push(format!(
+                        "starts no pod of {} slowly for {}, which reaches it by its cluster IP",
+                        target.written,
+                        some(by)
+                    ));
+                }
+            }
+            let bounds = bounds.then_some("bounds no pod");
+            let of_requests: Vec<_> = keeps.into_iter().chain(hashes).chain(bounds).collect();
+            if !requested.contains(&service)
+                && let Some(done) = listed(&of_requests)
+            {
                 notes.push(format!(
-                    "{done} of {}, which reaches {} by its cluster IP",
-                    some(by),
+                    "{done} of {}, which no HTTPRoute, GRPCRoute or Ingress reaches",
                     target.written
                 ));
             }
@@ -793,7 +907,10 @@ mod tests {
             let spec = spec(&format!("loadBalancing: {{ consistentHash: {hash} }}"));
             asked(&spec).map(|asked| {
                 assert_eq!(asked.persistence, None);
-                asked.hash.unwrap()
+                let Some(Balancing::Hash(hash)) = asked.balancing else {
+                    panic!("{:?}", asked.balancing);
+                };
+                hash
             })
         };
         assert_eq!(
@@ -831,13 +948,48 @@ mod tests {
         }
     }
 
+    /// Slow start is a window longer than zero, and stands alone in `loadBalancing`.
+    #[test]
+    fn slow_start_is_a_window_and_never_beside_a_hash() {
+        let of = |balancing: &str| {
+            asked(&spec(&format!("loadBalancing: {balancing}"))).map(|asked| {
+                assert_eq!((asked.persistence, asked.protection), (None, None));
+                asked.balancing.unwrap()
+            })
+        };
+        assert_eq!(
+            of("{ slowStart: { window: 1m30s500ms } }"),
+            Ok(Balancing::SlowStart(SlowStart { window_ms: 90_500 }))
+        );
+        for (refused, why) in [
+            (
+                "{ slowStart: { window: 0s } }",
+                "its slowStart's window is `0s`: longer than zero",
+            ),
+            (
+                "{ slowStart: { window: soon } }",
+                "a duration of `soon` is not one translation reads",
+            ),
+            (
+                "{ slowStart: { window: 30s }, consistentHash: { type: Client } }",
+                "its loadBalancing states both consistentHash and slowStart: one alone",
+            ),
+            (
+                "{}",
+                "its loadBalancing states neither consistentHash nor slowStart",
+            ),
+        ] {
+            assert_eq!(of(refused), Err(why.to_owned()), "{refused}");
+        }
+    }
+
     /// Protection is a bound alone, or with a queue, whose size and wait are both stated:
     /// each at least one, whatever the CRD has let through.
     #[test]
     fn protection_is_a_bound_and_a_queue_where_one_is_asked() {
         let of = |protection: &str| {
             asked(&spec(&format!("protection: {protection}"))).map(|asked| {
-                assert_eq!((asked.persistence, asked.hash), (None, None));
+                assert_eq!((asked.persistence, asked.balancing), (None, None));
                 let Protection {
                     max_in_flight,
                     queue,

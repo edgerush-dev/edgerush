@@ -1,0 +1,14 @@
+Gateway, generation 0: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener http: HTTPRoute, GRPCRoute, attached 1: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener tcp: TCPRoute, attached 1: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener udp: UDPRoute, attached 1: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/web, generation 0, parent web section http: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+TCPRoute shop/raw, generation 0, parent web section tcp: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+UDPRoute shop/names, generation 0, parent web section udp: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+TrafficPolicy shop/slow, generation 1, of Gateway edge/web: Accepted=True/Accepted
+TrafficPolicy shop/slow, generation 1, of IngressClass edge: Accepted=True/Accepted (starts no pod of Service shop/web slowly for Ingress shop/by-address, which reaches it by its cluster IP)
+TrafficPolicy shop/hashed-late, generation 1, of Gateway edge/web: Accepted=False/Conflicted (its loadBalancing applies nothing to Service shop/web: TrafficPolicy shop/slow states it there, and is older)
+TrafficPolicy shop/hashed-late, generation 1, of IngressClass edge: Accepted=False/Conflicted (its loadBalancing applies nothing to Service shop/web: TrafficPolicy shop/slow states it there, and is older)
+TrafficPolicy shop/of-requests, generation 1, of Gateway edge/web: Accepted=True/Accepted (keeps no client, hashes no request, and bounds no pod, of Service shop/db, which no HTTPRoute, GRPCRoute or Ingress reaches)
+TrafficPolicy shop/bounded, generation 1, of Gateway edge/web: Accepted=True/Accepted (bounds no pod of Service shop/names, which no HTTPRoute, GRPCRoute or Ingress reaches)
+TrafficPolicy shop/at-odds, generation 1, of Gateway edge/web: Accepted=False/Invalid (its loadBalancing states both consistentHash and slowStart: one alone)

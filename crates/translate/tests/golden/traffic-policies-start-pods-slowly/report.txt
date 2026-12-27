@@ -1,0 +1,5 @@
+TrafficPolicy shop/slow: starts no pod of Service shop/web slowly for Ingress shop/by-address, which reaches it by its cluster IP
+TrafficPolicy shop/hashed-late: its loadBalancing applies nothing to Service shop/web: TrafficPolicy shop/slow states it there, and is older
+TrafficPolicy shop/of-requests: keeps no client, hashes no request, and bounds no pod, of Service shop/db, which no HTTPRoute, GRPCRoute or Ingress reaches
+TrafficPolicy shop/bounded: bounds no pod of Service shop/names, which no HTTPRoute, GRPCRoute or Ingress reaches
+TrafficPolicy shop/at-odds: the Services it targets have none of its settings: its loadBalancing states both consistentHash and slowStart: one alone

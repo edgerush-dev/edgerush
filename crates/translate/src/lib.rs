@@ -4269,7 +4269,13 @@ fn backend_upstream(
         keepalive: None,
         health_check: None,
         load_balancer: LoadBalancer::P2c,
-        slow_start: None,
+        // Every kind of route draws its pod (03 §6), but behind the cluster IP there is one
+        // endpoint, which never ramps.
+        slow_start: if by_address {
+            None
+        } else {
+            policies.traffic.slow_start(namespace, service)
+        },
         // Behind the cluster IP the gateway chooses no pod to keep a client on, and a tunnel
         // or datagrams bring no cookie.
         session_persistence: match calls {

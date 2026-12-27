@@ -28,9 +28,11 @@ spec:
       openAPIV3Schema:
         description: |-
           TrafficPolicy says how requests are sent to the Services it targets: which pod of
-          a Service each goes to, and how many a pod has at once. It applies to every HTTP and gRPC request sent to them,
-          whichever Gateway's route or Ingress sends it. Of two policies stating one setting
-          on one Service, the older holds it there, then the first by name.
+          a Service each goes to, and how many a pod has at once. It applies to every HTTP
+          and gRPC request sent to them, whichever Gateway's route or Ingress sends it, and
+          loadBalancing's slowStart to what TCP, TLS and UDP routes send them too. Of two
+          policies stating one setting on one Service, the older holds it there, then the
+          first by name.
         properties:
           apiVersion:
             description: |-
@@ -56,6 +58,8 @@ spec:
                 description: |-
                   LoadBalancing is which pod of a Service each request is sent to. Left out, two
                   pods are drawn at random and the one with fewer requests under way is taken.
+                  It states consistentHash or slowStart, not both: a key's pod is not drawn, so
+                  there is no draw for a new pod to have a smaller part of.
                 properties:
                   consistentHash:
                     description: |-
@@ -117,9 +121,34 @@ spec:
                       rule: has(self.header) == (self.type == 'Header')
                     - message: queryParameter must be stated with type QueryParameter, and with no other
                       rule: has(self.queryParameter) == (self.type == 'QueryParameter')
-                required:
-                - consistentHash
+                  slowStart:
+                    description: |-
+                      SlowStart gives a pod that joins a Service the gateway already sends to, or
+                      one that can be connected to again, a small part of the requests at first: a
+                      tenth of the part it would have, rising to all of it over the window, for an
+                      application that is slow until it has warmed up. Its `maxInFlightPerPod`
+                      rises with it. Pods that all begin together, as the Service's first do, have
+                      their whole part at once. It holds for the connections of TCP and TLS routes
+                      and the sessions of UDP routes too. Not for an Ingress that reaches the
+                      Service by its cluster IP, behind which the gateway chooses no pod.
+                    properties:
+                      window:
+                        description: Window is how long a pod takes to come to its whole part, such as `30s` or `2m`.
+                        maxLength: 28
+                        pattern: ^([0-9]{1,5}(h|m|s|ms)){1,4}$
+                        type: string
+                        x-kubernetes-validations:
+                        - message: window must be longer than zero
+                          rule: duration(self) > duration('0s')
+                    required:
+                    - window
+                    type: object
                 type: object
+                x-kubernetes-validations:
+                - message: loadBalancing states consistentHash or slowStart
+                  rule: has(self.consistentHash) || has(self.slowStart)
+                - message: slowStart cannot be stated beside consistentHash
+                  rule: '!(has(self.consistentHash) && has(self.slowStart))'
               protection:
                 description: |-
                   Protection bounds the requests each pod of a Service has in flight, so that one
