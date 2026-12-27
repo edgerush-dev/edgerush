@@ -397,8 +397,7 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
         .run_until(async {
             let (settings, planes) = watch::channel(Planes::new());
             let (out, found) = watch::channel::<Option<Arc<[IpAddr]>>>(None);
-            let (replicas_out, mut replicas_found) =
-                watch::channel::<Arc<[Replica]>>(Arc::from([]));
+            let (replicas_out, mut replicas_found) = watch::channel::<Option<Arc<[Replica]>>>(None);
             let _following = tokio::task::spawn_local(follow_own_pods(
                 api,
                 "edge".to_owned(),
@@ -411,19 +410,21 @@ async fn a_data_planes_service_named_later_is_followed_with_no_restart() {
             ));
             let replicas = tokio::time::timeout(
                 Duration::from_secs(5),
-                replicas_found.wait_for(|now| !now.is_empty()),
+                replicas_found.wait_for(Option::is_some),
             )
             .await
             .expect("no replica found")
             .unwrap()
             .clone();
             assert_eq!(
-                *replicas,
-                [Replica {
-                    pod: "controller-a".to_owned(),
-                    address: "10.0.0.2".parse().unwrap(),
-                    ready: true,
-                }]
+                replicas.as_deref(),
+                Some(
+                    &[Replica {
+                        pod: "controller-a".to_owned(),
+                        address: "10.0.0.2".parse().unwrap(),
+                        ready: true,
+                    }][..]
+                )
             );
             let until = |found: &watch::Receiver<Option<Arc<[IpAddr]>>>, want: Arc<[IpAddr]>| {
                 let mut found = found.clone();

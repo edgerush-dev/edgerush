@@ -161,18 +161,18 @@ pub(super) async fn follow_leader(
     peers: Peers,
     mut leading: watch::Receiver<bool>,
     mut holder: watch::Receiver<Option<String>>,
-    mut replicas: watch::Receiver<Arc<[Replica]>>,
+    mut replicas: watch::Receiver<Option<Arc<[Replica]>>>,
     mut signed: watch::Receiver<Option<Credentials>>,
     snapshot: watch::Sender<Option<Arc<Snapshot>>>,
     say: Rc<dyn Fn(&str)>,
 ) {
     let at = |leading: &watch::Receiver<bool>,
               holder: &watch::Receiver<Option<String>>,
-              replicas: &watch::Receiver<Arc<[Replica]>>| {
+              replicas: &watch::Receiver<Option<Arc<[Replica]>>>| {
         leader_at(
             *leading.borrow(),
             holder.borrow().as_deref(),
-            &replicas.borrow(),
+            replicas.borrow().as_deref().unwrap_or_default(),
             peers.port,
         )
     };
@@ -244,30 +244,52 @@ pub(super) const GATHER: Duration = Duration::from_secs(5);
 /// newest snapshot there is into `snapshot` (04 §2): the one of the highest count among its
 /// own and each ready replica's in `replicas` but its own pod `me`'s, each asked for its
 /// latest within `wait`; with none of them holding one, it leads from a clean start,
-/// loudly. One no longer elected by then does not lead. No longer elected, it no longer
-/// leads.
+/// loudly. It asks once it can ([`askable`]). One no longer elected by then does not lead.
+/// No longer elected, it no longer leads. Ends once any of them is gone.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn take_over(
     peers: Peers,
     me: String,
     wait: Duration,
     mut elected: watch::Receiver<bool>,
-    replicas: watch::Receiver<Arc<[Replica]>>,
-    signed: watch::Receiver<Option<Credentials>>,
+    mut replicas: watch::Receiver<Option<Arc<[Replica]>>>,
+    mut signed: watch::Receiver<Option<Credentials>>,
     snapshot: watch::Sender<Option<Arc<Snapshot>>>,
     leading: watch::Sender<bool>,
     say: Rc<dyn Fn(&str)>,
 ) {
+    let mut held = snapshot.subscribe();
+    let mut waiting = false;
     loop {
         let now = *elected.borrow_and_update();
         if now && !*leading.borrow() {
-            let others: Vec<SocketAddr> = replicas
-                .borrow()
-                .iter()
-                .filter(|replica| replica.ready && replica.pod != me)
-                .map(|replica| SocketAddr::new(replica.address, peers.port))
-                .collect();
-            let credentials = signed.borrow().clone();
+            let listed = replicas.borrow_and_update().clone();
+            let credentials = signed.borrow_and_update().clone();
+            let holds = held.borrow_and_update().is_some();
+            let others: Option<Vec<SocketAddr>> = listed.map(|listed| {
+                listed
+                    .iter()
+                    .filter(|replica| replica.ready && replica.pod != me)
+                    .map(|replica| SocketAddr::new(replica.address, peers.port))
+                    .collect()
+            });
+            if let Err(why) = askable(others.as_deref(), credentials.is_some(), holds) {
+                if !waiting {
+                    say(&format!("elected, and not leading yet: {why}"));
+                    waiting = true;
+                }
+                let still = tokio::select! {
+                    changed = elected.changed() => changed.is_ok(),
+                    changed = replicas.changed() => changed.is_ok(),
+                    changed = signed.changed() => changed.is_ok(),
+                    changed = held.changed() => changed.is_ok(),
+                };
+                if !still {
+                    return;
+                }
+                continue;
+            }
+            let others = others.unwrap_or_default();
             gather(
                 &peers,
                 &others,
@@ -283,9 +305,32 @@ pub(super) async fn take_over(
         } else if !now {
             leading.send_replace(false);
         }
+        waiting = false;
         if elected.changed().await.is_err() {
             return;
         }
+    }
+}
+
+/// Whether a replica elected can ask the ready ones, `others`, for their snapshots, or needs
+/// none of theirs; else why not yet. It has to have listed them, as one just started has
+/// not, and, where there is one, have a certificate to dial it with: led from before then, a
+/// clean start would lose what a replica beside it holds. With none ready it waits for no
+/// certificate, as the first replica of all has none until it leads and makes the authority.
+/// One that holds a snapshot waits for nothing: so the wait ends, whatever is wrong, once
+/// [`clean_after`] has it start clean.
+fn askable(
+    others: Option<&[SocketAddr]>,
+    certified: bool,
+    holds: bool,
+) -> Result<(), &'static str> {
+    match others {
+        _ if holds => Ok(()),
+        None => Err("the control plane's replicas are not listed yet"),
+        Some(others) if !others.is_empty() && !certified => {
+            Err("no certificate yet to ask the ready replicas for their snapshots with")
+        }
+        Some(_) => Ok(()),
     }
 }
 
@@ -463,7 +508,7 @@ fn took(bytes: &[u8], snapshot: &watch::Sender<Option<Arc<Snapshot>>>, say: &dyn
 async fn changed(
     leading: &mut watch::Receiver<bool>,
     holder: &mut watch::Receiver<Option<String>>,
-    replicas: &mut watch::Receiver<Arc<[Replica]>>,
+    replicas: &mut watch::Receiver<Option<Arc<[Replica]>>>,
     signed: &mut watch::Receiver<Option<Credentials>>,
 ) -> bool {
     tokio::select! {

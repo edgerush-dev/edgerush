@@ -205,7 +205,7 @@ pub async fn follow_own_pods(
     mut planes: watch::Receiver<Planes>,
     mut served: Option<watch::Receiver<Option<BTreeSet<String>>>>,
     out: watch::Sender<Option<Arc<[IpAddr]>>>,
-    replicas_out: Option<watch::Sender<Arc<[Replica]>>>,
+    replicas_out: Option<watch::Sender<Option<Arc<[Replica]>>>>,
     say: impl Fn(&str) + 'static,
 ) {
     let mut wanted = services(&namespace, &control_plane, &planes.borrow_and_update());
@@ -284,10 +284,11 @@ pub async fn follow_own_pods(
         if now.listed
             && let Some(replicas_out) = &replicas_out
         {
-            let found: Arc<[Replica]> = replicas(&objects, &namespace, &control_plane).into();
+            let found: Option<Arc<[Replica]>> =
+                Some(replicas(&objects, &namespace, &control_plane).into());
             replicas_out.send_if_modified(|sent| {
                 let changed = *sent != found;
-                *sent = Arc::clone(&found);
+                sent.clone_from(&found);
                 changed
             });
         }

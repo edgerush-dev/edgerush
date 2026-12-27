@@ -121,8 +121,11 @@ async fn a_follower_takes_each_snapshot_of_the_leader_the_lease_names() {
     let (followers, mut followed) = watch::channel(None::<Arc<Snapshot>>);
     let (leads, leading) = watch::channel(false);
     let (_holding, holder) = watch::channel(Some("leader-pod_17".to_owned()));
-    let (_replicas_out, replicas) =
-        watch::channel::<Arc<[Replica]>>(Arc::from([replica("leader-pod", "127.0.0.1", true)]));
+    let (_replicas_out, replicas) = watch::channel::<Option<Arc<[Replica]>>>(listed(&[replica(
+        "leader-pod",
+        "127.0.0.1",
+        true,
+    )]));
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -301,6 +304,11 @@ fn serving(
     (port, stop)
 }
 
+/// `replicas`, as they are published once listed.
+fn listed(replicas: &[Replica]) -> Option<Arc<[Replica]>> {
+    Some(replicas.into())
+}
+
 /// The replica taking the lease leads only once it has taken the newest snapshot there is,
 /// of the highest count among its own and the ready replicas': another's newer, or its
 /// own; with none, a clean start, loudly. A replica not ready is not asked, nor is its own
@@ -326,7 +334,7 @@ async fn the_replica_taking_the_lease_leads_from_the_newest_snapshot() {
         .run_until(async {
             let (port, _stop) = serving(&own, counted(7), &say);
             let (elect, elected) = watch::channel(false);
-            let (replicas_out, replicas) = watch::channel::<Arc<[Replica]>>(Arc::from([
+            let (replicas_out, replicas) = watch::channel(listed(&[
                 // Its own pod, where nothing answers: never asked.
                 replica("me", "127.0.0.2", true),
                 replica("other", "127.0.0.1", true),
@@ -387,7 +395,7 @@ async fn the_replica_taking_the_lease_leads_from_the_newest_snapshot() {
             assert!(led(false).await);
             // None of its own, and the other not ready: a clean start.
             snapshot.send_replace(None);
-            replicas_out.send_replace(Arc::from([replica("other", "127.0.0.1", false)]));
+            replicas_out.send_replace(listed(&[replica("other", "127.0.0.1", false)]));
             elect.send_replace(true);
             assert!(led(true).await);
             assert_eq!(held.borrow().as_deref(), Some(&Snapshot::default()));
@@ -433,7 +441,7 @@ async fn a_replica_that_gives_nothing_holds_up_the_lease_taker_for_its_wait_alon
             ));
             let (_elect, elected) = watch::channel(true);
             let (_replicas_out, replicas) =
-                watch::channel::<Arc<[Replica]>>(Arc::from([replica("quiet", "127.0.0.1", true)]));
+                watch::channel(listed(&[replica("quiet", "127.0.0.1", true)]));
             let (snapshot, held) = watch::channel(None);
             let (leads, mut leading) = watch::channel(false);
             let started = tokio::time::Instant::now();
@@ -464,6 +472,127 @@ async fn a_replica_that_gives_nothing_holds_up_the_lease_taker_for_its_wait_alon
             assert_eq!(held.borrow().as_deref(), Some(&Snapshot::default()));
             let quiet = format!("the replica at 127.0.0.1:{port} gave no snapshot within 0 s");
             assert!(said.borrow().contains(&quiet), "{:?}", said.borrow());
+        })
+        .await;
+}
+
+/// A replica elected as it starts, on the leader's pod gone, leads only once it can ask the
+/// one beside it: neither before it has listed the replicas nor before it has a certificate
+/// to dial with, as leading from a clean start then would lose what that one holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_elected_as_it_starts_waits_until_it_can_ask_the_others() {
+    let authority = Authority::new("edge");
+    let own = Credentials {
+        certificate: authority.issue(&[NAME, OWN]),
+        authorities: authority.pem(),
+    };
+    let other = || listed(&[replica("other", "127.0.0.1", true)]);
+    // What comes last: the list, or the certificate.
+    for listed_last in [true, false] {
+        let said: Rc<RefCell<Vec<String>>> = Rc::default();
+        let say: Rc<dyn Fn(&str)> = {
+            let said = Rc::clone(&said);
+            Rc::new(move |line: &str| said.borrow_mut().push(line.to_owned()))
+        };
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let theirs = Snapshot {
+                    count: 7,
+                    ..Snapshot::default()
+                };
+                let (port, _stop) = serving(&own, theirs.clone(), &say);
+                let (_elect, elected) = watch::channel(true);
+                let (replicas_out, replicas) =
+                    watch::channel(if listed_last { None } else { other() });
+                let (signed_out, signed) = watch::channel(listed_last.then(|| own.clone()));
+                let (snapshot, held) = watch::channel(None);
+                let (leads, mut leading) = watch::channel(false);
+                let _taking = tokio::task::spawn_local(take_over(
+                    Peers {
+                        id: OWN.to_owned(),
+                        name: NAME.to_owned(),
+                        port,
+                    },
+                    "me".to_owned(),
+                    Duration::from_secs(5),
+                    elected,
+                    replicas,
+                    signed,
+                    snapshot,
+                    leads,
+                    Rc::clone(&say),
+                ));
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(
+                    !*leading.borrow(),
+                    "led without asking: {:?}",
+                    said.borrow()
+                );
+                assert_eq!(said.borrow().len(), 1, "{:?}", said.borrow());
+                assert!(said.borrow()[0].starts_with("elected, and not leading yet: "));
+                if listed_last {
+                    replicas_out.send_replace(other());
+                } else {
+                    signed_out.send_replace(Some(own.clone()));
+                }
+                tokio::time::timeout(Duration::from_secs(10), leading.wait_for(|now| *now))
+                    .await
+                    .expect("never led")
+                    .unwrap();
+                assert_eq!(
+                    held.borrow().as_deref(),
+                    Some(&theirs),
+                    "{:?}",
+                    said.borrow()
+                );
+            })
+            .await;
+    }
+}
+
+/// The first replica of all, with none ready beside it, leads with no certificate: it has
+/// none until it makes the authority, which it does as it leads. And where a certificate
+/// never comes though another is ready, the wait ends as the replica starts clean.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_with_none_to_ask_or_nothing_to_ask_with_leads_in_the_end() {
+    let say: Rc<dyn Fn(&str)> = Rc::new(|_: &str| {});
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for ready in [false, true] {
+                let (_elect, elected) = watch::channel(true);
+                let (_replicas_out, replicas) =
+                    watch::channel(listed(&[replica("other", "127.0.0.1", ready)]));
+                let (_signed_out, signed) = watch::channel(None);
+                let (snapshot, held) = watch::channel(None);
+                let (leads, mut leading) = watch::channel(false);
+                let _taking = tokio::task::spawn_local(take_over(
+                    Peers {
+                        id: OWN.to_owned(),
+                        name: NAME.to_owned(),
+                        port: 1,
+                    },
+                    "me".to_owned(),
+                    Duration::from_secs(5),
+                    elected,
+                    replicas,
+                    signed,
+                    snapshot.clone(),
+                    leads,
+                    Rc::clone(&say),
+                ));
+                if ready {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    assert!(!*leading.borrow(), "led without asking");
+                    clean_after(Duration::ZERO, snapshot.clone(), Rc::clone(&say)).await;
+                }
+                tokio::time::timeout(Duration::from_secs(10), leading.wait_for(|now| *now))
+                    .await
+                    .expect("never led")
+                    .unwrap();
+                assert_eq!(held.borrow().as_deref(), Some(&Snapshot::default()));
+            }
         })
         .await;
 }
