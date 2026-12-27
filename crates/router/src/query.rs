@@ -16,7 +16,7 @@
 use crate::RegexError;
 use crate::explain::{Seen, Wanted};
 use crate::normalise::hex_value;
-use crate::whole_regex::WholeRegex;
+use crate::whole_regex::{Regexes, WholeRegex};
 use std::borrow::Cow;
 
 /// A validated condition on one query parameter.
@@ -55,9 +55,22 @@ impl QueryPredicate {
     /// Returns a [`QueryPredicateError`] if `name` is empty or `pattern` is outside the
     /// contract for regular expressions.
     pub fn regex(name: &str, pattern: &str) -> Result<Self, QueryPredicateError> {
+        Self::regex_of(name, pattern, &mut Regexes::default())
+    }
+
+    /// [`QueryPredicate::regex`], the regex shared with whatever else of `regexes` names it.
+    ///
+    /// # Errors
+    ///
+    /// As [`QueryPredicate::regex`].
+    pub fn regex_of(
+        name: &str,
+        pattern: &str,
+        regexes: &mut Regexes,
+    ) -> Result<Self, QueryPredicateError> {
         Ok(Self {
             name: parse_name(name)?,
-            value: ValueMatch::Regex(WholeRegex::new(pattern)?),
+            value: ValueMatch::Regex(regexes.get(pattern)?),
         })
     }
 

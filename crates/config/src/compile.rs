@@ -31,7 +31,7 @@ use edgerush_filters::{
 use edgerush_router::{
     HeaderPredicate, HeaderPredicateError, HeaderPredicates, HostClaim, HostIndex, HostPattern,
     HostPatternError, PathPattern, PathPatternError, QueryPredicate, QueryPredicateError,
-    QueryPredicates, RouteMatch, Router, WildcardLabels,
+    QueryPredicates, Regexes, RouteMatch, Router, WildcardLabels,
 };
 use http::{HeaderName, Method};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -2147,6 +2147,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
     let api_keys = compile_api_keys(&config.api_keys, &mut errors, &mut clashes);
     let users = compile_users(&config.users, &mut errors, &mut clashes);
     let mut rules = Vec::new();
+    let mut regexes = Regexes::default();
     // The limits on some rule, by name.
     let mut placed: HashSet<String> = HashSet::new();
     let mut names = HashSet::new();
@@ -2206,7 +2207,7 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                     rule: id,
                     position: match_at,
                 };
-                match route_match(matching, &hosts, id, encoded_slash(rule)) {
+                match route_match(matching, &hosts, id, encoded_slash(rule), &mut regexes) {
                     Ok(route_match) => {
                         for listener in &listeners {
                             if let Some(matches) = matches.get_mut(listener) {
@@ -3052,6 +3053,7 @@ fn route_match(
     hosts: &[HostClaim<()>],
     value: MatchId,
     slash: edgerush_router::EncodedSlash,
+    regexes: &mut Regexes,
 ) -> Result<RouteMatch<MatchId>, Vec<Problem>> {
     let mut problems = Vec::new();
 
@@ -3059,7 +3061,7 @@ fn route_match(
         (Some(path), None) => match path {
             PathMatch::Exact(path) => PathPattern::exact_with(path, slash),
             PathMatch::Prefix(path) => PathPattern::prefix_with(path, slash),
-            PathMatch::Regex(pattern) => PathPattern::regex(pattern),
+            PathMatch::Regex(pattern) => PathPattern::regex_of(pattern, regexes),
         }
         .map_err(|reason| problems.push(Problem::Path(reason)))
         .ok(),
@@ -3092,7 +3094,7 @@ fn route_match(
     for ValuePredicate { name, value } in &matching.headers {
         let predicate = match value {
             ValueMatch::Exact(value) => HeaderPredicate::exact(name, value),
-            ValueMatch::Regex(pattern) => HeaderPredicate::regex(name, pattern),
+            ValueMatch::Regex(pattern) => HeaderPredicate::regex_of(name, pattern, regexes),
         };
         match predicate {
             Ok(predicate) => headers.push(predicate),
@@ -3107,7 +3109,7 @@ fn route_match(
     for ValuePredicate { name, value } in &matching.query {
         let predicate = match value {
             ValueMatch::Exact(value) => QueryPredicate::exact(name, value),
-            ValueMatch::Regex(pattern) => QueryPredicate::regex(name, pattern),
+            ValueMatch::Regex(pattern) => QueryPredicate::regex_of(name, pattern, regexes),
         };
         match predicate {
             Ok(predicate) => query.push(predicate),

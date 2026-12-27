@@ -5,6 +5,8 @@
 //! crate's interface, so it can be replaced by anything that honours the contract.
 
 use regex::bytes::{Regex, RegexBuilder};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The most memory one compiled regex may take. Far more than any sane pattern needs; a
 /// pattern that repeats large groups a large number of times is refused.
@@ -15,9 +17,10 @@ const CACHE_LIMIT: usize = 512 * 1024;
 
 /// A compiled regular expression that matches whole values only: `/users/\d+` matches
 /// `/users/42` but not `/users/42/edit`; whoever wants less writes `.*`. Case-sensitive
-/// unless the pattern says otherwise (`(?i)`).
+/// unless the pattern says otherwise (`(?i)`). A clone is the same one, what it has warmed up
+/// included: a `Regex`'s own clone warms up again for itself.
 #[derive(Debug, Clone)]
-pub(crate) struct WholeRegex(Regex);
+pub(crate) struct WholeRegex(Arc<Regex>);
 
 impl WholeRegex {
     /// Compiles `pattern`. No look-around and no backreferences, which is what makes
@@ -31,7 +34,7 @@ impl WholeRegex {
         // On its own first: a pattern such as `a)|(b` must not be able to close the group
         // that holds it to the whole value, and syntax errors should quote the user's text.
         compile(pattern)?;
-        compile(&format!("^(?:{pattern})$")).map(Self)
+        compile(&format!("^(?:{pattern})$")).map(|regex| Self(Arc::new(regex)))
     }
 
     /// Whether the whole of `value` matches. Never allocates once the engine has warmed
@@ -48,6 +51,24 @@ impl WholeRegex {
             .strip_prefix("^(?:")
             .and_then(|pattern| pattern.strip_suffix(")$"))
             .unwrap_or(compiled)
+    }
+}
+
+/// The regular expressions of one config, each compiled once however many matches name it: a
+/// route is written once for each listener it is on, and one compiled regex can take
+/// hundreds of kilobytes.
+#[derive(Debug, Default)]
+pub struct Regexes(HashMap<Box<str>, Result<WholeRegex, RegexError>>);
+
+impl Regexes {
+    /// `pattern` compiled, now or before.
+    pub(crate) fn get(&mut self, pattern: &str) -> Result<WholeRegex, RegexError> {
+        if let Some(compiled) = self.0.get(pattern) {
+            return compiled.clone();
+        }
+        let compiled = WholeRegex::new(pattern);
+        self.0.insert(pattern.into(), compiled.clone());
+        compiled
     }
 }
 
@@ -122,6 +143,22 @@ mod tests {
         for pattern in [r"/users/\d+", "/a|/ab", r"^/x$", r"\)$", "(?i)a.*", ""] {
             assert_eq!(regex(pattern).as_str(), pattern);
         }
+    }
+
+    #[test]
+    fn a_pattern_named_again_is_the_same_regex() {
+        let mut regexes = Regexes::default();
+        let first = regexes.get("/a+").unwrap();
+        let again = regexes.get("/a+").unwrap();
+        let other = regexes.get("/a*").unwrap();
+        assert!(Arc::ptr_eq(&first.0, &again.0));
+        assert!(Arc::ptr_eq(&first.0, &first.clone().0));
+        assert!(!Arc::ptr_eq(&first.0, &other.0));
+        assert!(!other.is_match(b"/b") && other.is_match(b"/"));
+        // One refused is refused each time, for the same reason.
+        let refused = regexes.get("(").err();
+        assert!(matches!(refused, Some(RegexError::Syntax(_))));
+        assert_eq!(regexes.get("(").err(), refused);
     }
 
     #[test]

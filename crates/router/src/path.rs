@@ -12,7 +12,7 @@
 //! Regular expressions are RE2-style, held to the whole path and matched in linear time,
 //! whatever the pattern and the path ([`RegexError`] says what is refused).
 
-use crate::whole_regex::WholeRegex;
+use crate::whole_regex::{Regexes, WholeRegex};
 use crate::{EncodedSlash, NormaliseError, RegexError, normalise_path_with};
 use std::hash::{Hash, Hasher};
 use std::mem::discriminant;
@@ -127,8 +127,17 @@ impl PathPattern {
     /// Returns a [`PathPatternError`] if `pattern` is not ASCII, not valid syntax, or
     /// compiles to something unreasonably large.
     pub fn regex(pattern: &str) -> Result<Self, PathPatternError> {
+        Self::regex_of(pattern, &mut Regexes::default())
+    }
+
+    /// [`PathPattern::regex`], the regex shared with whatever else of `regexes` names it.
+    ///
+    /// # Errors
+    ///
+    /// As [`PathPattern::regex`].
+    pub fn regex_of(pattern: &str, regexes: &mut Regexes) -> Result<Self, PathPatternError> {
         Ok(Self {
-            kind: Kind::Regex(WholeRegex::new(pattern)?),
+            kind: Kind::Regex(regexes.get(pattern)?),
             path: pattern.into(),
         })
     }

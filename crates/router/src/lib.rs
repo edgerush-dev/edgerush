@@ -39,4 +39,4 @@ pub use path::{PathPattern, PathPatternError};
 pub use path_index::{PathCandidates, PathIndex};
 pub use query::{QueryPredicate, QueryPredicateError, QueryPredicates};
 pub use router::{RequestParts, RouteMatch, Router};
-pub use whole_regex::RegexError;
+pub use whole_regex::{RegexError, Regexes};

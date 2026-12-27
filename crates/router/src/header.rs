@@ -10,7 +10,7 @@
 
 use crate::RegexError;
 use crate::explain::{Seen, Wanted};
-use crate::whole_regex::WholeRegex;
+use crate::whole_regex::{Regexes, WholeRegex};
 use http::header::{COOKIE, HeaderMap, HeaderName, HeaderValue};
 
 /// Read access to a request's header fields, whatever holds them: a map, or the lines of
@@ -73,7 +73,20 @@ impl HeaderPredicate {
     /// Returns a [`HeaderPredicateError`] if `name` is not a header name or `pattern` is
     /// outside the contract for regular expressions.
     pub fn regex(name: &str, pattern: &str) -> Result<Self, HeaderPredicateError> {
-        Self::new(name, ValueMatch::Regex(WholeRegex::new(pattern)?))
+        Self::regex_of(name, pattern, &mut Regexes::default())
+    }
+
+    /// [`HeaderPredicate::regex`], the regex shared with whatever else of `regexes` names it.
+    ///
+    /// # Errors
+    ///
+    /// As [`HeaderPredicate::regex`].
+    pub fn regex_of(
+        name: &str,
+        pattern: &str,
+        regexes: &mut Regexes,
+    ) -> Result<Self, HeaderPredicateError> {
+        Self::new(name, ValueMatch::Regex(regexes.get(pattern)?))
     }
 
     fn new(name: &str, value: ValueMatch) -> Result<Self, HeaderPredicateError> {
