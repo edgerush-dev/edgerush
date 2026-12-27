@@ -1519,13 +1519,15 @@ async fn control_until(
             let known = serving.own.is_none().then(|| Arc::from([]));
             let (gateway, addresses) = watch::channel::<Option<Arc<[IpAddr]>>>(known);
             gateway_addresses = Some(addresses.clone());
-            let (replicas_out, replicas) = watch::channel::<Arc<[Replica]>>(Arc::from([]));
+            let (replicas_out, replicas) = watch::channel::<Option<Arc<[Replica]>>>(None);
             // The most connections the replicas' listener holds follows the replicas found,
             // its own Service's pods (#858).
             tasks.push(tokio::task::spawn_local(follow_most(
                 Arc::clone(&peers_counts.connections),
                 replicas.clone(),
-                |found: &Arc<[Replica]>| caps::fleet(found.len()),
+                |found: &Option<Arc<[Replica]>>| {
+                    caps::fleet(found.as_ref().map_or(0, |found| found.len()))
+                },
             )));
             if let Some(own) = serving.own {
                 let telling = Rc::clone(&say);
