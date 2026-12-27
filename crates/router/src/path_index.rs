@@ -12,6 +12,7 @@
 
 use crate::hash::Map;
 use crate::path::{Kind, PathPattern, grpc_method_of};
+use std::collections::BTreeMap;
 
 /// An immutable index from request path to candidates, built once per config snapshot.
 #[derive(Debug)]
@@ -40,12 +41,29 @@ struct PrefixNode<T> {
     values: Vec<T>,
 }
 
-impl<T> PrefixNode<T> {
+/// A [`PrefixNode`] while more may be added below it.
+struct Growing<T> {
+    parent: Option<usize>,
+    children: BTreeMap<Box<[u8]>, usize>,
+    values: Vec<T>,
+}
+
+impl<T> Growing<T> {
     fn new(parent: Option<usize>) -> Self {
         Self {
             parent,
-            children: Map::default(),
+            children: BTreeMap::new(),
             values: Vec::new(),
+        }
+    }
+}
+
+impl<T> From<Growing<T>> for PrefixNode<T> {
+    fn from(node: Growing<T>) -> Self {
+        Self {
+            parent: node.parent,
+            children: node.children.into(),
+            values: node.values,
         }
     }
 }
@@ -53,10 +71,10 @@ impl<T> PrefixNode<T> {
 impl<T> PathIndex<T> {
     /// Builds the index. Values with the same pattern keep the order they were given in.
     pub fn new(entries: impl IntoIterator<Item = (PathPattern, T)>) -> Self {
-        let mut exact: Map<Vec<T>> = Map::default();
+        let mut exact: BTreeMap<Box<[u8]>, Vec<T>> = BTreeMap::new();
         let mut regexes = Vec::new();
-        let mut prefixes = vec![PrefixNode::new(None)];
-        let mut methods: Map<Vec<T>> = Map::default();
+        let mut prefixes = vec![Growing::new(None)];
+        let mut methods: BTreeMap<Box<[u8]>, Vec<T>> = BTreeMap::new();
         for (pattern, value) in entries {
             match &pattern.kind {
                 Kind::Regex(_) => regexes.push((pattern, value)),
@@ -81,7 +99,7 @@ impl<T> PathIndex<T> {
                         // `at` is always a position handed out below, so the node exists.
                         let Some(child) = child else { break };
                         if child == new {
-                            prefixes.push(PrefixNode::new(Some(at)));
+                            prefixes.push(Growing::new(Some(at)));
                         }
                         at = child;
                     }
@@ -91,15 +109,17 @@ impl<T> PathIndex<T> {
                 }
             }
         }
-        let boxed = |map: Map<Vec<T>>| {
-            map.into_iter()
+        let boxed = |map: BTreeMap<Box<[u8]>, Vec<T>>| {
+            let entries = map.into_iter();
+            let boxed: BTreeMap<_, _> = entries
                 .map(|(key, values)| (key, values.into_boxed_slice()))
-                .collect()
+                .collect();
+            boxed.into()
         };
         Self {
             exact: boxed(exact),
             regexes,
-            prefixes,
+            prefixes: prefixes.into_iter().map(PrefixNode::from).collect(),
             methods: boxed(methods),
         }
     }

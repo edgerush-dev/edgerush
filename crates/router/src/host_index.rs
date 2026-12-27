@@ -90,14 +90,14 @@ impl<G> HostIndex<G> {
             chosen: HashMap::new(),
             known: HashMap::new(),
         };
-        let exact = exact
+        let exact: BTreeMap<_, _> = exact
             .iter()
             .map(|(&name, own)| {
                 let own = groups.of(name, own, Members::ALL);
                 (name.as_bytes().into(), groups.from(own, name))
             })
             .collect();
-        let by_suffix = wildcards
+        let by_suffix: BTreeMap<_, _> = wildcards
             .iter()
             .map(|(&suffix, own)| {
                 let one_label = groups.of(suffix, own, Members::ALL);
@@ -112,8 +112,8 @@ impl<G> HostIndex<G> {
         let any = groups.of("", &any, Members::ALL).into_iter().collect();
         Self {
             groups: groups.made,
-            exact,
-            wildcards: by_suffix,
+            exact: exact.into(),
+            wildcards: by_suffix.into(),
             any,
         }
     }
