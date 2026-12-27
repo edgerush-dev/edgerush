@@ -762,11 +762,13 @@ async fn a_replaced_provided_authority_is_remembered_from_its_workloads_secrets(
         secrets,
         planes,
         true,
-        |said, _, own| {
+        |said, fake, own| {
             own.is_some()
                 && said
                     .iter()
                     .any(|line| line.contains("certificate of DataPlane edge/web written"))
+                // Not before its ControlPlanes are listed, which may be after that.
+                && !published(fake).is_empty()
         },
     )
     .await;
@@ -1088,6 +1090,8 @@ async fn the_leader_writes_the_services_certificate_while_its_control_plane_decl
             |said, _, own, shared| {
                 !shared.planes.is_empty()
                     && own.is_some()
+                    // Its ControlPlane read, which may be after the rest.
+                    && shared.declared.is_some()
                     && (!leads
                         || said
                             .iter()
