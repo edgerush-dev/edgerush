@@ -389,6 +389,12 @@ async fn an_api_keys_header_is_hidden_from_the_reload_that_names_it() {
                     (Value::Null, Value::Null)
                 ]
             );
+            // Asked for under the config that takes keys in it, it is refused.
+            let asked = asking(|ask| ask.show_headers = vec!["X-Shop-Key".to_owned()]);
+            assert_eq!(
+                worker.proxy.tap(&asked).unwrap_err().to_string(),
+                "X-Shop-Key carries credentials, which are never shown"
+            );
         })
         .await;
 }

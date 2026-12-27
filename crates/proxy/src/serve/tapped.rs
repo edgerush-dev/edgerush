@@ -237,14 +237,23 @@ impl Proxy {
     /// [`TapRefused`], for an ask that cannot be had, or one tap too many.
     pub fn tap(self: &Arc<Self>, ask: &Ask) -> Result<Watching, TapRefused> {
         let (filters, hiding) = ask.checked()?;
-        let route_unknown = ask.route.is_some()
-            && !self
-                .current
-                .load()
-                .config
-                .route_names()
-                .iter()
-                .any(|name| filters.route(Some(name)));
+        let route_unknown = {
+            let config = Arc::clone(&self.current.load().config);
+            // Known to carry credentials by the config alone. One a later config takes keys
+            // in is hidden from then on.
+            let is_key = |name: &&String| {
+                let mut keys = config.key_headers().iter();
+                keys.any(|key| name.eq_ignore_ascii_case(key.as_str()))
+            };
+            if let Some(name) = ask.show_headers.iter().find(is_key) {
+                return Err(AskError::Credential(name.clone()).into());
+            }
+            ask.route.is_some()
+                && !config
+                    .route_names()
+                    .iter()
+                    .any(|name| filters.route(Some(name)))
+        };
         let (sender, lines) = unbounded_channel();
         let tap = Arc::new(Tap {
             filters,
