@@ -3128,6 +3128,16 @@ impl<V: Held> Node<V> {
                 // one. A copy of one part leaves alone the copy of many it may come between.
                 let taking = (shard, from);
                 let copy = (term, assignment, after, version);
+                // One under an earlier assignment than it holds the shard under, late, is of no
+                // use: that owner has since sent it the shard afresh, and what it says of the
+                // earlier counts for nothing there.
+                let overtaken = self
+                    .have
+                    .get(&shard)
+                    .is_some_and(|(owner, _, given, _)| *owner == from && *given > assignment);
+                if overtaken {
+                    return out;
+                }
                 let alone = part == 0 && !more;
                 // A whole copy or a copy in parts is paced at its owner: it says how many send
                 // it them. A repair of one part cannot be told from a copy of what changed.
@@ -3552,6 +3562,8 @@ impl<V: Held> Node<V> {
                         self.handed_behind.insert(shard, (from, behind));
                     }
                 }
+                // A copy sent before them still being built would take them back, put in place.
+                self.end_builds_gone();
             }
             // Kept by every voter, not the leader alone: the leader may change before it acts.
             // Told it has caught up: the leader told, and every voter, as a leader may just have
@@ -3763,6 +3775,25 @@ impl<V: Held> Node<V> {
         self.publish(table, now, out);
     }
 
+    /// The latest shard term it knows `shard` under: its table's, or that of an old owner's last
+    /// changes, which may come before the table that names this pod the owner, on another
+    /// stream than the copies sent before them.
+    fn known_term(&self, shard: ShardId) -> u64 {
+        let named = self
+            .committed
+            .as_ref()
+            .and_then(|table| table.shards.get(usize::from(shard)))
+            .map_or(0, |entry| entry.term);
+        let handed = self.handed_in.get(&shard).copied().unwrap_or(0);
+        let handing = self
+            .handing_in
+            .range((shard, NodeId::MIN)..=(shard, NodeId::MAX))
+            .map(|(_, (term, _))| *term)
+            .max()
+            .unwrap_or(0);
+        named.max(handed).max(handing)
+    }
+
     /// A copy of `shard` at shard term `term`: refused if this pod knows the shard under a
     /// later term, else, if `replace`, each key's value replaced by its value in `entries`, or
     /// merged with what it holds; the keys `dropped` dropped. Whether it was taken.
@@ -3781,8 +3812,7 @@ impl<V: Held> Node<V> {
             .committed
             .as_ref()
             .and_then(|table| table.shards.get(usize::from(shard)));
-        let known = entry.map_or(0, |entry| entry.term);
-        if term < known {
+        if term < self.known_term(shard) {
             return false;
         }
         let mine = entry.is_some_and(|entry| entry.owner == Some(self.id));
@@ -3894,15 +3924,15 @@ impl<V: Held> Node<V> {
     }
 
     /// Whether a whole copy of `shard` from `from` in shard term `term`, sent under table
-    /// `under`, stands to be built apart: its table names `from` the owner, the shard term is
-    /// not past the copy's, and this pod is a replica of the shard or its taker, or the copy
+    /// `under`, stands to be built apart: its table names `from` the owner, the shard term it
+    /// knows is not past the copy's, and this pod is a replica of the shard or its taker, or the copy
     /// came under a later table, which may name it so (#701).
     fn build_stands(&self, shard: ShardId, from: NodeId, term: u64, under: Stamp) -> bool {
         self.committed.as_deref().is_some_and(|table| {
             table
                 .shards
                 .get(usize::from(shard))
-                .is_some_and(|entry| entry.owner == Some(from) && term >= entry.term)
+                .is_some_and(|entry| entry.owner == Some(from) && term >= self.known_term(shard))
                 && (under > table.stamp() || copies_to(table, shard).contains(&self.id))
         })
     }
@@ -5282,6 +5312,135 @@ mod tests {
             Some(1),
             "replaced by the copy it overtook"
         );
+    }
+
+    /// A copy of shard 0 from pod 1, in one part, holding `entries` and dropping `dropped`.
+    fn copy_of_0(
+        (term, assignment, after, version): (u64, u64, Option<u64>, u64),
+        entries: &[(Key, u64)],
+        dropped: &[Key],
+    ) -> Message<Counts> {
+        Message::Replicate {
+            shard: 0,
+            term,
+            assignment,
+            after,
+            version,
+            under: (0, 0),
+            entries: entries
+                .iter()
+                .map(|(key, count)| (*key, Kept::new(Counts::of(*count))))
+                .collect(),
+            dropped: dropped.to_vec(),
+            part: 0,
+            more: false,
+        }
+    }
+
+    /// Pod 2, holding a copy of shard 0's first two keys from its owner, pod 1, at 5 and 7,
+    /// then given pod 1's last changes of it, the first key at 9 and a third at 3, before the
+    /// table that names it the owner: in parts of one key, but for the last `lacking` of them.
+    /// With it, the shard term it held the copy under and the keys.
+    fn handed_before_its_table(lacking: usize) -> (Node, u64, Vec<Key>) {
+        let keys = keys_in_0(3);
+        let mut node = member();
+        let term = node.committed().map_or(0, |table| table.shards[0].term);
+        let whole = copy_of_0((term, 1, None, 1), &[(keys[0], 5), (keys[1], 7)], &[]);
+        let _ = node.receive_built(1, whole, ms(2));
+        let last = Message::Handoff {
+            shard: 0,
+            term: term + 1,
+            entries: vec![
+                (keys[0], Kept::new(Counts::of(9))),
+                (keys[2], Kept::new(Counts::of(3))),
+            ],
+            dropped: Vec::new(),
+            part: 0,
+            more: false,
+            behind: Vec::new(),
+        };
+        let mut parts = Vec::new();
+        send_in_parts(&mut parts, 2, last, 1);
+        assert_eq!(parts.len(), 2);
+        for (_, part) in parts.into_iter().take(2 - lacking) {
+            let _ = node.receive_built(1, part, ms(3));
+        }
+        assert_eq!(node.handed_in.contains_key(&0), lacking == 0);
+        (node, term, keys)
+    }
+
+    /// A copy the old owner sent before its last changes, arriving after them, as it may on a
+    /// stream of its own, changes nothing, though the table that names this pod the owner is
+    /// yet to come: neither what it drops, made again since, nor, whole, what it does not name.
+    #[test]
+    fn a_copy_sent_before_a_moves_last_changes_changes_nothing_after_them() {
+        for lacking in [0, 1] {
+            let (node, term, keys) = handed_before_its_table(lacking);
+            let held = |node: &Node| keys.iter().map(|key| node.count(*key)).collect::<Vec<_>>();
+            let before = held(&node);
+            assert_eq!(before[0], Some(9));
+            for late in [
+                copy_of_0((term, 1, Some(1), 2), &[], &keys[..1]),
+                copy_of_0((term, 1, None, 2), &[(keys[1], 7)], &[]),
+                copy_of_0((term, 2, None, 1), &[(keys[1], 7)], &[]),
+            ] {
+                let mut node = node.clone();
+                let out = node.receive_built(1, late.clone(), ms(4));
+                assert_eq!(held(&node), before, "{late:?}");
+                assert_eq!(said_held(&out), Vec::<u64>::new(), "{late:?}");
+                assert!(node.taking.is_empty(), "{late:?}");
+            }
+        }
+    }
+
+    /// A whole copy being built as the old owner's last changes come is given up: put in place
+    /// after them, it would take them back.
+    #[test]
+    fn a_whole_copy_being_built_is_given_up_at_a_moves_last_changes() {
+        let keys = keys_in_0(2);
+        let mut node = member();
+        let term = node.committed().map_or(0, |table| table.shards[0].term);
+        let whole = copy_of_0((term, 1, None, 1), &[(keys[0], 5)], &[]);
+        let _ = node.receive(1, whole, ms(2));
+        assert_eq!(node.building.len(), 1);
+        let last = Message::Handoff {
+            shard: 0,
+            term: term + 1,
+            entries: vec![(keys[1], Kept::new(Counts::of(3)))],
+            dropped: Vec::new(),
+            part: 0,
+            more: false,
+            behind: Vec::new(),
+        };
+        let _ = node.receive(1, last, ms(3));
+        let _ = node.build_all(ms(4));
+        assert_eq!(node.count(keys[1]), Some(3));
+        assert!(node.building.is_empty() && node.taking.is_empty());
+        assert_eq!(node.building_bytes, 0);
+    }
+
+    /// A copy under an assignment before the one it holds the shard under, from the same
+    /// owner, arriving late, changes nothing, and is not answered: its owner sends that
+    /// assignment nothing more.
+    #[test]
+    fn a_copy_under_an_earlier_assignment_changes_nothing() {
+        let keys = keys_in_0(3);
+        let mut node = member();
+        let held = copy_of_0((1, 2, None, 6), &[(keys[0], 5), (keys[1], 7)], &[]);
+        let _ = node.receive_built(1, held, ms(2));
+        let have = node.have.clone();
+        for late in [
+            copy_of_0((1, 1, None, 9), &[(keys[0], 4), (keys[2], 1)], &[]),
+            copy_of_0((1, 1, Some(6), 7), &[(keys[2], 1)], &keys[..1]),
+        ] {
+            let out = node.receive_built(1, late, ms(3));
+            assert!(out.is_empty(), "{out:?}");
+            assert_eq!(node.count(keys[0]), Some(5));
+            assert_eq!(node.count(keys[1]), Some(7));
+            assert_eq!(node.count(keys[2]), None);
+            assert_eq!(node.have, have);
+            assert!(node.beyond.is_empty());
+        }
     }
 
     /// A key dropped by its owner is dropped by a replica from a copy that follows the last it
