@@ -135,7 +135,7 @@ impl PathPattern {
     /// # Errors
     ///
     /// As [`PathPattern::regex`].
-    pub fn regex_of(pattern: &str, regexes: &mut Regexes) -> Result<Self, PathPatternError> {
+    pub fn regex_of(pattern: &str, regexes: &mut Regexes<'_>) -> Result<Self, PathPatternError> {
         Ok(Self {
             kind: Kind::Regex(regexes.get(pattern)?),
             path: pattern.into(),

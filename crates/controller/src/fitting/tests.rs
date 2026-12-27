@@ -1,11 +1,11 @@
-use super::{fitted, written};
-use edgerush_config::{Config, Route, compile};
+use super::{Room, written};
+use edgerush_config::{Config, MOST_REGEX_BYTES, PatternSizes, Route, compile};
 use edgerush_control_stream::{MOST_CONFIG, Offer, Versions, offerable};
-use edgerush_translate::{Cluster, Plane, Translation, translate_from};
+use edgerush_translate::{AcceptedPolicy, Cluster, Plane, Translation, translate_from};
 use k8s_openapi::api::core::v1::Secret;
 use std::collections::BTreeMap;
 
-fn plane() -> Plane {
+pub(super) fn plane() -> Plane {
     serde_saphyr::from_str(
         "ingress_class: edge
 gateway: edge/web
@@ -17,8 +17,22 @@ ingress_https_redirect_max_age: 30",
     .unwrap()
 }
 
+/// [`super::fitted`] where the patterns fit.
+fn fitted(
+    plane: &Plane,
+    cluster: &Cluster,
+    accepted: &[AcceptedPolicy],
+    most: usize,
+) -> Translation {
+    let room = Room {
+        config: most,
+        regexes: MOST_REGEX_BYTES,
+    };
+    super::fitted(plane, cluster, accepted, room, &mut PatternSizes::default())
+}
+
 /// The Gateway `edge/web`, and the Service `web` of each namespace the tests' routes are of.
-fn cluster() -> Cluster {
+pub(super) fn cluster() -> Cluster {
     let mut cluster = Cluster::default();
     cluster.gateway_classes.push(
         serde_saphyr::from_str(
@@ -72,7 +86,7 @@ spec:
     );
 }
 
-const ON_THE_GATEWAY: &str = "name: web, namespace: edge";
+pub(super) const ON_THE_GATEWAY: &str = "name: web, namespace: edge";
 
 /// The HTTPRoutes served in `config`.
 fn served(config: &Config) -> Vec<&str> {

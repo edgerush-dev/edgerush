@@ -66,7 +66,7 @@ impl QueryPredicate {
     pub fn regex_of(
         name: &str,
         pattern: &str,
-        regexes: &mut Regexes,
+        regexes: &mut Regexes<'_>,
     ) -> Result<Self, QueryPredicateError> {
         Ok(Self {
             name: parse_name(name)?,

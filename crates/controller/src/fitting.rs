@@ -19,10 +19,10 @@
 
 use claims::Places;
 use covering::Covering;
-use edgerush_config::{Backend, Config, Filter, Route, RuleMethod, TlsRoute};
+use edgerush_config::{Backend, Config, Filter, PatternSizes, Route, RuleMethod, TlsRoute};
 use edgerush_control_stream::json_len;
 use edgerush_translate::{
-    AcceptedPolicy, Cluster, LeftOut, Object, Plane, Translation, translate_from, translate_without,
+    AcceptedPolicy, Cluster, LeftOut, Object, Plane, Translation, translate_without,
 };
 use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
@@ -31,17 +31,35 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod claims;
 mod covering;
+mod regexes;
+
+/// What there is room for in a data plane, in bytes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Room {
+    /// For its config, as JSON.
+    pub(crate) config: usize,
+    /// For the config's regular expressions, compiled.
+    pub(crate) regexes: usize,
+}
 
 /// `cluster` translated for `plane`, from the versions of RateLimitPolicies `accepted`, with
-/// the routes left out that must be for its config to be at most `most` bytes of JSON. One
-/// that is longer for more than its routes is as it is, for the caller to refuse.
+/// the routes left out that must be for its config to be no longer than there is `room` for. One
+/// that is longer for more than its routes is as it is, for the caller to refuse. Before
+/// that, with those left out that must be for its patterns to fit ([`regexes`]).
 pub(crate) fn fitted(
     plane: &Plane,
     cluster: &Cluster,
     accepted: &[AcceptedPolicy],
-    most: usize,
+    room: Room,
+    sizes: &mut PatternSizes,
 ) -> Translation {
-    let whole = translate_from(plane, cluster, accepted);
+    let most = room.config;
+    let nothing = BTreeMap::new();
+    let mut whole = translate_without(plane, cluster, accepted, &nothing, sizes);
+    let unfit = regexes::to_leave_out(&whole.config, cluster, sizes, room.regexes);
+    if !unfit.is_empty() {
+        whole = translate_without(plane, cluster, accepted, &unfit, sizes);
+    }
     let bytes = written(&whole.config);
     if bytes <= most {
         return whole;
@@ -50,11 +68,24 @@ pub(crate) fn fitted(
     // route is written as, and one route more than the last, or is the last itself.
     let mut wanted = most;
     loop {
-        let (left_out, left) = to_leave_out(&whole.config, cluster, bytes, wanted, most);
+        let (mut left_out, left) = to_leave_out(&whole.config, cluster, bytes, wanted, most);
         if left_out.is_empty() {
             return whole;
         }
-        let translation = translate_without(plane, cluster, accepted, &left_out);
+        for (object, left) in &unfit {
+            let LeftOut::Guarded { claims, guards } = left else {
+                continue;
+            };
+            // What is kept of its hostnames, all it had here, may be what makes way.
+            let claims = match left_out.remove(object) {
+                Some(LeftOut::Answering(kept)) => kept,
+                Some(_) => Vec::new(),
+                None => claims.clone(),
+            };
+            let guards = guards.clone();
+            left_out.insert(object.clone(), LeftOut::Guarded { claims, guards });
+        }
+        let translation = translate_without(plane, cluster, accepted, &left_out, sizes);
         let over = written(&translation.config).saturating_sub(most);
         if over == 0 || left > wanted {
             return translation;

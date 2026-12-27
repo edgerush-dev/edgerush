@@ -50,6 +50,9 @@ tokio-boring.workspace = true
 # A key set read, for the keys held.
 edgerush-jwt.workspace = true
 bytes.workspace = true
+# What serves a request in a config with routes left out, asked of the router itself.
+edgerush-router.workspace = true
+http.workspace = true
 edgerush-certificates = { workspace = true, features = ["testing"] }
 edgerush-kubernetes = { workspace = true, features = ["testing"] }
 proptest.workspace = true

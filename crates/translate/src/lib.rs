@@ -39,10 +39,10 @@ use edgerush_certificates::Identity;
 use edgerush_config::{
     Backend, Certificate, ClientValidationMode, Config, DataPlane, Endpoints, Filter, Forward,
     Global, GrpcMethod, Header, HeaderChanges, Hostname, Limit, Limits, Listener,
-    ListenerCertificate, LoadBalancer, MOST_LIMITS, Match, PathMatch, Protocol, Query,
-    RateLimitMode, RateLimitService, RateLimitSynchronous, RateLimiting, Redirect, Route, Rule,
-    Scheme, SharingHostname, SharingListener, StatedNames, TcpRoute, TlsRoute, UdpRoute, Upstream,
-    UpstreamProtocol, UpstreamTls, ValueMatch, WellKnownAuthorities, Wildcard, compile,
+    ListenerCertificate, LoadBalancer, MOST_LIMITS, Match, PathMatch, PatternSizes, Protocol,
+    Query, RateLimitMode, RateLimitService, RateLimitSynchronous, RateLimiting, Redirect, Route,
+    Rule, Scheme, SharingHostname, SharingListener, StatedNames, TcpRoute, TlsRoute, UdpRoute,
+    Upstream, UpstreamProtocol, UpstreamTls, ValueMatch, WellKnownAuthorities, Wildcard, check,
     is_spiffe_id,
 };
 use edgerush_gateway_api::backend_tls_policy::BackendTLSPolicy;
@@ -65,6 +65,7 @@ use k8s_openapi::api::networking::v1::{
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::btree_map::Entry;
@@ -1071,6 +1072,30 @@ pub enum Problem {
          left out until it fits{0}"
     )]
     LeftOutForSize(&'static str),
+    /// A route left out so that a data plane can hold the config's regular expressions: of
+    /// all that would be in it, those of its namespace's routes take the most, and it is
+    /// among the youngest of them (04 §2).
+    #[error(
+        "left out: the regular expressions of every route would take more memory than a \
+         data plane gives them, and those of its namespace take the most of it, so the \
+         youngest routes with any are left out until they fit"
+    )]
+    LeftOutForRegexes,
+    /// Some of what a route matches is answered 500, a call `UNAVAILABLE`, the rest served:
+    /// it could be a request of a route left out for its regular expressions, which this one
+    /// would serve with nothing that one asked first ([`Guard`]).
+    #[error(
+        "answers {answer} for {matches}: {by} is left out for its regular expressions, \
+         and requests of it could come here"
+    )]
+    AnswersForLeftOut {
+        /// What it answers: `500`, or `UNAVAILABLE`.
+        answer: &'static str,
+        /// The first of its matches that does and its host, and how many more there are.
+        matches: String,
+        /// The first route left out that they answer for.
+        by: Object,
+    },
     /// A backend of a route's rule is invalid: its share of the rule's requests is answered
     /// 500, of a GRPCRoute's calls `UNAVAILABLE` (`ResolvedRefs` false).
     #[error("rule {rule}: a backend's share is answered {answer}: {why}")]
@@ -1489,7 +1514,8 @@ pub fn translate_from(
     cluster: &Cluster,
     accepted: &[AcceptedPolicy],
 ) -> Translation {
-    translate_without(plane, cluster, accepted, &BTreeMap::new())
+    let sizes = &mut PatternSizes::default();
+    translate_without(plane, cluster, accepted, &BTreeMap::new(), sizes)
 }
 
 /// What is kept in the config of a route, or an Ingress, left out of it for its size
@@ -1505,12 +1531,120 @@ pub enum LeftOut {
     /// A TLSRoute's claims: these, each as [`closing_in_place`] has it, close its
     /// connections.
     Closing(Vec<TlsRoute>),
+    /// Its hostnames, and none of its matches, as its regular expressions are what a data
+    /// plane has no room for.
+    Guarded {
+        /// Its routes with no rules, so that its hostnames' requests go to no wider one's.
+        claims: Vec<Route>,
+        /// What answers an error for whatever else other routes would take of its requests.
+        guards: Vec<Guard>,
+    },
 }
+
+/// A match of a route still served that could take a request of one left out, which it
+/// would serve with none of what that one asked first, `/` for `/admin` under an AuthPolicy:
+/// it answers an error in the match's place, and the rest of the route is served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guard {
+    /// The route whose match it is, which it is tried just before.
+    before: Object,
+    route: Route,
+}
+
+impl Guard {
+    /// Before the match `written` of `rule`, `object`'s, on `hostname` of `listener`.
+    #[must_use]
+    pub fn before(
+        object: &Object,
+        listener: &str,
+        hostname: &Hostname,
+        rule: &Rule,
+        written: &Match,
+    ) -> Self {
+        Self {
+            before: object.clone(),
+            route: Route {
+                // Its object's, as its other routes are, told apart as it is put in.
+                name: String::new(),
+                listeners: vec![listener.to_owned()],
+                hostnames: vec![hostname.clone()],
+                rules: vec![Rule {
+                    paths: rule.paths.clone(),
+                    ..http_route::answering(vec![written.clone()], LEFT_OUT_FOR_REGEXES)
+                }],
+                rate_limits: Vec::new(),
+            },
+        }
+    }
+}
+
+/// The guards of `left_out`, by the route each stands before, and what is said of it. None
+/// before a route itself left out, which serves nothing.
+fn guards(left_out: &BTreeMap<Object, LeftOut>, report: &mut Vec<Finding>) -> Guards {
+    let mut guards = Guards::new();
+    // By the route each stands before: what the first is of, whom for, and how many.
+    let mut said: BTreeMap<&Object, (String, &Object, usize)> = BTreeMap::new();
+    for (gone, left) in left_out {
+        let LeftOut::Guarded { guards: these, .. } = left else {
+            continue;
+        };
+        for Guard { before, route } in these {
+            if left_out.contains_key(before) {
+                continue;
+            }
+            let routes = guards.entry(before.clone()).or_default();
+            let kind = before.kind.to_ascii_lowercase();
+            routes.push(Route {
+                name: format!(
+                    "{kind}/{}/{}/left-out/{}",
+                    before.namespace,
+                    before.name,
+                    routes.len()
+                ),
+                ..route.clone()
+            });
+            let (_, _, count) = said.entry(before).or_insert_with(|| {
+                let first = matched(route).next();
+                let first = first.map(|(_, hostname, path)| format!("{path} on {}", hostname.name));
+                (first.unwrap_or_default(), gone, 0)
+            });
+            *count += 1;
+        }
+    }
+    report.extend(
+        said.into_iter()
+            .map(|(before, (first, by, count))| Finding {
+                object: before.clone(),
+                problem: Problem::AnswersForLeftOut {
+                    answer: if before.kind == "GRPCRoute" {
+                        "UNAVAILABLE"
+                    } else {
+                        "500"
+                    },
+                    matches: match count {
+                        0 | 1 => first,
+                        count => format!("{first} and {} more of its matches", count - 1),
+                    },
+                    by: by.clone(),
+                },
+            }),
+    );
+    guards
+}
+
+/// The routes that stand before those of each object.
+type Guards = BTreeMap<Object, Vec<Route>>;
 
 impl LeftOut {
     /// The finding that says so on `object`.
     fn said(&self, object: Object) -> Finding {
         let requests = match self {
+            Self::Guarded { .. } => {
+                return Finding {
+                    object,
+                    problem: Problem::LeftOutForRegexes,
+                };
+            }
             Self::Whole => "",
             Self::Answering(_) if object.kind == "GRPCRoute" => {
                 "; its calls are answered UNAVAILABLE, as another route of its namespace \
@@ -1535,17 +1669,24 @@ impl LeftOut {
 /// What a data plane is told of a request to a route left out for the config's size.
 const LEFT_OUT_FOR_SIZE: &str = "left out for the config's size";
 
+/// What a data plane is told of a request that could be one of a route left out for its
+/// regular expressions.
+const LEFT_OUT_FOR_REGEXES: &str = "could be a route's left out for its regular expressions";
+
 /// `route` with nothing kept but what it claims, its listeners, hostnames and matches: every
 /// request it would take is answered 500, a call `UNAVAILABLE`, and goes to no other route.
 #[must_use]
 pub fn answering_in_place(route: &Route) -> Route {
     let rules = route.rules.iter();
     let matches: Vec<Match> = rules.flat_map(|rule| rule.matches.clone()).collect();
+    // One that has none claims its hostnames alone.
+    let answering =
+        (!matches.is_empty()).then(|| http_route::answering(matches, LEFT_OUT_FOR_SIZE));
     Route {
         name: route.name.clone(),
         listeners: route.listeners.clone(),
         hostnames: route.hostnames.clone(),
-        rules: vec![http_route::answering(matches, LEFT_OUT_FOR_SIZE)],
+        rules: answering.into_iter().collect(),
         rate_limits: Vec::new(),
     }
 }
@@ -1570,20 +1711,22 @@ pub fn closing_in_place(route: &TlsRoute) -> TlsRoute {
 /// Translates as [`translate_from`] does, but for the Ingresses, HTTPRoutes, GRPCRoutes and
 /// TLSRoutes of `left_out`: each is said to be left out for the config's size
 /// ([`Problem::LeftOutForSize`]), and nothing of it is in the config but what `left_out`
-/// says is kept.
+/// says is kept. A pattern that `sizes` knows is not compiled again to be checked.
 #[must_use]
 pub fn translate_without(
     plane: &Plane,
     cluster: &Cluster,
     accepted: &[AcceptedPolicy],
     left_out: &BTreeMap<Object, LeftOut>,
+    sizes: &mut PatternSizes,
 ) -> Translation {
     let cluster = &Indexed::of(cluster);
     let mut forced = rate_limits::Forced::new();
     // Each pass leaves out or refuses the change of a policy more or is the last: one a
     // policy at most, and one more to translate with them all refused.
     for _ in 0..cluster.rate_limit_policies.len() {
-        let (translation, overfull) = translated(plane, cluster, accepted, &forced, left_out);
+        let (translation, overfull) =
+            translated(plane, cluster, accepted, &forced, left_out, sizes);
         let applied = &translation.rate_limit_policies;
         let left_out = rate_limits::leave_out_unimplementable(&translation, cluster, &mut forced);
         let refused = rate_limits::refuse_overfull(&overfull, applied, accepted, &mut forced);
@@ -1591,7 +1734,7 @@ pub fn translate_without(
             return translation;
         }
     }
-    translated(plane, cluster, accepted, &forced, left_out).0
+    translated(plane, cluster, accepted, &forced, left_out, sizes).0
 }
 
 /// One pass of [`translate_without`], the policies `forced` names refused as it says, and each
@@ -1602,7 +1745,12 @@ fn translated(
     accepted: &[AcceptedPolicy],
     forced: &rate_limits::Forced,
     left_out: &BTreeMap<Object, LeftOut>,
+    sizes: &mut PatternSizes,
 ) -> (Translation, Vec<rate_limits::Overfull>) {
+    // What is checked alone is checked for that alone: what the patterns of all take
+    // together is for the whole config to be judged by.
+    let sizes = RefCell::new(sizes);
+    let check = |config: &Config| check(config, &mut sizes.borrow_mut());
     let mut report = Vec::new();
     let gateway = gateway::outcome(plane, cluster, &mut report);
     let (http_routes, grpc_routes, tls_routes, tcp_routes, udp_routes) = gateway
@@ -1761,7 +1909,7 @@ fn translated(
             (name.clone(), listener)
         })
         .collect();
-    let checked_alone = compile(&config_of(
+    let checked_alone = check(&config_of(
         served_on.clone(),
         Vec::new(),
         BTreeMap::new(),
@@ -1849,7 +1997,7 @@ fn translated(
                 &ingress_https,
                 &plane.system_authorities,
             );
-            if let Err(problems) = compile(&alone) {
+            if let Err(problems) = check(&alone) {
                 let problems: Vec<String> = problems.iter().map(ToString::to_string).collect();
                 report.push(Finding {
                     object: object(),
@@ -2112,7 +2260,7 @@ fn translated(
                 rules: vec![rule.clone()],
                 rate_limits: Vec::new(),
             };
-            compile(&config_of(
+            check(&config_of(
                 served_on.clone(),
                 vec![alone],
                 upstreams.clone(),
@@ -2142,7 +2290,7 @@ fn translated(
             };
             if let Some(left) = left_out.get(&outcome.route) {
                 report.push(left.said(outcome.route.clone()));
-                if let LeftOut::Answering(claims) = left {
+                if let LeftOut::Answering(claims) | LeftOut::Guarded { claims, .. } = left {
                     ranked.push(Ranked {
                         rank: rank(&route.metadata, 0),
                         object: outcome.route.clone(),
@@ -2192,7 +2340,7 @@ fn translated(
             };
             if let Some(left) = left_out.get(&outcome.route) {
                 report.push(left.said(outcome.route.clone()));
-                if let LeftOut::Answering(claims) = left {
+                if let LeftOut::Answering(claims) | LeftOut::Guarded { claims, .. } = left {
                     ranked.push(Ranked {
                         rank: rank(&route.metadata, 1),
                         object: outcome.route.clone(),
@@ -2226,7 +2374,8 @@ fn translated(
     }
     ranked.sort_by(|a, b| a.rank.cmp(&b.rank));
     let overfull = answer_overfull(&mut ranked, &mut report);
-    let (mut routes, shadowed) = in_order(ranked);
+    let guards = guards(left_out, &mut report);
+    let (mut routes, shadowed) = in_order(ranked, guards);
     // Each attached TLSRoute's passthrough routes, oldest first, then by namespace and
     // name: of two on one listener whose hostnames are the same, the first takes it, as
     // the data plane's SNI router ranks them, and the other is said (04 §2).
@@ -2936,8 +3085,9 @@ struct Ranked {
 /// request: one an earlier route already has on the same listener and host, the same in all
 /// the router ranks by. A wildcard hostname of any labels covers one of a single label of
 /// the same name, but not the other way about: Ingress's `*.example.com` and Gateway API's
-/// claim different hosts.
-fn in_order(ranked: Vec<Ranked>) -> (Vec<Route>, Vec<Shadowed>) {
+/// claim different hosts. What of `guards` stands before an object's routes goes there, and is
+/// not said to have what it stands before.
+fn in_order(ranked: Vec<Ranked>, mut guards: Guards) -> (Vec<Route>, Vec<Shadowed>) {
     // Under each key, the first object to have it with each kind of wildcard.
     let mut first: BTreeMap<String, Vec<(Option<Wildcard>, Object, bool)>> = BTreeMap::new();
     let mut shadowed = Vec::new();
@@ -2975,6 +3125,7 @@ fn in_order(ranked: Vec<Ranked>) -> (Vec<Route>, Vec<Shadowed>) {
                 }
             }
         }
+        routes.extend(guards.remove(&object).unwrap_or_default());
         routes.extend(theirs);
     }
     (routes, shadowed)
@@ -4298,6 +4449,7 @@ fn service_port<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use edgerush_config::compile;
 
     /// The listeners sharing a port, each hostname the first's that names it, whatever its
     /// case: a Gateway listener's taken by a later one, or by Ingress, is said once, and an

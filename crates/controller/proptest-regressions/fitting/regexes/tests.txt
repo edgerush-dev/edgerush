@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 68f6d56045731c4c0485d98e0d5adf5c1dead5dc8f9e9eb734fd6ba907306304 # shrinks to routes = [("big", ["a.example.com"], ["{ path: { type: Exact, value: / }, headers: [{ name: x-version, value: v2 }] }"], None, 1), ("big", ["b.example.com"], ["{ path: { type: Exact, value: /ab }, headers: [{ type: RegularExpression, name: x-version, value: 'v[0-9]' }] }"], None, 1), ("big", ["b.example.com"], ["{ path: { type: Exact, value: /ab }, headers: [{ name: x-version, value: v2 }, { name: X-Version, value: v9 }] }"], None, 1)], share = 0, falls_through = false

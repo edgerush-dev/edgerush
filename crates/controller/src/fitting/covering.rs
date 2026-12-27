@@ -37,7 +37,6 @@ enum At<'a> {
 
 impl<'a> At<'a> {
     fn of(written: &'a Match) -> Self {
-        let plain = |path: &str| !path.contains('%') && !path.contains("//");
         match (&written.path, &written.grpc) {
             (Some(PathMatch::Exact(path)), _) if plain(path) => {
                 Self::Exact(path.trim_end_matches('/'))
@@ -141,6 +140,13 @@ impl Paths<'_> {
     }
 }
 
+/// Whether `path` is written as the router compares it: of the characters that stand in a
+/// path as they are, and so none that it would write another way (03 §11).
+pub(super) fn plain(path: &str) -> bool {
+    let stands = |byte: u8| byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&byte);
+    path.bytes().all(stands) && !path.contains("//")
+}
+
 /// Each listener with each hostname of a route.
 fn claims<'a>(
     listeners: &'a [String],
@@ -155,7 +161,7 @@ fn claims<'a>(
 
 /// The hostnames that take in all `hostname` does and more: a wildcard at each label above
 /// it, and `*`.
-fn wider(hostname: &str) -> impl Iterator<Item = String> + '_ {
+pub(super) fn wider(hostname: &str) -> impl Iterator<Item = String> + '_ {
     let name = hostname.strip_prefix("*.").unwrap_or(hostname);
     let above = name
         .match_indices('.')
@@ -261,6 +267,22 @@ mod tests {
             };
             route(hostname, path)
         })
+    }
+
+    /// A path the router writes another way is taken to be any: `/café` is `/caf%C3%A9` to
+    /// it, and takes the requests of whatever is under that.
+    #[test]
+    fn a_path_written_another_way_could_take_any() {
+        let prefix = |path: &str| route("a.example.com", PathMatch::Prefix(path.to_owned()));
+        for (older, covers) in [("/café", true), ("/caf%c3%a9", true), ("/coffee", false)] {
+            let (older, left) = (prefix(older), prefix("/caf%C3%A9/menu"));
+            let plain = prefix("/tea");
+            let mut covering = Covering::default();
+            covering.add(0, &[&older], &[]);
+            assert_eq!(covering.oldest(&[&plain], &[], false), covers.then_some(0));
+            // Nor is it known what one so written is under.
+            assert_eq!(covering.oldest(&[&left], &[], false), Some(0));
+        }
     }
 
     proptest! {

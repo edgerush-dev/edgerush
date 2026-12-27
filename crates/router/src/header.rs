@@ -84,7 +84,7 @@ impl HeaderPredicate {
     pub fn regex_of(
         name: &str,
         pattern: &str,
-        regexes: &mut Regexes,
+        regexes: &mut Regexes<'_>,
     ) -> Result<Self, HeaderPredicateError> {
         Self::new(name, ValueMatch::Regex(regexes.get(pattern)?))
     }

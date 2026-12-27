@@ -22,7 +22,7 @@
 
 use acks::{Pods, REPORT_LABEL};
 use edgerush_config::ServiceName;
-use edgerush_config::{Config, compile};
+use edgerush_config::{Config, MOST_REGEX_BYTES, PatternSizes, compile};
 use edgerush_control_stream::{MOST_CONFIG, offerable};
 use edgerush_gateway_api::backend_tls_policy::{BackendTLSPolicy, BackendTLSPolicyStatus};
 use edgerush_gateway_api::gateway::Gateway;
@@ -2978,6 +2978,8 @@ struct Translator {
     /// holds its limits' names, and applies where a later spec is refused (04 §4). Kept in
     /// memory alone, so lost on a restart (docs/12 item 33).
     accepted: Vec<AcceptedPolicy>,
+    /// What each pattern of the last translation compiles to.
+    sizes: PatternSizes,
 }
 
 /// What there is to say of the objects followed, for a data plane.
@@ -3000,7 +3002,17 @@ impl Translator {
     /// applied of their RateLimitPolicies; a translation that compiles is handed on, and
     /// what it applies of them is what the next translates from.
     fn step(&mut self, plane: &Plane, cluster: &Cluster) -> Step<'_> {
-        let translation = fitting::fitted(plane, cluster, &self.accepted, MOST_CONFIG);
+        let translation = fitting::fitted(
+            plane,
+            cluster,
+            &self.accepted,
+            fitting::Room {
+                config: MOST_CONFIG,
+                regexes: MOST_REGEX_BYTES,
+            },
+            &mut self.sizes,
+        );
+        self.sizes.forget_unasked();
         if self.last.as_ref() == Some(&translation) {
             return Step::Nothing;
         }

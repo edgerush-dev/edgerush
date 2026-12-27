@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The most memory one compiled regex may take. Far more than any sane pattern needs; a
 /// pattern that repeats large groups a large number of times is refused.
 const SIZE_LIMIT: usize = 256 * 1024;
+/// What a compiled regex takes beside what the engine counts of it: 4.2 KiB of the heap for
+/// every pattern measured, from `/a` to one near [`SIZE_LIMIT`], and its place in a config.
+const BESIDE: usize = 5 * 1024;
 /// The most memory the engine may use to speed up matching one regex, per thread that
 /// matches it. Ordinary patterns take under 30 KiB. Going without only makes matching
 /// slower, never wrong.
@@ -85,6 +88,12 @@ impl WholeRegex {
         CACHES.with_borrow_mut(|caches| caches.is_match(&self.0, value))
     }
 
+    /// What it takes, near enough: the engine's own count leaves out what is of a size for
+    /// every pattern ([`BESIDE`]).
+    fn bytes(&self) -> usize {
+        BESIDE + self.0.pattern.len() + self.0.regex.memory_usage()
+    }
+
     /// The pattern as it was written.
     pub(crate) fn as_str(&self) -> &str {
         &self.0.pattern
@@ -142,17 +151,117 @@ impl Caches {
 /// route is written once for each listener it is on, and one compiled regex can take
 /// hundreds of kilobytes.
 #[derive(Debug, Default)]
-pub struct Regexes(HashMap<Box<str>, Result<WholeRegex, RegexError>>);
+pub struct Regexes<'a> {
+    of: HashMap<Box<str>, Result<WholeRegex, RegexError>>,
+    /// What they take together.
+    bytes: usize,
+    room: Room<'a>,
+    full: bool,
+}
 
-impl Regexes {
+#[derive(Debug, Default)]
+enum Room<'a> {
+    /// For every one there is.
+    #[default]
+    All,
+    /// For so many bytes of them.
+    Within(usize),
+    /// For none: what each takes is told, and it goes.
+    None(&'a mut PatternSizes),
+}
+
+impl<'a> Regexes<'a> {
+    /// Takes no more than `most` bytes, all together: one that would pass it is refused
+    /// ([`RegexError::NoRoom`]), and so is every new one after it, uncompiled.
+    #[must_use]
+    pub fn within(most: usize) -> Self {
+        Self {
+            room: Room::Within(most),
+            ..Self::default()
+        }
+    }
+
+    /// For a config that is only checked: each is compiled where `sizes` does not know it,
+    /// and none is kept, so what is built with them serves nothing.
+    #[must_use]
+    pub fn checked(sizes: &'a mut PatternSizes) -> Self {
+        Self {
+            room: Room::None(sizes),
+            ..Self::default()
+        }
+    }
+
+    /// Whether one was refused for want of room.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.full
+    }
+
     /// `pattern` compiled, now or before.
     pub(crate) fn get(&mut self, pattern: &str) -> Result<WholeRegex, RegexError> {
-        if let Some(compiled) = self.0.get(pattern) {
+        let pattern = match &mut self.room {
+            Room::None(sizes) => {
+                sizes.bytes(pattern)?;
+                // One stands for all.
+                ""
+            }
+            Room::All | Room::Within(_) => pattern,
+        };
+        if let Some(compiled) = self.of.get(pattern) {
             return compiled.clone();
         }
+        if self.full {
+            return Err(RegexError::NoRoom);
+        }
         let compiled = WholeRegex::new(pattern);
-        self.0.insert(pattern.into(), compiled.clone());
+        if let Ok(compiled) = &compiled {
+            self.bytes += compiled.bytes();
+            if matches!(self.room, Room::Within(most) if self.bytes > most) {
+                self.full = true;
+                return Err(RegexError::NoRoom);
+            }
+        }
+        self.of.insert(pattern.into(), compiled.clone());
         compiled
+    }
+}
+
+/// What each pattern takes once compiled, as [`Regexes::within`] counts it, or why it is
+/// refused: known from one config to the next, so that a pattern is compiled once to be
+/// judged, and not each time anything about it changes.
+#[derive(Debug, Default)]
+pub struct PatternSizes(HashMap<Box<str>, Judged>);
+
+#[derive(Debug)]
+struct Judged {
+    bytes: Result<usize, RegexError>,
+    /// Whether it was asked of since those that were not were last forgotten.
+    asked: bool,
+}
+
+impl PatternSizes {
+    /// What `pattern` takes.
+    ///
+    /// # Errors
+    ///
+    /// Why it is refused by itself.
+    pub fn bytes(&mut self, pattern: &str) -> Result<usize, RegexError> {
+        if let Some(judged) = self.0.get_mut(pattern) {
+            judged.asked = true;
+            return judged.bytes.clone();
+        }
+        let bytes = WholeRegex::new(pattern).map(|compiled| compiled.bytes());
+        let judged = Judged {
+            bytes: bytes.clone(),
+            asked: true,
+        };
+        self.0.insert(pattern.into(), judged);
+        bytes
+    }
+
+    /// Forgets each pattern not asked of since this was last called.
+    pub fn forget_unasked(&mut self) {
+        self.0.retain(|_, judged| std::mem::take(&mut judged.asked));
     }
 }
 
@@ -168,6 +277,9 @@ pub enum RegexError {
     /// Compiles to more than the size allowed for one pattern.
     #[error("regular expression is too large once compiled")]
     TooLarge,
+    /// There is no room for it beside the others compiled ([`Regexes::within`]).
+    #[error("no room for this regular expression beside the others")]
+    NoRoom,
 }
 
 #[cfg(test)]
@@ -284,6 +396,45 @@ mod tests {
             assert!(!caches.is_match(&either.0, b"/users/42"));
         }
         assert!(given_up > 1, "given up {given_up} times");
+    }
+
+    #[test]
+    fn those_with_no_room_for_them_are_refused_and_those_before_are_not() {
+        let one = PatternSizes::default().bytes("/a+").unwrap();
+        let mut regexes = Regexes::within(2 * one);
+        assert!(regexes.get("/a+").is_ok());
+        assert!(regexes.get("/b+").is_ok());
+        assert!(!regexes.is_full());
+        assert_eq!(regexes.get("/c+").err(), Some(RegexError::NoRoom));
+        assert!(regexes.is_full());
+        // Not even looked at, but those there are still named again.
+        assert_eq!(regexes.get("(").err(), Some(RegexError::NoRoom));
+        assert!(regexes.get("/a+").is_ok());
+    }
+
+    #[test]
+    fn a_pattern_only_checked_is_judged_the_same_and_not_kept() {
+        let mut sizes = PatternSizes::default();
+        let mut regexes = Regexes::checked(&mut sizes);
+        assert!(regexes.get("/a+").is_ok());
+        assert!(regexes.get("/b+").is_ok());
+        assert!(matches!(regexes.get("("), Err(RegexError::Syntax(_))));
+        assert_eq!(regexes.of.len(), 1);
+        assert_eq!(sizes.0.len(), 3);
+        assert!(sizes.bytes("/a+").is_ok_and(|bytes| bytes > BESIDE));
+    }
+
+    #[test]
+    fn a_pattern_no_longer_asked_of_is_forgotten() {
+        let mut sizes = PatternSizes::default();
+        for pattern in ["/a+", "("] {
+            let _ = sizes.bytes(pattern);
+        }
+        sizes.forget_unasked();
+        assert_eq!(sizes.0.len(), 2);
+        let _ = sizes.bytes("(");
+        sizes.forget_unasked();
+        assert!(sizes.0.contains_key("(") && sizes.0.len() == 1);
     }
 
     #[test]

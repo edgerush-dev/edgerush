@@ -50,10 +50,11 @@ pub use compile::{
     CompiledMirror, CompiledProtection, CompiledRateLimitService, CompiledRateLimiting,
     CompiledRetry, CompiledRule, CompiledServiceTls, CompiledSynchronous, CompiledTimeouts,
     CompiledTls, CompiledUpstream, CompiledUpstreamTls, ConfigError, HashKey, KeySecret, L4,
-    L4Route, MOST_ATTEMPTS, MOST_LIMITS, MOST_LISTENERS, MatchId, Matches, NamedCertificate,
-    Object, Outcome, Place, PodsOf, PresentedCertificate, Problem, RuleId, Share, SharedListeners,
-    SniRouter, Step, Timeout, asynchronous_most_burst, compile, compile_with_matches, is_dns_name,
-    is_host_name, is_spiffe_id, is_uri, session_persistence_problems,
+    L4Route, MOST_ATTEMPTS, MOST_LIMITS, MOST_LISTENERS, MOST_REGEX_BYTES, MatchId, Matches,
+    NamedCertificate, Object, Outcome, Place, PodsOf, PresentedCertificate, Problem, RuleId, Share,
+    SharedListeners, SniRouter, Step, Timeout, asynchronous_most_burst, check, compile,
+    compile_with_matches, is_dns_name, is_host_name, is_spiffe_id, is_uri,
+    session_persistence_problems,
 };
 pub use config::{
     AccessLog, Certificate, ClientValidation, ClientValidationMode, Config, ConsistentHash,
@@ -65,6 +66,7 @@ pub use config::{
     UpstreamTls, VerifiedName, WellKnownAuthorities, WhenUnreachable,
 };
 pub use dns::{DnsName, DnsNameError};
+pub use edgerush_router::PatternSizes;
 /// The authentication that establishes what a limit's key reads (07 §2).
 pub use edgerush_rules::Method as AuthMethod;
 pub use harness_file::{ApiKeysFile, CertificateFiles, HarnessFile, IssuerFile, UsersFile};

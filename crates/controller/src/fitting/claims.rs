@@ -17,10 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 type Place<'a> = (&'static str, &'a str, &'a [String], Vec<&'a str>);
 
 /// Where `route`, `object`'s, is kept with others; none for an Ingress's, each made again as
-/// it is translated.
+/// it is translated, or for one of no matches.
 fn place<'a>(object: &'a Object, route: &'a Route) -> Option<Place<'a>> {
     let hostnames = route.hostnames.iter();
-    (object.kind != "Ingress").then(|| {
+    (object.kind != "Ingress" && !route.rules.is_empty()).then(|| {
         (
             object.kind,
             object.namespace.as_str(),

@@ -30,8 +30,8 @@ use edgerush_filters::{
 };
 use edgerush_router::{
     HeaderPredicate, HeaderPredicateError, HeaderPredicates, HostClaim, HostIndex, HostPattern,
-    HostPatternError, PathPattern, PathPatternError, QueryPredicate, QueryPredicateError,
-    QueryPredicates, Regexes, RouteMatch, Router, WildcardLabels,
+    HostPatternError, PathPattern, PathPatternError, PatternSizes, QueryPredicate,
+    QueryPredicateError, QueryPredicates, RegexError, Regexes, RouteMatch, Router, WildcardLabels,
 };
 use http::{HeaderName, Method};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -1079,6 +1079,30 @@ fn bucket_for_cycles(limit: &CompiledLimit, cycle: Duration) -> Option<Problem> 
 /// its CRD allows, and Ingress's own two (04 §2).
 pub const MOST_LISTENERS: usize = 66;
 
+/// The most memory a config's regular expressions may take once compiled, each distinct
+/// pattern counted once: 32 MiB, some three thousand ordinary ones. A short pattern can take
+/// hundreds of kilobytes, and a data plane holds two configs' while it changes from one to
+/// the next.
+pub const MOST_REGEX_BYTES: usize = 32 * 1024 * 1024;
+
+impl Problem {
+    /// Whether it is a regular expression there was no room for beside the others.
+    fn is_no_room(&self) -> bool {
+        matches!(
+            self,
+            Self::Path(PathPatternError::Regex(RegexError::NoRoom))
+                | Self::Header {
+                    reason: HeaderPredicateError::Regex(RegexError::NoRoom),
+                    ..
+                }
+                | Self::Query {
+                    reason: QueryPredicateError::Regex(RegexError::NoRoom),
+                    ..
+                }
+        )
+    }
+}
+
 /// The most limits a rule's requests can be under: which of them a request is under is
 /// told in 64 bits.
 pub const MOST_LIMITS: usize = 64;
@@ -1610,7 +1634,18 @@ fn named(config: &Config, name: &str) -> Option<NamedCertificate> {
 /// Returns every problem found, each with its place. Nothing is compiled if there is any:
 /// a data plane keeps running what it has, and a harness does not start.
 pub fn compile(config: &Config) -> Result<Compiled, Vec<ConfigError>> {
-    compiled(config, false).map(|(compiled, _)| compiled)
+    let regexes = Regexes::within(MOST_REGEX_BYTES);
+    compiled(config, false, regexes).map(|(compiled, _)| compiled)
+}
+
+/// Checks a config as [`compile`] does, but for what its regular expressions take together,
+/// and keeps nothing of it: a pattern `sizes` knows is not compiled again.
+///
+/// # Errors
+///
+/// As [`compile`], but never [`Problem::RegexesTooLarge`].
+pub fn check(config: &Config, sizes: &mut PatternSizes) -> Result<(), Vec<ConfigError>> {
+    compiled(config, false, Regexes::checked(sizes)).map(|_| ())
 }
 
 /// Compiles a config as [`compile`] does, and keeps every listener's matches as well.
@@ -1619,12 +1654,16 @@ pub fn compile(config: &Config) -> Result<Compiled, Vec<ConfigError>> {
 ///
 /// As [`compile`].
 pub fn compile_with_matches(config: &Config) -> Result<(Compiled, Matches), Vec<ConfigError>> {
-    compiled(config, true)
+    compiled(config, true, Regexes::within(MOST_REGEX_BYTES))
 }
 
 /// Compiles a config; with `keep`, gives every listener's matches beside it, and otherwise
 /// no matches at all.
-fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<ConfigError>> {
+fn compiled(
+    config: &Config,
+    keep: bool,
+    mut regexes: Regexes<'_>,
+) -> Result<(Compiled, Matches), Vec<ConfigError>> {
     let mut errors = Vec::new();
 
     // A `BTreeMap` hands out its names in order, so positions are the same on every pod.
@@ -2147,7 +2186,6 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
     let api_keys = compile_api_keys(&config.api_keys, &mut errors, &mut clashes);
     let users = compile_users(&config.users, &mut errors, &mut clashes);
     let mut rules = Vec::new();
-    let mut regexes = Regexes::default();
     // The limits on some rule, by name.
     let mut placed: HashSet<String> = HashSet::new();
     let mut names = HashSet::new();
@@ -2215,7 +2253,9 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
                             }
                         }
                     }
-                    Err(problems) => {
+                    Err(mut problems) => {
+                        // Of the whole config, so said once, below.
+                        problems.retain(|problem| !problem.is_no_room());
                         errors.extend(problems.into_iter().map(|problem| place.problem(problem)));
                     }
                 }
@@ -2276,6 +2316,9 @@ fn compiled(config: &Config, keep: bool) -> Result<(Compiled, Matches), Vec<Conf
     let mut udp = udp_routes(config, &upstream_ids, &mut names, &mut errors);
     http_route_upstreams(config, &mut errors);
     tls_route_probes(config, &mut errors);
+    if regexes.is_full() {
+        errors.push(Place::of(Object::DataPlane).problem(Problem::RegexesTooLarge));
+    }
 
     if errors.is_empty() {
         let mut kept = BTreeMap::new();
@@ -3053,7 +3096,7 @@ fn route_match(
     hosts: &[HostClaim<()>],
     value: MatchId,
     slash: edgerush_router::EncodedSlash,
-    regexes: &mut Regexes,
+    regexes: &mut Regexes<'_>,
 ) -> Result<RouteMatch<MatchId>, Vec<Problem>> {
     let mut problems = Vec::new();
 
@@ -4358,6 +4401,12 @@ pub enum Problem {
     /// The path is not valid.
     #[error("path: {0}")]
     Path(PathPatternError),
+    /// The config's regular expressions are too large, all together.
+    #[error(
+        "the regular expressions take more than {} MiB once compiled, all together",
+        MOST_REGEX_BYTES >> 20
+    )]
+    RegexesTooLarge,
     /// The method is not an HTTP method in upper case.
     #[error("method `{0}` is not an HTTP method in upper case")]
     Method(String),
@@ -5340,6 +5389,45 @@ upstreams:
     /// and only such a rule may name one in its patterns, the prefix a rewrite replaces
     /// included, matched as spelt; a rule that says nothing refuses it, as one that says
     /// `refuse` (03 §11, review C8).
+    /// A route of one rule for each of `patterns`.
+    fn regex_routes(patterns: impl Iterator<Item = String>) -> Config {
+        let rules: String = patterns
+            .map(|pattern| {
+                format!(
+                    "      - {{ matches: [{{ path: {{ regex: '{pattern}' }} }}], forward: {{ backends: [{{ upstream: u, weight: 1 }}] }} }}\n"
+                )
+            })
+            .collect();
+        config(&rules_yaml(&rules))
+    }
+
+    #[test]
+    fn regexes_are_bounded_together_and_each_counted_once() {
+        // Near the most one may take, and a letter more told apart by.
+        let large = |n: usize| format!("/x{n}(?:/[a-z]{{1,50}}){{1,44}}");
+        let one = PatternSizes::default().bytes(&large(100)).unwrap();
+        assert!(one > 200 * 1024, "{one}");
+        let most = MOST_REGEX_BYTES / one;
+        // The same one, more often than there would be room for.
+        let same = regex_routes((0..2 * most).map(|_| large(100)));
+        assert!(compile(&same).is_ok());
+        let refused = |config: &Config| -> Vec<String> {
+            let errors = compile(config).err().unwrap_or_default();
+            errors.iter().map(ToString::to_string).collect()
+        };
+        assert_eq!(
+            refused(&regex_routes((100..100 + most - 1).map(large))),
+            Vec::<String>::new()
+        );
+        // Said once, not of each there was no room for.
+        let over = refused(&regex_routes((100..100 + most + 20).map(large)));
+        assert_eq!(over.len(), 1, "{over:?}");
+        assert!(
+            over[0].contains("take more than 32 MiB once compiled"),
+            "{over:?}"
+        );
+    }
+
     #[test]
     fn only_a_rule_that_keeps_encoded_slashes_may_name_one() {
         let compiled = compile(&config(
