@@ -100,7 +100,6 @@ httparse = "1.10"
 # may depend on these two.
 hyper = { version = "1.11", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1.20", features = ["tokio", "http1", "http2"] }
-# Unicode tables are left out: regex paths are matched against normalised, ASCII-only paths.
 # The config model derives these traits and knows no format; formats belong to whoever
 # reads or writes a file or a stream.
 serde = { version = "1.0", features = ["derive"] }
@@ -139,7 +138,11 @@ rustix ={ version = "1.1", default-features = false, features = ["std", "process
 # code as they run it, and `edgerush-allocator`, which has it hand back what a quiet process
 # freed.
 mimalloc = { version = "0.1.52", features = ["no_thp"] }
-regex = { version = "1.13", default-features = false, features = ["std", "perf"] }
+# The engine under the `regex` crate, used itself for what that hides: how large a compiled
+# pattern is, and what a thread matches with, which the router bounds (03 §4). The features
+# are the engines `regex` turns on with its "perf". Unicode tables are left out: regex paths
+# are matched against normalised, ASCII-only paths. Only the router may depend on it.
+regex-automata = { version = "0.4.19", default-features = false, features = ["std", "meta", "nfa-backtrack", "hybrid", "dfa-onepass", "perf-inline", "perf-literal"] }
 # Finding the line feeds of a head a vector at a time; regex brings it in already.
 memchr = "2.8"
 thiserror = "2.0"

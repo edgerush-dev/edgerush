@@ -323,3 +323,9 @@ pub(crate) fn nasty_path() -> impl Strategy<Value = String> {
         if absolute { format!("/{path}") } else { path }
     })
 }
+
+/// A regex of `text` and nothing else.
+pub(crate) fn escaped(text: &str) -> String {
+    let hex = |byte: u8| format!(r"\x{byte:02x}");
+    text.bytes().map(hex).collect()
+}

@@ -756,7 +756,7 @@ dependencies = [
  "iai-callgrind",
  "mimalloc",
  "proptest",
- "regex",
+ "regex-automata",
  "thiserror",
 ]
 

@@ -587,7 +587,7 @@ name = "edgerush-router"
 version = "0.0.0"
 dependencies = [
  "http",
- "regex",
+ "regex-automata",
  "thiserror",
 ]
 

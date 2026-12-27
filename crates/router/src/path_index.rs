@@ -217,7 +217,7 @@ impl<'a, T> Iterator for PathCandidates<'a, T> {
 mod tests {
     use super::*;
     use crate::reference::{self, PathKind as SpecKind};
-    use crate::strategies::{path_near, path_pattern_text};
+    use crate::strategies::{escaped, path_near, path_pattern_text};
     use proptest::prelude::*;
 
     /// An entry as the tests write it; its value is its position in the list.
@@ -384,12 +384,12 @@ mod tests {
     /// four kinds keep matching the same paths.
     fn spec() -> impl Strategy<Value = (Spec, String)> {
         (path_pattern_text(), 0..6).prop_map(|(path, shape)| {
-            let literal = ::regex::escape(path.strip_suffix('/').unwrap_or(&path));
+            let literal = escaped(path.strip_suffix('/').unwrap_or(&path));
             let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
             let spec = match shape {
                 0 => exact(&path),
                 1 => prefix(&path),
-                2 => regex(&::regex::escape(&path)),
+                2 => regex(&escaped(&path)),
                 3 => regex(&format!("{literal}(?:/.*)?")),
                 4 if !last.is_empty() => grpc_method(last),
                 _ => regex(&format!("{literal}/[^/]+")),

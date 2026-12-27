@@ -4,23 +4,43 @@
 //! The engine behind the contract is a detail of this module and appears nowhere in the
 //! crate's interface, so it can be replaced by anything that honours the contract.
 
-use regex::bytes::{Regex, RegexBuilder};
+use crate::hash::Keys;
+use regex_automata::Input;
+use regex_automata::meta::{BuildError, Cache, Config, Regex};
+use regex_automata::util::syntax;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The most memory one compiled regex may take. Far more than any sane pattern needs; a
 /// pattern that repeats large groups a large number of times is refused.
 const SIZE_LIMIT: usize = 256 * 1024;
 /// The most memory the engine may use to speed up matching one regex, per thread that
-/// matches it. Going without only makes matching slower, never wrong.
-const CACHE_LIMIT: usize = 512 * 1024;
+/// matches it. Ordinary patterns take under 30 KiB. Going without only makes matching
+/// slower, never wrong.
+const CACHE_LIMIT: usize = 64 * 1024;
+/// The most memory all the regexes a thread matches may take for matching, together, but
+/// for the last to grow: over a hundred ordinary ones. Past it all of it is given up, and
+/// each regex takes what it needs again as it is next matched.
+const MOST_CACHED: usize = 4 * 1024 * 1024;
 
 /// A compiled regular expression that matches whole values only: `/users/\d+` matches
 /// `/users/42` but not `/users/42/edit`; whoever wants less writes `.*`. Case-sensitive
-/// unless the pattern says otherwise (`(?i)`). A clone is the same one, what it has warmed up
-/// included: a `Regex`'s own clone warms up again for itself.
+/// unless the pattern says otherwise (`(?i)`). A clone is the same one.
 #[derive(Debug, Clone)]
-pub(crate) struct WholeRegex(Arc<Regex>);
+pub(crate) struct WholeRegex(Arc<Compiled>);
+
+#[derive(Debug)]
+struct Compiled {
+    regex: Regex,
+    /// The pattern as it was written, which the engine does not keep.
+    pattern: Box<str>,
+    /// This one's alone in the process, for a thread to know its cache by: a cache is of
+    /// use to the regex it was made for and no other.
+    id: u64,
+}
 
 impl WholeRegex {
     /// Compiles `pattern`. No look-around and no backreferences, which is what makes
@@ -28,29 +48,93 @@ impl WholeRegex {
     /// `\d` and `\w` are the ASCII classes. The pattern itself has to be ASCII: the values
     /// it is matched against are (normalised paths) or should be (header values).
     pub(crate) fn new(pattern: &str) -> Result<Self, RegexError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         if !pattern.is_ascii() {
             return Err(RegexError::NotAscii);
         }
-        // On its own first: a pattern such as `a)|(b` must not be able to close the group
-        // that holds it to the whole value, and syntax errors should quote the user's text.
-        compile(pattern)?;
-        compile(&format!("^(?:{pattern})$")).map(|regex| Self(Arc::new(regex)))
+        // Bytes, not text: a header's value need not be UTF-8.
+        let syntax = syntax::Config::new().unicode(false).utf8(false);
+        // Read on its own first: a pattern such as `a)|(b` must not be able to close the
+        // group that holds it to the whole value, and syntax errors should quote the user's
+        // text.
+        syntax::parse_with(pattern, &syntax)
+            .map_err(|error| RegexError::Syntax(error.to_string()))?;
+        let config = Config::new()
+            .utf8_empty(false)
+            .nfa_size_limit(Some(SIZE_LIMIT))
+            .hybrid_cache_capacity(CACHE_LIMIT);
+        let regex = Regex::builder()
+            .configure(config)
+            .syntax(syntax)
+            .build(&format!("^(?:{pattern})$"))
+            .map_err(|error| refused(&error))?;
+        Ok(Self(Arc::new(Compiled {
+            regex,
+            pattern: pattern.into(),
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+        })))
     }
 
     /// Whether the whole of `value` matches. Never allocates once the engine has warmed
-    /// up for this regex on this thread.
+    /// up for this regex on this thread, until the thread's regexes together have taken
+    /// [`MOST_CACHED`].
     pub(crate) fn is_match(&self, value: &[u8]) -> bool {
-        self.0.is_match(value)
+        thread_local! {
+            static CACHES: RefCell<Caches> = RefCell::default();
+        }
+        CACHES.with_borrow_mut(|caches| caches.is_match(&self.0, value))
     }
 
-    /// The pattern as it was written. Read back from the compiled form rather than kept
-    /// beside it: only `explain` asks.
+    /// The pattern as it was written.
     pub(crate) fn as_str(&self) -> &str {
-        let compiled = self.0.as_str();
-        compiled
-            .strip_prefix("^(?:")
-            .and_then(|pattern| pattern.strip_suffix(")$"))
-            .unwrap_or(compiled)
+        &self.0.pattern
+    }
+}
+
+/// Why the engine would not compile a pattern that reads.
+fn refused(error: &BuildError) -> RegexError {
+    match (error.size_limit(), error.syntax_error()) {
+        (Some(_), _) => RegexError::TooLarge,
+        (None, Some(error)) => RegexError::Syntax(error.to_string()),
+        (None, None) => RegexError::Syntax(error.to_string()),
+    }
+}
+
+/// What one thread's regexes match with. The engine would keep as much for each regex and
+/// thread, however many the config has; here a thread's share one bound, so that what a
+/// config's patterns make a data plane hold does not grow with their number.
+#[derive(Default)]
+struct Caches {
+    /// By [`Compiled::id`]. Those of regexes since dropped go with the rest.
+    of: HashMap<u64, Box<Held>, BuildHasherDefault<Keys>>,
+    /// What they take together.
+    bytes: usize,
+}
+
+struct Held {
+    cache: Cache,
+    /// What it took when it was last used.
+    bytes: usize,
+}
+
+impl Caches {
+    fn is_match(&mut self, compiled: &Compiled, value: &[u8]) -> bool {
+        let held = self.of.entry(compiled.id).or_insert_with(|| {
+            Box::new(Held {
+                cache: compiled.regex.create_cache(),
+                bytes: 0,
+            })
+        });
+        let matched = compiled
+            .regex
+            .is_match_with(&mut held.cache, &Input::new(value));
+        let bytes = size_of::<Held>() + held.cache.memory_usage();
+        self.bytes = self.bytes - held.bytes + bytes;
+        held.bytes = bytes;
+        if self.bytes > MOST_CACHED {
+            *self = Self::default();
+        }
+        matched
     }
 }
 
@@ -70,18 +154,6 @@ impl Regexes {
         self.0.insert(pattern.into(), compiled.clone());
         compiled
     }
-}
-
-fn compile(pattern: &str) -> Result<Regex, RegexError> {
-    RegexBuilder::new(pattern)
-        .unicode(false)
-        .size_limit(SIZE_LIMIT)
-        .dfa_size_limit(CACHE_LIMIT)
-        .build()
-        .map_err(|error| match error {
-            regex::Error::CompiledTooBig(_) => RegexError::TooLarge,
-            other => RegexError::Syntax(other.to_string()),
-        })
 }
 
 /// Why a regular expression was rejected.
@@ -159,6 +231,59 @@ mod tests {
         let refused = regexes.get("(").err();
         assert!(matches!(refused, Some(RegexError::Syntax(_))));
         assert_eq!(regexes.get("(").err(), refused);
+    }
+
+    /// A pattern whose every match fills what one regex may take for it.
+    fn hungry(n: usize) -> WholeRegex {
+        regex(&format!("/[ab]*a[ab]{{16}}x{n}"))
+    }
+
+    fn a_thousand_letters() -> Vec<u8> {
+        let mut state = 9_u64;
+        let mut letter = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            if state >> 40 & 1 == 0 { b'a' } else { b'b' }
+        };
+        std::iter::once(b'/')
+            .chain(std::iter::repeat_with(&mut letter).take(1_000))
+            .collect()
+    }
+
+    #[test]
+    fn what_a_thread_takes_to_match_is_bounded_however_many_the_regexes() {
+        let value = a_thousand_letters();
+        let mut caches = Caches::default();
+        let mut most = 0;
+        for n in 0..200 {
+            assert!(!caches.is_match(&hungry(n).0, &value));
+            let held: usize = caches.of.values().map(|held| held.bytes).sum();
+            assert_eq!(caches.bytes, held);
+            most = most.max(held);
+        }
+        assert!(most <= MOST_CACHED, "{most} bytes");
+        // They would have taken several times as much, had each kept its own.
+        assert!(most > MOST_CACHED / 2, "{most} bytes");
+    }
+
+    #[test]
+    fn regexes_answer_the_same_however_their_caches_come_and_go() {
+        let users = regex(r"/users/\d+");
+        let either = regex("/a|/ab");
+        let value = a_thousand_letters();
+        let mut caches = Caches::default();
+        let mut given_up = 0;
+        for n in 0..200 {
+            let before = caches.of.len();
+            caches.is_match(&hungry(n).0, &value);
+            given_up += usize::from(caches.of.len() < before);
+            assert!(caches.is_match(&users.0, b"/users/42"));
+            assert!(!caches.is_match(&users.0, b"/users/42/edit"));
+            assert!(caches.is_match(&either.0, b"/ab"));
+            assert!(!caches.is_match(&either.0, b"/users/42"));
+        }
+        assert!(given_up > 1, "given up {given_up} times");
     }
 
     #[test]

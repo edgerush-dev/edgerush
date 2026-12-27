@@ -273,7 +273,9 @@ pub enum PathPatternError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::strategies::{host_label, nasty_path, path_near, path_pattern_text, valid_label};
+    use crate::strategies::{
+        escaped, host_label, nasty_path, path_near, path_pattern_text, valid_label,
+    };
     use crate::{normalise_path, reference};
     use proptest::prelude::*;
 
@@ -620,8 +622,8 @@ mod tests {
             (text, _, path) in case()
         ) {
             // Whole-path matching, checked against the two kinds that define it by hand.
-            let literal = ::regex::escape(text.strip_suffix('/').unwrap_or(&text));
-            let as_exact = regex(&::regex::escape(&text));
+            let literal = escaped(text.strip_suffix('/').unwrap_or(&text));
+            let as_exact = regex(&escaped(&text));
             let as_prefix = regex(&format!("{literal}(?:/.*)?"));
             prop_assert_eq!(as_exact.matches(&path), exact(&text).matches(&path));
             prop_assert_eq!(as_prefix.matches(&path), prefix(&text).matches(&path));
@@ -632,7 +634,7 @@ mod tests {
             (name, path) in grpc_case()
         ) {
             let pattern = grpc_method(&name);
-            let as_regex = regex(&format!("/[^/]+/{}", ::regex::escape(pattern.as_str())));
+            let as_regex = regex(&format!("/[^/]+/{}", escaped(pattern.as_str())));
             prop_assert_eq!(pattern.matches(&path), as_regex.matches(&path));
             prop_assert_eq!(
                 pattern.matches(&path),
