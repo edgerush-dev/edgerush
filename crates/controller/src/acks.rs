@@ -36,9 +36,13 @@ pub struct Pod {
 /// runs them: a pod may take one, and say so, after later ones are offered.
 const KEPT: usize = 8;
 
-/// The most bytes kept of each reason a pod gives, and of each listener's name: what a pod
-/// says is its own to write, and is kept for as long as its stream lasts.
+/// The most bytes kept of each reason a pod gives: what a pod says is its own to write, and
+/// is kept for as long as its stream lasts.
 const MOST_REASON: usize = 1024;
+
+/// The most bytes of a listener's name, which the control plane gives it, a port's at the
+/// longest (`port-65535-udp`): one longer is no listener of a config offered.
+const MOST_NAME: usize = 14;
 
 /// The most bytes of reasons a report holds, shared among them all, so that however many
 /// pods refuse a config at once the report is one the API server takes: a ConfigMap holds
@@ -102,7 +106,7 @@ impl Runs {
 
     /// `pod` says it runs `running`, serving none of it of `unserved` (by listener, with
     /// why), and refused `refused` (the version, and why), if it did. Kept as `kept` has
-    /// it, and of no more listeners than a config has.
+    /// it, and of no more listeners than a config has nor of a name none has.
     pub fn reported(
         &mut self,
         pod: IpAddr,
@@ -117,6 +121,7 @@ impl Runs {
                 refused: refused.map(|(version, why)| (version.to_owned(), kept(why))),
                 unserved: unserved
                     .iter()
+                    .filter(|(listener, _)| listener.len() <= MOST_NAME)
                     .take(MOST_LISTENERS)
                     .map(|(listener, why)| (kept(listener), kept(why)))
                     .collect(),
@@ -365,6 +370,38 @@ mod tests {
             read.values()
                 .all(|pod| pod.refused.as_ref().unwrap().starts_with("\"\n"))
         );
+    }
+
+    /// What a pod says it does not serve is kept of listeners a config can have, whose names
+    /// the control plane gives them: a pod that says others, however long, makes no report
+    /// longer for it.
+    #[test]
+    fn a_listener_no_config_has_is_not_kept() {
+        let reporter = Reporter {
+            namespace: "edge".to_owned(),
+            lease: "control".to_owned(),
+            pod: "one".to_owned(),
+            uid: "5e1f".to_owned(),
+        };
+        let mut runs = Runs::default();
+        runs.offered(None, "a-1", Some(3));
+        let long = "\"".repeat(2000);
+        for n in 0..200 {
+            let mut unserved: BTreeMap<String, String> = (0..1000)
+                .map(|at| (format!("{at:03}{long}"), long.clone()))
+                .collect();
+            unserved.insert("port-65535-udp".to_owned(), "in use".to_owned());
+            runs.reported(pod(n), Some("a-1"), None, unserved);
+        }
+        let pods = runs.pods();
+        assert_eq!(pods.len(), 200);
+        for said in pods.values() {
+            let kept: Vec<&str> = said.unserved.keys().map(String::as_str).collect();
+            assert_eq!(kept, ["port-65535-udp"]);
+        }
+        let report = reporter.report(&pods).unwrap();
+        let bytes = report.data.as_ref().unwrap()["pods.json"].len();
+        assert!(bytes < 1 << 20, "{bytes} bytes");
     }
 
     #[test]
