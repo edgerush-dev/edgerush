@@ -208,18 +208,12 @@ impl Hiding {
             Some((place, query)) => (place, Some(query)),
             None => (rest, None),
         };
-        // An authority follows `//`, first or after a scheme, and ends with the next slash.
-        // A backslash is taken for a slash, as browsers take it.
-        let slash = |byte: &u8| matches!(byte, b'/' | b'\\');
-        let bytes = place.as_bytes();
-        let authority = bytes
-            .windows(2)
-            .position(|two| two.iter().all(slash))
-            .map_or(0, |at| at + 2);
-        let end = bytes
-            .iter()
+        // An authority ends with the next slash.
+        let authority = authority(place.as_bytes());
+        let end = place
+            .bytes()
             .skip(authority)
-            .position(slash)
+            .position(is_slash)
             .map_or(place.len(), |at| authority + at);
         // Every cut is beside an ASCII byte, so each piece is there.
         let piece = |from: usize, to: usize| place.get(from..to).unwrap_or_default();
@@ -246,7 +240,8 @@ impl Hiding {
     }
 
     /// Appends `?` and `query`, its parameters' names with their values hidden. A parameter
-    /// with no `=` is all value: a token is sent so.
+    /// with no `=`, or with nothing else after it, is all value: a token is sent so, and
+    /// base64 ends one in `=`. An empty parameter looks the same, and its name is hidden too.
     fn query(&self, out: &mut String, query: &str) {
         out.push('?');
         let mut rest = query;
@@ -254,17 +249,16 @@ impl Hiding {
             let end = rest.find(['&', ';']).unwrap_or(rest.len());
             let (parameter, after) = rest.split_at(end);
             match parameter.split_once('=') {
-                Some((name, value)) => {
+                Some((name, _)) if self.query.iter().any(|shown| shown == name) => {
+                    out.push_str(parameter);
+                }
+                Some((name, value)) if value.bytes().any(|byte| byte != b'=') => {
                     out.push_str(name);
                     out.push('=');
-                    if self.query.iter().any(|shown| shown == name) {
-                        out.push_str(value);
-                    } else if !value.is_empty() {
-                        hidden(out, value.len());
-                    }
+                    hidden(out, value.len());
                 }
-                None if parameter.is_empty() => {}
-                None => hidden(out, parameter.len()),
+                _ if parameter.is_empty() => {}
+                _ => hidden(out, parameter.len()),
             }
             let mut after = after.chars();
             let Some(separator) = after.next() else {
@@ -274,6 +268,41 @@ impl Hiding {
             rest = after.as_str();
         }
     }
+}
+
+/// Whether `byte` is a slash as browsers read one.
+fn is_slash(byte: u8) -> bool {
+    matches!(byte, b'/' | b'\\')
+}
+
+/// Where the authority of the URL `place`, up to its query, begins: after its first two
+/// slashes together, or after any that a scheme's `:` is before, and after all that follow
+/// those, as browsers read it (WHATWG URL §4.4), who pass over tabs and line ends too. With
+/// no such slashes, its first segment, in case it is one.
+fn authority(place: &[u8]) -> usize {
+    let passed = |byte: u8| matches!(byte, b'\t' | b'\n' | b'\r');
+    let mut at = 0;
+    // What was before the slashes, but for what is passed over.
+    let mut before = None;
+    let mut first = true;
+    while let Some(&byte) = place.get(at) {
+        if !is_slash(byte) {
+            before = if passed(byte) { before } else { Some(byte) };
+            at += 1;
+            continue;
+        }
+        let run = place
+            .iter()
+            .skip(at)
+            .take_while(|&&byte| is_slash(byte) || passed(byte));
+        let slashes = run.clone().filter(|&&byte| is_slash(byte)).count();
+        let end = at + run.count();
+        if slashes > 1 || (std::mem::take(&mut first) && before == Some(b':')) {
+            return end;
+        }
+        at = end;
+    }
+    0
 }
 
 fn hidden_bytes(out: &mut Vec<u8>, bytes: usize) {
@@ -439,7 +468,7 @@ mod tests {
                 "/files/7?page=<hidden, 1 byte>&sig=<hidden, 4 bytes>",
             ),
             ("/a?eyJhbGci", "/a?<hidden, 8 bytes>"),
-            ("/a?b=&&c", "/a?b=&&<hidden, 1 byte>"),
+            ("/a?b=1&&c", "/a?b=<hidden, 1 byte>&&<hidden, 1 byte>"),
             ("/a?b=c=d", "/a?b=<hidden, 3 bytes>"),
             (
                 "/a?b=1;sig=22",
@@ -453,6 +482,52 @@ mod tests {
             asking(&[], &["page"]).target("/files?page=2;sig=9f&pages=3&Page=4"),
             "/files?page=2;sig=<hidden, 2 bytes>&pages=<hidden, 1 byte>&Page=<hidden, 1 byte>"
         );
+    }
+
+    /// A token sent alone may end in `=`, as base64 pads it: what is before is then the
+    /// token, not a name. An empty parameter looks the same, and is hidden with it.
+    #[test]
+    fn a_token_that_ends_in_padding_is_not_taken_for_a_name() {
+        let none = Hiding::default();
+        for (target, meant) in [
+            ("/a?c2VjcmV0dG9rZW4=", "/a?<hidden, 16 bytes>"),
+            ("/a?c2VjcmV0dG9rZQ==", "/a?<hidden, 16 bytes>"),
+            (
+                "/a?b=1&dG9rZQ==;c=2",
+                "/a?b=<hidden, 1 byte>&<hidden, 8 bytes>;c=<hidden, 1 byte>",
+            ),
+            ("/a?q=", "/a?<hidden, 2 bytes>"),
+        ] {
+            assert_eq!(none.target(target), meant, "{target}");
+        }
+        // One asked for by name is known to be one.
+        assert_eq!(
+            asking(&[], &["q"]).target("/a?q=&r="),
+            "/a?q=&<hidden, 2 bytes>"
+        );
+    }
+
+    /// A browser reads any number of slashes after a scheme, or two and more alone, as the
+    /// two before an authority, and passes over tabs: so a password is found behind them.
+    #[test]
+    fn a_urls_user_is_hidden_however_many_slashes_are_before_it() {
+        let none = Hiding::default();
+        for (before, after) in [
+            ("https:/", "/x"),
+            ("https:///", "/x"),
+            ("https:\\", "\\x"),
+            ("https:/\\/", ""),
+            ("https:/\t/", "/x"),
+            ("///", "/x"),
+            ("/\\/", "/x"),
+        ] {
+            let url = format!("{before}ann:secret@a.example{after}");
+            let meant = format!("{before}<hidden, 10 bytes>@a.example{after}");
+            assert_eq!(none.url(&url), meant, "{url:?}");
+        }
+        for path in ["/a/b@c", "a/b@c", "https:/a.example/b@c"] {
+            assert_eq!(none.url(path), path);
+        }
     }
 
     #[test]
@@ -522,6 +597,26 @@ mod tests {
             let target = hiding.target(&format!("{path}?{query}"));
             prop_assert!(!target.contains("S3CR3T"), "{target}");
             let url = hiding.url(&format!("https://S3CR3T@a.example{path}?{query}#{query}"));
+            prop_assert!(!url.contains("S3CR3T"), "{url}");
+        }
+
+        #[test]
+        fn no_padded_token_is_written(
+            before in "([a-z]{1,3}=[a-z0-9]{0,4}[&;]){0,3}",
+            padding in "={0,3}",
+            after in "([&;][a-z]{0,3}=?[a-z0-9]{0,4}){0,3}",
+        ) {
+            let target = Hiding::default().target(&format!("/a?{before}S3CR3T{padding}{after}"));
+            prop_assert!(!target.contains("S3CR3T"), "{target}");
+        }
+
+        #[test]
+        fn no_urls_user_is_written(
+            scheme in "[a-z]{1,5}:|",
+            slashes in "[/\\\\\t]{0,2}[/\\\\]{2}[/\\\\\t]{0,2}",
+            path in "/[a-z/@]{0,8}|",
+        ) {
+            let url = Hiding::default().url(&format!("{scheme}{slashes}S3CR3T@a.example{path}"));
             prop_assert!(!url.contains("S3CR3T"), "{url}");
         }
 
