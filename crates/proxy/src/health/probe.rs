@@ -47,7 +47,7 @@ pub(crate) enum Probed {
 /// What a probe of `destination` by `check` came to: within its timeout, connection and all.
 pub(crate) async fn probed(destination: &ReuseIdentity, check: &HealthCheck) -> Probed {
     let timeout = Duration::from_secs(check.timeout_seconds);
-    tokio::time::timeout(timeout, probe(destination, &check.probe))
+    tokio::time::timeout(timeout, probe(destination, check))
         .await
         .unwrap_or(Probed::Failed)
 }
@@ -58,34 +58,51 @@ pub(crate) async fn passes(destination: &ReuseIdentity, check: &HealthCheck) -> 
     probed(destination, check).await == Probed::Passed
 }
 
-async fn probe(destination: &ReuseIdentity, probe: &Probe) -> Probed {
+async fn probe(destination: &ReuseIdentity, check: &HealthCheck) -> Probed {
     let whose = |unconnected: Unconnected| match unconnected {
         Unconnected::Short(_) | Unconnected::Refused => Probed::Unknown,
         Unconnected::NoPort(_) | Unconnected::Endpoint(_) => Probed::Failed,
     };
+    let mut address = destination.address();
+    if let Some(port) = check.port {
+        address.set_port(port.get());
+    }
+    let to = To {
+        address,
+        traffic: check.port.is_none().then_some(destination),
+    };
     // Connecting is all a plain TCP probe asks, and the backend need never see it.
-    if *probe == Probe::Tcp && destination.secure().is_none() {
-        return connect_unseen(destination.address())
+    if check.probe == Probe::Tcp && to.traffic.is_none_or(|of| of.secure().is_none()) {
+        return connect_unseen(address)
             .await
             .map_or_else(whose, |()| Probed::Passed);
     }
-    let socket = match dial::connect(destination.address()).await {
+    let socket = match dial::connect(address).await {
         Ok(socket) => socket,
         Err(unconnected) => return whose(unconnected),
     };
-    match over(socket, destination, probe).await {
+    match over(socket, &to, &check.probe).await {
         Some(true) => Probed::Passed,
         Some(false) | None => Probed::Failed,
     }
 }
 
-/// The probe made over `socket`, connected to `destination`: whether it passed, or nothing
-/// where it could not be made.
-async fn over(mut socket: TcpStream, destination: &ReuseIdentity, probe: &Probe) -> Option<bool> {
+/// Where a probe goes.
+struct To<'a> {
+    address: SocketAddr,
+    /// The endpoint, where the probe goes to the port its traffic does, and is spoken as that
+    /// is: its TLS, its protocol and its PROXY header. None on a port of the check's own,
+    /// which is spoken to in the clear, in HTTP/1.1 where it is HTTP.
+    traffic: Option<&'a ReuseIdentity>,
+}
+
+/// The probe made over `socket`, connected as `to` says: whether it passed, or nothing where
+/// it could not be made.
+async fn over(mut socket: TcpStream, to: &To<'_>, probe: &Probe) -> Option<bool> {
     let _unset = socket.set_nodelay(true);
     // A backend that asks for a PROXY header is told the probe is the gateway's own
     // connection: v2's LOCAL, or a v1 line of its own two ends (20 §4).
-    if let Some(version) = destination.proxy_protocol() {
+    if let Some(version) = to.traffic.and_then(ReuseIdentity::proxy_protocol) {
         let (ours, theirs) = (socket.local_addr().ok()?, socket.peer_addr().ok()?);
         let header = proxy_protocol::own(version, ours, theirs);
         socket.write_all(header.as_bytes()).await.ok()?;
@@ -95,9 +112,10 @@ async fn over(mut socket: TcpStream, destination: &ReuseIdentity, probe: &Probe)
     // to hear of a reset at every probe.
     let socket = Counted::uncounted(socket);
     socket.closes_in_order(true);
-    let (socket, authority) = match destination.secure() {
-        None => (Socket::Plain(socket), destination.address().to_string()),
-        Some(secure) => (
+    let secured = to.traffic.and_then(|of| Some((of, of.secure()?)));
+    let (socket, authority) = match secured {
+        None => (Socket::Plain(socket), to.address.to_string()),
+        Some((destination, secure)) => (
             Socket::Secured(Gathered::new(
                 secure.probe(socket, destination.tickets()).await.ok()?,
             )),
@@ -105,14 +123,18 @@ async fn over(mut socket: TcpStream, destination: &ReuseIdentity, probe: &Probe)
         ),
     };
     // As a request's own: `https` exactly when the probe is secured.
-    let scheme = destination.scheme();
-    Some(match (probe, destination.protocol()) {
+    let scheme = to.traffic.map_or(Scheme::HTTP, ReuseIdentity::scheme);
+    let protocol = to
+        .traffic
+        .map_or(UpstreamProtocol::Http1, ReuseIdentity::protocol);
+    Some(match (probe, protocol) {
         // The handshake, as traffic's would be, was all it asked.
         (Probe::Tcp, _) => {
             drop(socket);
             true
         }
-        // An upstream spoken to over UDP has no probe: its config is refused.
+        // An upstream spoken to over UDP is probed on a port of its own alone: its config
+        // is refused otherwise.
         (Probe::Http { path }, UpstreamProtocol::Http1 | UpstreamProtocol::Udp) => {
             http1(socket, path, &authority).await?
         }

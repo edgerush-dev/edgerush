@@ -1149,6 +1149,16 @@
           "maximum": 359996400,
           "minimum": 1
         },
+        "port": {
+          "description": "The port of each endpoint its probes go to, at its own address, in place of the one\nits traffic does; none is the traffic's. A probe of a port of its own is in the clear,\nwhatever `tls` the upstream has, a `GET` in HTTP/1.1, and has no PROXY protocol header\nahead of it. It may be stated for an upstream of any route: what it finds is of the\nendpoint, not of how its traffic is spoken.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1
+        },
         "probe": {
           "description": "What a probe asks.",
           "$ref": "#/$defs/Probe"
@@ -1713,16 +1723,16 @@
       "description": "What a health check asks an endpoint.",
       "oneOf": [
         {
-          "description": "`GET` this path, in the upstream's protocol: a 2xx answer passes. Not for an upstream\nof TLS routes, whose endpoints speak TLS to the client, not to the data plane.",
+          "description": "`GET` this path, in the upstream's protocol: a 2xx answer passes. Not for an upstream\nof TLS routes, whose endpoints speak TLS to the client, not to the data plane, but on\na `port` of its own.",
           "type": "object",
           "properties": {
             "http": {
               "type": "object",
               "properties": {
                 "path": {
-                  "description": "The path asked for.",
+                  "description": "The path asked for, and its query, if any: visible ASCII, no `#`.",
                   "type": "string",
-                  "pattern": "^/"
+                  "pattern": "^/[!-\"$-~]*$"
                 }
               },
               "required": [
@@ -1736,7 +1746,7 @@
           ]
         },
         {
-          "description": "gRPC's `grpc.health.v1.Health/Check` for this service (empty for the server as a\nwhole): `SERVING` passes, anything else fails. For an upstream spoken to in HTTP/2.",
+          "description": "gRPC's `grpc.health.v1.Health/Check` for this service (empty for the server as a\nwhole): `SERVING` passes, anything else fails. For an upstream spoken to in HTTP/2, or\non a `port` of its own.",
           "type": "object",
           "properties": {
             "grpc": {

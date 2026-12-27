@@ -189,6 +189,7 @@ pub(super) fn every_second_by(probe: edgerush_config::Probe) -> edgerush_config:
         timeout_seconds: 1,
         healthy_threshold: 1,
         unhealthy_threshold: 1,
+        port: None,
         probe,
     }
 }

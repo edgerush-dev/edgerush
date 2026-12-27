@@ -400,6 +400,14 @@ async fn a_grpc_health_check_passes_only_serving() {
             until_serving(&worker, "0").await;
             state.set(1);
             until_serving(&worker, "1").await;
+            // On a port of its own, of an upstream not spoken to in HTTP/2.
+            let elsewhere = everything_config(mute().await);
+            let ask = || edgerush_config::Probe::Grpc {
+                service: String::new(),
+            };
+            assert!(probed_at(upstream.port(), elsewhere.clone(), ask()).await);
+            state.set(2);
+            assert!(!probed_at(upstream.port(), elsewhere, ask()).await);
         })
         .await;
 }
@@ -525,6 +533,100 @@ async fn a_tcp_probe_passes_what_it_can_connect_to() {
         .await;
 }
 
+/// Whether the one endpoint of `config`'s upstream `up` passes `probe` sent to `port` in place
+/// of its traffic's.
+async fn probed_at(port: u16, mut config: Config, probe: edgerush_config::Probe) -> bool {
+    config.upstreams.get_mut("up").unwrap().health_check = Some(edgerush_config::HealthCheck {
+        port: std::num::NonZeroU16::new(port),
+        ..every_second_by(probe)
+    });
+    let proxy = Proxy::new(compile(&config).unwrap(), NonZeroUsize::MIN).unwrap();
+    let destination = proxy.checked().next().unwrap();
+    let check = destination.health_check().unwrap();
+    crate::health::probe::passes(&destination, check).await
+}
+
+/// A probe sent to a port of its own goes there, whatever its endpoint's traffic port does,
+/// and is judged by what is there alone.
+#[tokio::test]
+async fn a_probe_goes_to_the_port_it_is_given() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let well = answering(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+            let ill = answering(b"HTTP/1.1 503 Busy\r\ncontent-length: 0\r\n\r\n").await;
+            let (_held, gone) = refusing();
+            let tcp = edgerush_config::Probe::Tcp;
+            for traffic in [gone, mute().await] {
+                assert!(probed_at(well.port(), everything_config(traffic), healthz()).await);
+                assert!(probed_at(well.port(), everything_config(traffic), tcp.clone()).await);
+            }
+            assert!(!probed_at(ill.port(), everything_config(well), healthz()).await);
+            assert!(!probed_at(gone.port(), everything_config(well), healthz()).await);
+            assert!(!probed_at(gone.port(), everything_config(well), tcp).await);
+        })
+        .await;
+}
+
+/// A probe sent to a port of its own is spoken in the clear and in HTTP/1.1, whatever its
+/// upstream's traffic is: over TLS, in HTTP/2, after a PROXY header or over UDP. Its first
+/// bytes are the request's, whose `Host` is the address asked.
+#[tokio::test]
+async fn a_probe_on_a_port_of_its_own_is_plain_whatever_the_traffic_is() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let health = socket.local_addr().unwrap();
+            let heard = Rc::new(RefCell::new(Vec::new()));
+            let hearing = Rc::clone(&heard);
+            tokio::task::spawn_local(async move {
+                while let Ok((mut stream, _)) = socket.accept().await {
+                    let (mut came, mut chunk) = (Vec::new(), [0; 512]);
+                    while !came.windows(4).any(|four| four == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => came.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                    hearing.borrow_mut().push(came);
+                    let _written = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                        .await;
+                }
+            });
+            let traffic = mute().await;
+            let certificate = crate::tls::testing::certificate(&["backend.test"]);
+            let mut secured = everything_config(traffic);
+            secured.upstreams.get_mut("up").unwrap().tls =
+                Some(trusting("backend.test", &certificate));
+            let mut multiplexed = everything_config(traffic);
+            multiplexed.upstreams.get_mut("up").unwrap().protocol = UpstreamProtocol::Http2;
+            let headed: Config =
+                serde_saphyr::from_str(&sending(&tcp_to(traffic, ""), "v2")).unwrap();
+            let datagrams: Config = serde_saphyr::from_str(&format!(
+                "listeners: {{}}\nroutes: []\nupstreams: {{ up: {{ load_balancer: p2c, \
+                 protocol: udp, endpoints: {{ listed: [\"{traffic}\"] }} }} }}\n"
+            ))
+            .unwrap();
+            for (kind, config) in [
+                ("TLS", secured),
+                ("HTTP/2", multiplexed),
+                ("PROXY", headed),
+                ("UDP", datagrams),
+            ] {
+                assert!(probed_at(health.port(), config, healthz()).await, "{kind}");
+                let came = String::from_utf8(heard.borrow_mut().pop().unwrap()).unwrap();
+                assert!(
+                    came.starts_with(&format!("GET /healthz HTTP/1.1\r\nhost: {health}\r\n")),
+                    "{kind}: {came}"
+                );
+            }
+        })
+        .await;
+}
+
 /// On an upstream reached over TLS, a TCP probe passes once the handshake does, as
 /// traffic's would: not against a certificate nobody trusted vouches for, nor an
 /// endpoint that takes the connection and never answers the handshake.
@@ -561,7 +663,8 @@ async fn a_tcp_probe_of_a_tls_upstream_needs_the_handshake() {
 
 /// A plain TCP probe that a backend does see reaches it as a reset, never as a
 /// connection that opens and closes having said nothing; on Linux, as a rule, the
-/// backend never sees it at all (20 §5). The set-aside reconnect closes the same way.
+/// backend never sees it at all (20 §5). The set-aside reconnect closes the same way, and
+/// so does a probe of a port of its own.
 #[tokio::test]
 async fn a_plain_tcp_probe_is_reset_if_it_is_seen() {
     use tokio::io::AsyncReadExt;
@@ -570,11 +673,19 @@ async fn a_plain_tcp_probe_is_reset_if_it_is_seen() {
         .run_until(async {
             let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let backend = socket.local_addr().unwrap();
-            for probe in 0..2 {
+            // One of a port of its own is plain though its upstream's traffic is over TLS.
+            let certificate = crate::tls::testing::certificate(&["backend.test"]);
+            let mut secured = everything_config(mute().await);
+            secured.upstreams.get_mut("up").unwrap().tls =
+                Some(trusting("backend.test", &certificate));
+            for probe in 0..3 {
+                let tcp = edgerush_config::Probe::Tcp;
                 if probe == 0 {
-                    assert!(probed(everything_config(backend), edgerush_config::Probe::Tcp).await);
-                } else {
+                    assert!(probed(everything_config(backend), tcp).await);
+                } else if probe == 1 {
                     crate::health::probe::connect_unseen(backend).await.unwrap();
+                } else {
+                    assert!(probed_at(backend.port(), secured.clone(), tcp).await);
                 }
                 // Seen or not: a backend that accepts it finds it reset.
                 if let Ok(accepted) =

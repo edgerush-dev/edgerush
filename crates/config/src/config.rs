@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 
 /// A data plane's configuration. Filters are to come.
@@ -936,6 +936,13 @@ pub struct HealthCheck {
     /// Failures in a row that make a healthy endpoint unhealthy.
     #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
     pub unhealthy_threshold: u32,
+    /// The port of each endpoint its probes go to, at its own address, in place of the one
+    /// its traffic does; none is the traffic's. A probe of a port of its own is in the clear,
+    /// whatever `tls` the upstream has, a `GET` in HTTP/1.1, and has no PROXY protocol header
+    /// ahead of it. It may be stated for an upstream of any route: what it finds is of the
+    /// endpoint, not of how its traffic is spoken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<NonZeroU16>,
     /// What a probe asks.
     pub probe: Probe,
 }
@@ -946,14 +953,16 @@ pub struct HealthCheck {
 #[serde(rename_all = "snake_case")]
 pub enum Probe {
     /// `GET` this path, in the upstream's protocol: a 2xx answer passes. Not for an upstream
-    /// of TLS routes, whose endpoints speak TLS to the client, not to the data plane.
+    /// of TLS routes, whose endpoints speak TLS to the client, not to the data plane, but on
+    /// a `port` of its own.
     Http {
-        /// The path asked for.
-        #[cfg_attr(feature = "schema", schemars(regex(pattern = "^/")))]
+        /// The path asked for, and its query, if any: visible ASCII, no `#`.
+        #[cfg_attr(feature = "schema", schemars(regex(pattern = "^/[!-\"$-~]*$")))]
         path: String,
     },
     /// gRPC's `grpc.health.v1.Health/Check` for this service (empty for the server as a
-    /// whole): `SERVING` passes, anything else fails. For an upstream spoken to in HTTP/2.
+    /// whole): `SERVING` passes, anything else fails. For an upstream spoken to in HTTP/2, or
+    /// on a `port` of its own.
     Grpc {
         /// The service asked about.
         service: String,

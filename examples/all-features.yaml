@@ -295,6 +295,14 @@ upstreams:
   canary:
     endpoints: { listed: ["127.0.0.1:9002"] }
     load_balancer: round_robin
+    # Checked on a port of its own, always in the clear.
+    health_check:
+      interval_seconds: 5
+      timeout_seconds: 1
+      healthy_threshold: 2
+      unhealthy_threshold: 3
+      port: 9012
+      probe: { http: { path: /healthz } }
     # Requests of one tenant sent to one endpoint; one without the header is balanced. By a
     # `query_parameter`, or `client` for the client's address, just as well.
     consistent_hash: { header: x-tenant-id }
@@ -341,7 +349,7 @@ upstreams:
 
   tls_backend:
     # Carries the client's TLS unchanged, so it has no tls of its own; an HTTP probe could
-    # never pass behind it, and a health check here would be a tcp one.
+    # never pass behind it, and a health check here would be a tcp one, or on a port of its own.
     endpoints: { listed: ["127.0.0.1:9443"] }
     load_balancer: p2c
 

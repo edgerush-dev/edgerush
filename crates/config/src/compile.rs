@@ -1826,10 +1826,17 @@ fn compiled(
                 Some(Problem::HealthCheckOverlaps)
             } else {
                 match &check.probe {
-                    Probe::Http { path } if !path.starts_with('/') => {
+                    // Written into a request line as it is.
+                    Probe::Http { path }
+                        if !path.starts_with('/')
+                            || path.contains('#')
+                            || !path.bytes().all(|byte| byte.is_ascii_graphic()) =>
+                    {
                         Some(Problem::HealthCheckPath(path.clone()))
                     }
-                    Probe::Grpc { .. } if upstream.protocol != UpstreamProtocol::Http2 => {
+                    Probe::Grpc { .. }
+                        if check.port.is_none() && upstream.protocol != UpstreamProtocol::Http2 =>
+                    {
                         Some(Problem::GrpcCheckNeedsHttp2)
                     }
                     _ => None,
@@ -1859,7 +1866,6 @@ fn compiled(
         if upstream.protocol == UpstreamProtocol::Udp {
             let stated = [
                 ("tls", upstream.tls.is_some()),
-                ("health_check", upstream.health_check.is_some()),
                 ("proxy_protocol", upstream.proxy_protocol.is_some()),
                 ("protection", upstream.protection.is_some()),
                 (
@@ -1870,6 +1876,10 @@ fn compiled(
             ];
             for (field, _) in stated.into_iter().filter(|(_, stated)| *stated) {
                 errors.push(Place::upstream(name).problem(Problem::NotForUdp(field)));
+            }
+            let check = upstream.health_check.as_ref();
+            if check.is_some_and(|check| check.port.is_none()) {
+                errors.push(Place::upstream(name).problem(Problem::UdpCheckNeedsPort));
             }
         }
         if let Some(tls) = &upstream.tls {
@@ -2574,7 +2584,8 @@ fn http_route_upstreams(config: &Config, errors: &mut Vec<ConfigError>) {
 
 /// Refuses an HTTP probe of an upstream a TLS route reaches: its backends speak TLS, the
 /// client's, which a passthrough upstream cannot have, so a `GET` in the clear can never
-/// pass (20 §2). One only TCP routes reach may be an HTTP server, and may be probed so.
+/// pass (20 §2), but on a port of its own. One only TCP routes reach may be an HTTP server,
+/// and may be probed so.
 fn tls_route_probes(config: &Config, errors: &mut Vec<ConfigError>) {
     for route in &config.tls_routes {
         for (at, backend) in route.backends.iter().enumerate() {
@@ -2585,7 +2596,9 @@ fn tls_route_probes(config: &Config, errors: &mut Vec<ConfigError>) {
                 .upstreams
                 .get(name)
                 .and_then(|upstream| upstream.health_check.as_ref());
-            if probed.is_some_and(|check| matches!(check.probe, Probe::Http { .. })) {
+            if probed.is_some_and(|check| {
+                check.port.is_none() && matches!(check.probe, Probe::Http { .. })
+            }) {
                 let place = Place {
                     backend: Some(at),
                     ..Place::route(&route.name)
@@ -3903,11 +3916,13 @@ pub enum Problem {
     ProxyProtocolToHttp(String),
     /// An HTTP probe of an upstream whose backends speak TLS to the client.
     #[error(
-        "upstream `{0}` is reached by a TLS route, whose backends speak TLS: an HTTP probe in the clear can never pass"
+        "upstream `{0}` is reached by a TLS route, whose backends speak TLS: an HTTP probe in the clear can never pass, but on a `port` of its own"
     )]
     HttpProbeBehindTls(String),
-    /// What an upstream spoken to over UDP cannot have: TLS, a probe, a PROXY protocol
-    /// header (24 §1).
+    /// A check of an upstream spoken to over UDP that names no port: a probe is over TCP.
+    #[error("`health_check` of an upstream spoken to over UDP needs a `port`: a probe is over TCP")]
+    UdpCheckNeedsPort,
+    /// What an upstream spoken to over UDP cannot have: TLS, a PROXY protocol header (24 §1).
     #[error("`{0}` is not for protocol `udp`, whose datagrams are sent as they come")]
     NotForUdp(&'static str),
     /// A UDP route's backend that is not spoken to over UDP.
@@ -4045,7 +4060,7 @@ pub enum Problem {
     #[error("a health check's timeout is longer than its interval")]
     HealthCheckOverlaps,
     /// An HTTP probe of something that is not a path.
-    #[error("health check path `{0}` does not start with `/`")]
+    #[error("health check path `{0}` is not one: from `/`, visible ASCII without `#`")]
     HealthCheckPath(String),
     /// A retry count of nothing, or more than a retry is worth.
     #[error("`retry.attempts` is {0}: from 1 to 5")]
@@ -4276,7 +4291,9 @@ pub enum Problem {
         denominator: u32,
     },
     /// A gRPC probe of an upstream not spoken to in HTTP/2.
-    #[error("a gRPC health check is for an upstream spoken to in HTTP/2")]
+    #[error(
+        "a gRPC health check is for an upstream spoken to in HTTP/2, or has a `port` of its own"
+    )]
     GrpcCheckNeedsHttp2,
     /// TLS to an upstream whose server is not named by a host name.
     #[error("server name `{0}` is not a host name")]
@@ -7675,6 +7692,12 @@ udp_routes:
             refused(", slow_start: { window_ms: 1000 }"),
             Vec::<String>::new()
         );
+        assert_eq!(
+            refused(
+                ", health_check: { interval_seconds: 5, timeout_seconds: 1, healthy_threshold: 1, unhealthy_threshold: 1, port: 8081, probe: { http: { path: /healthz } } }"
+            ),
+            Vec::<String>::new()
+        );
         for (extra, refused_as) in [
             (
                 ", tls: { server_name: dns.test, authorities: [CA] }",
@@ -7682,7 +7705,7 @@ udp_routes:
             ),
             (
                 ", health_check: { interval_seconds: 5, timeout_seconds: 1, healthy_threshold: 1, unhealthy_threshold: 1, probe: tcp }",
-                "`health_check` is not for protocol `udp`, whose datagrams are sent as they come",
+                "`health_check` of an upstream spoken to over UDP needs a `port`: a probe is over TCP",
             ),
             (
                 ", proxy_protocol: v2",
@@ -7959,12 +7982,14 @@ tcp_routes: [{{ name: db, listeners: [t], backends: [{{ upstream: http, weight: 
 tls_routes: [{{ name: api, listeners: [s], hostnames: [{{ name: a.test, falls_through: true }}], backends: [{route}] }}]
 upstreams:
   http: {{ load_balancer: p2c, endpoints: {{ listed: [] }}, health_check: {{ interval_seconds: 5, timeout_seconds: 1, healthy_threshold: 1, unhealthy_threshold: 1, probe: {{ http: {{ path: / }} }} }} }}
+  apart: {{ load_balancer: p2c, endpoints: {{ listed: [] }}, health_check: {{ interval_seconds: 5, timeout_seconds: 1, healthy_threshold: 1, unhealthy_threshold: 1, port: 8081, probe: {{ http: {{ path: / }} }} }} }}
   quiet: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }}
 "#
             );
             compile(&config(&yaml))
         };
         assert!(compile_with("{ upstream: quiet, weight: 1 }").is_ok());
+        assert!(compile_with("{ upstream: apart, weight: 1 }").is_ok());
         // A TCP probe is what such an upstream may have.
         let tcp_probed = compile(&config(
             r#"listeners: {}
@@ -7990,7 +8015,7 @@ upstreams:
         assert_eq!(
             problems,
             [
-                "route `api`, backends[1]: upstream `http` is reached by a TLS route, whose backends speak TLS: an HTTP probe in the clear can never pass"
+                "route `api`, backends[1]: upstream `http` is reached by a TLS route, whose backends speak TLS: an HTTP probe in the clear can never pass, but on a `port` of its own"
             ]
         );
     }
@@ -10127,12 +10152,19 @@ upstreams: {{ u: {{ load_balancer: p2c, endpoints: {{ listed: [] }} }} }}
         let problem = |upstream: &str| with(upstream).unwrap_err()[0].clone();
         assert!(
             problem(&check("probe: { grpc: { service: x } }"))
-                .ends_with("a gRPC health check is for an upstream spoken to in HTTP/2")
+                .ends_with("a gRPC health check is for an upstream spoken to in HTTP/2, or has a `port` of its own")
         );
-        assert!(
-            problem(&check("probe: { http: { path: healthz } }"))
-                .ends_with("health check path `healthz` does not start with `/`")
-        );
+        // On a port of its own it is not spoken as the upstream's traffic is.
+        let apart = with(&check("port: 8081, probe: { grpc: { service: x } }")).unwrap();
+        assert_eq!(apart.unwrap().port, std::num::NonZeroU16::new(8081));
+        for path in ["healthz", "", "/a b", "/a\\r\\nx: y", "/a#b", "/é"] {
+            let written = check(&format!("probe: {{ http: {{ path: \"{path}\" }} }}"));
+            assert!(
+                problem(&written).ends_with("` is not one: from `/`, visible ASCII without `#`"),
+                "{path}"
+            );
+        }
+        assert!(with(&check("probe: { http: { path: '/up?deep=1' } }")).is_ok());
         assert!(
             problem(
                 &check("probe: { http: { path: / } }")
