@@ -183,9 +183,18 @@ impl Judged {
     /// What a rule it applies to carries.
     fn rule_auth(&self) -> Option<RuleAuth> {
         match &self.unimplementable {
-            Some(why) => Some(RuleAuth::invalid(why.clone())),
+            Some(why) => Some(invalidated(self.asked.auth.as_ref(), why.clone())),
             None => self.asked.auth.clone(),
         }
+    }
+}
+
+/// What a rule carries whose policy would have asked `auth`, and cannot be served for `why`:
+/// nothing that can pass, and the header it takes API keys in, if it takes any.
+fn invalidated(auth: Option<&RuleAuth>, why: String) -> RuleAuth {
+    match auth {
+        Some(auth) => auth.invalidated(why),
+        None => RuleAuth::invalid(why),
     }
 }
 
@@ -867,8 +876,9 @@ fn asked(
     secrets: Option<&ByName<'_, Secret>>,
     reaching: Option<&Reaching<'_>>,
 ) -> Asked {
+    let key_header = spec.api_key.as_ref().map(|asked| asked.header.as_str());
     let invalid = |why: &str| Asked {
-        auth: Some(RuleAuth::invalid(why.to_owned())),
+        auth: Some(RuleAuth::invalid(why.to_owned()).keyed_in(key_header)),
         invalid: Some(why.to_owned()),
         ..Asked::default()
     };
@@ -949,7 +959,7 @@ fn external_asked(
         return asked;
     }
     let fail = |mut asked: Asked, why: String| {
-        asked.auth = Some(RuleAuth::invalid(why.clone()));
+        asked.auth = Some(invalidated(asked.auth.as_ref(), why.clone()));
         asked.invalid = Some(why);
         asked
     };
@@ -1175,7 +1185,7 @@ fn certificate_asked(asked: Asked, certificate: &AuthPolicyClientCertificate) ->
         return asked;
     }
     let invalid = |why: String| Asked {
-        auth: Some(RuleAuth::invalid(why.clone())),
+        auth: Some(invalidated(asked.auth.as_ref(), why.clone())),
         invalid: Some(why),
         ..Asked::default()
     };
@@ -1300,7 +1310,7 @@ fn credentials_asked(
         .and_then(|credentials| credentials.read.as_ref().err().cloned());
     match refused.or(unusable) {
         Some(why) => Asked {
-            auth: Some(RuleAuth::invalid(why.clone())),
+            auth: Some(auth.invalidated(why.clone())),
             invalid: Some(why),
             credentials,
             ..Asked::default()

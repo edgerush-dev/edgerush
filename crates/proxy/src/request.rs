@@ -748,7 +748,7 @@ fn decide_with<'a, H: Head>(
         }
         match &auth.method {
             None => {}
-            Some(CompiledMethod::Invalid(_)) => return Err(Rejection::InvalidAuth),
+            Some(CompiledMethod::Invalid { .. }) => return Err(Rejection::InvalidAuth),
             Some(CompiledMethod::Jwt {
                 issuers, claims, ..
             }) => {

@@ -943,7 +943,7 @@ fn methods_said(
             );
             return said;
         }
-        Some(RuleMethod::Invalid(_)) | None => return said,
+        Some(RuleMethod::Invalid { .. }) | None => return said,
     };
     let compiled = &snapshot.compiled;
     for name in &jwt.issuers {

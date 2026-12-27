@@ -111,7 +111,7 @@ fn a_rule_may_forward_the_token_or_be_invalid_or_ask_nothing() {
         r#"auth: { invalid: "AuthPolicy shop/api: no host allowed" }"#,
     ))
     .unwrap();
-    let Some(CompiledMethod::Invalid(why)) = method(&invalid.rules_of(0)[0].auth) else {
+    let Some(CompiledMethod::Invalid { why, .. }) = method(&invalid.rules_of(0)[0].auth) else {
         panic!("{:?}", invalid.rules_of(0)[0].auth);
     };
     assert_eq!(&**why, "AuthPolicy shop/api: no host allowed");
@@ -1143,6 +1143,30 @@ fn a_client_certificate_stands_alone_or_beside_one_method() {
     assert_eq!(auth.credential(), None);
 }
 
+/// The headers a config takes API keys in are known of a rule that cannot be served too, each
+/// once, and are written as they are read; one that cannot be a header is a problem.
+#[test]
+fn a_rule_that_cannot_be_served_names_its_keys_header() {
+    let auth = "auth: { invalid: broken, key_header: X-Shop-Key }";
+    let read = config("", auth);
+    let compiled = compile(&read).unwrap();
+    assert_eq!(**compiled.key_headers(), ["x-shop-key"]);
+    let written = serde_saphyr::to_string(&read).unwrap();
+    assert_eq!(serde_saphyr::from_str::<Config>(&written).unwrap(), read);
+    assert!(
+        compile(&config("", "auth: { invalid: broken }"))
+            .unwrap()
+            .key_headers()
+            .is_empty()
+    );
+    let odd = config("", "auth: { invalid: broken, key_header: 'x shop key' }");
+    assert!(
+        problems(&odd)
+            .iter()
+            .any(|(.., problem)| *problem == Problem::AuthKeyHeader("x shop key".to_owned()))
+    );
+}
+
 /// `auth` asks something, at most one method, and `invalid` alone: refused as it is read.
 #[test]
 fn auth_says_at_most_one_method_and_invalid_alone() {
@@ -1156,6 +1180,10 @@ fn auth_says_at_most_one_method_and_invalid_alone() {
         (
             "auth: { client_certificate: {}, invalid: broken }",
             "stands alone",
+        ),
+        (
+            "auth: { client_certificate: {}, key_header: x-shop-key }",
+            "beside `invalid` alone",
         ),
     ] {
         let yaml = format!(

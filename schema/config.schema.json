@@ -2467,6 +2467,13 @@
               "type": "null"
             }
           ]
+        },
+        "key_header": {
+          "description": "Beside `invalid` alone: the header it takes API keys in, where it is known to.\nClients send their keys there all the same, so its value is never shown.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false

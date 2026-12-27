@@ -2015,7 +2015,7 @@ pub(super) fn established<'r>(
         }),
         Some(CompiledMethod::ApiKey { keys, .. }) => keys.name(caller?).map(Established::Key),
         Some(CompiledMethod::Basic { users, .. }) => users.name(caller?).map(Established::User),
-        Some(CompiledMethod::Invalid(_)) | None => None,
+        Some(CompiledMethod::Invalid { .. }) | None => None,
     }
 }
 

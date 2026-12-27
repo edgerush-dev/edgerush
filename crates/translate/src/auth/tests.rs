@@ -1276,6 +1276,72 @@ fn a_policy_asking_a_user_sends_its_secrets_users() {
     );
 }
 
+/// However a policy that takes API keys comes not to be served, the config names their
+/// header still: its clients send their keys all the same, and a tap must know to hide them.
+#[test]
+fn a_policy_that_cannot_be_served_still_names_its_keys_header() {
+    let good = secret("keys", Some("api-keys"), "{ acme: acme-key-0123456789 }");
+    let full = (0..16)
+        .map(|n| {
+            format!(
+                "{{ ancestorRef: {{ name: gw{n} }}, controllerName: example.com/other, \
+                 conditions: [] }}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let asking = |asks: &str| policy("keys", 1, &on("HTTPRoute", "web", None), asks);
+    let key = api_key("keys");
+    let named = "clientCertificate: { subjectAltNames: [{ type: URI, uri: no-scheme }] }";
+    let nowhere = external("HTTP", "nowhere", None, 9001, ", http: {}");
+    for (policies, secrets, why) in [
+        (asking(&key), "", "does not exist"),
+        (
+            asking(&format!("{key}\n  {named}")),
+            &*good,
+            "its client certificate's name",
+        ),
+        (
+            asking(&format!("{key}\n  {nowhere}")),
+            &good,
+            "its external service",
+        ),
+        (
+            asking(&format!("{key}\n  {}", basic("keys"))),
+            &good,
+            "it says apiKey and basic",
+        ),
+        (
+            asking(&format!("{key}\n  anonymous: {{}}")),
+            &good,
+            "it says anonymous beside",
+        ),
+        (
+            format!(
+                "{}status: {{ ancestors: [{full}] }}\n",
+                asking(&key).trim_end_matches("---\n")
+            ),
+            &good,
+            "its status holds 16 ancestors",
+        ),
+    ] {
+        let translation = translated_secrets(&policies, secrets);
+        let auth = auth_of(&translation, "httproute/shop/web/")[0].clone();
+        let said = auth.as_ref().and_then(RuleAuth::invalid_why);
+        assert!(
+            said.is_some_and(|said| said.contains(why)),
+            "{why}: {auth:?}"
+        );
+        let compiled = edgerush_config::compile(&translation.config).unwrap();
+        assert_eq!(**compiled.key_headers(), ["x-api-key"], "{why}");
+    }
+    // One that cannot be a header would have the data plane refuse the whole config.
+    let odd = "apiKey: { header: 'x api key', secretRef: { name: keys } }";
+    let translation = translated_secrets(&asking(odd), &good);
+    let compiled = edgerush_config::compile(&translation.config).unwrap();
+    assert!(compiled.key_headers().is_empty());
+}
+
 /// A Secret that cannot be used, judged whole, answers 500 on what its policy applies to
 /// and sends nothing of it: not there, not labelled or labelled for the other kind, a key
 /// too short, too long or not of visible ASCII, a caller of no key, one key under two
@@ -1352,7 +1418,9 @@ fn a_secret_that_cannot_be_used_answers_500_and_says_why() {
             &policy("keys", 1, &on("HTTPRoute", "web", None), &asks),
             &secrets,
         );
-        let invalid = Some(RuleAuth::invalid(why.clone()));
+        // The header keys are taken in is said still, so that a tap hides it.
+        let header = asks.starts_with("apiKey").then_some("x-api-key");
+        let invalid = Some(RuleAuth::invalid(why.clone()).keyed_in(header));
         assert_eq!(
             auth_of(&translation, "httproute/shop/web/"),
             [invalid.clone(), invalid],

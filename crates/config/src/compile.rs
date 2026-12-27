@@ -911,14 +911,12 @@ fn rule_limits(
     limits
 }
 
-/// The headers `rules` take API keys in, each once.
+/// The headers `rules` take API keys in, each once, those of a rule whose auth cannot be
+/// served among them: its clients send their keys all the same.
 fn key_headers(rules: &[Vec<Arc<CompiledRule>>]) -> Arc<[HeaderName]> {
     let mut headers = Vec::new();
     for rule in rules.iter().flatten() {
-        if let Some(CompiledAuth {
-            method: Some(CompiledMethod::ApiKey { header, .. }),
-            ..
-        }) = &rule.auth
+        if let Some(header) = rule.auth.as_ref().and_then(CompiledAuth::key_header)
             && !headers.contains(header)
         {
             headers.push(header.clone());

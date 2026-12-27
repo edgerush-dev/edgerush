@@ -389,11 +389,30 @@ async fn an_api_keys_header_is_hidden_from_the_reload_that_names_it() {
                     (Value::Null, Value::Null)
                 ]
             );
-            // Asked for under the config that takes keys in it, it is refused.
-            let asked = asking(|ask| ask.show_headers = vec!["X-Shop-Key".to_owned()]);
+            // Asked for under the config that takes keys in it, it is refused; and under one
+            // whose keys cannot be read, as its clients send theirs all the same.
+            let mut broken = keyed(upstream);
+            for route in &mut broken.routes {
+                let auth = route.rules[0].auth.as_ref();
+                route.rules[0].auth = auth.map(|auth| auth.invalidated("its Secret is gone"));
+            }
+            for reload in [None, Some(broken)] {
+                if let Some(config) = reload {
+                    worker.proxy.reload(compile(&config).unwrap()).unwrap();
+                }
+                let asked = asking(|ask| ask.show_headers = vec!["X-Shop-Key".to_owned()]);
+                assert_eq!(
+                    worker.proxy.tap(&asked).unwrap_err().to_string(),
+                    "X-Shop-Key carries credentials, which are never shown"
+                );
+            }
+            let refused = get("/keyed/ok", "X-Shop-Key: k_93\r\n");
+            let answer = h1_answer(front, &refused).await;
+            assert!(answer.starts_with("HTTP/1.1 500"), "{answer}");
+            let line = shown(&mut watching, 1).await.remove(0);
             assert_eq!(
-                worker.proxy.tap(&asked).unwrap_err().to_string(),
-                "X-Shop-Key carries credentials, which are never shown"
+                header(&line, "request_headers", "x-shop-key"),
+                Some(Value::Null)
             );
         })
         .await;

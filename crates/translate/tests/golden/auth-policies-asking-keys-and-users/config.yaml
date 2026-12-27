@@ -147,6 +147,7 @@ routes:
     rate_limits: []
     auth:
       invalid: "Secret shop/unlabelled is not labelled gateway.edgerush.dev/credentials: api-keys"
+      key_header: x-api-key
   rate_limits: []
 tcp_routes: []
 tls_routes: []

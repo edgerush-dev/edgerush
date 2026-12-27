@@ -92,9 +92,14 @@ pub enum RuleMethod {
     Basic(BasicAuth),
     /// Nothing can pass: the policy that would say what cannot be served, and every request
     /// is answered 500 (a gRPC call `UNAVAILABLE`), as a backend the control plane could not
-    /// follow is. Why, for `explain` and `test` to show; nothing acts on it. Alone, never
-    /// beside a client certificate.
-    Invalid(String),
+    /// follow is. Alone, never beside a client certificate.
+    Invalid {
+        /// Why, for `explain` and `test` to show; nothing acts on it.
+        why: String,
+        /// The header it takes API keys in, where it is known to: clients send their keys
+        /// there all the same, so its value is never shown.
+        key_header: Option<String>,
+    },
 }
 
 impl RuleAuth {
@@ -111,14 +116,45 @@ impl RuleAuth {
     /// A rule whose auth cannot be served, for `why`.
     #[must_use]
     pub fn invalid(why: impl Into<String>) -> Self {
-        Self::method(RuleMethod::Invalid(why.into()))
+        Self::method(RuleMethod::Invalid {
+            why: why.into(),
+            key_header: None,
+        })
+    }
+
+    /// This, known now not to be one that can be served, for `why`: of what it asked, only
+    /// the header it takes API keys in is kept.
+    #[must_use]
+    pub fn invalidated(&self, why: impl Into<String>) -> Self {
+        Self::invalid(why).keyed_in(self.key_header())
+    }
+
+    /// This, where it cannot be served, taking API keys in `header`; one that cannot be such
+    /// a header is left out, as the data plane would refuse the whole config for it.
+    #[must_use]
+    pub fn keyed_in(mut self, header: Option<&str>) -> Self {
+        if let Some(RuleMethod::Invalid { key_header, .. }) = &mut self.method {
+            *key_header = header
+                .filter(|header| is_key_header(header))
+                .map(str::to_ascii_lowercase);
+        }
+        self
+    }
+
+    /// The header it takes API keys in, if it takes any, whether or not it can be served.
+    fn key_header(&self) -> Option<&str> {
+        match self.method.as_ref()? {
+            RuleMethod::ApiKey(api_key) => Some(&api_key.header),
+            RuleMethod::Invalid { key_header, .. } => key_header.as_deref(),
+            RuleMethod::Jwt(_) | RuleMethod::Basic(_) => None,
+        }
     }
 
     /// Why it cannot be served, if it cannot.
     #[must_use]
     pub fn invalid_why(&self) -> Option<&str> {
         match &self.method {
-            Some(RuleMethod::Invalid(why)) => Some(why),
+            Some(RuleMethod::Invalid { why, .. }) => Some(why),
             _ => None,
         }
     }
@@ -172,6 +208,10 @@ struct AuthFields {
     /// follow is. Why, for `explain` and `test` to show; nothing acts on it. Alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     invalid: Option<String>,
+    /// Beside `invalid` alone: the header it takes API keys in, where it is known to.
+    /// Clients send their keys there all the same, so its value is never shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_header: Option<String>,
 }
 
 impl TryFrom<AuthFields> for RuleAuth {
@@ -185,12 +225,19 @@ impl TryFrom<AuthFields> for RuleAuth {
             basic,
             external,
             invalid,
+            key_header,
         } = fields;
+        if key_header.is_some() && invalid.is_none() {
+            return Err(
+                "`auth.key_header` is said beside `invalid` alone: `api_key` says its own"
+                    .to_owned(),
+            );
+        }
         let mut methods = [
             jwt.map(RuleMethod::Jwt),
             api_key.map(RuleMethod::ApiKey),
             basic.map(RuleMethod::Basic),
-            invalid.map(RuleMethod::Invalid),
+            invalid.map(|why| RuleMethod::Invalid { why, key_header }),
         ]
         .into_iter()
         .flatten();
@@ -200,7 +247,7 @@ impl TryFrom<AuthFields> for RuleAuth {
                 "`auth` says more than one of `jwt`, `api_key`, `basic` and `invalid`".to_owned(),
             );
         }
-        if matches!(method, Some(RuleMethod::Invalid(_)))
+        if matches!(method, Some(RuleMethod::Invalid { .. }))
             && (client_certificate.is_some() || external.is_some())
         {
             return Err(
@@ -234,7 +281,10 @@ impl From<RuleAuth> for AuthFields {
             Some(RuleMethod::Jwt(jwt)) => fields.jwt = Some(jwt),
             Some(RuleMethod::ApiKey(api_key)) => fields.api_key = Some(api_key),
             Some(RuleMethod::Basic(basic)) => fields.basic = Some(basic),
-            Some(RuleMethod::Invalid(why)) => fields.invalid = Some(why),
+            Some(RuleMethod::Invalid { why, key_header }) => {
+                fields.invalid = Some(why);
+                fields.key_header = key_header;
+            }
             None => {}
         }
         fields
@@ -457,7 +507,22 @@ pub enum CompiledMethod {
         forward_credentials: bool,
     },
     /// Nothing passes: answered 500.
-    Invalid(Arc<str>),
+    Invalid {
+        /// Why.
+        why: Arc<str>,
+        /// The header it takes API keys in, where it is known to.
+        key_header: Option<HeaderName>,
+    },
+}
+
+impl CompiledMethod {
+    /// One that cannot be served, for `why`, of no known header.
+    fn invalid(why: &str) -> Self {
+        Self::Invalid {
+            why: why.into(),
+            key_header: None,
+        }
+    }
 }
 
 impl CompiledAuth {
@@ -488,7 +553,17 @@ impl CompiledAuth {
             )),
             CompiledMethod::ApiKey { header, .. } => Some((header.as_str(), "`auth.api_key`")),
             CompiledMethod::Basic { .. } => Some(("authorization", "`auth.user`")),
-            CompiledMethod::Invalid(_) => None,
+            CompiledMethod::Invalid { .. } => None,
+        }
+    }
+
+    /// The header its rule's requests carry API keys in, whether or not it can be served.
+    #[must_use]
+    pub fn key_header(&self) -> Option<&HeaderName> {
+        match self.method.as_ref()? {
+            CompiledMethod::ApiKey { header, .. } => Some(header),
+            CompiledMethod::Invalid { key_header, .. } => key_header.as_ref(),
+            CompiledMethod::Jwt { .. } | CompiledMethod::Basic { .. } => None,
         }
     }
 
@@ -496,7 +571,7 @@ impl CompiledAuth {
     #[must_use]
     pub fn invalid(&self) -> Option<&str> {
         match &self.method {
-            Some(CompiledMethod::Invalid(why)) => Some(why),
+            Some(CompiledMethod::Invalid { why, .. }) => Some(why),
             _ => None,
         }
     }
@@ -857,8 +932,8 @@ pub(crate) fn rule_auth(
             None => {
                 return Some(CompiledAuth {
                     client_certificate: None,
-                    method: Some(CompiledMethod::Invalid(
-                        "external authorization that cannot be served".into(),
+                    method: Some(CompiledMethod::invalid(
+                        "external authorization that cannot be served",
                     )),
                     external: None,
                 });
@@ -891,8 +966,8 @@ pub(crate) fn rule_auth(
     }));
     Some(CompiledAuth {
         client_certificate: None,
-        method: Some(CompiledMethod::Invalid(
-            "client certificate names that cannot be listed".into(),
+        method: Some(CompiledMethod::invalid(
+            "client certificate names that cannot be listed",
         )),
         external: None,
     })
@@ -1075,7 +1150,16 @@ fn rule_method(
     errors: &mut Vec<ConfigError>,
 ) -> CompiledMethod {
     match method {
-        RuleMethod::Invalid(why) => CompiledMethod::Invalid(why.as_str().into()),
+        RuleMethod::Invalid { why, key_header } => CompiledMethod::Invalid {
+            why: why.as_str().into(),
+            key_header: key_header.as_ref().and_then(|name| {
+                let header = HeaderName::from_bytes(name.as_bytes()).ok();
+                if header.is_none() {
+                    errors.push(place.problem(Problem::AuthKeyHeader(name.clone())));
+                }
+                header
+            }),
+        },
         RuleMethod::Basic(basic) => {
             let realm = &basic.realm;
             let challenge = is_realm(realm)
@@ -1086,14 +1170,14 @@ fn rule_method(
                 .flatten();
             let Some(challenge) = challenge else {
                 errors.push(place.problem(Problem::AuthRealm));
-                return CompiledMethod::Invalid("no realm".into());
+                return CompiledMethod::invalid("no realm");
             };
             let Some(set) = users.by_name.get(&basic.users) else {
                 // A set refused is said once, of the set.
                 if !users.refused.contains(&basic.users) {
                     errors.push(place.problem(Problem::UnknownUsers(basic.users.clone())));
                 }
-                return CompiledMethod::Invalid("no users".into());
+                return CompiledMethod::invalid("no users");
             };
             CompiledMethod::Basic {
                 users: Arc::clone(set),
@@ -1105,7 +1189,7 @@ fn rule_method(
             let header = HeaderName::from_bytes(api_key.header.as_bytes());
             let Ok(header) = header else {
                 errors.push(place.problem(Problem::AuthKeyHeader(api_key.header.clone())));
-                return CompiledMethod::Invalid("no header".into());
+                return CompiledMethod::invalid("no header");
             };
             if header == http::header::AUTHORIZATION {
                 errors.push(place.problem(Problem::AuthKeyAuthorization));
@@ -1115,7 +1199,7 @@ fn rule_method(
                 if !api_keys.refused.contains(&api_key.keys) {
                     errors.push(place.problem(Problem::UnknownApiKeys(api_key.keys.clone())));
                 }
-                return CompiledMethod::Invalid("no keys".into());
+                return CompiledMethod::invalid("no keys");
             };
             CompiledMethod::ApiKey {
                 keys: Arc::clone(keys),
