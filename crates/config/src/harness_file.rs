@@ -9,8 +9,8 @@
 //! limits are a resource of their own too, read from the file named here.
 
 use crate::{
-    Certificate, Config, DataPlane, IssuerKeys, JwtIssuer, Limits, Listener, RateLimiting, Route,
-    TcpRoute, TlsRoute, Tracing, UdpRoute, Upstream,
+    Certificate, Config, Cors, DataPlane, IssuerKeys, JwtIssuer, Limits, Listener, RateLimiting,
+    Route, TcpRoute, TlsRoute, Tracing, UdpRoute, Upstream,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -71,6 +71,10 @@ pub struct HarnessFile {
     /// key set.
     #[serde(default)]
     pub issuers: BTreeMap<String, IssuerFile>,
+    /// Which origins' pages may read the answers of the rules that name each (CORS), by
+    /// name.
+    #[serde(default)]
+    pub cors: BTreeMap<String, Cors>,
     /// The sets of API keys that rules take, by name, each naming its file: read again
     /// with the config file.
     #[serde(default)]
@@ -171,6 +175,7 @@ impl HarnessFile {
             api_keys,
             users,
             limits,
+            cors: self.cors,
             issuers: self
                 .issuers
                 .into_iter()
@@ -202,6 +207,7 @@ tls_routes: []
 udp_routes: []
 upstreams: { u: { load_balancer: p2c, endpoints: { listed: [] } } }
 data_plane: { set_aside_ms: 7 }
+cors: { app: { allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 5 } }
 "#;
 
     /// The file states a config, section for section, and names each certificate's two

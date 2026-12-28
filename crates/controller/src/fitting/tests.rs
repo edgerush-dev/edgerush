@@ -257,6 +257,53 @@ fn an_upstream_shared_goes_with_the_last_route_that_names_it() {
     assert!(!much.config.upstreams.contains_key("big/web/80"));
 }
 
+/// CORS several routes name is written once and counted so, as an upstream is: leaving one of
+/// them out frees no more than the route, and it goes with the last.
+#[test]
+fn cors_shared_goes_with_the_last_route_that_names_it() {
+    let mut cluster = cluster();
+    let origins: Vec<String> = (0..60)
+        .map(|n| format!("https://a-rather-long-name-{n}.of-many-origins.example.com"))
+        .collect();
+    cluster.filters.push(
+        serde_saphyr::from_str(&format!(
+            "metadata: {{ name: origins, namespace: big }}
+spec: {{ cors: {{ allowOrigins: ['{}'] }} }}",
+            origins.join("', '")
+        ))
+        .unwrap(),
+    );
+    for (name, day) in [("first", 1), ("second", 2)] {
+        cluster.grpc_routes.push(
+            serde_saphyr::from_str(&format!(
+                "metadata: {{ name: {name}, namespace: big, creationTimestamp: \"2026-01-0{day}T00:00:00Z\" }}
+spec:
+  parentRefs: [{{ name: web, namespace: edge }}]
+  hostnames: [{name}.example.com]
+  rules:
+    - filters: [{{ type: ExtensionRef, extensionRef: {{ group: gateway.edgerush.dev, kind: Filter, name: origins }} }}]
+      backendRefs: [{{ name: web, port: 80 }}]"
+            ))
+            .unwrap(),
+        );
+    }
+    let whole = translate_from(&plane(), &cluster, &[]);
+    assert_eq!(
+        whole.config.cors.keys().collect::<Vec<_>>(),
+        ["filter/big/origins"]
+    );
+    let cors = written(&whole.config.cors);
+    assert!(cors > 3000, "{cors}");
+    let bytes = written(&whole.config);
+    let little = fitted(&plane(), &cluster, &[], bytes - 1);
+    assert_eq!(little.config.routes.len(), whole.config.routes.len() - 1);
+    assert!(little.config.cors.contains_key("filter/big/origins"));
+    // More than both routes are without it.
+    let much = fitted(&plane(), &cluster, &[], bytes - cors);
+    assert_eq!(served(&much.config), [] as [&str; 0]);
+    assert!(much.config.cors.is_empty());
+}
+
 /// An Ingress is left out as a route is, and told of in an Event, as its status says none
 /// of it; it is no longer among those served, whose addresses are written.
 #[test]

@@ -276,7 +276,7 @@ fn answer(
                     .and_then(|own| own.response_headers.as_ref()),
                 upgradable: asked.protocol == Version::HTTP_11,
                 websocket: None,
-                cors: Sharing::of(forward.rule.cors.as_ref(), forward.origin.as_deref()),
+                cors: Sharing::of(forward.rule.cors.as_deref(), forward.origin.as_deref()),
             };
             // A map takes every field it is given, and no WebSocket's answer is told here:
             // nothing fails.
@@ -297,7 +297,11 @@ fn answer(
                 redirected.status,
                 redirected.location.clone(),
                 redirected.rule.response_headers.as_ref(),
-                Sharing::of(redirected.rule.cors.as_ref(), redirected.origin.as_deref()).as_ref(),
+                Sharing::of(
+                    redirected.rule.cors.as_deref(),
+                    redirected.origin.as_deref(),
+                )
+                .as_ref(),
             );
         }
         // Its service's denial, whose headers and body a test does not state.
@@ -1122,10 +1126,13 @@ routes:
     rules:
       - matches: [{ path: { prefix: /items } }]
         forward: { backends: [{ upstream: items, weight: 1 }] }
-        cors: { allow_origins: ["https://app.example"], allow_methods: [PUT], allow_credentials: false, max_age_s: 60 }
+        cors: app
       - matches: [{ path: { prefix: /moved } }]
         redirect: { status: 302, query: keep }
-        cors: { allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 60 }
+        cors: app-2
+cors:
+  app: { allow_origins: ["https://app.example"], allow_methods: [PUT], allow_credentials: false, max_age_s: 60 }
+  app-2: { allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 60 }
 upstreams:
   items: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9000"] } }
 "#,

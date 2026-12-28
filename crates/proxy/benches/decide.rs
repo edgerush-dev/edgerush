@@ -340,10 +340,13 @@ fn corsed(allows: bool) -> Compiled {
         forward:
           backends:
             - {{ upstream: pages, weight: 1 }}
-        cors: {{ allow_origins: [{origins}\"{last}\"], allow_methods: [GET, PUT], allow_headers: [content-type], expose_headers: [x-total], allow_credentials: true, max_age_s: 600 }}
+        cors: app
 "
     );
-    let yaml = SHOP.replacen("    rules:\n", &rule, 1);
+    let cors = format!(
+        "\ncors:\n  app: {{ allow_origins: [{origins}\"{last}\"], allow_methods: [GET, PUT], allow_headers: [content-type], expose_headers: [x-total], allow_credentials: true, max_age_s: 600 }}\n"
+    );
+    let yaml = SHOP.replacen("    rules:\n", &rule, 1) + &cors;
     let config: Config = serde_saphyr::from_str(&yaml).expect("valid YAML");
     compile(&config).expect("valid config")
 }

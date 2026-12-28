@@ -29,7 +29,8 @@ use crate::gateway::GatewayOutcome;
 use crate::http_route::{Attachment, RouteOutcome};
 use crate::status::{Condition, GatewayStatus, LimitPolicyStatus, RouteStatus, by_object};
 use crate::{
-    Finding, Object, Plane, PlaneRateLimitMode, PlaneRateLimiting, Problem, config_of, namespace,
+    Finding, Named, Object, Plane, PlaneRateLimitMode, PlaneRateLimiting, Problem, config_of,
+    namespace,
 };
 use edgerush_config::{
     AuthMethod, Bucket, Config, Global, Limit, LimitMatch, Limits, MOST_LIMITS, Model, Rolling,
@@ -248,7 +249,7 @@ fn limits_of(
         ..config_of(
             BTreeMap::new(),
             Vec::new(),
-            BTreeMap::new(),
+            Named::default(),
             &[],
             &[],
             &[],

@@ -18,6 +18,14 @@
         "$ref": "#/$defs/CertificateFiles"
       }
     },
+    "cors": {
+      "description": "Which origins' pages may read the answers of the rules that name each (CORS), by\nname.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Cors"
+      },
+      "default": {}
+    },
     "data_plane": {
       "description": "The data plane's own settings; left out, each has its value.",
       "$ref": "#/$defs/DataPlane",
@@ -558,7 +566,7 @@
       ]
     },
     "Cors": {
-      "description": "Which origins' pages may read a rule's answers (Gateway API's `CORS` filter). The rule\nanswers a browser's preflight itself — an `OPTIONS` with an `Origin` and an\n`Access-Control-Request-Method` — before its `auth`, and sends none to its backends. It\nrefuses no other request: one from an origin not allowed goes on as it would without\nthis, and its answer carries no `Access-Control-…` header, so that the browser keeps it\nfrom the page. Every `Access-Control-…` header of the rule's answers is made from what\nis said here: its backends' own are taken off, and a `response_header_modifier` beside\nit may not name one.",
+      "description": "Which origins' pages may read the answers of each rule that names it (Gateway API's\n`CORS` filter). The rule answers a browser's preflight itself — an `OPTIONS` with an\n`Origin` and an `Access-Control-Request-Method` — before its `auth`, and sends none to its\nbackends. It refuses no other request: one from an origin not allowed goes on as it would\nwithout this, and its answer carries no `Access-Control-…` header, so that the browser\nkeeps it from the page. Every `Access-Control-…` header of the rule's answers is made from\nwhat is said here: its backends' own are taken off, and a `response_header_modifier`\nbeside it may not name one.",
       "type": "object",
       "properties": {
         "allow_credentials": {
@@ -2336,14 +2344,10 @@
           ]
         },
         "cors": {
-          "description": "Which origins' pages may read its answers (CORS; 03 §5); left out, the rule says\nnothing of it, and a browser's preflight is a request like any other.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Cors"
-            },
-            {
-              "type": "null"
-            }
+          "description": "Which origins' pages may read its answers (CORS; 03 §5), by its name in the config's\n`cors`; left out, the rule says nothing of it, and a browser's preflight is a request\nlike any other.",
+          "type": [
+            "string",
+            "null"
           ]
         },
         "filters": {

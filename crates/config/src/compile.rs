@@ -17,11 +17,11 @@ use crate::route::{
 };
 use crate::{
     AccessLog, Backend, Certificate, ClientValidation, CompiledTracing, Config, ConsistentHash,
-    DnsName, DnsNameError, Endpoints, Forwarding, HealthCheck, Http3, Keepalive, KubernetesService,
-    Listener, ListenerProxyProtocol, LoadBalancer, PathParameters, Probe, ProtectionQueue,
-    Protocol, ProxyProtocolVersion, RateLimitMode, RequestId, Rule, ServiceName, ServiceNameError,
-    SessionPersistence, SharingListener, SlowStart, UpstreamProtocol, VerifiedName,
-    WellKnownAuthorities,
+    Cors, DnsName, DnsNameError, Endpoints, Forwarding, HealthCheck, Http3, Keepalive,
+    KubernetesService, Listener, ListenerProxyProtocol, LoadBalancer, PathParameters, Probe,
+    ProtectionQueue, Protocol, ProxyProtocolVersion, RateLimitMode, RequestId, Rule, ServiceName,
+    ServiceNameError, SessionPersistence, SharingListener, SlowStart, UpstreamProtocol,
+    VerifiedName, WellKnownAuthorities,
 };
 use edgerush_filters::forwarding::{ForwardingError, HeaderNames, TrustedProxies};
 use edgerush_filters::{
@@ -597,7 +597,7 @@ pub struct CompiledRule {
     pub auth: Option<CompiledAuth>,
     /// Which origins' pages may read its answers, if it says
     /// ([03 §5](../../../docs/03-data-plane.md)): none costs a request one branch.
-    pub cors: Option<edgerush_filters::cors::Cors>,
+    pub cors: Option<Arc<edgerush_filters::cors::Cors>>,
     /// Which of its answers are compressed, if any is
     /// ([03 §5](../../../docs/03-data-plane.md)): none costs an answer one branch.
     pub compression: Option<edgerush_filters::compression::Compression>,
@@ -2166,6 +2166,7 @@ fn compiled(
         }
     }
     let issuers = compile_issuers(&config.issuers, &mut errors);
+    let cors = compile_cors(&config.cors, &mut errors);
     let mut clashes = Vec::new();
     let api_keys = compile_api_keys(&config.api_keys, &mut errors, &mut clashes);
     let users = compile_users(&config.users, &mut errors, &mut clashes);
@@ -2287,7 +2288,7 @@ fn compiled(
                 keeps_encoded_slash: encoded_slash(rule) == edgerush_router::EncodedSlash::Keep,
                 limits,
                 auth,
-                cors: cors(rule, &place, &mut errors),
+                cors: rule_cors(rule, &cors, &place, &mut errors),
                 compression: compression(rule, &place, &mut errors),
                 path: config.tracing.as_ref().and_then(|_| only_path(rule)),
             }));
@@ -3499,26 +3500,50 @@ fn header_modifier(changes: &HeaderChanges) -> Result<HeaderModifier, HeaderModi
     )
 }
 
-/// A rule's CORS, checked; none for a rule that says nothing of it, or whose own is refused.
-fn cors(
-    rule: &Rule,
-    place: &Place,
+/// The CORS that `stated` says, checked, by name: none for one that is refused, its problem
+/// pushed to `errors`.
+type CompiledCors<'a> = BTreeMap<&'a str, Option<Arc<edgerush_filters::cors::Cors>>>;
+
+fn compile_cors<'a>(
+    stated: &'a BTreeMap<String, Cors>,
     errors: &mut Vec<ConfigError>,
-) -> Option<edgerush_filters::cors::Cors> {
-    let cors = rule.cors.as_ref()?;
+) -> CompiledCors<'a> {
     fn list(list: &[String]) -> impl Iterator<Item = &str> {
         list.iter().map(String::as_str)
     }
-    edgerush_filters::cors::Cors::new(
-        list(&cors.allow_origins),
-        list(&cors.allow_methods),
-        list(&cors.allow_headers),
-        list(&cors.expose_headers),
-        cors.allow_credentials,
-        cors.max_age_s,
-    )
-    .map_err(|problem| errors.push(place.problem(Problem::Cors(problem))))
-    .ok()
+    let mut compiled = BTreeMap::new();
+    for (name, cors) in stated {
+        let checked = edgerush_filters::cors::Cors::new(
+            list(&cors.allow_origins),
+            list(&cors.allow_methods),
+            list(&cors.allow_headers),
+            list(&cors.expose_headers),
+            cors.allow_credentials,
+            cors.max_age_s,
+        );
+        let checked = checked.map_err(|problem| {
+            let place = Place::of(Object::Cors(name.clone()));
+            errors.push(place.problem(Problem::Cors(problem)));
+        });
+        compiled.insert(name.as_str(), checked.ok().map(Arc::new));
+    }
+    compiled
+}
+
+/// The CORS a rule names, one for every rule that does; none for a rule that names none, or
+/// one that is refused, which is said once, where it is stated.
+fn rule_cors(
+    rule: &Rule,
+    stated: &CompiledCors<'_>,
+    place: &Place,
+    errors: &mut Vec<ConfigError>,
+) -> Option<Arc<edgerush_filters::cors::Cors>> {
+    let name = rule.cors.as_deref()?;
+    let Some(cors) = stated.get(name) else {
+        errors.push(place.problem(Problem::UnknownCors(name.to_owned())));
+        return None;
+    };
+    cors.clone()
 }
 
 /// A rule's compression, checked; none for a rule that asks for none, or whose own is
@@ -3716,6 +3741,8 @@ pub enum Object {
     Limits,
     /// The issuer of JSON Web Tokens of this name.
     Issuer(String),
+    /// The CORS of this name.
+    Cors(String),
     /// The set of API keys of this name.
     ApiKeys(String),
     /// The set of users of this name.
@@ -3782,6 +3809,7 @@ impl fmt::Display for Place {
             Object::Limit(name) => write!(f, "limit `{name}`")?,
             Object::Limits => write!(f, "the rate limits")?,
             Object::Issuer(name) => write!(f, "issuer `{name}`")?,
+            Object::Cors(name) => write!(f, "cors `{name}`")?,
             Object::ApiKeys(name) => write!(f, "API keys `{name}`")?,
             Object::Users(name) => write!(f, "users `{name}`")?,
         }
@@ -4391,7 +4419,7 @@ pub enum Problem {
     /// A change to the response's `Location` beside a redirect, which makes its own.
     #[error("a `redirect` makes the `location` header; `response_header_modifier` cannot name it")]
     RedirectLocation,
-    /// The rule's CORS is not valid.
+    /// A CORS stated is not valid.
     #[error("{0}")]
     Cors(edgerush_filters::cors::CorsError),
     /// A change to one of the answer's `Access-Control-…` headers beside `cors`, which makes
@@ -4467,6 +4495,9 @@ pub enum Problem {
     /// against the first.
     #[error("`auth.jwt.issuers` names two issuers whose tokens say `{0}`")]
     AuthIssTwice(String),
+    /// A rule names CORS the config does not have.
+    #[error("there is no cors `{0}`")]
+    UnknownCors(String),
     /// A rule names an issuer the config does not have.
     #[error("there is no issuer `{0}`")]
     UnknownIssuer(String),
@@ -5263,9 +5294,9 @@ upstreams:
     /// weight 0's too; and only a backend of an HTTP rule that names an upstream has any.
     #[test]
     fn a_backends_own_filters_are_held_to_what_a_rules_are() {
-        let problems = rule_problems(
+        let problems = rule_problems_beside(
             r#"      - matches: [{ path: { prefix: /a } }]
-        cors: { allow_origins: ["*"], allow_methods: [], allow_headers: [], expose_headers: [], allow_credentials: false, max_age_s: 5 }
+        cors: any
         forward:
           backends:
             - { upstream: u, weight: 1 }
@@ -5279,6 +5310,7 @@ upstreams:
             - { invalid: "no Service", weight: 1, filters: [{ type: url_rewrite, host: a.example }] }
       - matches: [{ path: { exact: /a } }]
         forward: { backends: [{ upstream: u, weight: 1, filters: [{ type: url_rewrite, path: { replace_prefix: /b } }] }] }"#,
+            "cors: { any: { allow_origins: ['*'], allow_credentials: false, max_age_s: 5 } }\n",
         );
         assert_eq!(
             problems,
@@ -5382,7 +5414,12 @@ upstreams:
 
     /// The problems of a config with these rules, one route of them on `web`.
     fn rule_problems(rules: &str) -> Vec<String> {
-        compile(&config(&rules_yaml(rules)))
+        rule_problems_beside(rules, "")
+    }
+
+    /// The same, `named` beside them in the config: what the rules name.
+    fn rule_problems_beside(rules: &str, named: &str) -> Vec<String> {
+        compile(&config(&format!("{}{named}", rules_yaml(rules))))
             .err()
             .map_or_else(Vec::new, |errors| {
                 errors.iter().map(ToString::to_string).collect()
@@ -5683,18 +5720,21 @@ routes:
     rules:
       - matches: [{ path: { prefix: /api } }]
         forward: { backends: [{ upstream: u, weight: 1 }] }
-        cors:
-          allow_origins: ["https://app.example", "https://*.corp.example"]
-          allow_methods: [GET, PUT]
-          allow_headers: [Content-Type, authorization]
-          expose_headers: [x-total]
-          allow_credentials: true
-          max_age_s: 600
+        cors: app
       - matches: [{ path: { prefix: /old } }]
         redirect: { status: 308, query: keep }
-        cors: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
+        cors: any
       - matches: [{ path: { prefix: /plain } }]
         forward: { backends: [{ upstream: u, weight: 1 }] }
+cors:
+  app:
+    allow_origins: ["https://app.example", "https://*.corp.example"]
+    allow_methods: [GET, PUT]
+    allow_headers: [Content-Type, authorization]
+    expose_headers: [x-total]
+    allow_credentials: true
+    max_age_s: 600
+  any: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
 upstreams:
   u: { load_balancer: p2c, endpoints: { listed: [] } }
 "#,
@@ -5736,46 +5776,49 @@ upstreams:
 
     #[test]
     fn every_cors_problem_is_reported_with_its_place() {
-        let problems = rule_problems(
-            r#"      - matches: [{ path: { prefix: /a } }]
-        forward: { backends: [{ upstream: u, weight: 1 }] }
-        cors: { allow_origins: ["https://App.example"], allow_credentials: false, max_age_s: 5 }
-      - matches: [{ path: { prefix: /a } }]
-        forward: { backends: [{ upstream: u, weight: 1 }] }
-        cors: { allow_origins: ["*", "https://app.example"], allow_credentials: false, max_age_s: 5 }
-      - matches: [{ path: { prefix: /a } }]
-        forward: { backends: [{ upstream: u, weight: 1 }] }
-        cors: { allow_methods: [get], allow_credentials: false, max_age_s: 5 }
-      - matches: [{ path: { prefix: /a } }]
-        forward: { backends: [{ upstream: u, weight: 1 }] }
-        cors: { allow_headers: ["x a"], allow_credentials: false, max_age_s: 5 }
-      - matches: [{ path: { prefix: /a } }]
-        forward: { backends: [{ upstream: u, weight: 1 }] }
-        cors: { allow_credentials: false, max_age_s: 0 }
-      - matches: [{ path: { prefix: /a } }]
+        let rule = |cors: &str| {
+            format!(
+                "      - matches: [{{ path: {{ prefix: /a }} }}]\n        forward: {{ backends: \
+                 [{{ upstream: u, weight: 1 }}] }}\n        cors: {cors}\n"
+            )
+        };
+        // Named by two rules, one that is refused is said once.
+        let named: String = ["case", "case", "beside", "gone", "changed"]
+            .map(rule)
+            .concat();
+        let problems = rule_problems_beside(
+            &format!(
+                r#"{named}        filters:
+          - {{ type: response_header_modifier, set: [{{ name: Access-Control-Allow-Origin, value: "*" }}] }}
+      - matches: [{{ path: {{ prefix: /a }} }}]
         filters:
-          - { type: response_header_modifier, set: [{ name: Access-Control-Allow-Origin, value: "*" }] }
-        forward: { backends: [{ upstream: u, weight: 1 }] }
-        cors: { allow_credentials: false, max_age_s: 5 }
-      - matches: [{ path: { prefix: /a } }]
-        filters:
-          - { type: response_header_modifier, remove: [access-control-allow-private-network] }
-        redirect: { status: 302, query: keep }
-        cors: { allow_credentials: false, max_age_s: 5 }"#,
+          - {{ type: response_header_modifier, remove: [access-control-allow-private-network] }}
+        redirect: {{ status: 302, query: keep }}
+        cors: changed"#
+            ),
+            r#"cors:
+  beside: { allow_origins: ["*", "https://app.example"], allow_credentials: false, max_age_s: 5 }
+  case: { allow_origins: ["https://App.example"], allow_credentials: false, max_age_s: 5 }
+  changed: { allow_credentials: false, max_age_s: 5 }
+  header: { allow_headers: ["x a"], allow_credentials: false, max_age_s: 5 }
+  method: { allow_methods: [get], allow_credentials: false, max_age_s: 5 }
+  time: { allow_credentials: false, max_age_s: 0 }
+"#,
         );
         assert_eq!(
             problems,
             [
-                "route `a`, rules[0]: cors origin `https://App.example`: `*`, or `http://` or \
+                "cors `beside`: cors allow_origins: `*` stands alone",
+                "cors `case`: cors origin `https://App.example`: `*`, or `http://` or \
                  `https://`, a host in lower case (a DNS name or an IPv4 address, one of those \
                  after `*.`, or `*`) and a port unless it is the scheme's own",
-                "route `a`, rules[1]: cors allow_origins: `*` stands alone",
-                "route `a`, rules[2]: cors method `get` is not a method in upper case",
-                "route `a`, rules[3]: cors header `x a` is not a header name",
-                "route `a`, rules[4]: cors max age 0: at least 1 second",
-                "route `a`, rules[5], filters[0]: `cors` makes the `access-control-` headers; \
+                "cors `header`: cors header `x a` is not a header name",
+                "cors `method`: cors method `get` is not a method in upper case",
+                "cors `time`: cors max age 0: at least 1 second",
+                "route `a`, rules[3]: there is no cors `gone`",
+                "route `a`, rules[4], filters[0]: `cors` makes the `access-control-` headers; \
                  `response_header_modifier` cannot name one",
-                "route `a`, rules[6], filters[0]: `cors` makes the `access-control-` headers; \
+                "route `a`, rules[5], filters[0]: `cors` makes the `access-control-` headers; \
                  `response_header_modifier` cannot name one",
             ]
         );
@@ -5786,17 +5829,18 @@ upstreams:
     /// may change what it likes.
     #[test]
     fn header_changes_beside_cors_are_refused_only_for_what_cors_makes() {
-        let problems = rule_problems(
+        let problems = rule_problems_beside(
             r#"      - matches: [{ path: { prefix: /a } }]
         filters:
           - { type: response_header_modifier, add: [{ name: vary, value: accept-language }], remove: [x-powered-by] }
           - { type: request_header_modifier, remove: [access-control-request-headers] }
         forward: { backends: [{ upstream: u, weight: 1 }] }
-        cors: { allow_credentials: false, max_age_s: 5 }
+        cors: none
       - matches: [{ path: { prefix: /b } }]
         filters:
           - { type: response_header_modifier, set: [{ name: access-control-allow-origin, value: "*" }] }
         forward: { backends: [{ upstream: u, weight: 1 }] }"#,
+            "cors: { none: { allow_credentials: false, max_age_s: 5 } }\n",
         );
         assert_eq!(problems, [] as [&str; 0]);
     }
@@ -5806,10 +5850,8 @@ upstreams:
     #[test]
     fn cors_states_its_credentials_and_its_time() {
         let parse = |cors: &str| {
-            let yaml = format!(
-                "listeners: {{}}\nroutes: [{{ name: a, listeners: [], hostnames: [], rules: \
-                 [{{ matches: [], cors: {cors} }}] }}]\nupstreams: {{}}\n"
-            );
+            let yaml =
+                format!("listeners: {{}}\nroutes: []\nupstreams: {{}}\ncors: {{ app: {cors} }}\n");
             serde_saphyr::from_str::<Config>(&yaml).map(|_| ())
         };
         assert!(parse("{ allow_credentials: false, max_age_s: 5 }").is_ok());

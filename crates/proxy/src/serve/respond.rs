@@ -1177,7 +1177,7 @@ fn refused_sharing<H: Forwarded>(
     head: &H,
 ) -> Option<Shared> {
     let rule = snapshot.config.rule(routed?)?;
-    let cors = rule.cors.as_ref()?;
+    let cors = rule.cors.as_deref()?;
     Some(Shared {
         rule: Arc::clone(rule),
         origin: crate::cors::origin_of(cors, head),
@@ -1313,7 +1313,7 @@ impl Proxy {
         let rule = redirect.rule.as_deref();
         let changes = rule.and_then(|rule| rule.response_headers.as_ref());
         let cors = way_back::Sharing::of(
-            rule.and_then(|rule| rule.cors.as_ref()),
+            rule.and_then(|rule| rule.cors.as_deref()),
             redirect.origin.as_deref(),
         );
         // A map takes every field it is given: nothing here fails.

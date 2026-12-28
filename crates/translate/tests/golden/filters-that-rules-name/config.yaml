@@ -23,16 +23,10 @@ routes:
     rules:
       - matches: [{ grpc: { service: shop.Cart } }]
         forward: { backends: [{ upstream: shop/orders/grpc/h2c, weight: 1 }], grpc_web: true }
-        cors:
-          allow_origins: ["https://app.example.com"]
-          allow_methods: [POST]
-          allow_headers: [content-type, x-grpc-web, x-user-agent, grpc-timeout]
-          expose_headers: [grpc-status, grpc-message]
-          allow_credentials: true
-          max_age_s: 600
+        cors: filter/shop/app-origin
       - matches: [{ grpc: { service: shop.Stock } }]
         forward: { backends: [{ upstream: shop/orders/grpc/h2c, weight: 1 }] }
-        cors: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
+        cors: filter/shop/any-origin
       - matches: [{ grpc: { service: shop.Till } }]
         forward: { backends: [{ invalid: "Filter shop/any-origin states cors, which another it names does too", weight: 1 }] }
       - matches: [{ grpc: { service: shop.Search } }]
@@ -68,6 +62,15 @@ routes:
     rules:
       - matches: [{ path: { prefix: / } }]
         forward: { backends: [{ invalid: "Filter shop/gone does not exist", weight: 1 }] }
+cors:
+  filter/shop/any-origin: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
+  filter/shop/app-origin:
+    allow_origins: ["https://app.example.com"]
+    allow_methods: [POST]
+    allow_headers: [content-type, x-grpc-web, x-user-agent, grpc-timeout]
+    expose_headers: [grpc-status, grpc-message]
+    allow_credentials: true
+    max_age_s: 600
 upstreams:
   shop/orders/grpc/h2c: { protocol: http2, load_balancer: p2c, endpoints: { kubernetes: "orders.shop.svc.cluster.local:grpc" } }
   shop/orders/h2c: { protocol: http2, load_balancer: p2c, endpoints: { kubernetes: "orders.shop.svc.cluster.local:h2c" } }

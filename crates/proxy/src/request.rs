@@ -1861,13 +1861,13 @@ routes:
         filters:
           - { type: request_mirror, upstream: copies, fraction: { numerator: 1, denominator: 1 } }
         forward: { backends: [{ upstream: api, weight: 1 }] }
-        cors: { allow_origins: ["https://app.example"], allow_methods: [GET, PUT], allow_headers: [content-type], expose_headers: [x-total], allow_credentials: true, max_age_s: 600 }
+        cors: app
       - matches: [{ path: { prefix: /old } }]
         redirect: { status: 308, scheme: https, query: keep }
-        cors: { allow_origins: ["*"], allow_methods: ["*"], allow_headers: ["*"], allow_credentials: false, max_age_s: 5 }
+        cors: any
       - matches: [{ path: { prefix: /gone } }]
         forward: { backends: [{ invalid: Service shop/gone does not exist, weight: 1 }] }
-        cors: { allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 5 }
+        cors: app-2
       - matches: [{ path: { prefix: /plain } }]
         auth: { external: { upstream: authz, protocol: http, http: { path: /check, allowed_response_headers: [] } } }
         forward: { backends: [{ upstream: api, weight: 1 }] }
@@ -1875,12 +1875,18 @@ routes:
         filters:
           - { type: request_header_modifier, remove: [origin] }
         forward: { backends: [{ upstream: api, weight: 1 }] }
-        cors: { allow_origins: ["https://app.example", "https://*.corp.example"], allow_credentials: false, max_age_s: 5 }
+        cors: app-3
       - matches: [{ path: { prefix: /any } }]
         forward: { backends: [{ upstream: api, weight: 1 }] }
-        cors: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
+        cors: any-2
       - matches: [{ path: { prefix: /bare } }]
         forward: { backends: [{ upstream: api, weight: 1 }] }
+cors:
+  app: { allow_origins: ["https://app.example"], allow_methods: [GET, PUT], allow_headers: [content-type], expose_headers: [x-total], allow_credentials: true, max_age_s: 600 }
+  any: { allow_origins: ["*"], allow_methods: ["*"], allow_headers: ["*"], allow_credentials: false, max_age_s: 5 }
+  app-2: { allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 5 }
+  app-3: { allow_origins: ["https://app.example", "https://*.corp.example"], allow_credentials: false, max_age_s: 5 }
+  any-2: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
 upstreams:
   api: { load_balancer: p2c, endpoints: { listed: [] } }
   authz: { load_balancer: p2c, endpoints: { listed: [] } }
@@ -2197,9 +2203,11 @@ routes:
           - { path: { prefix: /items }, method: PUT }
           - { path: { prefix: /items }, method: OPTIONS, headers: [{ name: origin, value: { regex: "[^,]+" } }, { name: access-control-request-method, value: { exact: PUT } }] }
         forward: { backends: [{ upstream: items, weight: 1 }] }
-        cors: { allow_origins: ["https://app.example"], allow_methods: [PUT], allow_credentials: false, max_age_s: 5 }
+        cors: app
       - matches: [{ path: { prefix: / } }]
         forward: { backends: [{ upstream: other, weight: 1 }] }
+cors:
+  app: { allow_origins: ["https://app.example"], allow_methods: [PUT], allow_credentials: false, max_age_s: 5 }
 upstreams:
   items: { load_balancer: p2c, endpoints: { listed: [] } }
   other: { load_balancer: p2c, endpoints: { listed: [] } }
@@ -2477,16 +2485,19 @@ routes:
           - { type: url_rewrite, path: { replace_prefix: /v2 } }
         forward: { backends: [{ upstream: orders, weight: 1 }] }
         rate_limits: [orders]
-        cors: { allow_origins: ["https://app.example"], allow_credentials: true, max_age_s: 5 }
+        cors: app
       - matches: [{ path: { prefix: /old } }]
         auth: { external: { upstream: authz, protocol: http } }
         redirect: { status: 301, path: { replace_prefix: /new }, query: keep }
-        cors: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
+        cors: any
       - matches: [{ path: { prefix: /keyed } }]
         auth: { api_key: { keys: shop, header: x-api-key }, external: { upstream: authz, protocol: http } }
         filters:
           - { type: request_mirror, upstream: copies, fraction: { numerator: 1, denominator: 1 } }
         forward: { backends: [{ upstream: orders, weight: 1 }] }
+cors:
+  app: { allow_origins: ["https://app.example"], allow_credentials: true, max_age_s: 5 }
+  any: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
 upstreams:
   orders: { load_balancer: p2c, endpoints: { listed: [] } }
   authz: { load_balancer: p2c, endpoints: { listed: [] } }

@@ -73,7 +73,7 @@ routes:
           backends:
             - { invalid: "backend 0, shop/web/http: the data plane would refuse it: route `httproute`, rules[0], forward.backends[0], filters[0]: `cors` makes the `access-control-` headers; `response_header_modifier` cannot name one", weight: 1 }
             - { upstream: shop/canary/http, weight: 1, filters: [{ type: response_header_modifier, remove: [Server] }] }
-        cors: { allow_origins: ["https://app.example.com"], allow_methods: [], allow_headers: [], expose_headers: [], allow_credentials: false, max_age_s: 5 }
+        cors: httproute/shop/shares/6
       - matches: [{ path: { prefix: /idle } }]
         forward:
           backends:
@@ -92,6 +92,7 @@ routes:
           backends:
             - { invalid: "backend 0, shop/copied/http: the data plane would refuse it: route `httproute`, rules[0], forward.backends[0], filters[0]: rewrite host `Not_A_Host` is not a DNS name in lower case", weight: 1 }
             - { upstream: shop/canary/http, weight: 1 }
+cors: { httproute/shop/shares/6: { allow_origins: ["https://app.example.com"], allow_credentials: false, max_age_s: 5 } }
 upstreams:
   shop/canary/http: { endpoints: { kubernetes: "canary.shop.svc.cluster.local:http" }, protocol: http1, load_balancer: p2c }
   shop/copied/http: { endpoints: { kubernetes: "copied.shop.svc.cluster.local:http" }, protocol: http1, load_balancer: p2c }

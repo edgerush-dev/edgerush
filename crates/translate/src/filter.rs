@@ -25,8 +25,9 @@ pub(crate) struct Naming<'a> {
 pub(crate) struct Asked {
     /// Browsers' grpc-web calls bridged to its backends.
     pub(crate) grpc_web: bool,
-    /// The rule's CORS.
-    pub(crate) cors: Option<Cors>,
+    /// The rule's CORS, and the name the config states it by: the Filter's, so that it is
+    /// written once however many rules name it.
+    pub(crate) cors: Option<(String, Cors)>,
 }
 
 /// Why a rule cannot have the filters it names.
@@ -155,7 +156,9 @@ pub(crate) fn asked<'a>(
             Setting::Cors(_) if asked.cors.is_some() => {
                 return Err(invalid("states cors, which another it names does too"));
             }
-            Setting::Cors(cors) => asked.cors = Some(cors),
+            Setting::Cors(cors) => {
+                asked.cors = Some((format!("filter/{namespace}/{name}"), cors));
+            }
         }
     }
     Ok(asked)

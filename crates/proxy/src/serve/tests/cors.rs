@@ -13,13 +13,12 @@ fn corsed(mut config: Config) -> Config {
     let rules = &mut config.routes[0].rules;
     let mut plain = rules[0].clone();
     plain.matches[0].path = Some(PathMatch::Prefix("/plain".to_owned()));
-    rules[0].cors = Some(
-        serde_saphyr::from_str(
-            r#"{ allow_origins: ["https://app.example"], allow_methods: [GET, PUT], allow_headers: [content-type], expose_headers: [x-total], allow_credentials: true, max_age_s: 600 }"#,
-        )
-        .unwrap(),
-    );
+    rules[0].cors = Some("app".to_owned());
     rules.push(plain);
+    config.cors = serde_saphyr::from_str(
+        r#"{ app: { allow_origins: ["https://app.example"], allow_methods: [GET, PUT], allow_headers: [content-type], expose_headers: [x-total], allow_credentials: true, max_age_s: 600 } }"#,
+    )
+    .unwrap();
     config
 }
 
@@ -393,7 +392,9 @@ routes:
     rules:
       - matches: [{ path: { prefix: /old } }]
         redirect: { status: 302, path: { replace_prefix: /new }, query: keep }
-        cors: { allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 5 }
+        cors: app
+cors:
+  app: { allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 5 }
 upstreams: {}
 "#;
             let config: Config = serde_saphyr::from_str(yaml).unwrap();

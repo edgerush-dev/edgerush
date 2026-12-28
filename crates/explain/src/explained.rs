@@ -459,7 +459,7 @@ fn text(
             }
             field(&mut lines, "auth", said);
         }
-        if let Some(cors) = &rule.cors {
+        if let Some(cors) = rule.cors.as_ref().and_then(|name| config.cors.get(name)) {
             let origins = if cors.allow_origins.is_empty() {
                 "none".to_owned()
             } else {
@@ -467,7 +467,7 @@ fn text(
             };
             let mut said = vec![format!("origins {origins}")];
             // Whether this request's origin is one of them, as its answer will say.
-            if let Some(checked) = compiled.rule(id.rule).and_then(|rule| rule.cors.as_ref()) {
+            if let Some(checked) = compiled.rule(id.rule).and_then(|rule| rule.cors.as_deref()) {
                 let fields: HeaderMap = asked.headers.iter().cloned().collect();
                 let origins: Vec<&HeaderValue> =
                     fields.get_all(http::header::ORIGIN).iter().collect();
@@ -2647,11 +2647,14 @@ routes:
     rules:
       - matches: [{ path: { prefix: /items } }]
         forward: { backends: [{ upstream: items, weight: 1 }] }
-        cors: { allow_origins: ["https://app.example", "https://*.corp.example"], allow_methods: [PUT], allow_credentials: false, max_age_s: 60 }
+        cors: app
       - matches: [{ path: { prefix: /orders } }]
         auth: { external: { upstream: authz, protocol: http, http: { allowed_response_headers: [] } } }
         forward: { backends: [{ upstream: items, weight: 1 }] }
-        cors: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
+        cors: any
+cors:
+  app: { allow_origins: ["https://app.example", "https://*.corp.example"], allow_methods: [PUT], allow_credentials: false, max_age_s: 60 }
+  any: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
 upstreams:
   items: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9000"] } }
   authz: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9001"] } }

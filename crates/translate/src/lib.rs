@@ -37,8 +37,8 @@ use backend_tls::{Outcome, Policies};
 use cluster::Indexed;
 use edgerush_certificates::Identity;
 use edgerush_config::{
-    Backend, Certificate, ClientValidationMode, Config, DataPlane, Endpoints, Filter, Forward,
-    Global, GrpcMethod, Header, HeaderChanges, Hostname, Limit, Limits, Listener,
+    Backend, Certificate, ClientValidationMode, Config, Cors, DataPlane, Endpoints, Filter,
+    Forward, Global, GrpcMethod, Header, HeaderChanges, Hostname, Limit, Limits, Listener,
     ListenerCertificate, LoadBalancer, MOST_LIMITS, Match, PathMatch, PatternSizes, Protocol,
     Query, RateLimitMode, RateLimitService, RateLimitSynchronous, RateLimiting, Redirect, Route,
     Rule, Scheme, SharingHostname, SharingListener, StatedNames, TcpRoute, TlsRoute, UdpRoute,
@@ -1918,7 +1918,7 @@ fn translated(
     let checked_alone = check(&config_of(
         served_on.clone(),
         Vec::new(),
-        BTreeMap::new(),
+        Named::default(),
         &[],
         &[],
         &[],
@@ -1995,7 +1995,10 @@ fn translated(
             let alone = config_of(
                 served_on.clone(),
                 routes,
-                translated.upstreams.clone(),
+                Named {
+                    upstreams: translated.upstreams.clone(),
+                    ..Named::default()
+                },
                 &translated.certificates,
                 &[],
                 &ingress_https,
@@ -2086,6 +2089,7 @@ fn translated(
     // put in the config in one order, oldest first, whichever API each is of (04 §1).
     let mut ranked: Vec<Ranked> = Vec::new();
     let mut upstreams = BTreeMap::new();
+    let mut cors = BTreeMap::new();
     let mut unresolved = Vec::new();
     let mut tls = Vec::new();
     let mut refused: Vec<String> = Vec::new();
@@ -2253,7 +2257,7 @@ fn translated(
     // the listeners it could be served on, so that one the data plane would refuse is dropped
     // by itself (04 §2).
     if let Some(gateway) = &gateway {
-        let refused = |kind: &str, rule: &Rule, upstreams: &BTreeMap<String, Upstream>| {
+        let refused = |kind: &str, rule: &Rule, named: &Named| {
             if !checked_alone {
                 return None;
             }
@@ -2267,7 +2271,7 @@ fn translated(
             check(&config_of(
                 served_on.clone(),
                 vec![alone],
-                upstreams.clone(),
+                named.clone(),
                 &[],
                 &[],
                 &[],
@@ -2313,7 +2317,7 @@ fn translated(
                 &rate_limits,
                 &auth,
                 &route_policies,
-                |rule, upstreams| refused("httproute", rule, upstreams),
+                |rule, named| refused("httproute", rule, named),
             );
             rules_said(
                 &mut report,
@@ -2328,6 +2332,7 @@ fn translated(
                 routes: translated.routes,
             });
             upstreams.extend(translated.upstreams);
+            cors.extend(translated.cors);
         }
         // Each attached GRPCRoute's rules, as an HTTPRoute's; a call one cannot serve is
         // answered `UNAVAILABLE`, as the spec has it, where a request is answered 500.
@@ -2362,7 +2367,7 @@ fn translated(
                 &rate_limits,
                 &auth,
                 &route_policies,
-                |rule, upstreams| refused("grpcroute", rule, upstreams),
+                |rule, named| refused("grpcroute", rule, named),
             );
             let rules = route.spec.rules.as_ref().map_or(0, Vec::len);
             rules_said(&mut report, outcome, &translated, rules, "UNAVAILABLE");
@@ -2372,6 +2377,7 @@ fn translated(
                 routes: translated.routes,
             });
             upstreams.extend(translated.upstreams);
+            cors.extend(translated.cors);
         }
     }
     ranked.sort_by(|a, b| a.rank.cmp(&b.rank));
@@ -2742,7 +2748,7 @@ fn translated(
         ..config_of(
             bound,
             routes,
-            upstreams,
+            Named { upstreams, cors },
             &presented,
             &refused,
             &ingress_https,
@@ -3482,14 +3488,23 @@ fn https_on(config: &mut Config, port: u16) -> impl Iterator<Item = &mut edgerus
         .filter_map(|listener| listener.tls.as_mut())
 }
 
-/// A config of these listeners, routes and upstreams, and nothing else but `presented`:
+/// What rules name of what a config states once, however many of them name it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Named {
+    /// Where they send requests, or copies of them.
+    pub(crate) upstreams: BTreeMap<String, Upstream>,
+    /// Which origins' pages may read their answers.
+    pub(crate) cors: BTreeMap<String, Cors>,
+}
+
+/// A config of these listeners, routes and what they name, and nothing else but `presented`:
 /// certificates the listener `ingress_https` names, if it is `https`, presents for the hosts
 /// stated with them, after any it names itself; the host names it refuses; and `system`, the
 /// authorities the control plane's system trusts, while an upstream trusts them.
 fn config_of(
     mut listeners: BTreeMap<String, Listener>,
     routes: Vec<Route>,
-    upstreams: BTreeMap<String, Upstream>,
+    Named { upstreams, cors }: Named,
     presented: &[(String, Certificate, Vec<String>)],
     refused: &[String],
     ingress_https: &[String],
@@ -3527,6 +3542,7 @@ fn config_of(
         tls_routes: Vec::new(),
         udp_routes: Vec::new(),
         upstreams,
+        cors,
         data_plane: DataPlane::default(),
         rate_limiting: None,
         tracing: None,

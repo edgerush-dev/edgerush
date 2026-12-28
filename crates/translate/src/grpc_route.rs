@@ -17,15 +17,12 @@ use crate::http_route::{
 };
 use crate::rate_limits::RateLimits;
 use crate::route_policy::RoutePolicies;
-use crate::{Plane, namespace};
-use edgerush_config::{
-    BackendFilter, Filter, Forward, GrpcMethod, Match, PathMatch, Rule, Upstream,
-};
+use crate::{Named, Plane, namespace};
+use edgerush_config::{BackendFilter, Filter, Forward, GrpcMethod, Match, PathMatch, Rule};
 use edgerush_gateway_api::grpc_route::{
     GRPCRoute, GRPCRouteRules, GRPCRouteRulesBackendRefsFilters, GRPCRouteRulesFilters,
     GRPCRouteRulesMatchesMethod,
 };
-use std::collections::BTreeMap;
 
 /// The rules of `route`, attached as `outcome` says, translated for the listeners of
 /// `gateway` that serve each attachment, as an HTTPRoute's are: `refused` says why the data
@@ -45,7 +42,7 @@ pub(crate) fn translated(
     rate_limits: &RateLimits,
     auth: &Auth,
     route_policies: &RoutePolicies,
-    refused: impl Fn(&Rule, &BTreeMap<String, Upstream>) -> Option<String>,
+    refused: impl Fn(&Rule, &Named) -> Option<String>,
 ) -> Translated {
     let mut translated = Translated::default();
     let route_namespace = namespace(&route.metadata);
@@ -75,7 +72,7 @@ pub(crate) fn translated(
                 continue;
             }
         };
-        let mut upstreams = BTreeMap::new();
+        let mut named = Named::default();
         let mut invalid = Vec::new();
         let mut left_off = Vec::new();
         let taken = asked.and_then(|asked| {
@@ -86,12 +83,12 @@ pub(crate) fn translated(
                 plane,
                 cluster,
                 policies,
-                &mut upstreams,
+                &mut named,
                 &mut left_off,
             )
         });
         if taken.is_err() {
-            upstreams.clear();
+            named = Named::default();
             left_off.clear();
         }
         // A GRPCRoute has no redirect, so its filters are all done to the call.
@@ -122,7 +119,7 @@ pub(crate) fn translated(
                         plane,
                         cluster,
                         policies,
-                        (&mut upstreams, &mut invalid),
+                        (&mut named.upstreams, &mut invalid),
                     ),
                     timeouts: None,
                     retry: None,
@@ -145,16 +142,16 @@ pub(crate) fn translated(
                 &mut compiled,
                 (rule.backend_refs.iter().flatten())
                     .map(|backend| own_filters(backend.filters.as_deref().unwrap_or_default())),
-                &upstreams,
+                &named,
                 &mut invalid,
                 &refused,
             );
         }
-        if let Some(why) = refused(&compiled, &upstreams) {
+        if let Some(why) = refused(&compiled, &named) {
             // As an HTTPRoute's: refused for what it does, its matches answer in its place;
             // refused for its matches, it is left out.
             let standing = answering(matches, &why);
-            if refused(&standing, &BTreeMap::new()).is_some() {
+            if refused(&standing, &Named::default()).is_some() {
                 translated.left_out.push((at, why));
             } else {
                 translated.answered.push((at, why));
@@ -173,7 +170,8 @@ pub(crate) fn translated(
                     .extend(left_off.into_iter().map(|why| (at, why)));
             }
         }
-        translated.upstreams.extend(upstreams);
+        translated.upstreams.extend(named.upstreams);
+        translated.cors.extend(named.cors);
         rules.push((compiled, rule.name.as_deref()));
     }
     if !rules.is_empty() {

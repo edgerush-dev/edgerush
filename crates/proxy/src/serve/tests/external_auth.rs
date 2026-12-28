@@ -325,12 +325,11 @@ async fn a_denial_under_cors_says_what_the_rule_s_cors_says() {
                 "HTTP/1.1 403 Forbidden\r\naccess-control-allow-origin: *\r\nx-reason: suspended\r\ncontent-length: 9\r\nconnection: close\r\n\r\nsuspended",
             ));
             let mut config = asking(upstream, service, "", "");
-            config.routes[0].rules[0].cors = Some(
-                serde_saphyr::from_str(
-                    r#"{ allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 5 }"#,
-                )
-                .unwrap(),
-            );
+            config.routes[0].rules[0].cors = Some("app".to_owned());
+            config.cors = serde_saphyr::from_str(
+                r#"{ app: { allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 5 } }"#,
+            )
+            .unwrap();
             let (front, _worker) = serving_config(&config).await;
 
             let denied = h1_answer(front, &get("/x", "origin: https://app.example\r\n")).await;
@@ -368,12 +367,11 @@ async fn a_redirect_after_an_allow_says_its_rule_s_cors_once() {
             let rule = &mut config.routes[0].rules[0];
             rule.forward = None;
             rule.redirect = Some(serde_saphyr::from_str("{ status: 302, query: keep }").unwrap());
-            rule.cors = Some(
-                serde_saphyr::from_str(
-                    r#"{ allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 5 }"#,
-                )
-                .unwrap(),
-            );
+            rule.cors = Some("app".to_owned());
+            config.cors = serde_saphyr::from_str(
+                r#"{ app: { allow_origins: ["https://app.example"], allow_credentials: false, max_age_s: 5 } }"#,
+            )
+            .unwrap();
             let (front, _worker) = serving_config(&config).await;
             let sent = h1_answer(front, &get("/x", "origin: https://app.example\r\n")).await;
             assert!(sent.starts_with("HTTP/1.1 302 Found\r\n"), "{sent}");

@@ -144,10 +144,11 @@ pub struct Rule {
     /// anyone. A plain-HTTP request the rule redirects to `https` is not asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<crate::RuleAuth>,
-    /// Which origins' pages may read its answers (CORS; 03 §5); left out, the rule says
-    /// nothing of it, and a browser's preflight is a request like any other.
+    /// Which origins' pages may read its answers (CORS; 03 §5), by its name in the config's
+    /// `cors`; left out, the rule says nothing of it, and a browser's preflight is a request
+    /// like any other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cors: Option<Cors>,
+    pub cors: Option<String>,
     /// Having its answers compressed for the clients that accept it; left out, none is.
     /// `{}` is with every default. Only with `forward`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,14 +188,14 @@ pub struct Compression {
     pub min_length: Option<u64>,
 }
 
-/// Which origins' pages may read a rule's answers (Gateway API's `CORS` filter). The rule
-/// answers a browser's preflight itself — an `OPTIONS` with an `Origin` and an
-/// `Access-Control-Request-Method` — before its `auth`, and sends none to its backends. It
-/// refuses no other request: one from an origin not allowed goes on as it would without
-/// this, and its answer carries no `Access-Control-…` header, so that the browser keeps it
-/// from the page. Every `Access-Control-…` header of the rule's answers is made from what
-/// is said here: its backends' own are taken off, and a `response_header_modifier` beside
-/// it may not name one.
+/// Which origins' pages may read the answers of each rule that names it (Gateway API's
+/// `CORS` filter). The rule answers a browser's preflight itself — an `OPTIONS` with an
+/// `Origin` and an `Access-Control-Request-Method` — before its `auth`, and sends none to its
+/// backends. It refuses no other request: one from an origin not allowed goes on as it would
+/// without this, and its answer carries no `Access-Control-…` header, so that the browser
+/// keeps it from the page. Every `Access-Control-…` header of the rule's answers is made from
+/// what is said here: its backends' own are taken off, and a `response_header_modifier`
+/// beside it may not name one.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

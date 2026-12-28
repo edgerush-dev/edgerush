@@ -1231,7 +1231,7 @@ impl Directed {
                 connected,
             }),
             cors: Sharing::of(
-                rule.and_then(|rule| rule.cors.as_ref()),
+                rule.and_then(|rule| rule.cors.as_deref()),
                 self.origin.as_deref(),
             ),
         }

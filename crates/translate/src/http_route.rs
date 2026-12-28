@@ -14,7 +14,7 @@ use crate::filter::{self, Asked, Naming, Unserved};
 use crate::gateway::{GatewayOutcome, ListenerOutcome};
 use crate::rate_limits::{Place, RateLimits};
 use crate::route_policy::RoutePolicies;
-use crate::{Calls, Object, Plane, RefProblem, RefReason, backend_upstream, namespace};
+use crate::{Calls, Named, Object, Plane, RefProblem, RefReason, backend_upstream, namespace};
 use edgerush_config::{
     Backend, BackendFilter, Cors, Filter, Forward, Fraction, Header, HeaderChanges, Hostname,
     Match, Mirror, PathChange, PathMatch, Query, Redirect, Retry, Route, Rule, Scheme, Timeouts,
@@ -689,6 +689,7 @@ fn takes(ours: &Hostname, theirs: &Hostname) -> bool {
 pub(crate) struct Translated {
     pub(crate) routes: Vec<Route>,
     pub(crate) upstreams: BTreeMap<String, Upstream>,
+    pub(crate) cors: BTreeMap<String, Cors>,
     pub(crate) left_out: Vec<(usize, String)>,
     pub(crate) answered: Vec<(usize, String)>,
     pub(crate) unresolved: Vec<(usize, RefProblem)>,
@@ -707,11 +708,11 @@ impl Translated {
         at: usize,
         matches: Vec<Match>,
         missing: Vec<RefProblem>,
-        refused: &impl Fn(&Rule, &BTreeMap<String, Upstream>) -> Option<String>,
+        refused: &impl Fn(&Rule, &Named) -> Option<String>,
     ) -> Option<Rule> {
         let why: Vec<&str> = missing.iter().map(|missing| missing.why.as_str()).collect();
         let standing = answering(matches, &why.join("; "));
-        if let Some(why) = refused(&standing, &BTreeMap::new()) {
+        if let Some(why) = refused(&standing, &Named::default()) {
             self.left_out.push((at, why));
             return None;
         }
@@ -739,10 +740,11 @@ pub(crate) fn translated(
     rate_limits: &RateLimits,
     auth: &Auth,
     route_policies: &RoutePolicies,
-    refused: impl Fn(&Rule, &BTreeMap<String, Upstream>) -> Option<String>,
+    refused: impl Fn(&Rule, &Named) -> Option<String>,
 ) -> Translated {
     let mut translated = Translated::default();
     let route_namespace = namespace(&route.metadata);
+    let route_name = route.metadata.name.as_deref().unwrap_or_default();
     // Each rule kept, with its name, which a RateLimitPolicy's `sectionName` names it by.
     let mut rules: Vec<(Rule, Option<&str>)> = Vec::new();
     for (at, rule) in route.spec.rules.iter().enumerate() {
@@ -770,24 +772,25 @@ pub(crate) fn translated(
                 continue;
             }
         };
-        let mut upstreams = BTreeMap::new();
+        let mut named = Named::default();
         let mut invalid = Vec::new();
         let mut left_off = Vec::new();
         let taken = asked.and_then(|asked| {
             let filtered = filtered(
-                rule.filters.iter().flatten().map(written),
+                (rule.filters.iter().flatten())
+                    .map(|filter| written(filter, (route_namespace, route_name, at))),
                 &asked,
                 ("HTTPRoute", route_namespace),
                 plane,
                 cluster,
                 policies,
-                &mut upstreams,
+                &mut named,
                 &mut left_off,
             )?;
             Ok((filtered, settings(rule)?))
         });
         if taken.is_err() {
-            upstreams.clear();
+            named = Named::default();
             left_off.clear();
         }
         let mut compiled = match &taken {
@@ -839,7 +842,7 @@ pub(crate) fn translated(
                         plane,
                         cluster,
                         policies,
-                        (&mut upstreams, &mut invalid),
+                        (&mut named.upstreams, &mut invalid),
                     ),
                     timeouts: settings.timeouts.clone(),
                     retry: settings.retry.clone(),
@@ -858,16 +861,16 @@ pub(crate) fn translated(
                 &mut compiled,
                 (rule.backend_refs.iter().flatten())
                     .map(|backend| own_filters(backend.filters.as_deref().unwrap_or_default())),
-                &upstreams,
+                &named,
                 &mut invalid,
                 &refused,
             );
         }
-        if let Some(why) = refused(&compiled, &upstreams) {
+        if let Some(why) = refused(&compiled, &named) {
             // Refused for what the rule does, its matches answer 500 in its place; refused
             // for its matches, nothing could take its requests, and it is left out.
             let standing = answering(matches, &why);
-            if refused(&standing, &BTreeMap::new()).is_some() {
+            if refused(&standing, &Named::default()).is_some() {
                 translated.left_out.push((at, why));
             } else {
                 translated.answered.push((at, why));
@@ -889,7 +892,8 @@ pub(crate) fn translated(
                     .extend(left_off.into_iter().map(|why| (at, why)));
             }
         }
-        translated.upstreams.extend(upstreams);
+        translated.upstreams.extend(named.upstreams);
+        translated.cors.extend(named.cors);
         rules.push((compiled, rule.name.as_deref()));
     }
     if !rules.is_empty() {
@@ -1123,13 +1127,13 @@ fn preflight_of(written: &Match) -> Option<Match> {
 }
 
 /// A rule's filters as the config has them: those done to a request or its answer, in the
-/// order written, a redirect, its CORS, by a filter of its own or a Filter it names, and
+/// order written, a redirect, its CORS by name, a filter's of its own or a Filter's, and
 /// whether it bridges grpc-web.
 #[derive(Debug)]
 pub(crate) struct Filtered {
     pub(crate) filters: Vec<Filter>,
     pub(crate) redirect: Option<Redirect>,
-    pub(crate) cors: Option<Cors>,
+    pub(crate) cors: Option<String>,
     pub(crate) grpc_web: bool,
 }
 
@@ -1143,8 +1147,8 @@ pub(crate) enum Written<'a> {
     Mirror(Reference<'a>, Fraction),
     /// A redirect.
     Redirect(Redirect),
-    /// The rule's CORS.
-    Cors(Cors),
+    /// The rule's CORS, by the name the config states it by.
+    Cors(String, Cors),
     /// What a Filter named asks, read with every other the rule names ([`filter::asked`]).
     Named,
 }
@@ -1212,8 +1216,12 @@ fn own_filter(filter: &HTTPRouteRulesBackendRefsFilters) -> Result<BackendFilter
     }
 }
 
-/// An HTTPRoute's filter as translation reads it, or why translation cannot take it.
-fn written(filter: &HTTPRouteRulesFilters) -> Result<Written<'_>, String> {
+/// A filter of the HTTPRoute of this namespace and name, of its rule `at`, as translation
+/// reads it, or why translation cannot take it.
+fn written<'a>(
+    filter: &'a HTTPRouteRulesFilters,
+    (namespace, name, at): (&str, &str, usize),
+) -> Result<Written<'a>, String> {
     let missing = || no_settings(&filter.r#type);
     match filter.r#type.as_str() {
         "RequestHeaderModifier" => {
@@ -1285,7 +1293,8 @@ fn written(filter: &HTTPRouteRulesFilters) -> Result<Written<'_>, String> {
         }
         "CORS" => {
             let written = filter.cors.as_ref().ok_or_else(missing)?;
-            Ok(Written::Cors(cors(written)))
+            let named = format!("httproute/{namespace}/{name}/{at}");
+            Ok(Written::Cors(named, cors(written)))
         }
         "ExtensionRef" => {
             filter.extension_ref.as_ref().ok_or_else(missing)?;
@@ -1358,9 +1367,9 @@ pub(crate) fn not_a_backends(kind: &str) -> String {
 pub(crate) fn give_own_filters(
     rule: &mut Rule,
     written: impl Iterator<Item = Result<Vec<BackendFilter>, String>>,
-    upstreams: &BTreeMap<String, Upstream>,
+    named: &Named,
     invalid: &mut Vec<RefProblem>,
-    refused: &impl Fn(&Rule, &BTreeMap<String, Upstream>) -> Option<String>,
+    refused: &impl Fn(&Rule, &Named) -> Option<String>,
 ) {
     for (at, own) in written.enumerate() {
         let Some(backend) = rule
@@ -1380,7 +1389,7 @@ pub(crate) fn give_own_filters(
                 backend.filters = own;
                 // The backends after it have none yet, so what is refused is this one's. A
                 // rule refused for its own part is refused with it, whatever is said here.
-                match refused(rule, upstreams) {
+                match refused(rule, named) {
                     Some(why) => why,
                     None => continue,
                 }
@@ -1401,7 +1410,7 @@ pub(crate) fn give_own_filters(
 
 /// A rule's filters, `written` as translation reads them, as the config has them, its mirrors'
 /// backends reached as `route`'s (its kind and namespace) are: the upstreams its mirrors copy
-/// to put in `upstreams` and the mirrors whose backend is not there or not permitted left off
+/// to and its CORS put in `named`, and the mirrors whose backend is not there or not permitted left off
 /// and said in `left_off`, as the spec has them not configured; or why translation cannot
 /// take them, the first filter's that it cannot. A request's header changes beside a redirect
 /// are left out, as nothing goes upstream for them to change and nothing a client sees
@@ -1417,24 +1426,31 @@ pub(crate) fn filtered<'a>(
     plane: &Plane,
     cluster: &Indexed<'_>,
     policies: &Policies<'_>,
-    upstreams: &mut BTreeMap<String, Upstream>,
+    named: &mut Named,
     left_off: &mut Vec<RefProblem>,
 ) -> Result<Filtered, String> {
     let mut filters = Vec::new();
     let mut redirect = None;
-    let mut cors = asked.cors.clone();
+    let mut cors = None;
+    if let Some((name, stated)) = &asked.cors {
+        named.cors.insert(name.clone(), stated.clone());
+        cors = Some(name.clone());
+    }
     for written in written {
         match written? {
             Written::Done(filter) => filters.push(filter),
             Written::Redirect(written) => redirect = Some(written),
-            Written::Cors(written) => cors = Some(written),
+            Written::Cors(name, stated) => {
+                named.cors.insert(name.clone(), stated);
+                cors = Some(name);
+            }
             Written::Named => {}
             Written::Mirror(reference, fraction) => {
                 let found = backend(&reference, route, plane, cluster, policies)
                     .and_then(|found| spoken_to(found, asked.grpc_web, &reference, route.1));
                 match found {
                     Ok((name, upstream)) => {
-                        upstreams.insert(name.clone(), upstream);
+                        named.upstreams.insert(name.clone(), upstream);
                         filters.push(Filter::RequestMirror(Mirror {
                             upstream: name,
                             fraction,
