@@ -8,7 +8,7 @@
 //! **It never fails as a whole.** What it cannot translate is left out, object by object,
 //! and said in its report. So far it translates Ingresses whose rules route paths, of any
 //! path type and on any host, and whose default backend takes the rest, to a Service's
-//! port, and that carry no annotations but the redirect's below; an Ingress
+//! port, and that carry no annotations but EdgeRush's own; an Ingress
 //! that asks for anything more is left out whole, reported as not supported yet, rather
 //! than translated in part. A path whose Service, or port, is not there, or whose port's
 //! `appProtocol` the gateway does not speak, is translated with an invalid backend, answered
@@ -59,6 +59,7 @@ use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use edgerush_planes::route_policy::RoutePolicy;
 use edgerush_planes::traffic_policy::TrafficPolicy;
+use filter::{Asked, Naming, Unserved};
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service};
 use k8s_openapi::api::networking::v1::{
     Ingress, IngressBackend, IngressClass, IngressServiceBackend,
@@ -589,9 +590,9 @@ impl Problem {
 }
 
 /// A path whose backend is not there: its Service does not exist, has no such port, or the
-/// port's `appProtocol` is one the gateway cannot speak. The path is translated all the
-/// same, with an invalid backend in its place, and is answered 500 until the Service is
-/// there (04 §2).
+/// port's `appProtocol` is one the gateway cannot speak; or whose Ingress names a Filter that
+/// is not there or cannot be taken. The path is translated all the same, with an invalid
+/// backend in its place, and is answered 500 until what it asks for is there (04 §2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unresolved {
     /// The Ingress whose path it is.
@@ -601,7 +602,7 @@ pub struct Unresolved {
     /// The path and how it is matched, `/api (Prefix)`; none for the Ingress's default
     /// backend.
     pub path: Option<String>,
-    /// What is not there: `Service shop/web has no port 81`.
+    /// What is not there: `Service shop/web has no port 81`, `Filter shop/cors does not exist`.
     pub reason: String,
 }
 
@@ -969,7 +970,8 @@ pub enum Problem {
     /// It asks for something translation does not do yet.
     #[error("not supported yet: {0}")]
     NotSupportedYet(&'static str),
-    /// It is not what Kubernetes allows, which its API server would have refused.
+    /// It is not what Kubernetes allows, which its API server would have refused, or not what
+    /// an annotation of EdgeRush's takes.
     #[error("invalid: {0}")]
     Invalid(&'static str),
     /// It asks for what is never served, for what it could be made to do.
@@ -1997,7 +1999,7 @@ fn translated(
                 routes,
                 Named {
                     upstreams: translated.upstreams.clone(),
-                    ..Named::default()
+                    cors: translated.cors.clone(),
                 },
                 &translated.certificates,
                 &[],
@@ -2208,6 +2210,7 @@ fn translated(
                 }),
         );
         upstreams.extend(translated.upstreams);
+        cors.extend(translated.cors);
         if !served.is_empty() {
             served_ingresses.push(object.clone());
         }
@@ -2622,6 +2625,13 @@ fn translated(
         })
         .collect();
     upstreams.retain(|name, _| used.contains(name.as_str()));
+    // And its CORS alike.
+    let used: BTreeSet<&str> = routes
+        .iter()
+        .flat_map(|route| &route.rules)
+        .filter_map(|rule| rule.cors.as_deref())
+        .collect();
+    cors.retain(|name, _| used.contains(name.as_str()));
     // A passthrough route's upstreams, each led to by one of them.
     upstreams.extend(tunnel_upstreams);
     // A host a Gateway HTTPS listener names on the listener Ingress's TLS hosts share is
@@ -3658,6 +3668,14 @@ pub const HTTPS_REDIRECT_ANNOTATION: &str = "gateway.edgerush.dev/https-redirect
 /// mesh then chooses a pod behind ([03 §6](../../../docs/03-data-plane.md)).
 pub const SERVICE_UPSTREAM_ANNOTATION: &str = "gateway.edgerush.dev/service-upstream";
 
+/// The annotation an Ingress names the [`Filter`](edgerush_planes::filter::Filter)s it asks
+/// for with, those of its own namespace, for all its paths: their names, a comma between
+/// (04 §5).
+pub const FILTERS_ANNOTATION: &str = "gateway.edgerush.dev/filters";
+
+/// The most Filters an Ingress names: as many as Gateway API lets a rule have filters.
+const MOST_FILTERS: usize = 16;
+
 /// The annotation that named an Ingress's class before `ingressClassName`, and still does
 /// where that is left out.
 const CLASS_ANNOTATION: &str = "kubernetes.io/ingress.class";
@@ -3688,6 +3706,8 @@ struct IngressRoutes {
     routes: Vec<Route>,
     /// The upstreams they lead to.
     upstreams: BTreeMap<String, Upstream>,
+    /// The CORS its Filters ask for, if they do.
+    cors: BTreeMap<String, Cors>,
     /// Each path whose backend is not there: its host, the path described (none for the
     /// default backend), and why.
     missing: Vec<(String, Option<String>, String)>,
@@ -3744,6 +3764,7 @@ fn ingress_routes(
             name != "kubectl.kubernetes.io/last-applied-configuration"
                 && name != HTTPS_REDIRECT_ANNOTATION
                 && name != SERVICE_UPSTREAM_ANNOTATION
+                && name != FILTERS_ANNOTATION
         })
     {
         return Err(Problem::NotSupportedYet("annotations"));
@@ -3765,6 +3786,23 @@ fn ingress_routes(
         Some("true") => true,
         Some(_) => return Err(Problem::NotBoolean(SERVICE_UPSTREAM_ANNOTATION)),
     };
+    let filters: Vec<&str> = annotations
+        .and_then(|annotations| annotations.get(FILTERS_ANNOTATION))
+        .map(|named| named.split(',').map(str::trim).collect())
+        .unwrap_or_default();
+    // Bounded and checked here, as no schema does it for an annotation: what it names is said
+    // of every path.
+    if filters.len() > MOST_FILTERS {
+        return Err(Problem::Invalid(
+            "more than 16 names in the `gateway.edgerush.dev/filters` annotation",
+        ));
+    }
+    if !filters.iter().copied().all(filter::is_name) {
+        return Err(Problem::Invalid(
+            "a name in the `gateway.edgerush.dev/filters` annotation that is empty, or that no \
+             Filter can have",
+        ));
+    }
     let Some(spec) = ingress.spec.as_ref().filter(|spec| {
         spec.default_backend.is_some() || spec.rules.as_ref().is_some_and(|rules| !rules.is_empty())
     }) else {
@@ -3799,38 +3837,51 @@ fn ingress_routes(
     let mut by_host: BTreeMap<String, Vec<Rule>> = BTreeMap::new();
     let mut upstreams = BTreeMap::new();
     let mut missing = Vec::new();
+    // What the Filters it names ask of every path; or why it cannot be had, each path then
+    // answered 500 and its hosts still its own, never served without it (04 §4).
+    let asked = filter::asked(
+        filters.iter().map(|name| Naming::ours(name)),
+        ("Ingress", namespace),
+        cluster,
+    )
+    .map_err(Unserved::in_short);
     // A backend that is not there stays in its path, answered 500 until it is, as Gateway
     // API has a missing `backendRef` (04 §2).
     let mut backend_of = |backend: &IngressBackend, host: &str, path: Option<String>| {
-        Ok(
-            match backend_upstream(
-                plane,
-                cluster,
-                policies,
-                namespace,
-                backend,
-                (Calls::Http, service_upstream),
-            )? {
-                Ok((name, upstream)) => {
-                    upstreams.insert(name.clone(), upstream);
-                    Backend {
-                        upstream: Some(name),
-                        invalid: None,
-                        weight: 1,
-                        filters: Vec::new(),
-                    }
+        let found = backend_upstream(
+            plane,
+            cluster,
+            policies,
+            namespace,
+            backend,
+            (Calls::Http, service_upstream),
+        )?;
+        let found = match &asked {
+            Ok(asked) => found.and_then(|found| {
+                http_route::spoken_to(found, asked.grpc_web, || service_said(namespace, backend))
+            }),
+            Err(why) => Err(RefProblem::new(RefReason::NotFound, why.clone())),
+        };
+        Ok(match found {
+            Ok((name, upstream)) => {
+                upstreams.insert(name.clone(), upstream);
+                Backend {
+                    upstream: Some(name),
+                    invalid: None,
+                    weight: 1,
+                    filters: Vec::new(),
                 }
-                Err(problem) => {
-                    missing.push((host.to_owned(), path, problem.why.clone()));
-                    Backend {
-                        upstream: None,
-                        invalid: Some(problem.why),
-                        weight: 1,
-                        filters: Vec::new(),
-                    }
+            }
+            Err(problem) => {
+                missing.push((host.to_owned(), path, problem.why.clone()));
+                Backend {
+                    upstream: None,
+                    invalid: Some(problem.why),
+                    weight: 1,
+                    filters: Vec::new(),
                 }
-            },
-        )
+            }
+        })
     };
     for rule in spec.rules.iter().flatten() {
         // A rule without a host is for every host: the name `*`.
@@ -3861,10 +3912,11 @@ fn ingress_routes(
                 _ => return Err(Problem::Invalid("a path type Kubernetes does not have")),
             };
             let backend = backend_of(&path.backend, host, Some(path_said(&matched)))?;
-            by_host
-                .entry(host.to_owned())
-                .or_default()
-                .push(forward(matched, backend));
+            by_host.entry(host.to_owned()).or_default().push(forward(
+                matched,
+                backend,
+                asked.as_ref().ok(),
+            ));
         }
     }
     // The default backend takes what no rule does (04 §5): without rules, every host no
@@ -3882,7 +3934,7 @@ fn ingress_routes(
                 .any(|matched| matched.path.as_ref() == Some(&every_path));
             if !has_every_path {
                 let backend = backend_of(default, host, None)?;
-                rules.push(forward(every_path.clone(), backend));
+                rules.push(forward(every_path.clone(), backend, asked.as_ref().ok()));
             }
         }
     }
@@ -3982,6 +4034,11 @@ fn ingress_routes(
     Ok(IngressRoutes {
         routes,
         upstreams,
+        cors: asked
+            .ok()
+            .and_then(|asked| asked.cors)
+            .into_iter()
+            .collect(),
         missing,
         certificates,
         notes,
@@ -4068,8 +4125,25 @@ fn https_redirect(route: &Route, listeners: Vec<String>, port: Option<u16>, max_
     }
 }
 
-/// A rule forwarding what `path` matches to `backend`.
-fn forward(path: PathMatch, backend: Backend) -> Rule {
+/// The Service's port `backend` names, of an Ingress of `namespace`, as a report says it.
+fn service_said(namespace: &str, backend: &IngressBackend) -> String {
+    let Some(service) = &backend.service else {
+        return format!("a backend of {namespace}");
+    };
+    let port = service.port.as_ref().and_then(|port| {
+        let number = || port.number.map(|number| number.to_string());
+        port.name.clone().or_else(number)
+    });
+    format!(
+        "Service {namespace}/{} port {}",
+        service.name,
+        port.unwrap_or_default()
+    )
+}
+
+/// A rule forwarding what `path` matches to `backend`, with what its Ingress's Filters ask.
+/// A path names no method, so it takes the preflights of its own requests.
+fn forward(path: PathMatch, backend: Backend, asked: Option<&Asked>) -> Rule {
     Rule {
         matches: vec![Match {
             path: Some(path),
@@ -4083,13 +4157,13 @@ fn forward(path: PathMatch, backend: Backend) -> Rule {
             backends: vec![backend],
             timeouts: None,
             retry: None,
-            grpc_web: false,
+            grpc_web: asked.is_some_and(|asked| asked.grpc_web),
         }),
         redirect: None,
         paths: None,
         rate_limits: Vec::new(),
         auth: None,
-        cors: None,
+        cors: asked.and_then(|asked| Some(asked.cors.as_ref()?.0.clone())),
         compression: None,
     }
 }

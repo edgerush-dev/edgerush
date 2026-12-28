@@ -1,0 +1,134 @@
+# An Ingress names the Filters of its namespace that it asks for, for all its paths, in one
+# annotation. `pages` has its calls bridged from grpc-web and CORS for them, on the port that
+# says it speaks HTTP/2, its default backend's requests among them: its other port is not bridged to, and its path is answered 500; over
+# plain HTTP both are redirected, preflights too. `waiting` names one that is not there and
+# one that is another namespace's: each path is answered 500, its host still its own against
+# the newer `late`. `refused` names one the data plane would refuse, answered 500 too, and
+# `twice` two of one setting. `empty` names nothing between two commas, and is left out.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pages
+  namespace: shop
+  creationTimestamp: "2026-01-01T00:00:00Z"
+  annotations: { gateway.edgerush.dev/filters: "grpc-web, app-origin" }
+spec:
+  ingressClassName: edge
+  tls: [{ hosts: [shop.example.com], secretName: shop-tls }]
+  defaultBackend: { service: { name: orders, port: { number: 50052 } } }
+  rules:
+    - host: shop.example.com
+      http:
+        paths:
+          - { path: /shop.Cart, pathType: Prefix, backend: { service: { name: orders, port: { name: h2c } } } }
+          - { path: /plain, pathType: Prefix, backend: { service: { name: orders, port: { number: 80 } } } }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: waiting
+  namespace: shop
+  creationTimestamp: "2026-02-01T00:00:00Z"
+  annotations: { gateway.edgerush.dev/filters: "gone,grpc-web,theirs" }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: waiting.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: orders, port: { number: 50052 } } } }
+          - { path: /more, pathType: Prefix, backend: { service: { name: orders, port: { number: 50052 } } } }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: late
+  namespace: shop
+  creationTimestamp: "2026-03-01T00:00:00Z"
+  annotations: { gateway.edgerush.dev/filters: "app-origin" }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: waiting.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: orders, port: { number: 80 } } } }
+          - { path: /late, pathType: Prefix, backend: { service: { name: orders, port: { number: 80 } } } }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: refused
+  namespace: shop
+  creationTimestamp: "2026-04-01T00:00:00Z"
+  annotations: { gateway.edgerush.dev/filters: "no-origin" }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: refused.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: orders, port: { number: 80 } } } }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: twice
+  namespace: shop
+  creationTimestamp: "2026-05-01T00:00:00Z"
+  annotations: { gateway.edgerush.dev/filters: "app-origin,any-origin" }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: twice.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: orders, port: { number: 80 } } } }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: empty
+  namespace: shop
+  creationTimestamp: "2026-06-01T00:00:00Z"
+  annotations: { gateway.edgerush.dev/filters: "grpc-web,,app-origin" }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: empty.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: orders, port: { number: 80 } } } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: grpc-web, namespace: shop }
+spec: { grpcWeb: {} }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: app-origin, namespace: shop }
+spec: { cors: { allowOrigins: ["https://app.example.com"], allowHeaders: [x-grpc-web], exposeHeaders: [grpc-status] } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: any-origin, namespace: shop }
+spec: { cors: { allowOrigins: ["*"] } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: no-origin, namespace: shop }
+spec: { cors: { allowOrigins: ["https://app.example.com:99999"] } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: theirs, namespace: blog }
+spec: { grpcWeb: {} }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: orders, namespace: shop }
+spec:
+  ports:
+    - { name: http, port: 80 }
+    - { name: h2c, port: 50052, appProtocol: kubernetes.io/h2c }

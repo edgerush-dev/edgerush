@@ -46,7 +46,9 @@
 #     UNIMPLEMENTED, and the route says it is accepted; a browser's grpc-web call of it is
 #     bridged once its rule names a Filter that is there, the rule answering UNAVAILABLE
 #     while the Filter is not, and a page of another origin may make it, its preflight
-#     answered, once the rule names one of CORS too; on a port a TLS Passthrough
+#     answered, once the rule names one of CORS too; an Ingress annotated with the bridge's
+#     Filter has the call bridged as well, answering 500 and an Event saying why while the
+#     Filter is not there; on a port a TLS Passthrough
 #     listener shares with an HTTPS one, a TLSRoute's name is carried to its backend,
 #     whose own certificate the client is shown, a name of the TLS listener's no route
 #     takes is closed, and the HTTPS listener's name served, the route said accepted; a
@@ -959,6 +961,58 @@ grep -qi '^access-control-expose-headers:.*grpc-status' <<<"$read_by" ||
 [ "$(head -c 7 "$grpc/web" | od -An -tx1 | xargs)" = "00 00 00 00 02 08 01" ] ||
     fail "a page's grpc-web call comes back as $(od -An -tx1 "$grpc/web")"
 pass "a page of another origin may make the call once the GRPCRoute's rule names a Filter of CORS too, its preflight answered"
+
+# An Ingress asks for the same bridge by an annotation, on a port that says it speaks HTTP/2
+# (04 §5). The Filter not there, its path answers 500 and an Event on it says why.
+k apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Service
+metadata: { name: health-h2c, namespace: shop }
+spec:
+  selector: { app: health }
+  ports: [{ name: h2c, port: 5000, targetPort: grpc, appProtocol: kubernetes.io/h2c }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: health
+  namespace: shop
+  annotations: { gateway.edgerush.dev/filters: later }
+spec:
+  ingressClassName: edge.web
+  rules:
+    - host: web-grpc.example
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: health-h2c, port: { number: 5000 } } } }
+EOF
+by_ingress() {
+    curl -s --http1.1 -H 'host: web-grpc.example' -H 'content-type: application/grpc-web+proto' \
+        -H 'x-grpc-web: 1' --data-binary @"$grpc/request" -o "$grpc/web" -w '%{http_code}' \
+        "http://127.0.0.1:$port/grpc.health.v1.Health/Check" || true
+}
+comes_back() { # by_ingress's status, seconds
+    for _ in $(seq 1 $(($2 * 5))); do
+        [ "$(by_ingress)" = "$1" ] && return 0
+        sleep 0.2
+    done
+    return 1
+}
+comes_back 500 30 || fail "an Ingress's Filter not there, its path answers $(by_ingress)"
+told=
+for _ in $(seq 1 150); do
+    told=$(k -n shop get events.events.k8s.io -o jsonpath='{range .items[?(@.regarding.name=="health")]}{.reason}: {.note}{"\n"}{end}')
+    grep -qF 'Unresolved: path / (Prefix) on web-grpc.example is answered 500: Filter shop/later does not exist' <<<"$told" && break
+    sleep 0.2
+done
+grep -qF 'Filter shop/later does not exist' <<<"$told" ||
+    fail "an Ingress's Filter not there, no Event says so: $told"
+k -n shop annotate --overwrite ingress health gateway.edgerush.dev/filters="grpc-web, app-origin" >/dev/null
+comes_back 200 30 || fail "an Ingress naming a Filter that is there answers $(by_ingress)"
+[ "$(head -c 7 "$grpc/web" | od -An -tx1 | xargs)" = "00 00 00 00 02 08 01" ] ||
+    fail "a grpc-web call through an Ingress comes back as $(od -An -tx1 "$grpc/web")"
+k -n shop delete ingress/health service/health-h2c >/dev/null
+pass "an Ingress naming a Filter has a grpc-web call bridged, and answers 500, an Event saying why, while it is not there"
 k -n shop delete grpcroute health >/dev/null
 calls Check "grpc-status: 12" 30 || fail "the GRPCRoute deleted, its method comes back as $(called Check)"
 k -n shop delete deploy/health service/health filter.gateway.edgerush.dev/grpc-web filter.gateway.edgerush.dev/app-origin >/dev/null

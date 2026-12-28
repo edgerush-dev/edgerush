@@ -578,6 +578,40 @@ mod tests {
         assert_eq!(rules[0].host.as_deref(), Some("shop.example"));
     }
 
+    /// An Ingress that names Filters is admitted, whether they are there or not, as the
+    /// webhook never sees them: its paths answer 500 until they are, and Events say so. One
+    /// whose annotation holds a name no Filter can have, or more than a rule may, is refused.
+    #[test]
+    fn an_ingress_naming_filters_is_admitted_without_them() {
+        let named = |filters: &str| {
+            let mut ingress = web();
+            ingress["metadata"]["annotations"] = json!({ "gateway.edgerush.dev/filters": filters });
+            judge(&plane(), &ours(), &serde_json::from_value(ingress).unwrap())
+        };
+        assert_eq!(named("grpc-web, app-origin"), None);
+        let sixteen = vec!["a"; 16].join(",");
+        assert_eq!(named(&sixteen), None);
+        assert_eq!(
+            named(&format!("{sixteen},a")).as_deref(),
+            Some("invalid: more than 16 names in the `gateway.edgerush.dev/filters` annotation")
+        );
+        for garbled in [
+            "",
+            "grpc-web,",
+            "grpc_web",
+            "a\nIngress shop/other: left out",
+        ] {
+            assert_eq!(
+                named(garbled).as_deref(),
+                Some(
+                    "invalid: a name in the `gateway.edgerush.dev/filters` annotation that is \
+                     empty, or that no Filter can have"
+                ),
+                "{garbled:?}"
+            );
+        }
+    }
+
     #[test]
     fn another_kind_group_or_version_or_no_object_is_not_judged() {
         let service = json!({ "group": "", "version": "v1", "kind": "Service" });

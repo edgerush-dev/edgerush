@@ -1,0 +1,7 @@
+Ingress shop/empty: invalid: a name in the `gateway.edgerush.dev/filters` annotation that is empty, or that no Filter can have
+Ingress shop/pages: path /plain (Prefix) on shop.example.com is answered 500: Service shop/orders port 80 is spoken to in HTTP/1.1, and grpc-web is bridged to HTTP/2 alone: its port must have appProtocol kubernetes.io/h2c
+Ingress shop/waiting: path / (Prefix) on waiting.example.com is answered 500: Filter shop/gone does not exist, nor 1 more it names
+Ingress shop/waiting: path /more (Prefix) on waiting.example.com is answered 500: Filter shop/gone does not exist, nor 1 more it names
+Ingress shop/refused: path / (Prefix) on refused.example.com is answered 500: Filter shop/no-origin states cors that the data plane would refuse: cors origin `https://app.example.com:99999`: `*`, or `http://` or `https://`, a host in lower case (a DNS name or an IPv4 address, one of those after `*.`, or `*`) and a port unless it is the scheme's own
+Ingress shop/twice: path / (Prefix) on twice.example.com is answered 500: Filter shop/any-origin states cors, which another it names does too
+Ingress shop/late: path / (Prefix) on waiting.example.com is already Ingress shop/waiting's, which comes first

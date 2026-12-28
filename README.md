@@ -109,7 +109,8 @@ change takes over without dropping a request.
     pods, health checks of each pod, or cap on its requests in flight, with a queue where one
     is asked for; and a PROXY protocol header to its pods behind TCP and TLS routes.
 - **`Filter`**, which a rule of an HTTPRoute or a GRPCRoute names, as an `ExtensionRef`, for
-  what Gateway API has no filter for: the grpc-web bridge, and CORS for a GRPCRoute.
+  what Gateway API has no filter for: the grpc-web bridge, and CORS for a GRPCRoute. An
+  Ingress names them in an annotation, `gateway.edgerush.dev/filters: "grpc-web, app-origin"`.
 - **`edgerush proxy --control-plane`**, a data plane taking its config from that stream.
   Nothing is served until the first config runs; with the control plane gone, it serves
   on, and dials again.

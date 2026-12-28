@@ -1,5 +1,6 @@
 //! Filters ([04 §4](../../../docs/04-control-plane.md)): what a route's rule asks for by
-//! naming them, in filters of type `ExtensionRef`, that Gateway API has no filter for.
+//! naming them, in filters of type `ExtensionRef`, that Gateway API has no filter for; and
+//! what an Ingress asks for on all its paths, by naming them in an annotation (04 §5).
 //!
 //! **Never skipped**: a rule naming one that is not there, or a kind EdgeRush does not have,
 //! has a reference that cannot be followed, and answers an error for all it matches until it
@@ -20,6 +21,17 @@ pub(crate) struct Naming<'a> {
     pub(crate) name: &'a str,
 }
 
+impl<'a> Naming<'a> {
+    /// The Filter `name`: all an Ingress says of one.
+    pub(crate) fn ours(name: &'a str) -> Self {
+        Self {
+            group: Filter::GROUP,
+            kind: Filter::KIND,
+            name,
+        }
+    }
+}
+
 /// What a rule asks for by the Filters it names.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Asked {
@@ -37,6 +49,23 @@ pub(crate) enum Unserved {
     Unresolved(Vec<RefProblem>),
     /// All are there, and one cannot be taken.
     Invalid(String),
+}
+
+impl Unserved {
+    /// Why, whichever it is, no longer for many than for one: the first that is not there, and
+    /// how many others are not. An Ingress says it of each of its paths, which are as many as
+    /// fit in it.
+    pub(crate) fn in_short(self) -> String {
+        match self {
+            Self::Unresolved(missing) => match missing.as_slice() {
+                [first, others @ ..] if !others.is_empty() => {
+                    format!("{}, nor {} more it names", first.why, others.len())
+                }
+                missing => missing.iter().map(|only| only.why.as_str()).collect(),
+            },
+            Self::Invalid(why) => why,
+        }
+    }
 }
 
 /// The one setting a Filter states.
@@ -174,10 +203,69 @@ pub(crate) fn not_a_backends(naming: &Naming<'_>) -> String {
     }
 }
 
+/// Whether a Filter can have `name`: a DNS subdomain, as Kubernetes asks of an object's.
+pub(crate) fn is_name(name: &str) -> bool {
+    (1..=253).contains(&name.len())
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
 fn is_ours(group: &str, kind: &str) -> bool {
     group == Filter::GROUP && kind == Filter::KIND
 }
 
 fn not_ours(group: &str, kind: &str, name: &str) -> String {
     format!("a filter of {group}/{kind} {name} is not one EdgeRush has")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Unserved, is_name};
+    use crate::{RefProblem, RefReason};
+
+    #[test]
+    fn a_filter_is_named_by_a_dns_subdomain() {
+        for name in ["a", "grpc-web", "a-b.c-d", "0.1", &"a".repeat(253)] {
+            assert!(is_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "Web",
+            "a..b",
+            ".a",
+            "a.",
+            "-a",
+            "a-",
+            "a/b",
+            "a b",
+            "a\nb",
+            &"a".repeat(254),
+        ] {
+            assert!(!is_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn many_that_are_not_there_are_said_in_no_more_than_one_is() {
+        let missing = |count: usize| {
+            let missing = |n| {
+                RefProblem::new(
+                    RefReason::NotFound,
+                    format!("Filter shop/f{n} does not exist"),
+                )
+            };
+            Unserved::Unresolved((0..count).map(missing).collect()).in_short()
+        };
+        assert_eq!(missing(1), "Filter shop/f0 does not exist");
+        assert_eq!(
+            missing(16),
+            "Filter shop/f0 does not exist, nor 15 more it names"
+        );
+    }
 }

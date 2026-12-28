@@ -1,0 +1,79 @@
+listeners:
+  port-443:
+    address: "0.0.0.0:443"
+    protocol: https
+    proxy_protocol: off
+    forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }
+    request_id: generate
+    tls:
+      certificates:
+        - { certificate: shop/shop-tls, names: [shop.example.com] }
+      without_sni: none
+      refused: [waiting.example.com, refused.example.com, twice.example.com]
+  port-80:
+    address: "0.0.0.0:80"
+    protocol: http
+    proxy_protocol: off
+    forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }
+    request_id: generate
+routes:
+  - name: ingress/shop/pages/shop.example.com
+    listeners: [port-443]
+    hostnames: [{ name: shop.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /shop.Cart } }]
+        forward: { backends: [{ upstream: shop/orders/h2c, weight: 1 }], grpc_web: true }
+        cors: filter/shop/app-origin
+      - matches: [{ path: { prefix: /plain } }]
+        forward: { backends: [{ invalid: "Service shop/orders port 80 is spoken to in HTTP/1.1, and grpc-web is bridged to HTTP/2 alone: its port must have appProtocol kubernetes.io/h2c", weight: 1 }], grpc_web: true }
+        cors: filter/shop/app-origin
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/orders/h2c, weight: 1 }], grpc_web: true }
+        cors: filter/shop/app-origin
+  - name: ingress/shop/pages/shop.example.com/https-redirect
+    listeners: [port-80]
+    hostnames: [{ name: shop.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /shop.Cart } }]
+        redirect: { status: 308, scheme: https, query: keep }
+        filters: [{ type: response_header_modifier, set: [{ name: cache-control, value: "max-age=30" }] }]
+      - matches: [{ path: { prefix: /plain } }]
+        redirect: { status: 308, scheme: https, query: keep }
+        filters: [{ type: response_header_modifier, set: [{ name: cache-control, value: "max-age=30" }] }]
+      - matches: [{ path: { prefix: / } }]
+        redirect: { status: 308, scheme: https, query: keep }
+        filters: [{ type: response_header_modifier, set: [{ name: cache-control, value: "max-age=30" }] }]
+  - name: ingress/shop/waiting/waiting.example.com
+    listeners: [port-80]
+    hostnames: [{ name: waiting.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ invalid: "Filter shop/gone does not exist, nor 1 more it names", weight: 1 }] }
+      - matches: [{ path: { prefix: /more } }]
+        forward: { backends: [{ invalid: "Filter shop/gone does not exist, nor 1 more it names", weight: 1 }] }
+  - name: ingress/shop/late/waiting.example.com
+    listeners: [port-80]
+    hostnames: [{ name: waiting.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/orders/http, weight: 1 }] }
+        cors: filter/shop/app-origin
+      - matches: [{ path: { prefix: /late } }]
+        forward: { backends: [{ upstream: shop/orders/http, weight: 1 }] }
+        cors: filter/shop/app-origin
+  - name: ingress/shop/refused/refused.example.com
+    listeners: [port-80]
+    hostnames: [{ name: refused.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ invalid: "Filter shop/no-origin states cors that the data plane would refuse: cors origin `https://app.example.com:99999`: `*`, or `http://` or `https://`, a host in lower case (a DNS name or an IPv4 address, one of those after `*.`, or `*`) and a port unless it is the scheme's own", weight: 1 }] }
+  - name: ingress/shop/twice/twice.example.com
+    listeners: [port-80]
+    hostnames: [{ name: twice.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ invalid: "Filter shop/any-origin states cors, which another it names does too", weight: 1 }] }
+cors: { filter/shop/app-origin: { allow_origins: ["https://app.example.com"], allow_headers: [x-grpc-web], expose_headers: [grpc-status], allow_credentials: false, max_age_s: 5 } }
+upstreams:
+  shop/orders/h2c: { protocol: http2, load_balancer: p2c, endpoints: { kubernetes: "orders.shop.svc.cluster.local:h2c" } }
+  shop/orders/http: { load_balancer: p2c, endpoints: { kubernetes: "orders.shop.svc.cluster.local:http" } }

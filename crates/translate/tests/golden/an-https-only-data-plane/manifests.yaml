@@ -1,7 +1,7 @@
 # The Ingress HTTP port is 443, which the Gateway's one listener has for HTTPS: with no
 # `http` listener, hosts whose Secret can be used are served over HTTPS alone; one whose
 # Secret is not there is served nowhere, and only that is said of it, not its missing
-# backend, nor the upstream it would have had; an Ingress with a host it does not secure
+# backend, nor the upstream it would have had, nor the CORS its Filter asks for; an Ingress with a host it does not secure
 # is left out, said.
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
@@ -38,7 +38,10 @@ spec:
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
-metadata: { name: web2, namespace: shop }
+metadata:
+  name: web2
+  namespace: shop
+  annotations: { gateway.edgerush.dev/filters: app-origin }
 spec:
   ingressClassName: edge
   tls: [{ hosts: [gone.example.com], secretName: gone }]
@@ -48,6 +51,11 @@ spec:
         paths:
           - { path: /, pathType: Prefix, backend: { service: { name: missing, port: { number: 80 } } } }
           - { path: /other, pathType: Prefix, backend: { service: { name: other, port: { number: 80 } } } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: app-origin, namespace: shop }
+spec: { cors: { allowOrigins: ["https://app.example.com"] } }
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress

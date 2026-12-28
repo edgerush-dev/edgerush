@@ -1447,7 +1447,7 @@ pub(crate) fn filtered<'a>(
             Written::Named => {}
             Written::Mirror(reference, fraction) => {
                 let found = backend(&reference, route, plane, cluster, policies)
-                    .and_then(|found| spoken_to(found, asked.grpc_web, &reference, route.1));
+                    .and_then(|found| spoken_to(found, asked.grpc_web, || reference.said(route.1)));
                 match found {
                     Ok((name, upstream)) => {
                         named.upstreams.insert(name.clone(), upstream);
@@ -1728,7 +1728,7 @@ pub(crate) fn backends<'a>(
         // The schema holds a weight to 0–1,000,000.
         let weight = u32::try_from(weight).unwrap_or_default();
         let found = backend(&reference, route, plane, cluster, policies)
-            .and_then(|found| spoken_to(found, bridged, &reference, route.1));
+            .and_then(|found| spoken_to(found, bridged, || reference.said(route.1)));
         match found {
             Ok((name, upstream)) => {
                 upstreams.insert(name.clone(), upstream);
@@ -1763,28 +1763,25 @@ pub(crate) fn backends<'a>(
     backends
 }
 
-/// `found`, the upstream `written` leads to, named by a route of `namespace`; or why a rule
-/// that is `bridged` cannot send it calls: gRPC is carried over HTTP/2 alone, which the
-/// Service's port says it speaks (04 §4), never assumed of it.
-fn spoken_to(
+/// `found`, the upstream a backend leads to; or why a rule that is `bridged` cannot send it
+/// calls: gRPC is carried over HTTP/2 alone, which the Service's port, as `said` says it,
+/// says it speaks (04 §4), never assumed of it.
+pub(crate) fn spoken_to(
     found: (String, Upstream),
     bridged: bool,
-    written: &Reference<'_>,
-    namespace: &str,
+    said: impl FnOnce() -> String,
 ) -> Result<(String, Upstream), RefProblem> {
     if !bridged || found.1.protocol == UpstreamProtocol::Http2 {
         return Ok(found);
     }
-    let namespace = written.namespace.unwrap_or(namespace);
-    let port = written.port.unwrap_or_default();
-    Err(RefProblem {
-        reason: RefReason::UnsupportedProtocol,
-        why: format!(
-            "Service {namespace}/{} port {port} is spoken to in HTTP/1.1, and grpc-web is \
-             bridged to HTTP/2 alone: its port must have appProtocol kubernetes.io/h2c",
-            written.name
+    Err(RefProblem::new(
+        RefReason::UnsupportedProtocol,
+        format!(
+            "{} is spoken to in HTTP/1.1, and grpc-web is bridged to HTTP/2 alone: its port must \
+             have appProtocol kubernetes.io/h2c",
+            said()
         ),
-    })
+    ))
 }
 
 /// A header's or query parameter's match, or why it is not one translation reads.
@@ -1816,6 +1813,15 @@ pub(crate) struct Reference<'a> {
     pub(crate) name: &'a str,
     pub(crate) namespace: Option<&'a str>,
     pub(crate) port: Option<i32>,
+}
+
+impl Reference<'_> {
+    /// The Service's port it names, from a route of `namespace`, as a report says it.
+    fn said(&self, namespace: &str) -> String {
+        let namespace = self.namespace.unwrap_or(namespace);
+        let port = self.port.unwrap_or_default();
+        format!("Service {namespace}/{} port {port}", self.name)
+    }
 }
 
 /// The upstream a backend leads to, by name, as an Ingress backend of the same Service and
