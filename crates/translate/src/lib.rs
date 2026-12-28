@@ -92,6 +92,7 @@ mod udp_route;
 
 pub use auth::{AUTH_AFFECTED, Failing, FetchedKeys, auth_policy_refused_alone, fetched_urls};
 pub use events::Told;
+pub use filter::filter_refused_alone;
 pub use gateway::{
     Allowed, GatewayOutcome, ListenerOutcome, ListenerProblem, Namespaces, Requirement, Selector,
     SetOutcome,

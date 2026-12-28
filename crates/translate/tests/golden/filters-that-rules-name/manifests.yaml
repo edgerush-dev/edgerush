@@ -7,6 +7,9 @@
 # ResolvedRefs false. One named twice, one that states nothing (its CRD refuses that) and a
 # bridge beside a redirect answer an error as any filter that cannot be taken, and a backend
 # naming one is invalid. A rule whose matches cannot be built is left out whatever it names.
+# `app-origin` gives a GRPCRoute's rule CORS, alone or beside the bridge, its origins read as
+# an HTTPRoute's filter's are; one an HTTPRoute names is refused, as it has a filter of its
+# own, and so are two of them, and one whose origin the data plane would refuse.
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
 metadata: { name: edgerush }
@@ -25,6 +28,28 @@ apiVersion: gateway.edgerush.dev/v1alpha1
 kind: Filter
 metadata: { name: grpc-web, namespace: shop }
 spec: { grpcWeb: {} }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: app-origin, namespace: shop }
+spec:
+  cors:
+    allowOrigins: ["https://App.example.com:443"]
+    allowMethods: [POST]
+    allowHeaders: [content-type, x-grpc-web, x-user-agent, grpc-timeout]
+    exposeHeaders: [grpc-status, grpc-message]
+    allowCredentials: true
+    maxAge: 600
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: no-origin, namespace: shop }
+spec: { cors: { allowOrigins: ["https://app.example.com:99999"] } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: any-origin, namespace: shop }
+spec: { cors: { allowOrigins: ["*"] } }
 ---
 apiVersion: gateway.edgerush.dev/v1alpha1
 kind: Filter
@@ -77,6 +102,9 @@ spec:
     - matches: [{ path: { type: RegularExpression, value: /( } }]
       filters: [{ type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: gone } }]
       backendRefs: [{ name: orders, port: 50052 }]
+    - matches: [{ path: { value: /cors } }]
+      filters: [{ type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: app-origin } }]
+      backendRefs: [{ name: orders, port: 80 }]
     - backendRefs: [{ name: orders, port: 80 }]
 ---
 # Its one rule names a Filter not there: accepted, and waiting for it.
@@ -106,6 +134,30 @@ spec:
       filters: [{ type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: gone } }]
       backendRefs: [{ name: orders, port: 50051 }]
     - matches: [{ method: { service: shop.Stock } }]
+      backendRefs: [{ name: orders, port: 50051 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata: { name: pages, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge }]
+  hostnames: [pages.example.com]
+  rules:
+    - matches: [{ method: { service: shop.Cart } }]
+      filters:
+        - { type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: app-origin } }
+        - { type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: grpc-web } }
+      backendRefs: [{ name: orders, port: 50051 }]
+    - matches: [{ method: { service: shop.Stock } }]
+      filters: [{ type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: any-origin } }]
+      backendRefs: [{ name: orders, port: 50051 }]
+    - matches: [{ method: { service: shop.Till } }]
+      filters:
+        - { type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: app-origin } }
+        - { type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: any-origin } }
+      backendRefs: [{ name: orders, port: 50051 }]
+    - matches: [{ method: { service: shop.Search } }]
+      filters: [{ type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: no-origin } }]
       backendRefs: [{ name: orders, port: 50051 }]
 ---
 apiVersion: v1

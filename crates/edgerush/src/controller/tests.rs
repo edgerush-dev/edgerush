@@ -1075,6 +1075,33 @@ fn a_traffic_policy_is_judged_without_waiting_on_anything() {
     );
 }
 
+/// A Filter is judged alone, with nothing waited on: admitted where the data plane would
+/// take its setting, refused with why where it would not.
+#[test]
+fn a_filter_is_judged_without_waiting_on_anything() {
+    let answered = |origin: &str| {
+        let body = format!(
+            r#"{{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{{"uid":"u-1","kind":{{"group":"gateway.edgerush.dev","version":"v1alpha1","kind":"Filter"}},"operation":"CREATE","object":{{"metadata":{{"name":"app-origin","namespace":"shop"}},"spec":{{"cors":{{"allowOrigins":["{origin}"]}}}}}}}}}}"#
+        );
+        let answer = review(
+            &Planes::new(),
+            &classes(false),
+            &defaults(false, "{}"),
+            body.as_bytes(),
+        );
+        assert_eq!(answer.status, StatusCode::OK);
+        serde_json::from_slice::<serde_json::Value>(&answer.body).unwrap()
+    };
+    assert_eq!(answered("https://app.example")["response"]["allowed"], true);
+    let refused = answered("https://app.example:99999");
+    assert_eq!(refused["response"]["allowed"], false);
+    let why = refused["response"]["status"]["message"].as_str().unwrap();
+    assert!(
+        why.contains("cors origin `https://app.example:99999`: "),
+        "{why}"
+    );
+}
+
 /// The data planes `planes` names, each of these settings in YAML, of no Service.
 fn harness_planes(planes: &[(&str, &str)]) -> Planes {
     planes

@@ -45,7 +45,8 @@
 #     gRPC health server, another method and any once the route is gone answered
 #     UNIMPLEMENTED, and the route says it is accepted; a browser's grpc-web call of it is
 #     bridged once its rule names a Filter that is there, the rule answering UNAVAILABLE
-#     while the Filter is not; on a port a TLS Passthrough
+#     while the Filter is not, and a page of another origin may make it, its preflight
+#     answered, once the rule names one of CORS too; on a port a TLS Passthrough
 #     listener shares with an HTTPS one, a TLSRoute's name is carried to its backend,
 #     whose own certificate the client is shown, a name of the TLS listener's no route
 #     takes is closed, and the HTTPS listener's name served, the route said accepted; a
@@ -917,9 +918,50 @@ stated "True True" '{.status.parents[0].conditions[?(@.type=="Accepted")].status
     30 -n shop grpcroute health || fail "the rule's Filter made, the GRPCRoute says $(said_of -n shop grpcroute health)"
 refused_any && fail "a control-plane replica was refused something of a Filter"
 pass "a browser's grpc-web call is bridged once the GRPCRoute's rule names a Filter that is there, and not before"
+
+# The same call by a page of another origin: the browser asks first, and is told nothing it
+# can use until the rule names a Filter of CORS beside the bridge's; then the preflight is
+# answered by the data plane, and the call's answer says the page may read it.
+asked() {
+    curl -s --http1.1 -X OPTIONS -H 'host: grpc.example' -H 'origin: https://app.example' \
+        -H 'access-control-request-method: POST' \
+        -H 'access-control-request-headers: content-type,x-grpc-web' -o /dev/null -D - \
+        "http://127.0.0.1:$port/grpc.health.v1.Health/Check" | tr -d '\r' || true
+}
+allows() { grep -qix 'access-control-allow-origin: https://app.example' <<<"$(asked)"; }
+allows && fail "a preflight is allowed with no CORS asked for: $(asked)"
+k apply -f - >/dev/null <<EOF
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: app-origin, namespace: shop }
+spec:
+  cors:
+    allowOrigins: ["https://app.example"]
+    allowHeaders: [content-type, x-grpc-web, x-user-agent, grpc-timeout]
+    exposeHeaders: [grpc-status, grpc-message]
+EOF
+k -n shop patch grpcroute health --type=json -p '[{"op":"add","path":"/spec/rules/0/filters/-","value":{"type":"ExtensionRef","extensionRef":{"group":"gateway.edgerush.dev","kind":"Filter","name":"app-origin"}}}]' >/dev/null
+for _ in $(seq 1 150); do
+    allows && break
+    sleep 0.2
+done
+allows || fail "the rule's CORS named, a preflight comes back as $(asked)"
+grep -qi '^access-control-allow-headers:.*x-grpc-web' <<<"$(asked)" ||
+    fail "a preflight is not told the headers allowed: $(asked)"
+read_by=$(curl -s --http1.1 -H 'host: grpc.example' -H 'origin: https://app.example' \
+    -H 'content-type: application/grpc-web+proto' -H 'x-grpc-web: 1' \
+    --data-binary @"$grpc/request" -o "$grpc/web" -D - \
+    "http://127.0.0.1:$port/grpc.health.v1.Health/Check" | tr -d '\r')
+grep -qix 'access-control-allow-origin: https://app.example' <<<"$read_by" ||
+    fail "a page of the origin allowed may not read its call's answer: $read_by"
+grep -qi '^access-control-expose-headers:.*grpc-status' <<<"$read_by" ||
+    fail "a page may not read a call's grpc-status: $read_by"
+[ "$(head -c 7 "$grpc/web" | od -An -tx1 | xargs)" = "00 00 00 00 02 08 01" ] ||
+    fail "a page's grpc-web call comes back as $(od -An -tx1 "$grpc/web")"
+pass "a page of another origin may make the call once the GRPCRoute's rule names a Filter of CORS too, its preflight answered"
 k -n shop delete grpcroute health >/dev/null
 calls Check "grpc-status: 12" 30 || fail "the GRPCRoute deleted, its method comes back as $(called Check)"
-k -n shop delete deploy/health service/health filter.gateway.edgerush.dev/grpc-web >/dev/null
+k -n shop delete deploy/health service/health filter.gateway.edgerush.dev/grpc-web filter.gateway.edgerush.dev/app-origin >/dev/null
 pass "a GRPCRoute's method is served by its backend over HTTP/2, another answered UNIMPLEMENTED, and the route says it is accepted"
 
 # A TLS Passthrough listener and an HTTPS one share port 8443, told apart by SNI (04 §2,

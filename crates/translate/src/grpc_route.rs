@@ -66,7 +66,7 @@ pub(crate) fn translated(
                 kind: &named.kind,
                 name: &named.name,
             });
-        let asked = match filter::asked(naming, route_namespace, cluster) {
+        let asked = match filter::asked(naming, ("GRPCRoute", route_namespace), cluster) {
             Ok(asked) => Ok(asked),
             Err(Unserved::Invalid(why)) => Err(why),
             Err(Unserved::Unresolved(missing)) => {
@@ -98,7 +98,10 @@ pub(crate) fn translated(
         let mut compiled = match &taken {
             Err(why) => answering(matches.clone(), why),
             Ok(Filtered {
-                filters, grpc_web, ..
+                filters,
+                grpc_web,
+                cors,
+                redirect: _,
             }) => Rule {
                 matches: matches.clone(),
                 filters: filters.clone(),
@@ -132,7 +135,8 @@ pub(crate) fn translated(
                 paths: None,
                 rate_limits: Vec::new(),
                 auth: None,
-                cors: None,
+                // A call's match names no method of HTTP's, so it takes its preflights too.
+                cors: cors.clone(),
                 compression: None,
             },
         };

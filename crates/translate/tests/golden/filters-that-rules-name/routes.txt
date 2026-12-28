@@ -1,3 +1,4 @@
 HTTPRoute shop/shop: attached to http (shop.example.com)
 HTTPRoute shop/waiting: attached to http (waiting.example.com)
 GRPCRoute shop/calls: attached to http (calls.example.com)
+GRPCRoute shop/pages: attached to http (pages.example.com)

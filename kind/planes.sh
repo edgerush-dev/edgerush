@@ -111,8 +111,9 @@
 #     protection, a bound alone or with a queue, alone or beside every other setting, is
 #     admitted, and refused of no bound or one that is no whole number from 1, of a queue
 #     without a size or a timeout above zero, and of a field mistyped;
-#   - a Filter that bridges grpc-web is admitted, and one of nothing, of a field it does not
-#     know, or of a filter Gateway API has, is refused;
+#   - a Filter that bridges grpc-web, or of CORS, is admitted, and one of nothing, of both, of
+#     a field it does not know, of a filter Gateway API has, or of an origin that is none, is
+#     refused;
 #   - a naming of the rate-limiting service's pods in a ControlPlane's status is read back
 #     as it was written, a member id of 64 bits among it, and is refused of no generation,
 #     of a member id that is no number or begins with a zero, or of no table;
@@ -1110,6 +1111,10 @@ filter() {
     printf 'apiVersion: gateway.edgerush.dev/v1alpha1\nkind: Filter\nmetadata: { name: shop, namespace: edge }\nspec: %s\n' "$1"
 }
 admitted "a Filter that bridges grpc-web" "$(filter '{ grpcWeb: {} }')"
+admitted "a Filter of CORS" "$(filter '{ cors: { allowOrigins: ["https://app.example"], allowHeaders: [x-grpc-web], exposeHeaders: [grpc-status], allowCredentials: true } }')"
+refused "a Filter of two settings" "exactly one setting" "$(filter '{ grpcWeb: {}, cors: { allowOrigins: ["*"] } }')"
+refused "a Filter's CORS of an origin of no scheme" "spec.cors.allowOrigins" "$(filter '{ cors: { allowOrigins: [app.example] } }')"
+refused "a Filter's CORS of every origin beside one" "AllowOrigins cannot contain" "$(filter '{ cors: { allowOrigins: ["*", "https://app.example"] } }')"
 refused "a Filter stating nothing" "exactly one setting" "$(filter '{}')"
 refused "a Filter's bridge of a field it does not know" "unknown field" "$(filter '{ grpcWeb: { text: true } }')"
 refused "a Filter of a filter Gateway API has" "unknown field" "$(filter '{ grpcWeb: {}, requestHeaderModifier: { remove: [x-a] } }')"

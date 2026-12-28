@@ -82,7 +82,9 @@
 #     cannot be served refused with why by a webhook of its own, one whose can admitted,
 #     and one whose key set is fetched from a host PlatformDefaults `default` leaves off
 #     its list refused with why, one on it admitted; a RoutePolicy and a TrafficPolicy
-#     admitted, each judged by a webhook of its own; the webhook turned
+#     admitted, each judged by a webhook of its own; a Filter of an origin whose port is
+#     none, though the CRD's schema lets it by, refused with why by a webhook of its own,
+#     one of an origin admitted; the webhook turned
 #     off, the registration and the listener gone, that Ingress and that policy admitted,
 #     the Ingress judged by the control plane alone; on again and the ControlPlane deleted,
 #     the registration gone;
@@ -1250,6 +1252,21 @@ spec:
 EOF
 ) || fail "a TrafficPolicy was refused: $admitted"
 pass "a TrafficPolicy is admitted, a webhook of its own registered"
+
+# A Filter of CORS for the origin `$1`: a port over 65535 is one its CRD's schema lets by.
+origin_filter() {
+    k -n hooked apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: app-origin }
+spec: { cors: { allowOrigins: ["$1"] } }
+EOF
+}
+refused=$(origin_filter https://app.example:99999) && fail "a Filter of an origin that is none was admitted: $refused"
+echo "$refused" | grep -qF 'admission webhook "hooked.filters.gateway.edgerush.dev" denied the request: states cors that the data plane would refuse: cors origin `https://app.example:99999`' ||
+    fail "a Filter refused, but not by its webhook or not for why: $refused"
+admitted=$(origin_filter https://app.example:8443) || fail "a Filter of an origin was refused: $admitted"
+pass "a Filter of an origin that is none is refused at admission, with why, by a webhook of its own; one of an origin, admitted"
 
 # An AuthPolicy whose issuer's key set is fetched from `$1`, judged by the platform's list.
 fetched_policy() {

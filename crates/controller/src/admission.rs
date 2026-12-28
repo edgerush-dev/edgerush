@@ -8,7 +8,8 @@
 //! DataPlane, and refused only where its limits do not compile; an AuthPolicy alike, but
 //! for what the platform's PlatformDefaults allows of the key sets fetched, and refused
 //! only where an issuer of it cannot be served or may not be fetched from where it says; and
-//! a RoutePolicy or a TrafficPolicy, where the data plane would refuse a setting of it. So
+//! a RoutePolicy, a TrafficPolicy or a Filter, where the data plane would refuse a setting of
+//! it. So
 //! nothing is said of what hangs on other objects, and nothing answered names one: anyone who
 //! can reach the webhook can send it a review, not only the API server. For the same reason
 //! what is read is untrusted. A review that is not one is an error, which the listener answers
@@ -16,13 +17,14 @@
 //! an outage. An error never repeats what it was sent.
 
 use edgerush_planes::auth_policy::AuthPolicy;
+use edgerush_planes::filter::Filter;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use edgerush_planes::route_policy::RoutePolicy;
 use edgerush_planes::traffic_policy::TrafficPolicy;
 use edgerush_translate::key_fetch::KeyFetch;
 use edgerush_translate::{
-    Cluster, Plane, auth_policy_refused_alone, policy_refused_alone, route_policy_refused_alone,
-    traffic_policy_refused_alone, translate,
+    Cluster, Plane, auth_policy_refused_alone, filter_refused_alone, policy_refused_alone,
+    route_policy_refused_alone, traffic_policy_refused_alone, translate,
 };
 use k8s_openapi::Resource;
 use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
@@ -56,6 +58,8 @@ pub enum Asked {
     RoutePolicy(Box<RoutePolicy>),
     /// A TrafficPolicy, as it is to be made or changed to.
     TrafficPolicy(Box<TrafficPolicy>),
+    /// A Filter, as it is to be made or changed to.
+    Filter(Box<Filter>),
     /// Anything else, or nothing (a deletion carries no object): not the webhook's to judge.
     Other,
 }
@@ -122,7 +126,7 @@ impl GroupVersionKind {
 /// # Errors
 ///
 /// If it is not an `admission.k8s.io/v1` review with a request, or the Ingress,
-/// RateLimitPolicy, AuthPolicy, RoutePolicy or TrafficPolicy it asks about is not one.
+/// RateLimitPolicy, AuthPolicy, RoutePolicy, TrafficPolicy or Filter it asks about is not one.
 pub fn read(body: &[u8]) -> Result<Review, ReviewError> {
     let received: Received = serde_json::from_slice(body)?;
     if received.api_version != API_VERSION || received.kind != KIND {
@@ -144,6 +148,9 @@ pub fn read(body: &[u8]) -> Result<Review, ReviewError> {
         }
         Some(object) if request.kind.is::<TrafficPolicy>() => {
             Asked::TrafficPolicy(Box::new(serde_json::from_value(object)?))
+        }
+        Some(object) if request.kind.is::<Filter>() => {
+            Asked::Filter(Box::new(serde_json::from_value(object)?))
         }
         _ => Asked::Other,
     };
@@ -209,6 +216,13 @@ pub fn judge_route_policy(policy: &RoutePolicy) -> Option<String> {
 #[must_use]
 pub fn judge_traffic_policy(policy: &TrafficPolicy) -> Option<String> {
     traffic_policy_refused_alone(&policy.spec)
+}
+
+/// Why `filter` is refused, if it is: alone, its setting is one the data plane would refuse.
+/// The rules that name it, and whether they can take it, are for their routes' status to say.
+#[must_use]
+pub fn judge_filter(filter: &Filter) -> Option<String> {
+    filter_refused_alone(&filter.spec)
 }
 
 /// The answer to the review `uid`: admitted, or refused for the reason given.
@@ -481,6 +495,46 @@ mod tests {
         assert_eq!(
             of(json!({ "lifetimeType": "Permanent" })).as_deref(),
             Some("a Permanent cookie needs an absoluteTimeout")
+        );
+    }
+
+    /// A Filter is read, and admitted whether a rule names it or not; and refused, with why,
+    /// where the data plane would refuse its setting: a port no origin has, which its CRD's
+    /// schema lets by.
+    #[test]
+    fn a_filter_is_refused_only_for_what_the_data_plane_would_refuse() {
+        let kind =
+            json!({ "group": "gateway.edgerush.dev", "version": "v1alpha1", "kind": "Filter" });
+        let of = |spec: Value| {
+            let filter = json!({
+                "apiVersion": "gateway.edgerush.dev/v1alpha1",
+                "kind": "Filter",
+                "metadata": { "name": "app-origin", "namespace": "shop" },
+                "spec": spec
+            });
+            let review = read(&bytes(&review_of(kind.clone(), filter))).unwrap();
+            let Asked::Filter(filter) = review.asked else {
+                panic!("not read as a Filter: {:?}", review.asked);
+            };
+            judge_filter(&filter)
+        };
+        assert_eq!(of(json!({ "grpcWeb": {} })), None);
+        // In any case, and with its scheme's own port, as Gateway API has an origin.
+        let origin = |origin: &str| of(json!({ "cors": { "allowOrigins": [origin] } }));
+        assert_eq!(origin("https://App.example:443"), None);
+        assert_eq!(
+            origin("https://app.example:99999").as_deref(),
+            Some(
+                "states cors that the data plane would refuse: cors origin \
+                 `https://app.example:99999`: `*`, or `http://` or `https://`, a host in lower \
+                 case (a DNS name or an IPv4 address, one of those after `*.`, or `*`) and a \
+                 port unless it is the scheme's own"
+            )
+        );
+        assert_eq!(of(json!({})).as_deref(), Some("states no setting"));
+        assert_eq!(
+            of(json!({ "cors": {}, "grpcWeb": {} })).as_deref(),
+            Some("states cors and grpcWeb, and a filter states one setting")
         );
     }
 

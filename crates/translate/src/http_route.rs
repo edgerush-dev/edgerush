@@ -761,7 +761,7 @@ pub(crate) fn translated(
                 kind: &named.kind,
                 name: &named.name,
             });
-        let asked = match filter::asked(naming, route_namespace, cluster) {
+        let asked = match filter::asked(naming, ("HTTPRoute", route_namespace), cluster) {
             Ok(asked) => Ok(asked),
             Err(Unserved::Invalid(why)) => Err(why),
             Err(Unserved::Unresolved(missing)) => {
@@ -1123,7 +1123,8 @@ fn preflight_of(written: &Match) -> Option<Match> {
 }
 
 /// A rule's filters as the config has them: those done to a request or its answer, in the
-/// order written, a redirect, its CORS, and whether it bridges grpc-web.
+/// order written, a redirect, its CORS, by a filter of its own or a Filter it names, and
+/// whether it bridges grpc-web.
 #[derive(Debug)]
 pub(crate) struct Filtered {
     pub(crate) filters: Vec<Filter>,
@@ -1298,7 +1299,7 @@ fn written(filter: &HTTPRouteRulesFilters) -> Result<Written<'_>, String> {
 /// allowed unless it says, and its origins in the config's one spelling. What the data plane
 /// would refuse of it (an origin that is none, a time of nothing) it refuses with the rule,
 /// which then answers 500 (04 §2).
-fn cors(written: &HTTPRouteRulesFiltersCors) -> Cors {
+pub(crate) fn cors(written: &HTTPRouteRulesFiltersCors) -> Cors {
     let listed = |list: &Option<Vec<String>>| list.clone().unwrap_or_default();
     Cors {
         allow_origins: written
@@ -1421,7 +1422,7 @@ pub(crate) fn filtered<'a>(
 ) -> Result<Filtered, String> {
     let mut filters = Vec::new();
     let mut redirect = None;
-    let mut cors = None;
+    let mut cors = asked.cors.clone();
     for written in written {
         match written? {
             Written::Done(filter) => filters.push(filter),

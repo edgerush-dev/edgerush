@@ -4,8 +4,8 @@
 //! Gateway CRD in `crates/gateway-api/crds`; each `PlatformDefaults` entry's `dataPlane` the
 //! DataPlane's own, but for those that come from the class and the Gateway; each
 //! `RateLimitPolicy` limit the DataPlane's own `rateLimiting.global` item, and its status
-//! Gateway API's PolicyStatus, as its BackendTLSPolicy CRD has it. This fails where a copy
-//! differs. To write the copies and the modules again, after a Gateway API
+//! Gateway API's PolicyStatus, as its BackendTLSPolicy CRD has it; a `Filter`'s `cors` the
+//! HTTPRoute's CORS filter's own fields. This fails where a copy differs. To write the copies and the modules again, after a Gateway API
 //! release is fetched or a CRD is changed, from the repository root:
 //! `EDGERUSH_WRITE_TYPES=1 cargo test -p edgerush-planes --test generated`.
 
@@ -63,6 +63,9 @@ const ROUTE_POLICY: &str = "gateway.edgerush.dev_routepolicies.yaml";
 /// The TrafficPolicy's CRD.
 const TRAFFIC_POLICY: &str = "gateway.edgerush.dev_trafficpolicies.yaml";
 
+/// The Filter's CRD.
+const FILTER: &str = "gateway.edgerush.dev_filters.yaml";
+
 /// The Gateway's fields the DataPlane's `spec.gateway` holds.
 const GATEWAY_FIELDS: [&str; 3] = ["allowedListeners", "listeners", "tls"];
 
@@ -105,6 +108,13 @@ const POLICY_STATUS_COPY: Markers = Markers {
     starts_after: "              # Gateway API's PolicyStatus, copied by the test; not to be edited.",
     ends_before: "              # End of Gateway API's PolicyStatus.",
     indent: "              ",
+};
+
+/// The HTTPRoute's CORS filter's fields in the Filter's CRD, under `spec.cors.properties`.
+const CORS_COPY: Markers = Markers {
+    starts_after: "                  # The HTTPRoute's CORS filter's, copied by the test; not to be edited.",
+    ends_before: "                  # End of the HTTPRoute's.",
+    indent: "                  ",
 };
 
 fn path(dir: &str, file: &str) -> String {
@@ -247,6 +257,32 @@ fn copied_policy_status(yaml: &str) -> BTreeMap<String, JSONSchemaProps> {
     root(&crd(yaml), "v1alpha1", "status")
 }
 
+/// The fields of the CORS filter of an HTTPRoute's rule, as Gateway API's HTTPRoute CRD has
+/// them.
+fn cors() -> BTreeMap<String, JSONSchemaProps> {
+    spec(
+        &gateway_api("gateway.networking.k8s.io_httproutes.yaml"),
+        "v1",
+    )
+    .remove("rules")
+    .map(items)
+    .and_then(|rule| rule.properties)
+    .and_then(|mut properties| properties.remove("filters"))
+    .map(items)
+    .and_then(|filter| filter.properties)
+    .and_then(|mut properties| properties.remove("cors"))
+    .and_then(|cors| cors.properties)
+    .expect("an HTTPRoute's rule has a CORS filter")
+}
+
+/// CORS as the Filter's CRD, `yaml`, holds it.
+fn copied_cors(yaml: &str) -> BTreeMap<String, JSONSchemaProps> {
+    spec(&crd(yaml), "v1alpha1")
+        .remove("cors")
+        .and_then(|cors| cors.properties)
+        .unwrap_or_default()
+}
+
 /// `yaml`, a CRD, with `copy` written between `markers`.
 fn with_copy(yaml: &str, markers: &Markers, copy: &impl serde::Serialize) -> String {
     let start = yaml
@@ -285,6 +321,7 @@ fn the_copies_are_what_they_copy_and_the_modules_what_the_crds_make() {
     let auth_policy = path("install", AUTH_POLICY);
     let route_policy = path("install", ROUTE_POLICY);
     let traffic_policy = path("install", TRAFFIC_POLICY);
+    let filter = path("install", FILTER);
     if write {
         let yaml = with_copy(&read(&data_plane), &GATEWAY_COPY, &gateway_fields());
         std::fs::write(&data_plane, yaml).expect("the CRD is written");
@@ -306,6 +343,8 @@ fn the_copies_are_what_they_copy_and_the_modules_what_the_crds_make() {
             &policy_status(),
         );
         std::fs::write(&traffic_policy, policy).expect("the CRD is written");
+        let yaml = with_copy(&read(&filter), &CORS_COPY, &cors());
+        std::fs::write(&filter, yaml).expect("the CRD is written");
     }
     let copy_is_the_gateways = copied_gateway_fields(&read(&data_plane)) == gateway_fields();
     let copy_is_the_data_planes = copied_data_plane_fields(&read(&platform_defaults))
@@ -318,6 +357,7 @@ fn the_copies_are_what_they_copy_and_the_modules_what_the_crds_make() {
         copied_policy_status(&read(&route_policy)) == policy_status();
     let traffic_status_is_gateway_apis =
         copied_policy_status(&read(&traffic_policy)) == policy_status();
+    let cors_is_the_http_routes = copied_cors(&read(&filter)) == cors();
 
     let mut stale = Vec::new();
     for (crd, module_file) in KINDS {
@@ -366,6 +406,11 @@ fn the_copies_are_what_they_copy_and_the_modules_what_the_crds_make() {
     assert!(
         traffic_status_is_gateway_apis,
         "the TrafficPolicy's status is not Gateway API's PolicyStatus; write it again with \
+         EDGERUSH_WRITE_TYPES=1 cargo test -p edgerush-planes --test generated"
+    );
+    assert!(
+        cors_is_the_http_routes,
+        "the Filter's spec.cors is not the HTTPRoute's CORS filter's fields; write it again with \
          EDGERUSH_WRITE_TYPES=1 cargo test -p edgerush-planes --test generated"
     );
     assert!(

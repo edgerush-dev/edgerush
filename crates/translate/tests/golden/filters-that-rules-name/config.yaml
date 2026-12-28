@@ -17,6 +17,26 @@ routes:
         forward: { backends: [{ invalid: "Filter shop/gone does not exist", weight: 1 }] }
       - matches: [{ grpc: { service: shop.Stock } }]
         forward: { backends: [{ upstream: shop/orders/grpc/h2c, weight: 1 }] }
+  - name: grpcroute/shop/pages/http
+    listeners: [port-8080]
+    hostnames: [{ name: pages.example.com, falls_through: false }]
+    rules:
+      - matches: [{ grpc: { service: shop.Cart } }]
+        forward: { backends: [{ upstream: shop/orders/grpc/h2c, weight: 1 }], grpc_web: true }
+        cors:
+          allow_origins: ["https://app.example.com"]
+          allow_methods: [POST]
+          allow_headers: [content-type, x-grpc-web, x-user-agent, grpc-timeout]
+          expose_headers: [grpc-status, grpc-message]
+          allow_credentials: true
+          max_age_s: 600
+      - matches: [{ grpc: { service: shop.Stock } }]
+        forward: { backends: [{ upstream: shop/orders/grpc/h2c, weight: 1 }] }
+        cors: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 }
+      - matches: [{ grpc: { service: shop.Till } }]
+        forward: { backends: [{ invalid: "Filter shop/any-origin states cors, which another it names does too", weight: 1 }] }
+      - matches: [{ grpc: { service: shop.Search } }]
+        forward: { backends: [{ invalid: "Filter shop/no-origin states cors that the data plane would refuse: cors origin `https://app.example.com:99999`: `*`, or `http://` or `https://`, a host in lower case (a DNS name or an IPv4 address, one of those after `*.`, or `*`) and a port unless it is the scheme's own", weight: 1 }] }
   - name: httproute/shop/shop/http
     listeners: [port-8080]
     hostnames: [{ name: shop.example.com, falls_through: false }]
@@ -38,6 +58,8 @@ routes:
         forward: { backends: [{ invalid: "backend 0, shop/orders/h2c: Filter grpc-web is not one a backend may name, only its rule", weight: 1 }] }
       - matches: [{ path: { prefix: /nothing } }]
         forward: { backends: [{ invalid: "Filter shop/nothing states no setting", weight: 1 }] }
+      - matches: [{ path: { prefix: /cors } }]
+        forward: { backends: [{ invalid: "Filter shop/app-origin states cors, for which an HTTPRoute has a filter of its own, of type CORS", weight: 1 }] }
       - matches: [{ path: { prefix: / } }]
         forward: { backends: [{ upstream: shop/orders/http, weight: 1 }] }
   - name: httproute/shop/waiting/http

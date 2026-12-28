@@ -1,6 +1,7 @@
 HTTPRoute shop/shop: rule 1 answers 500 for all it matches: Filter shop/grpc-web states grpcWeb, which another it names does too
 HTTPRoute shop/shop: rule 3 answers 500 for all it matches: a grpc-web bridge beside a redirect, which sends nothing upstream to bridge to
 HTTPRoute shop/shop: rule 5 answers 500 for all it matches: Filter shop/nothing states no setting
+HTTPRoute shop/shop: rule 7 answers 500 for all it matches: Filter shop/app-origin states cors, for which an HTTPRoute has a filter of its own, of type CORS
 HTTPRoute shop/shop: rule 2 answers 500 for all it matches: Filter shop/gone does not exist
 HTTPRoute shop/shop: rule 2 answers 500 for all it matches: Filter shop/theirs does not exist
 HTTPRoute shop/shop: rule 2 answers 500 for all it matches: a filter of example.com/Filter grpc-web is not one EdgeRush has
@@ -10,3 +11,5 @@ HTTPRoute shop/shop: rule 4: a backend's share is answered 500: backend 0, shop/
 HTTPRoute shop/shop: rule 0: a mirror is left off, the rule served without it: Service shop/orders port 80 is spoken to in HTTP/1.1, and grpc-web is bridged to HTTP/2 alone: its port must have appProtocol kubernetes.io/h2c
 HTTPRoute shop/waiting: rule 0 answers 500 for all it matches: Filter shop/gone does not exist
 GRPCRoute shop/calls: rule 1 answers UNAVAILABLE for all it matches: Filter shop/gone does not exist
+GRPCRoute shop/pages: rule 2 answers UNAVAILABLE for all it matches: Filter shop/any-origin states cors, which another it names does too
+GRPCRoute shop/pages: rule 3 answers UNAVAILABLE for all it matches: Filter shop/no-origin states cors that the data plane would refuse: cors origin `https://app.example.com:99999`: `*`, or `http://` or `https://`, a host in lower case (a DNS name or an IPv4 address, one of those after `*.`, or `*`) and a port unless it is the scheme's own
