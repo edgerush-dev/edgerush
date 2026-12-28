@@ -2557,30 +2557,42 @@ fn read_plane(path: &Path) -> Result<Plane, String> {
         .map_err(|error| format!("{} is not what was expected: {error}", path.display()))
 }
 
+/// Adds `said` to `text` as one line, whatever its objects hold: a name that Gateway API's
+/// schema lets by may hold the end of a line, and what follows it would read as a line the
+/// control plane wrote itself.
+fn say_line(text: &mut String, said: &dyn std::fmt::Display) {
+    for c in said.to_string().chars() {
+        if c.is_control() {
+            text.extend(c.escape_default());
+        } else {
+            text.push(c);
+        }
+    }
+    text.push('\n');
+}
+
 /// What a translation came to, a line each: what was left out, the paths without their
 /// backend, what of a `tls` is not served as listed and the paths shadowed, then how many
 /// of each, as the control plane logs it.
 fn described(translation: &Translation) -> String {
     let mut text = String::new();
     for finding in &translation.report {
-        // Writing to a `String` cannot fail.
-        let _ = if finding.problem.is_note() {
-            writeln!(text, "note: {finding}")
-        } else {
-            writeln!(text, "{finding}")
-        };
+        if finding.problem.is_note() {
+            text.push_str("note: ");
+        }
+        say_line(&mut text, finding);
     }
     for unresolved in &translation.unresolved {
-        let _ = writeln!(text, "{unresolved}");
+        say_line(&mut text, unresolved);
     }
     for tls in &translation.tls {
-        let _ = writeln!(text, "{tls}");
+        say_line(&mut text, tls);
     }
     for shadowed in &translation.shadowed {
-        let _ = writeln!(text, "{shadowed}");
+        say_line(&mut text, shadowed);
     }
     for taken in &translation.taken {
-        let _ = writeln!(text, "{taken}");
+        say_line(&mut text, taken);
     }
     let config = &translation.config;
     let notes = translation
@@ -2588,6 +2600,7 @@ fn described(translation: &Translation) -> String {
         .iter()
         .filter(|finding| finding.problem.is_note())
         .count();
+    // Writing to a `String` cannot fail.
     let _ = write!(
         text,
         "{} routes and {} upstreams translated; {} left out; {} paths without their backend; \

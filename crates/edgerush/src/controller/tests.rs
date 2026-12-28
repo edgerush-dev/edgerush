@@ -2934,6 +2934,42 @@ async fn a_replica_of_no_stream_or_of_certificate_files_is_ready_at_once() {
     }
 }
 
+/// A name that holds the end of a line, which Gateway API's schema lets by, is said on the
+/// line of what names it: nothing an object holds writes a line of the log's own.
+#[test]
+fn what_an_object_holds_never_writes_a_line_of_its_own() {
+    let plain: Plane = serde_saphyr::from_str(&plane()).unwrap();
+    let mut translation =
+        edgerush_translate::translate(&plain, &edgerush_translate::Cluster::default());
+    let before = described(&translation).lines().count();
+    let object = |kind| edgerush_translate::Object {
+        kind,
+        namespace: "shop".to_owned(),
+        name: "web".to_owned(),
+    };
+    let forged = "gone\nIngress shop/other: left out\r\u{1b}[2K";
+    translation.report.push(edgerush_translate::Finding {
+        object: object("HTTPRoute"),
+        problem: edgerush_translate::Problem::RouteRefused(format!("Filter shop/{forged}")),
+    });
+    translation.unresolved.push(edgerush_translate::Unresolved {
+        object: object("Ingress"),
+        host: "*".to_owned(),
+        path: None,
+        reason: format!("Filter shop/{forged}"),
+    });
+    let said = described(&translation);
+    assert_eq!(said.lines().count(), before + 2, "{said}");
+    assert!(
+        !said.contains(['\r', '\u{1b}']) && !said.contains("\nIngress shop/other"),
+        "{said}"
+    );
+    assert!(
+        said.contains("Filter shop/gone\\nIngress shop/other: left out\\r\\u{1b}[2K"),
+        "{said}"
+    );
+}
+
 /// The leader's config kept in place of a follower's translation is said under its data
 /// plane, and written to `--write-config` as a translation's config is, which the
 /// development harness reads back as it was.
