@@ -16,6 +16,7 @@ use edgerush_gateway_api::gateway_class::GatewayClass;
 use edgerush_gateway_api::grpc_route::GRPCRoute;
 use edgerush_gateway_api::http_route::HTTPRoute;
 use edgerush_gateway_api::listener_set::ListenerSet;
+use edgerush_planes::filter::Filter;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use edgerush_planes::traffic_policy::TrafficPolicy;
 use edgerush_translate::{Cluster, Plane, Translation, translate};
@@ -40,6 +41,7 @@ enum Manifest {
     GRPCRoute(Box<GRPCRoute>),
     RateLimitPolicy(Box<RateLimitPolicy>),
     TrafficPolicy(Box<TrafficPolicy>),
+    Filter(Box<Filter>),
     Namespace(Box<Namespace>),
     #[serde(other)]
     Other,
@@ -89,6 +91,7 @@ fn cluster(files: &[PathBuf]) -> Cluster {
                 Manifest::GRPCRoute(route) => cluster.grpc_routes.push(*route),
                 Manifest::RateLimitPolicy(policy) => cluster.rate_limit_policies.push(*policy),
                 Manifest::TrafficPolicy(policy) => cluster.traffic_policies.push(*policy),
+                Manifest::Filter(filter) => cluster.filters.push(*filter),
                 Manifest::Namespace(namespace) => cluster.namespaces.push(*namespace),
                 Manifest::Other => {}
             }

@@ -22,13 +22,14 @@ use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::{
 };
 
 /// Each kind's CRD in `install/` and the module written from it, at `v1alpha1`.
-const KINDS: [(&str, &str); 7] = [
+const KINDS: [(&str, &str); 8] = [
     ("gateway.edgerush.dev_authpolicies.yaml", "auth_policy.rs"),
     (
         "gateway.edgerush.dev_controlplanes.yaml",
         "control_plane.rs",
     ),
     ("gateway.edgerush.dev_dataplanes.yaml", "data_plane.rs"),
+    ("gateway.edgerush.dev_filters.yaml", "filter.rs"),
     (
         "gateway.edgerush.dev_platformdefaults.yaml",
         "platform_defaults.rs",

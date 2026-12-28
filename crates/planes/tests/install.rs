@@ -184,6 +184,34 @@ fn a_traffic_policy_is_direct_and_read_where_services_are() {
     );
 }
 
+/// A Filter is read in the watch scope, where the routes that name it are, and never written:
+/// it has no status, and its spec is the team's.
+#[test]
+fn a_filter_is_read_where_routes_are_and_has_no_status() {
+    let crd: CustomResourceDefinition =
+        serde_saphyr::from_str(&read("gateway.edgerush.dev_filters.yaml")).unwrap();
+    assert!(crd.spec.versions.iter().all(|v| v.subresources.is_none()));
+    let labels = crd.metadata.labels.unwrap_or_default();
+    assert_eq!(labels.get("gateway.networking.k8s.io/policy"), None);
+    let roles: Vec<ClusterRole> = serde_saphyr::from_multiple(&read("roles.yaml")).unwrap();
+    let mut granted = Vec::new();
+    for role in roles {
+        for rule in role.rules.unwrap_or_default() {
+            for resource in rule.resources.unwrap_or_default() {
+                if resource.starts_with("filters") {
+                    let name = role.metadata.name.clone().unwrap_or_default();
+                    granted.push((name, resource, rule.verbs.join(" ")));
+                }
+            }
+        }
+    }
+    let read = "edgerush-control-plane".to_owned();
+    assert_eq!(
+        granted,
+        [(read, "filters".to_owned(), "list watch".to_owned())]
+    );
+}
+
 #[test]
 fn the_control_plane_reads_policies_and_writes_their_status_alone() {
     for kind in ["ratelimitpolicies", "authpolicies", "routepolicies"] {

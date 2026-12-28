@@ -192,6 +192,8 @@ fn otherwise(path: &str) -> Answer {
         "RoutePolicyList"
     } else if path.contains("/trafficpolicies?") {
         "TrafficPolicyList"
+    } else if path.contains("/filters?") {
+        "FilterList"
     } else if path.contains("/platformdefaults?") {
         "PlatformDefaultsList"
     } else if path.contains("/customresourcedefinitions?") {
@@ -442,6 +444,7 @@ fn every_follows_objects_are_translated_and_its_secrets_looked_at() {
         auth_policies: Vec::new(),
         route_policies: Vec::new(),
         traffic_policies: Vec::new(),
+        filters: Vec::new(),
         platform_defaults: Vec::new(),
         own_services: Vec::new(),
         gateway_api: no_gateway_api(),
@@ -595,6 +598,7 @@ fn a_gateway_api_kind_is_waited_on_and_translated_only_while_it_is_followed() {
         auth_policies: Vec::new(),
         route_policies: Vec::new(),
         traffic_policies: Vec::new(),
+        filters: Vec::new(),
         platform_defaults: Vec::new(),
         own_services: Vec::new(),
         gateway_api,
@@ -731,7 +735,12 @@ async fn the_gateway_apis_kinds_are_followed_as_their_crds_say() {
         } else if path.starts_with(&format!("{gateway_api}grpcroutes?")) {
             answer(
                 200,
-                r#"{"metadata":{"resourceVersion":"5"},"items":[{"metadata":{"name":"calls","namespace":"shop"},"spec":{"parentRefs":[{"name":"web","namespace":"edge"}],"hostnames":["grpc.example"],"rules":[{"backendRefs":[{"name":"calls","port":50051}]}]}}]}"#,
+                r#"{"metadata":{"resourceVersion":"5"},"items":[{"metadata":{"name":"calls","namespace":"shop"},"spec":{"parentRefs":[{"name":"web","namespace":"edge"}],"hostnames":["grpc.example"],"rules":[{"filters":[{"type":"ExtensionRef","extensionRef":{"group":"gateway.edgerush.dev","kind":"Filter","name":"grpc-web"}}],"backendRefs":[{"name":"calls","port":50051}]}]}}]}"#,
+            )
+        } else if path.starts_with("/apis/gateway.edgerush.dev/v1alpha1/filters?") {
+            answer(
+                200,
+                r#"{"metadata":{"resourceVersion":"5"},"items":[{"metadata":{"name":"grpc-web","namespace":"shop"},"spec":{"grpcWeb":{}}}]}"#,
             )
         } else if named(GatewayKind::TLSRoute) {
             page(&[crd(GatewayKind::TLSRoute, &["v1"])])
@@ -879,6 +888,9 @@ async fn the_gateway_apis_kinds_are_followed_as_their_crds_say() {
                         "ingress/shop/web/shop.example"
                     ]
                 );
+                // The Filter its rule names is followed, and reaches translation.
+                let calls = &translation.config.routes[0].rules[0];
+                assert!(calls.forward.as_ref().is_some_and(|calls| calls.grpc_web));
                 let report: Vec<String> =
                     translation.report.iter().map(ToString::to_string).collect();
                 // Its backend is no Service the cluster has; the TLSRoute, the TCPRoute and
@@ -1322,7 +1334,7 @@ async fn the_cluster_is_translated_once_every_kind_is_listed_and_again_when_it_c
                      services in the cluster, secrets in the cluster, \
                      ratelimitpolicies in the cluster, authpolicies in the cluster, \
                      routepolicies in the cluster, trafficpolicies in the cluster, \
-                     platformdefaults in the cluster, {}",
+                     filters in the cluster, platformdefaults in the cluster, {}",
                     crds_named()
                 )
             );
@@ -2203,10 +2215,12 @@ async fn each_namespace_of_the_scope_is_followed_and_all_are_translated_together
             "/api/v1/namespaces/shop/secrets",
             "/api/v1/namespaces/shop/services",
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/blog/authpolicies",
+            "/apis/gateway.edgerush.dev/v1alpha1/namespaces/blog/filters",
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/blog/ratelimitpolicies",
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/blog/routepolicies",
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/blog/trafficpolicies",
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/shop/authpolicies",
+            "/apis/gateway.edgerush.dev/v1alpha1/namespaces/shop/filters",
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/shop/ratelimitpolicies",
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/shop/routepolicies",
             "/apis/gateway.edgerush.dev/v1alpha1/namespaces/shop/trafficpolicies",
@@ -4381,6 +4395,7 @@ fn the_leader_merges_every_replicas_report_and_counts_the_ready_pods() {
         auth_policies: Vec::new(),
         route_policies: Vec::new(),
         traffic_policies: Vec::new(),
+        filters: Vec::new(),
         platform_defaults: Vec::new(),
         own_services: Vec::new(),
         gateway_api: no_gateway_api(),
@@ -4778,6 +4793,7 @@ async fn the_gateways_namespace_joining_keeps_its_secrets_translated() {
                 auth_policies: Vec::new(),
                 route_policies: Vec::new(),
                 traffic_policies: Vec::new(),
+                filters: Vec::new(),
                 platform_defaults: Vec::new(),
                 own_services: Vec::new(),
                 gateway_api: no_gateway_api(),
@@ -4815,6 +4831,7 @@ async fn the_gateways_namespace_joining_keeps_its_secrets_translated() {
                     "routepolicies in edge",
                     "routepolicies in shop",
                     "trafficpolicies in shop",
+                    "filters in shop",
                 ]
             );
             // Then edge comes to match.
@@ -4822,9 +4839,9 @@ async fn the_gateways_namespace_joining_keeps_its_secrets_translated() {
             let became = followed.rescope(&both, &mut start);
             assert_eq!(became, [("edge".to_owned(), Membership::Joining)]);
             // Every kind followed in the scope is waited on for a namespace to join: Ingresses,
-            // Services, Secrets, RateLimitPolicies, AuthPolicies, RoutePolicies and
-            // TrafficPolicies in each.
-            assert_eq!(followed.namespace_parts().len(), 14);
+            // Services, Secrets, RateLimitPolicies, AuthPolicies, RoutePolicies,
+            // TrafficPolicies and Filters in each.
+            assert_eq!(followed.namespace_parts().len(), 16);
             let joining = |followed: &Followed| -> Vec<(String, bool)> {
                 followed
                     .ingresses
@@ -4866,6 +4883,7 @@ async fn the_gateways_namespace_joining_keeps_its_secrets_translated() {
                     "routepolicies in edge",
                     "routepolicies in shop",
                     "trafficpolicies in shop",
+                    "filters in shop",
                 ],
                 "a namespace joining waited on"
             );

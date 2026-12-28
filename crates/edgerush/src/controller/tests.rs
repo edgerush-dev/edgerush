@@ -297,6 +297,9 @@ fn cluster_answer(path: &str) -> Answer {
         "/apis/gateway.edgerush.dev/v1alpha1/trafficpolicies" => {
             list("TrafficPolicy", "gateway.edgerush.dev/v1alpha1", "")
         }
+        "/apis/gateway.edgerush.dev/v1alpha1/filters" => {
+            list("Filter", "gateway.edgerush.dev/v1alpha1", "")
+        }
         "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults" => {
             list("PlatformDefaults", "gateway.edgerush.dev/v1alpha1", "")
         }
@@ -423,8 +426,8 @@ async fn each_translation_is_said_and_written_as_a_harness_file() {
             "waiting to have listed ingressclasses in the cluster, ingresses in the cluster, \
              services in the cluster, secrets in the cluster, ratelimitpolicies in the \
              cluster, authpolicies in the cluster, routepolicies in the cluster, \
-             trafficpolicies in the cluster, platformdefaults in the cluster, \
-             customresourcedefinitions named "
+             trafficpolicies in the cluster, filters in the cluster, \
+             platformdefaults in the cluster, customresourcedefinitions named "
         ),
         "{lines:?}"
     );
@@ -2324,6 +2327,9 @@ async fn secured_cluster(certificate: &Certificate) -> Fake {
             }
             "/apis/gateway.edgerush.dev/v1alpha1/trafficpolicies" => {
                 list("TrafficPolicy", "gateway.edgerush.dev/v1alpha1", "")
+            }
+            "/apis/gateway.edgerush.dev/v1alpha1/filters" => {
+                list("Filter", "gateway.edgerush.dev/v1alpha1", "")
             }
             "/apis/gateway.edgerush.dev/v1alpha1/platformdefaults" => {
                 list("PlatformDefaults", "gateway.edgerush.dev/v1alpha1", "")

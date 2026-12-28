@@ -39,6 +39,7 @@ use edgerush_kubernetes::{
 };
 use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::data_plane::DataPlane;
+use edgerush_planes::filter::Filter;
 use edgerush_planes::objects::{ProxyService, Transports, control_plane_labels};
 use edgerush_planes::platform_defaults::PlatformDefaults;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
@@ -879,6 +880,7 @@ async fn serve(
         auth_policies: start.follows(&with_gateway_namespaces(&parts, &shape.gateways)),
         route_policies: start.follows(&with_gateway_namespaces(&parts, &shape.gateways)),
         traffic_policies: start.follows(&parts),
+        filters: start.follows(&parts),
         own_services: start.follows(&shape.services),
         gateway_api: GatewayApi::start(&mut start, &shape.gateways, classes.is_some()),
         watched: match scope {
@@ -2492,6 +2494,8 @@ struct Followed {
     route_policies: Vec<Follow<RoutePolicy>>,
     /// TrafficPolicies, where Services are, which are all they target.
     traffic_policies: Vec<Follow<TrafficPolicy>>,
+    /// Filters, where routes are, which name those of their own namespace alone.
+    filters: Vec<Follow<Filter>>,
     /// What the data planes shape of what is followed: the namespaces of their Gateways,
     /// whose Secrets are followed whatever the scope, of the Services written and of their
     /// own Services.
@@ -2534,6 +2538,7 @@ impl Followed {
                 .chain(unlisted(&self.auth_policies))
                 .chain(unlisted(&self.route_policies))
                 .chain(unlisted(&self.traffic_policies))
+                .chain(unlisted(&self.filters))
                 .chain(unlisted(&self.platform_defaults))
                 .chain(self.gateway_api.unlisted_of_all())
                 .collect(),
@@ -2681,6 +2686,7 @@ impl Followed {
             auth_policies: objects(&self.auth_policies),
             route_policies: objects(&self.route_policies),
             traffic_policies: objects(&self.traffic_policies),
+            filters: objects(&self.filters),
             fetched: BTreeMap::new(),
             key_fetch: self.key_fetch(),
             namespaces: objects(&gateway_api.namespaces),
@@ -2742,6 +2748,7 @@ impl Followed {
         rescope(&mut self.ingresses, &parts, start);
         rescope(&mut self.services, &parts, start);
         rescope(&mut self.traffic_policies, &parts, start);
+        rescope(&mut self.filters, &parts, start);
         let secrets = with_gateway_namespaces(&parts, &self.shape.gateways);
         rescope(&mut self.secrets, &secrets, start);
         rescope(&mut self.rate_limit_policies, &secrets, start);
@@ -2807,6 +2814,7 @@ impl Followed {
         parts_of(&mut self.auth_policies, &mut parts);
         parts_of(&mut self.route_policies, &mut parts);
         parts_of(&mut self.traffic_policies, &mut parts);
+        parts_of(&mut self.filters, &mut parts);
         self.gateway_api.parts(&mut parts);
         parts
     }

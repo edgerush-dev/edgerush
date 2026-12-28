@@ -1,10 +1,10 @@
 //! EdgeRush's own kinds, `ControlPlane` and `DataPlane`, `gateway.edgerush.dev/v1alpha1`
 //! ([05 §1](../../../docs/05-operator.md)), the platform's `PlatformDefaults`
 //! ([05 §4](../../../docs/05-operator.md)), the policies `RateLimitPolicy`, `AuthPolicy`,
-//! `RoutePolicy` and `TrafficPolicy` ([04 §4](../../../docs/04-control-plane.md)), and what the
-//! install ships beside them.
+//! `RoutePolicy` and `TrafficPolicy`, and the `Filter` a route's rule names ([04
+//! §4](../../../docs/04-control-plane.md)), and what the install ships beside them.
 //!
-//! `install/` holds what is applied as the operator is installed: the seven CRDs; the five
+//! `install/` holds what is applied as the operator is installed: the eight CRDs; the five
 //! ClusterRoles, the only rights the operator ever grants, by `bind` (05 §2); the
 //! admission policies, that refuse `externalIPs` on a Service a control plane writes, any
 //! Service or Secret it writes beyond its own namespace that is not its own, a
@@ -34,6 +34,8 @@ pub mod control_plane;
 pub mod credentials;
 #[allow(clippy::doc_lazy_continuation)]
 pub mod data_plane;
+#[allow(clippy::doc_lazy_continuation)]
+pub mod filter;
 pub mod gateway_first;
 pub mod objects;
 #[allow(clippy::doc_lazy_continuation)]

@@ -45,6 +45,7 @@ use edgerush_gateway_api::tcp_route::TCPRoute;
 use edgerush_gateway_api::tls_route::TLSRoute;
 use edgerush_gateway_api::udp_route::UDPRoute;
 use edgerush_planes::auth_policy::AuthPolicy;
+use edgerush_planes::filter::Filter;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use edgerush_planes::route_policy::RoutePolicy;
 use edgerush_planes::traffic_policy::TrafficPolicy;
@@ -77,6 +78,7 @@ enum Manifest {
     AuthPolicy(Box<AuthPolicy>),
     RoutePolicy(Box<RoutePolicy>),
     TrafficPolicy(Box<TrafficPolicy>),
+    Filter(Box<Filter>),
     ConfigMap(Box<ConfigMap>),
     Namespace(Box<Namespace>),
 }
@@ -110,6 +112,7 @@ fn every_case_translates_to_its_config_and_report() {
                 Manifest::AuthPolicy(policy) => cluster.auth_policies.push(*policy),
                 Manifest::RoutePolicy(policy) => cluster.route_policies.push(*policy),
                 Manifest::TrafficPolicy(policy) => cluster.traffic_policies.push(*policy),
+                Manifest::Filter(filter) => cluster.filters.push(*filter),
                 Manifest::ConfigMap(map) => cluster.config_maps.push(*map),
                 Manifest::Namespace(namespace) => cluster.namespaces.push(*namespace),
             }

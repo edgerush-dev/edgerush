@@ -1,0 +1,126 @@
+# Filters named by rules, in filters of type ExtensionRef: `grpc-web` has the rule's calls
+# bridged, on an HTTPRoute and on a GRPCRoute. The bridge is to HTTP/2 alone: an HTTPRoute's
+# backend whose port does not say it speaks it is invalid, its share answered 500, and a
+# mirror to one is left off, whether it is written before the filter or after. A Filter that
+# is not there, one of another namespace among them, or a filter of a kind EdgeRush does not
+# have, answers an error for all the rule matches, the route accepted all the same and its
+# ResolvedRefs false. One named twice, one that states nothing (its CRD refuses that) and a
+# bridge beside a redirect answer an error as any filter that cannot be taken, and a backend
+# naming one is invalid. A rule whose matches cannot be built is left out whatever it names.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: edgerush }
+spec:
+  controllerName: edgerush.dev/gateway-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: web, namespace: edge }
+spec:
+  gatewayClassName: edgerush
+  listeners:
+    - { name: http, port: 8080, protocol: HTTP, allowedRoutes: { namespaces: { from: All } } }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: grpc-web, namespace: shop }
+spec: { grpcWeb: {} }
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: nothing, namespace: shop }
+spec: {}
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: theirs, namespace: blog }
+spec: { grpcWeb: {} }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: shop, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge }]
+  hostnames: [shop.example.com]
+  rules:
+    - matches: [{ path: { value: /shop.Cart } }]
+      filters:
+        - { type: RequestMirror, requestMirror: { backendRef: { name: orders, port: 80 } } }
+        - { type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: grpc-web } }
+        - { type: RequestMirror, requestMirror: { backendRef: { name: shadow, port: 50052 } } }
+      backendRefs:
+        - { name: orders, port: 50052 }
+        - { name: orders, port: 80, weight: 3 }
+    - matches: [{ path: { value: /twice } }]
+      filters:
+        - { type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: grpc-web } }
+        - { type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: grpc-web } }
+      backendRefs: [{ name: orders, port: 50052 }]
+    - matches: [{ path: { value: /missing } }]
+      filters:
+        - { type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: gone } }
+        - { type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: theirs } }
+        - { type: ExtensionRef, extensionRef: { group: example.com, kind: Filter, name: grpc-web } }
+      backendRefs: [{ name: orders, port: 50052 }]
+    - matches: [{ path: { value: /moved } }]
+      filters:
+        - { type: RequestRedirect, requestRedirect: { hostname: www.example.com, statusCode: 302 } }
+        - { type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: grpc-web } }
+    - matches: [{ path: { value: /backend } }]
+      backendRefs:
+        - name: orders
+          port: 50052
+          filters: [{ type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: grpc-web } }]
+    - matches: [{ path: { value: /nothing } }]
+      filters: [{ type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: nothing } }]
+      backendRefs: [{ name: orders, port: 50052 }]
+    - matches: [{ path: { type: RegularExpression, value: /( } }]
+      filters: [{ type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: gone } }]
+      backendRefs: [{ name: orders, port: 50052 }]
+    - backendRefs: [{ name: orders, port: 80 }]
+---
+# Its one rule names a Filter not there: accepted, and waiting for it.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: waiting, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge }]
+  hostnames: [waiting.example.com]
+  rules:
+    - filters: [{ type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: gone } }]
+      backendRefs: [{ name: orders, port: 50052 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata: { name: calls, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge }]
+  hostnames: [calls.example.com]
+  rules:
+    - matches: [{ method: { service: shop.Cart } }]
+      filters:
+        - { type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: grpc-web } }
+        - { type: RequestMirror, requestMirror: { backendRef: { name: shadow, port: 50051 } } }
+      backendRefs: [{ name: orders, port: 50051 }]
+    - matches: [{ method: { service: shop.Till } }]
+      filters: [{ type: ExtensionRef, extensionRef: { group: gateway.edgerush.dev, kind: Filter, name: gone } }]
+      backendRefs: [{ name: orders, port: 50051 }]
+    - matches: [{ method: { service: shop.Stock } }]
+      backendRefs: [{ name: orders, port: 50051 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: orders, namespace: shop }
+spec:
+  ports:
+    - { name: http, port: 80 }
+    - { name: grpc, port: 50051 }
+    - { name: h2c, port: 50052, appProtocol: kubernetes.io/h2c }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: shadow, namespace: shop }
+spec:
+  ports:
+    - { name: grpc, port: 50051 }
+    - { name: h2c, port: 50052, appProtocol: kubernetes.io/h2c }

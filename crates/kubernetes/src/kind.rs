@@ -22,6 +22,7 @@ use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::control_plane::ControlPlane;
 use edgerush_planes::credentials;
 use edgerush_planes::data_plane::DataPlane;
+use edgerush_planes::filter::Filter;
 use edgerush_planes::platform_defaults::PlatformDefaults;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use edgerush_planes::route_policy::RoutePolicy;
@@ -246,6 +247,10 @@ impl Kind for RoutePolicy {
 }
 
 impl Kind for TrafficPolicy {
+    const NAMESPACED: bool = true;
+}
+
+impl Kind for Filter {
     const NAMESPACED: bool = true;
 }
 

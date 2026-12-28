@@ -43,7 +43,9 @@
 #     an HTTPRoute's redirect that states only a host sends the client to the listener's
 #     port; a GRPCRoute's method is called through the data plane, served by agnhost's
 #     gRPC health server, another method and any once the route is gone answered
-#     UNIMPLEMENTED, and the route says it is accepted; on a port a TLS Passthrough
+#     UNIMPLEMENTED, and the route says it is accepted; a browser's grpc-web call of it is
+#     bridged once its rule names a Filter that is there, the rule answering UNAVAILABLE
+#     while the Filter is not; on a port a TLS Passthrough
 #     listener shares with an HTTPS one, a TLSRoute's name is carried to its backend,
 #     whose own certificate the client is shown, a name of the TLS listener's no route
 #     takes is closed, and the HTTPS listener's name served, the route said accepted; a
@@ -151,12 +153,13 @@ k apply --server-side -f "$install/gateway.edgerush.dev_controlplanes.yaml" \
     -f "$install/gateway.edgerush.dev_authpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_routepolicies.yaml" \
     -f "$install/gateway.edgerush.dev_trafficpolicies.yaml" \
+    -f "$install/gateway.edgerush.dev_filters.yaml" \
     -f "$install/roles.yaml" -f "$install/admission.yaml" >/dev/null
 k wait --for condition=Established --timeout=60s \
     crd/controlplanes.gateway.edgerush.dev crd/dataplanes.gateway.edgerush.dev \
     crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev \
     crd/routepolicies.gateway.edgerush.dev \
-    crd/trafficpolicies.gateway.edgerush.dev >/dev/null
+    crd/trafficpolicies.gateway.edgerush.dev crd/filters.gateway.edgerush.dev >/dev/null
 k apply --server-side -f "$install/operator.yaml" >/dev/null
 k -n edgerush-system rollout status deploy/edgerush-operator --timeout=120s >/dev/null ||
     fail "the operator never ran"
@@ -390,7 +393,7 @@ control_said() {
 refused_any() {
     for replica in $(k -n edge get pod -l "$CONTROL" -o name); do
         k -n edge logs "$replica" 2>/dev/null |
-            grep -E "(customresourcedefinitions|gatewayclasses|gateways|listenersets|grpcroutes|tlsroutes|tcproutes|udproutes|httproutes|referencegrants|backendtlspolicies|configmaps).*(403|forbidden)" &&
+            grep -E "(customresourcedefinitions|gatewayclasses|gateways|listenersets|grpcroutes|tlsroutes|tcproutes|udproutes|httproutes|referencegrants|backendtlspolicies|configmaps|filters).*(403|forbidden)" &&
             return 0
     done
     return 1
@@ -877,9 +880,46 @@ stated "$generation" '{.status.parents[0].conditions[?(@.type=="Accepted")].obse
     5 -n shop grpcroute health ||
     fail "the GRPCRoute's status is not of generation $generation: $(said_of -n shop grpcroute health)"
 refused_any && fail "a control-plane replica was refused something of a GRPCRoute"
+
+# A browser's grpc-web call of the same method, over HTTP/1.1: refused by the backend, as the
+# route does not ask for the bridge. Its rule naming a Filter that is not there, a native call
+# is answered UNAVAILABLE and the route says why, accepted still; the Filter made, the native
+# call is served as before, and the grpc-web one too: the message, then the trailers as a
+# frame of the body, grpc-status among them (03 §5, 04 §4).
+webbed() {
+    curl -s --http1.1 -H 'host: grpc.example' -H 'content-type: application/grpc-web+proto' \
+        -H 'x-grpc-web: 1' --data-binary @"$grpc/request" -o "$grpc/web" \
+        -w '%{http_code} %{content_type}' "http://127.0.0.1:$port/grpc.health.v1.Health/Check" || true
+}
+[ "$(webbed)" != "200 application/grpc-web+proto" ] || fail "a grpc-web call is bridged unasked"
+k -n shop patch grpcroute health --type=json -p '[{"op":"add","path":"/spec/rules/0/filters","value":[{"type":"ExtensionRef","extensionRef":{"group":"gateway.edgerush.dev","kind":"Filter","name":"grpc-web"}}]}]' >/dev/null
+calls Check "grpc-status: 14" 30 ||
+    fail "the rule's Filter not there, its method comes back as $(called Check)"
+stated "True False BackendNotFound" '{.status.parents[0].conditions[?(@.type=="Accepted")].status} {.status.parents[0].conditions[?(@.type=="ResolvedRefs")].status} {.status.parents[0].conditions[?(@.type=="ResolvedRefs")].reason}' \
+    30 -n shop grpcroute health || fail "the rule's Filter not there, the GRPCRoute says $(said_of -n shop grpcroute health)"
+k apply -f - >/dev/null <<EOF
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: grpc-web, namespace: shop }
+spec: { grpcWeb: {} }
+EOF
+calls Check "00 00 00 00 02 08 01 grpc-status: 0" 30 ||
+    fail "the rule's Filter made, a native call comes back as $(called Check)"
+web=$(webbed)
+[ "$web" = "200 application/grpc-web+proto" ] || fail "a grpc-web call of a bridged rule comes back as $web"
+[ "$(head -c 7 "$grpc/web" | od -An -tx1 | xargs)" = "00 00 00 00 02 08 01" ] ||
+    fail "a grpc-web call's message comes back as $(od -An -tx1 "$grpc/web")"
+[ "$(tail -c +8 "$grpc/web" | head -c 1 | od -An -tx1 | xargs)" = 80 ] ||
+    fail "a grpc-web call's trailers are not a frame of its body: $(od -An -tx1 "$grpc/web")"
+tail -c +8 "$grpc/web" | grep -aq 'grpc-status: *0' ||
+    fail "a grpc-web call's trailers say no grpc-status: $(od -An -c "$grpc/web")"
+stated "True True" '{.status.parents[0].conditions[?(@.type=="Accepted")].status} {.status.parents[0].conditions[?(@.type=="ResolvedRefs")].status}' \
+    30 -n shop grpcroute health || fail "the rule's Filter made, the GRPCRoute says $(said_of -n shop grpcroute health)"
+refused_any && fail "a control-plane replica was refused something of a Filter"
+pass "a browser's grpc-web call is bridged once the GRPCRoute's rule names a Filter that is there, and not before"
 k -n shop delete grpcroute health >/dev/null
 calls Check "grpc-status: 12" 30 || fail "the GRPCRoute deleted, its method comes back as $(called Check)"
-k -n shop delete deploy/health service/health >/dev/null
+k -n shop delete deploy/health service/health filter.gateway.edgerush.dev/grpc-web >/dev/null
 pass "a GRPCRoute's method is served by its backend over HTTP/2, another answered UNIMPLEMENTED, and the route says it is accepted"
 
 # A TLS Passthrough listener and an HTTPS one share port 8443, told apart by SNI (04 §2,

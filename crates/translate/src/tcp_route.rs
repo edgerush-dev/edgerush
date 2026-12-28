@@ -60,6 +60,7 @@ pub(crate) fn translated(
             };
             (written.weight, reference)
         }),
+        false,
         ("TCPRoute", route_namespace),
         plane,
         cluster,

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # What the install ships, judged by a real API server in a kind cluster (docs/05 §1, §2;
 # docs/10): the ControlPlane, DataPlane, PlatformDefaults, RateLimitPolicy, AuthPolicy,
-# RoutePolicy and TrafficPolicy CRDs, the five ClusterRoles and the admission policies, on a control plane's Services, on what it writes beyond its own
+# RoutePolicy, TrafficPolicy and Filter CRDs, the five ClusterRoles and the admission policies, on a control plane's Services, on what it writes beyond its own
 # namespace, on generated DataPlanes, on a DataPlane's, a Gateway-first entry's and a rate-limiting
 # service's key cap and on requests above their limits, applied as a user would; beside Gateway API's CRDs, which the golden cases' Gateways need.
 #
@@ -111,6 +111,8 @@
 #     protection, a bound alone or with a queue, alone or beside every other setting, is
 #     admitted, and refused of no bound or one that is no whole number from 1, of a queue
 #     without a size or a timeout above zero, and of a field mistyped;
+#   - a Filter that bridges grpc-web is admitted, and one of nothing, of a field it does not
+#     know, or of a filter Gateway API has, is refused;
 #   - a naming of the rate-limiting service's pods in a ControlPlane's status is read back
 #     as it was written, a member id of 64 bits among it, and is refused of no generation,
 #     of a member id that is no number or begins with a zero, or of no table;
@@ -167,12 +169,13 @@ k apply --server-side -f "$install/gateway.edgerush.dev_controlplanes.yaml" \
     -f "$install/gateway.edgerush.dev_authpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_routepolicies.yaml" \
     -f "$install/gateway.edgerush.dev_trafficpolicies.yaml" \
+    -f "$install/gateway.edgerush.dev_filters.yaml" \
     -f "$install/roles.yaml" -f "$install/admission.yaml" >/dev/null
 k wait --for condition=Established --timeout=60s \
     crd/controlplanes.gateway.edgerush.dev crd/dataplanes.gateway.edgerush.dev \
     crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev \
     crd/routepolicies.gateway.edgerush.dev \
-    crd/trafficpolicies.gateway.edgerush.dev \
+    crd/trafficpolicies.gateway.edgerush.dev crd/filters.gateway.edgerush.dev \
     crd/gateways.gateway.networking.k8s.io >/dev/null
 k create namespace edge >/dev/null
 
@@ -1101,6 +1104,18 @@ refused "a TrafficPolicy's queue of a timeout of zero" "timeout must be longer t
 refused "a TrafficPolicy's queue of a timeout that is none" "spec.protection.queue.timeout" "$(bounded '{ maxInFlightPerPod: 20, queue: { size: 10, timeout: soon } }')"
 refused "a TrafficPolicy's protection mistyped" "unknown field" "$(bounded '{ maxInFlightPerPod: 20, maxInflightPerPod: 20 }')"
 refused "a TrafficPolicy's persistence holding a field it does not know" "unknown field" "$(kept '{ sessionName: cart, cookie: {} }')"
+
+# What a Filter's rules admit and refuse: `filter <spec>`, one of that spec.
+filter() {
+    printf 'apiVersion: gateway.edgerush.dev/v1alpha1\nkind: Filter\nmetadata: { name: shop, namespace: edge }\nspec: %s\n' "$1"
+}
+admitted "a Filter that bridges grpc-web" "$(filter '{ grpcWeb: {} }')"
+refused "a Filter stating nothing" "exactly one setting" "$(filter '{}')"
+refused "a Filter's bridge of a field it does not know" "unknown field" "$(filter '{ grpcWeb: { text: true } }')"
+refused "a Filter of a filter Gateway API has" "unknown field" "$(filter '{ grpcWeb: {}, requestHeaderModifier: { remove: [x-a] } }')"
+refused "a Filter of no spec" "spec" "apiVersion: gateway.edgerush.dev/v1alpha1
+kind: Filter
+metadata: { name: shop, namespace: edge }"
 
 # A rule on a change: made, then changed.
 k apply -f - <<<"$(data_plane public '  ingress: { httpPort: 80, httpsPort: 443 }

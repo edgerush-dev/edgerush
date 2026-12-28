@@ -10,6 +10,7 @@
 use crate::auth::Auth;
 use crate::backend_tls::Policies;
 use crate::cluster::Indexed;
+use crate::filter::{self, Asked, Naming, Unserved};
 use crate::gateway::{GatewayOutcome, ListenerOutcome};
 use crate::rate_limits::{Place, RateLimits};
 use crate::route_policy::RoutePolicies;
@@ -17,7 +18,7 @@ use crate::{Calls, Object, Plane, RefProblem, RefReason, backend_upstream, names
 use edgerush_config::{
     Backend, BackendFilter, Cors, Filter, Forward, Fraction, Header, HeaderChanges, Hostname,
     Match, Mirror, PathChange, PathMatch, Query, Redirect, Retry, Route, Rule, Scheme, Timeouts,
-    Upstream, UrlRewrite, ValueMatch, ValuePredicate, Wildcard,
+    Upstream, UpstreamProtocol, UrlRewrite, ValueMatch, ValuePredicate, Wildcard,
 };
 use edgerush_gateway_api::grpc_route::GRPCRoute;
 use edgerush_gateway_api::http_route::{
@@ -681,7 +682,8 @@ fn takes(ours: &Hostname, theirs: &Hostname) -> bool {
 
 /// What a route's rules come to: its config routes, one for each listener it is attached to,
 /// and the upstreams they lead to; the rules left out, each with why; the rules that answer
-/// for all they match, each with why; the backends whose share is answered, each with why;
+/// for all they match, each with why, those naming a filter that is not there apart; the
+/// backends whose share is answered, each with why;
 /// and the mirrors left off, each with why.
 #[derive(Debug, Default)]
 pub(crate) struct Translated {
@@ -689,9 +691,34 @@ pub(crate) struct Translated {
     pub(crate) upstreams: BTreeMap<String, Upstream>,
     pub(crate) left_out: Vec<(usize, String)>,
     pub(crate) answered: Vec<(usize, String)>,
+    pub(crate) unresolved: Vec<(usize, RefProblem)>,
     pub(crate) invalid: Vec<(usize, RefProblem)>,
     pub(crate) mirrors_left_off: Vec<(usize, RefProblem)>,
     pub(crate) retries_capped: Vec<(usize, i64)>,
+}
+
+impl Translated {
+    /// The rule `at` of `matches`, which names the filters `missing` that cannot be followed:
+    /// one answering an error for all it matches, and not another rule in its place, until
+    /// they can be; none where its matches cannot be built, as `refused` says, which leaves
+    /// it out.
+    pub(crate) fn without_filters(
+        &mut self,
+        at: usize,
+        matches: Vec<Match>,
+        missing: Vec<RefProblem>,
+        refused: &impl Fn(&Rule, &BTreeMap<String, Upstream>) -> Option<String>,
+    ) -> Option<Rule> {
+        let why: Vec<&str> = missing.iter().map(|missing| missing.why.as_str()).collect();
+        let standing = answering(matches, &why.join("; "));
+        if let Some(why) = refused(&standing, &BTreeMap::new()) {
+            self.left_out.push((at, why));
+            return None;
+        }
+        self.unresolved
+            .extend(missing.into_iter().map(|missing| (at, missing)));
+        Some(standing)
+    }
 }
 
 /// The rules of `route`, attached as `outcome` says, translated for the listeners of
@@ -726,19 +753,39 @@ pub(crate) fn translated(
                 continue;
             }
         };
+        // The Filters it names first, as what they ask is of its backends and mirrors too.
+        let naming = (rule.filters.iter().flatten())
+            .filter_map(|filter| filter.extension_ref.as_ref())
+            .map(|named| Naming {
+                group: &named.group,
+                kind: &named.kind,
+                name: &named.name,
+            });
+        let asked = match filter::asked(naming, route_namespace, cluster) {
+            Ok(asked) => Ok(asked),
+            Err(Unserved::Invalid(why)) => Err(why),
+            Err(Unserved::Unresolved(missing)) => {
+                let standing = translated.without_filters(at, matches, missing, &refused);
+                rules.extend(standing.map(|standing| (standing, rule.name.as_deref())));
+                continue;
+            }
+        };
         let mut upstreams = BTreeMap::new();
         let mut invalid = Vec::new();
         let mut left_off = Vec::new();
-        let taken = filtered(
-            rule.filters.iter().flatten().map(written),
-            ("HTTPRoute", route_namespace),
-            plane,
-            cluster,
-            policies,
-            &mut upstreams,
-            &mut left_off,
-        )
-        .and_then(|filtered| Ok((filtered, settings(rule)?)));
+        let taken = asked.and_then(|asked| {
+            let filtered = filtered(
+                rule.filters.iter().flatten().map(written),
+                &asked,
+                ("HTTPRoute", route_namespace),
+                plane,
+                cluster,
+                policies,
+                &mut upstreams,
+                &mut left_off,
+            )?;
+            Ok((filtered, settings(rule)?))
+        });
         if taken.is_err() {
             upstreams.clear();
             left_off.clear();
@@ -750,6 +797,7 @@ pub(crate) fn translated(
                     filters,
                     redirect: Some(redirect),
                     cors,
+                    grpc_web: _,
                 },
                 _,
             )) => Rule {
@@ -768,6 +816,7 @@ pub(crate) fn translated(
                     filters,
                     redirect: None,
                     cors,
+                    grpc_web,
                 },
                 settings,
             )) => Rule {
@@ -785,6 +834,7 @@ pub(crate) fn translated(
                             };
                             (written.weight, reference)
                         }),
+                        *grpc_web,
                         ("HTTPRoute", route_namespace),
                         plane,
                         cluster,
@@ -793,7 +843,7 @@ pub(crate) fn translated(
                     ),
                     timeouts: settings.timeouts.clone(),
                     retry: settings.retry.clone(),
-                    grpc_web: false,
+                    grpc_web: *grpc_web,
                 }),
                 redirect: None,
                 paths: None,
@@ -1073,12 +1123,13 @@ fn preflight_of(written: &Match) -> Option<Match> {
 }
 
 /// A rule's filters as the config has them: those done to a request or its answer, in the
-/// order written, a redirect, and its CORS.
+/// order written, a redirect, its CORS, and whether it bridges grpc-web.
 #[derive(Debug)]
 pub(crate) struct Filtered {
     pub(crate) filters: Vec<Filter>,
     pub(crate) redirect: Option<Redirect>,
     pub(crate) cors: Option<Cors>,
+    pub(crate) grpc_web: bool,
 }
 
 /// A filter of a route of either kind as translation reads it, before its mirror's backend
@@ -1093,6 +1144,8 @@ pub(crate) enum Written<'a> {
     Redirect(Redirect),
     /// The rule's CORS.
     Cors(Cors),
+    /// What a Filter named asks, read with every other the rule names ([`filter::asked`]).
+    Named,
 }
 
 /// A backend's own filters as the config has them, or why one of them cannot be served: a
@@ -1146,12 +1199,12 @@ fn own_filter(filter: &HTTPRouteRulesBackendRefsFilters) -> Result<BackendFilter
             }))
         }
         "ExtensionRef" => {
-            let extension = filter.extension_ref.as_ref().ok_or_else(missing)?;
-            Err(no_extension(
-                &extension.group,
-                &extension.kind,
-                &extension.name,
-            ))
+            let named = filter.extension_ref.as_ref().ok_or_else(missing)?;
+            Err(filter::not_a_backends(&Naming {
+                group: &named.group,
+                kind: &named.kind,
+                name: &named.name,
+            }))
         }
         other @ ("RequestMirror" | "RequestRedirect" | "CORS") => Err(not_a_backends(other)),
         other => Err(not_read(other)),
@@ -1234,12 +1287,8 @@ fn written(filter: &HTTPRouteRulesFilters) -> Result<Written<'_>, String> {
             Ok(Written::Cors(cors(written)))
         }
         "ExtensionRef" => {
-            let extension = filter.extension_ref.as_ref().ok_or_else(missing)?;
-            Err(no_extension(
-                &extension.group,
-                &extension.kind,
-                &extension.name,
-            ))
+            filter.extension_ref.as_ref().ok_or_else(missing)?;
+            Ok(Written::Named)
         }
         other => Err(not_read(other)),
     }
@@ -1288,11 +1337,6 @@ fn spelt(origin: &str) -> String {
 /// Why a filter that has none of its type's settings cannot be taken.
 pub(crate) fn no_settings(kind: &str) -> String {
     format!("a {kind} filter of no settings")
-}
-
-/// Why an `ExtensionRef` filter cannot be taken: EdgeRush has no filter of another API.
-pub(crate) fn no_extension(group: &str, kind: &str, name: &str) -> String {
-    format!("a filter of {group}/{kind} {name} is not one EdgeRush has")
 }
 
 /// Why a filter of a type the route's kind does not have cannot be taken.
@@ -1361,9 +1405,13 @@ pub(crate) fn give_own_filters(
 /// take them, the first filter's that it cannot. A request's header changes beside a redirect
 /// are left out, as nothing goes upstream for them to change and nothing a client sees
 /// differs; a mirror beside one cannot be, as its upstream would be sent nothing
-/// ([18 §2](../../../docs/18-redirects-and-rewrites.md)).
+/// ([18 §2](../../../docs/18-redirects-and-rewrites.md)), and nor can the grpc-web bridge
+/// `asked` has. A mirror on a rule that bridges copies the native call, so its backend is
+/// left off too where it is not spoken to in HTTP/2.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn filtered<'a>(
     written: impl Iterator<Item = Result<Written<'a>, String>>,
+    asked: &Asked,
     route: (&str, &str),
     plane: &Plane,
     cluster: &Indexed<'_>,
@@ -1379,8 +1427,11 @@ pub(crate) fn filtered<'a>(
             Written::Done(filter) => filters.push(filter),
             Written::Redirect(written) => redirect = Some(written),
             Written::Cors(written) => cors = Some(written),
+            Written::Named => {}
             Written::Mirror(reference, fraction) => {
-                match backend(&reference, route, plane, cluster, policies) {
+                let found = backend(&reference, route, plane, cluster, policies)
+                    .and_then(|found| spoken_to(found, asked.grpc_web, &reference, route.1));
+                match found {
                     Ok((name, upstream)) => {
                         upstreams.insert(name.clone(), upstream);
                         filters.push(Filter::RequestMirror(Mirror {
@@ -1402,12 +1453,19 @@ pub(crate) fn filtered<'a>(
                 "a mirror beside a redirect, which sends nothing upstream to copy".to_owned(),
             );
         }
+        if asked.grpc_web {
+            return Err(
+                "a grpc-web bridge beside a redirect, which sends nothing upstream to bridge to"
+                    .to_owned(),
+            );
+        }
         filters.retain(|filter| !matches!(filter, Filter::RequestHeaderModifier(_)));
     }
     Ok(Filtered {
         filters,
         redirect,
         cors,
+        grpc_web: asked.grpc_web,
     })
 }
 
@@ -1637,9 +1695,11 @@ pub(crate) fn milliseconds(written: &str) -> Result<u64, String> {
 
 /// A rule's backends as the config has them, `written` each with its weight, named by a
 /// route of the kind and namespace `route`; their upstreams put in `upstreams` and those
-/// whose share is answered said in `invalid`.
+/// whose share is answered said in `invalid`: among them, where the rule is `bridged`, one
+/// not spoken to in HTTP/2.
 pub(crate) fn backends<'a>(
     written: impl Iterator<Item = (i32, Reference<'a>)>,
+    bridged: bool,
     route: (&str, &str),
     plane: &Plane,
     cluster: &Indexed<'_>,
@@ -1650,7 +1710,9 @@ pub(crate) fn backends<'a>(
     for (weight, reference) in written {
         // The schema holds a weight to 0–1,000,000.
         let weight = u32::try_from(weight).unwrap_or_default();
-        match backend(&reference, route, plane, cluster, policies) {
+        let found = backend(&reference, route, plane, cluster, policies)
+            .and_then(|found| spoken_to(found, bridged, &reference, route.1));
+        match found {
             Ok((name, upstream)) => {
                 upstreams.insert(name.clone(), upstream);
                 backends.push(Backend {
@@ -1682,6 +1744,30 @@ pub(crate) fn backends<'a>(
         });
     }
     backends
+}
+
+/// `found`, the upstream `written` leads to, named by a route of `namespace`; or why a rule
+/// that is `bridged` cannot send it calls: gRPC is carried over HTTP/2 alone, which the
+/// Service's port says it speaks (04 §4), never assumed of it.
+fn spoken_to(
+    found: (String, Upstream),
+    bridged: bool,
+    written: &Reference<'_>,
+    namespace: &str,
+) -> Result<(String, Upstream), RefProblem> {
+    if !bridged || found.1.protocol == UpstreamProtocol::Http2 {
+        return Ok(found);
+    }
+    let namespace = written.namespace.unwrap_or(namespace);
+    let port = written.port.unwrap_or_default();
+    Err(RefProblem {
+        reason: RefReason::UnsupportedProtocol,
+        why: format!(
+            "Service {namespace}/{} port {port} is spoken to in HTTP/1.1, and grpc-web is \
+             bridged to HTTP/2 alone: its port must have appProtocol kubernetes.io/h2c",
+            written.name
+        ),
+    })
 }
 
 /// A header's or query parameter's match, or why it is not one translation reads.

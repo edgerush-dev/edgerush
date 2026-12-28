@@ -48,9 +48,10 @@ rules:
   - apiGroups: [discovery.k8s.io]
     resources: [endpointslices]
     verbs: [list, watch]
-  # Rate limits and auth on its objects, and their status (04 §4, §6).
+  # The policies on its objects, and their status; and the Filters its routes name, which
+  # have none (04 §4, §6).
   - apiGroups: [gateway.edgerush.dev]
-    resources: [ratelimitpolicies, authpolicies, routepolicies, trafficpolicies]
+    resources: [ratelimitpolicies, authpolicies, routepolicies, trafficpolicies, filters]
     verbs: [list, watch]
   - apiGroups: [gateway.edgerush.dev]
     resources:

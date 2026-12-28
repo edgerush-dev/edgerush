@@ -765,6 +765,7 @@ fn parent_conditions(parent: &ParentOutcome, said: &[&Problem]) -> Vec<Condition
         .filter_map(|p| match p {
             Problem::BackendInvalid { why, .. }
             | Problem::MirrorLeftOff { why, .. }
+            | Problem::FilterUnresolved { why, .. }
             | Problem::ConnectionsClosed(why)
             | Problem::DatagramsDropped(why) => Some(why),
             _ => None,

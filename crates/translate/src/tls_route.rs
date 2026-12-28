@@ -64,6 +64,7 @@ pub(crate) fn translated(
             };
             (written.weight, reference)
         }),
+        false,
         ("TLSRoute", route_namespace),
         plane,
         cluster,

@@ -136,6 +136,7 @@ impl Problem {
             Self::NoListenerServed => "NoListenerServed",
             Self::NotAttached { .. } => "NotAttached",
             Self::RuleAnswered { .. } => "RuleAnswered",
+            Self::FilterUnresolved { .. } => "FilterUnresolved",
             Self::RuleLeftOut { .. } => "RuleLeftOut",
             Self::NoRuleServed => "NoRuleServed",
             Self::LeftOutForSize { .. } => "LeftOutForSize",

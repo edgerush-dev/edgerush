@@ -108,6 +108,8 @@ change takes over without dropping a request.
   - `TrafficPolicy`: a Service's session persistence, consistent hashing, slow start of new
     pods, health checks of each pod, or cap on its requests in flight, with a queue where one
     is asked for; and a PROXY protocol header to its pods behind TCP and TLS routes.
+- **`Filter`**, which a rule of an HTTPRoute or a GRPCRoute names, as an `ExtensionRef`, for
+  what Gateway API has no filter for: the grpc-web bridge.
 - **`edgerush proxy --control-plane`**, a data plane taking its config from that stream.
   Nothing is served until the first config runs; with the control plane gone, it serves
   on, and dials again.
@@ -136,8 +138,8 @@ change takes over without dropping a request.
   rate-limiting service (`kind/ratelimit.sh`), and that service under faults
   (`kind/chaos.sh`).
 
-**Not yet:** published images; IP allow and deny lists; body-size limits; the
-grpc-web bridge from Kubernetes (a config file has it); limits driven by external data.
+**Not yet:** published images; IP allow and deny lists; body-size limits; limits
+driven by external data.
 
 ## Trying it
 
@@ -479,7 +481,7 @@ crates/otlp        OpenTelemetry's trace export over gRPC (`edgerush-otlp`): a s
                    spans written as the bytes a collector is sent, and its answer read; pure, no
                    I/O
 crates/planes      EdgeRush's own kinds (`edgerush-planes`), ControlPlane, DataPlane,
-                   PlatformDefaults and the policies: the CRDs,
+                   PlatformDefaults, the policies and Filter: the CRDs,
                    ClusterRoles and admission policy the install ships in its `install/`, the
                    types written from the CRDs by `edgerush-crdgen`, and the objects the
                    operator makes for each resource, a pure function; no I/O

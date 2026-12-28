@@ -1,0 +1,74 @@
+# EdgeRush's Filter, as the install ships it. Written by hand. The Rust types are written
+# from it, never the other way about. It has no status: it does nothing until a rule names
+# it, and what a rule cannot take of it, that rule's route says.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: filters.gateway.edgerush.dev
+spec:
+  group: gateway.edgerush.dev
+  names:
+    categories:
+    - edgerush
+    kind: Filter
+    listKind: FilterList
+    plural: filters
+    singular: filter
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          Filter is something done to a rule's requests and their answers that Gateway API
+          has no filter for. A rule of an HTTPRoute or a GRPCRoute of its namespace asks for
+          it by naming it, in a filter of type ExtensionRef, whose group is
+          gateway.edgerush.dev and whose kind is Filter; it does nothing until one does. It
+          holds one setting, and a rule names as many Filters as it needs, in any order, no
+          two of the same setting. A rule naming one that is not there answers every request
+          with an error until it is, and its route says so.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: Spec is what the filter does, exactly one setting.
+            properties:
+              grpcWeb:
+                description: |-
+                  GRPCWeb bridges browsers' grpc-web calls: each is turned into native gRPC
+                  for the rule's backends, and its answer back into grpc-web; other requests
+                  go on as they came. An empty object. The rule's backends, and its mirrors',
+                  must be spoken to in HTTP/2, as a GRPCRoute's are; an HTTPRoute's are where
+                  their Service's port has the appProtocol kubernetes.io/h2c, and one that is
+                  not answers 500. A page of another origin needs CORS on the rule too,
+                  allowing the headers content-type, x-grpc-web, x-user-agent and
+                  grpc-timeout, and exposing grpc-status and grpc-message.
+                type: object
+            type: object
+            x-kubernetes-validations:
+            - message: a filter states exactly one setting
+              rule: has(self.grpcWeb)
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true

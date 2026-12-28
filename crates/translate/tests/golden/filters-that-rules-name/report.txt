@@ -1,0 +1,12 @@
+HTTPRoute shop/shop: rule 1 answers 500 for all it matches: Filter shop/grpc-web states grpcWeb, which another it names does too
+HTTPRoute shop/shop: rule 3 answers 500 for all it matches: a grpc-web bridge beside a redirect, which sends nothing upstream to bridge to
+HTTPRoute shop/shop: rule 5 answers 500 for all it matches: Filter shop/nothing states no setting
+HTTPRoute shop/shop: rule 2 answers 500 for all it matches: Filter shop/gone does not exist
+HTTPRoute shop/shop: rule 2 answers 500 for all it matches: Filter shop/theirs does not exist
+HTTPRoute shop/shop: rule 2 answers 500 for all it matches: a filter of example.com/Filter grpc-web is not one EdgeRush has
+HTTPRoute shop/shop: rule 6 left out: the data plane would refuse it: route `httproute`, rules[0], matches[0]: path: invalid regular expression: regex parse error: /( ^ error: unclosed group
+HTTPRoute shop/shop: rule 0: a backend's share is answered 500: Service shop/orders port 80 is spoken to in HTTP/1.1, and grpc-web is bridged to HTTP/2 alone: its port must have appProtocol kubernetes.io/h2c
+HTTPRoute shop/shop: rule 4: a backend's share is answered 500: backend 0, shop/orders/h2c: Filter grpc-web is not one a backend may name, only its rule
+HTTPRoute shop/shop: rule 0: a mirror is left off, the rule served without it: Service shop/orders port 80 is spoken to in HTTP/1.1, and grpc-web is bridged to HTTP/2 alone: its port must have appProtocol kubernetes.io/h2c
+HTTPRoute shop/waiting: rule 0 answers 500 for all it matches: Filter shop/gone does not exist
+GRPCRoute shop/calls: rule 1 answers UNAVAILABLE for all it matches: Filter shop/gone does not exist

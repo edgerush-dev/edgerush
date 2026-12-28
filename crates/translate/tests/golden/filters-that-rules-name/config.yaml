@@ -1,0 +1,54 @@
+listeners:
+  port-8080:
+    address: "0.0.0.0:8080"
+    protocol: http
+    proxy_protocol: off
+    forwarding: { trusted_proxies: [], trusted_only_headers: [Forwarded, X-Real-IP, "X-Forwarded-*"] }
+    request_id: generate
+routes:
+  - name: grpcroute/shop/calls/http
+    listeners: [port-8080]
+    hostnames: [{ name: calls.example.com, falls_through: false }]
+    rules:
+      - matches: [{ grpc: { service: shop.Cart } }]
+        filters: [{ type: request_mirror, upstream: shop/shadow/grpc/h2c, fraction: { numerator: 1, denominator: 1 } }]
+        forward: { backends: [{ upstream: shop/orders/grpc/h2c, weight: 1 }], grpc_web: true }
+      - matches: [{ grpc: { service: shop.Till } }]
+        forward: { backends: [{ invalid: "Filter shop/gone does not exist", weight: 1 }] }
+      - matches: [{ grpc: { service: shop.Stock } }]
+        forward: { backends: [{ upstream: shop/orders/grpc/h2c, weight: 1 }] }
+  - name: httproute/shop/shop/http
+    listeners: [port-8080]
+    hostnames: [{ name: shop.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /shop.Cart } }]
+        filters: [{ type: request_mirror, upstream: shop/shadow/h2c, fraction: { numerator: 1, denominator: 1 } }]
+        forward:
+          backends:
+            - { upstream: shop/orders/h2c, weight: 1 }
+            - { invalid: "Service shop/orders port 80 is spoken to in HTTP/1.1, and grpc-web is bridged to HTTP/2 alone: its port must have appProtocol kubernetes.io/h2c", weight: 3 }
+          grpc_web: true
+      - matches: [{ path: { prefix: /twice } }]
+        forward: { backends: [{ invalid: "Filter shop/grpc-web states grpcWeb, which another it names does too", weight: 1 }] }
+      - matches: [{ path: { prefix: /missing } }]
+        forward: { backends: [{ invalid: "Filter shop/gone does not exist; Filter shop/theirs does not exist; a filter of example.com/Filter grpc-web is not one EdgeRush has", weight: 1 }] }
+      - matches: [{ path: { prefix: /moved } }]
+        forward: { backends: [{ invalid: "a grpc-web bridge beside a redirect, which sends nothing upstream to bridge to", weight: 1 }] }
+      - matches: [{ path: { prefix: /backend } }]
+        forward: { backends: [{ invalid: "backend 0, shop/orders/h2c: Filter grpc-web is not one a backend may name, only its rule", weight: 1 }] }
+      - matches: [{ path: { prefix: /nothing } }]
+        forward: { backends: [{ invalid: "Filter shop/nothing states no setting", weight: 1 }] }
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ upstream: shop/orders/http, weight: 1 }] }
+  - name: httproute/shop/waiting/http
+    listeners: [port-8080]
+    hostnames: [{ name: waiting.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: / } }]
+        forward: { backends: [{ invalid: "Filter shop/gone does not exist", weight: 1 }] }
+upstreams:
+  shop/orders/grpc/h2c: { protocol: http2, load_balancer: p2c, endpoints: { kubernetes: "orders.shop.svc.cluster.local:grpc" } }
+  shop/orders/h2c: { protocol: http2, load_balancer: p2c, endpoints: { kubernetes: "orders.shop.svc.cluster.local:h2c" } }
+  shop/orders/http: { protocol: http1, load_balancer: p2c, endpoints: { kubernetes: "orders.shop.svc.cluster.local:http" } }
+  shop/shadow/grpc/h2c: { protocol: http2, load_balancer: p2c, endpoints: { kubernetes: "shadow.shop.svc.cluster.local:grpc" } }
+  shop/shadow/h2c: { protocol: http2, load_balancer: p2c, endpoints: { kubernetes: "shadow.shop.svc.cluster.local:h2c" } }

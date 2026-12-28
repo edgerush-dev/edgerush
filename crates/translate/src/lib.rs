@@ -75,6 +75,7 @@ mod auth;
 mod backend_tls;
 mod cluster;
 mod events;
+mod filter;
 pub mod gateway;
 mod grpc_route;
 pub mod http_route;
@@ -453,6 +454,8 @@ pub struct Cluster {
     /// Every TrafficPolicy seen: a Service has each setting from the oldest that states it on
     /// it ([04 §4](../../../docs/04-control-plane.md)).
     pub traffic_policies: Vec<TrafficPolicy>,
+    /// Every Filter seen: each done to the requests of the rules that name it (04 §4).
+    pub filters: Vec<edgerush_planes::filter::Filter>,
     /// What the control plane holds of each key set an AuthPolicy's issuer is fetched from,
     /// by its URL (04 §4): an issuer whose URL is not here was never fetched.
     pub fetched: BTreeMap<String, FetchedKeys>,
@@ -1043,6 +1046,19 @@ pub enum Problem {
         answer: &'static str,
         /// Why.
         why: String,
+    },
+    /// A rule of a route names a filter that is not there, or of a kind EdgeRush does not
+    /// have: it answers 500 for every request it matches, a GRPCRoute's `UNAVAILABLE`, until
+    /// it is, as a rule whose backend is not there, the route accepted (`ResolvedRefs`
+    /// false).
+    #[error("rule {rule} answers {answer} for all it matches: {why}")]
+    FilterUnresolved {
+        /// Its position among the route's rules.
+        rule: usize,
+        /// What it answers: `500`, or `UNAVAILABLE`.
+        answer: &'static str,
+        /// Why.
+        why: RefProblem,
     },
     /// A rule of a route whose matches cannot be built is left out, its requests left to
     /// the route's other rules, the rest of the route served (`PartiallyInvalid`).
@@ -2970,6 +2986,13 @@ fn rules_said(
     };
     for (rule, why) in &translated.answered {
         say(Problem::RuleAnswered {
+            rule: *rule,
+            answer,
+            why: why.clone(),
+        });
+    }
+    for (rule, why) in &translated.unresolved {
+        say(Problem::FilterUnresolved {
             rule: *rule,
             answer,
             why: why.clone(),

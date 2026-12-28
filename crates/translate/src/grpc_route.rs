@@ -8,11 +8,12 @@
 use crate::auth::Auth;
 use crate::backend_tls::Policies;
 use crate::cluster::Indexed;
+use crate::filter::{self, Naming, Unserved};
 use crate::gateway::GatewayOutcome;
 use crate::http_route::{
     Filtered, Reference, RouteOutcome, Translated, Written, answering, backends, config_routes,
-    filtered, give_own_filters, header_changes, mirrored, no_extension, no_settings,
-    not_a_backends, not_read, predicate,
+    filtered, give_own_filters, header_changes, mirrored, no_settings, not_a_backends, not_read,
+    predicate,
 };
 use crate::rate_limits::RateLimits;
 use crate::route_policy::RoutePolicies;
@@ -58,18 +59,37 @@ pub(crate) fn translated(
                 continue;
             }
         };
+        let naming = (rule.filters.iter().flatten())
+            .filter_map(|filter| filter.extension_ref.as_ref())
+            .map(|named| Naming {
+                group: &named.group,
+                kind: &named.kind,
+                name: &named.name,
+            });
+        let asked = match filter::asked(naming, route_namespace, cluster) {
+            Ok(asked) => Ok(asked),
+            Err(Unserved::Invalid(why)) => Err(why),
+            Err(Unserved::Unresolved(missing)) => {
+                let standing = translated.without_filters(at, matches, missing, &refused);
+                rules.extend(standing.map(|standing| (standing, rule.name.as_deref())));
+                continue;
+            }
+        };
         let mut upstreams = BTreeMap::new();
         let mut invalid = Vec::new();
         let mut left_off = Vec::new();
-        let taken = filtered(
-            rule.filters.iter().flatten().map(written),
-            ("GRPCRoute", route_namespace),
-            plane,
-            cluster,
-            policies,
-            &mut upstreams,
-            &mut left_off,
-        );
+        let taken = asked.and_then(|asked| {
+            filtered(
+                rule.filters.iter().flatten().map(written),
+                &asked,
+                ("GRPCRoute", route_namespace),
+                plane,
+                cluster,
+                policies,
+                &mut upstreams,
+                &mut left_off,
+            )
+        });
         if taken.is_err() {
             upstreams.clear();
             left_off.clear();
@@ -77,7 +97,9 @@ pub(crate) fn translated(
         // A GRPCRoute has no redirect, so its filters are all done to the call.
         let mut compiled = match &taken {
             Err(why) => answering(matches.clone(), why),
-            Ok(Filtered { filters, .. }) => Rule {
+            Ok(Filtered {
+                filters, grpc_web, ..
+            }) => Rule {
                 matches: matches.clone(),
                 filters: filters.clone(),
                 forward: Some(Forward {
@@ -92,6 +114,7 @@ pub(crate) fn translated(
                             };
                             (written.weight, reference)
                         }),
+                        *grpc_web,
                         ("GRPCRoute", route_namespace),
                         plane,
                         cluster,
@@ -103,7 +126,7 @@ pub(crate) fn translated(
                     // Never by a GRPCRoute alone: a rule asks for the bridge through a
                     // `Filter` (04 §4), so that a service exposed as gRPC is not also
                     // exposed as grpc-web unasked.
-                    grpc_web: false,
+                    grpc_web: *grpc_web,
                 }),
                 redirect: None,
                 paths: None,
@@ -287,12 +310,8 @@ fn written(filter: &GRPCRouteRulesFilters) -> Result<Written<'_>, String> {
             Ok(Written::Mirror(reference, fraction))
         }
         "ExtensionRef" => {
-            let extension = filter.extension_ref.as_ref().ok_or_else(missing)?;
-            Err(no_extension(
-                &extension.group,
-                &extension.kind,
-                &extension.name,
-            ))
+            filter.extension_ref.as_ref().ok_or_else(missing)?;
+            Ok(Written::Named)
         }
         other => Err(not_read(other)),
     }
@@ -331,12 +350,12 @@ fn own_filter(filter: &GRPCRouteRulesBackendRefsFilters) -> Result<BackendFilter
             )))
         }
         "ExtensionRef" => {
-            let extension = filter.extension_ref.as_ref().ok_or_else(missing)?;
-            Err(no_extension(
-                &extension.group,
-                &extension.kind,
-                &extension.name,
-            ))
+            let named = filter.extension_ref.as_ref().ok_or_else(missing)?;
+            Err(filter::not_a_backends(&Naming {
+                group: &named.group,
+                kind: &named.kind,
+                name: &named.name,
+            }))
         }
         other @ "RequestMirror" => Err(not_a_backends(other)),
         other => Err(not_read(other)),
