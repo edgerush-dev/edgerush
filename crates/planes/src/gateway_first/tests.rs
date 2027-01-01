@@ -248,13 +248,19 @@ fn install() -> Install {
 }
 
 #[test]
-fn everything_made_for_a_generated_data_plane_carries_its_labels_but_no_selector() {
+fn r33_workloads_carry_gateway_metadata_but_rbac_and_selectors_do_not() {
     let objects =
         for_data_plane(&stored(), &control_plane(), &BTreeSet::new(), &install()).unwrap();
     for object in &objects {
         let metadata = object.metadata();
         let labels = metadata.labels.clone().unwrap_or_default();
         let kind = object.kind();
+        if matches!(kind, "Role" | "RoleBinding" | "ClusterRoleBinding") {
+            assert!(!labels.contains_key("team"), "{kind}");
+            assert!(!labels.contains_key(GATEWAY_NAME), "{kind}");
+            assert!(metadata.annotations.is_none(), "{kind}");
+            continue;
+        }
         assert_eq!(
             labels.get("team").map(String::as_str),
             Some("shop"),

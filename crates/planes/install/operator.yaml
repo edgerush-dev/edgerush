@@ -1,8 +1,8 @@
 # The operator itself (docs/05): applied after the CRDs, roles.yaml and admission.yaml.
 #
-# Its rights are what it writes and nothing it grants: the objects it makes for each
+# Its rights include the objects it makes for each
 # ControlPlane and DataPlane, read before each is applied and followed by its label; `bind`
-# on the five shipped ClusterRoles by name, the only rights it grants, and no role made;
+# on five ClusterRoles by name and namespaced Roles for admission checks;
 # `deletecollection` on the kinds no owner reference reaches, deleted by label; `delete` on
 # what a plane may stop asking for, deleted by name, a ControlPlane's rate-limiting service
 # among it; and no Secrets, routes or Ingresses (05 §2).
@@ -116,7 +116,24 @@ rules:
       - gatewayclasses.gateway.networking.k8s.io
       - gateways.gateway.networking.k8s.io
     verbs: [get, list, watch]
-  # The five roles it binds, and those alone: binding needs no right it grants.
+  # A generated DataPlane's name grants. The operator holds the synthetic
+  # verbs it puts in these Roles, so it needs neither escalate nor bind on Roles.
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [gateway.edgerush.dev]
+    resources: [dataplanes]
+    verbs: [issue, publish-clusterip, publish-nodeport, publish-loadbalancer]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingadmissionpolicies, validatingadmissionpolicybindings]
+    verbs: [list, watch]
+    resourceNames:
+      - edgerush-control-plane-services
+      - edgerush-control-plane-beyond-its-namespace
+      - edgerush-generated-data-planes
+      - edgerush-control-plane-data-plane-status
+      - edgerush-operator-rbac
+  # The five ClusterRoles it binds, and those alone.
   - apiGroups: [rbac.authorization.k8s.io]
     resources: [clusterroles]
     verbs: [bind]

@@ -65,7 +65,7 @@ use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::core::v1::{ConfigMap, Service, ServiceAccount};
 use k8s_openapi::api::networking::v1::IngressClass;
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
-use k8s_openapi::api::rbac::v1::{ClusterRoleBinding, RoleBinding};
+use k8s_openapi::api::rbac::v1::{ClusterRoleBinding, Role, RoleBinding};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, ObjectMeta, Time};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -120,6 +120,8 @@ impl Child {
 /// What the follows have seen.
 #[derive(Debug, Clone)]
 pub struct Seen {
+    /// The first missing or ineffective admission safeguard, if any.
+    pub admission_failure: Option<String>,
     /// Every ControlPlane in the cluster.
     pub control_planes: Vec<ControlPlane>,
     /// Every DataPlane in the cluster.
@@ -182,6 +184,7 @@ impl PlaneKind {
 /// A resource, as this step sees it.
 struct Plane<'a> {
     kind: PlaneKind,
+    generated: bool,
     metadata: &'a ObjectMeta,
     conditions: &'a [Condition],
     /// What its objects carry, and are found by.
@@ -238,7 +241,8 @@ type Withdrawn = (&'static str, String, String);
 /// for: those a resource asks for or not as its spec and its allowance say, a ControlPlane's
 /// rate-limiting service whole among them. The rest it always has while it is.
 fn withdrawable(kind: &str, labels: &BTreeMap<String, String>) -> bool {
-    kind == RoleBinding::KIND
+    kind == Role::KIND
+        || kind == RoleBinding::KIND
         || kind == ClusterRoleBinding::KIND
         || kind == ValidatingWebhookConfiguration::KIND
         || kind == IngressClass::KIND
@@ -442,6 +446,7 @@ impl Operator {
             };
             planes.push(Plane {
                 kind: PlaneKind::ControlPlane,
+                generated: false,
                 metadata: &control_plane.metadata,
                 conditions: conditions(control_plane.status.as_ref().map(|s| &s.conditions)),
                 labels: control_plane_labels(namespace, name),
@@ -512,6 +517,7 @@ impl Operator {
             };
             planes.push(Plane {
                 kind: PlaneKind::DataPlane,
+                generated: data_plane.spec.gateway_ref.is_some(),
                 metadata: &data_plane.metadata,
                 conditions: conditions(data_plane.status.as_ref().map(|s| &s.conditions)),
                 labels: data_plane_labels(namespace, of, name),
@@ -536,10 +542,40 @@ impl Operator {
             .collect();
         self.applied.retain(|uid, _| present.contains(uid));
         let mut done = true;
-        for plane in planes {
+        for mut plane in planes {
+            // A generated plane may remain after its Gateway leaves the scope.
+            // Its credentials must confer no rights there or in the remaining scope.
+            let revoke = seen.admission_failure.is_some()
+                || (plane.generated && (plane.accepted.is_err() || plane.objects.is_err()));
+            if revoke {
+                if let Some(uid) = &plane.metadata.uid {
+                    self.applied.remove(uid);
+                }
+                if let Some(why) = &seen.admission_failure {
+                    plane.objects = Err(Made::Pending(why.clone()));
+                }
+                // Only grants are withdrawn. The pods may still serve the last config.
+                plane.keep = Some(
+                    seen.children
+                        .iter()
+                        .filter(|child| {
+                            plane.made(&child.labels)
+                                && !matches!(
+                                    child.kind,
+                                    Role::KIND | RoleBinding::KIND | ClusterRoleBinding::KIND
+                                )
+                        })
+                        .map(|child| (child.kind, child.namespace.clone(), child.name.clone()))
+                        .collect(),
+                );
+            }
             done &= self.plane(api, plane, seen, now, say).await;
         }
         done &= refuse_classes(api, seen, now, say).await;
+        if seen.admission_failure.is_some() {
+            self.generated.clear();
+            return done;
+        }
         done & self.generate(api, seen, &accepted, now, say).await
     }
 
@@ -949,6 +985,10 @@ async fn withdraw(
     }) {
         let (namespace, name) = (child.namespace.as_str(), child.name.as_str());
         let (deleted, why) = match child.kind {
+            Role::KIND => (
+                api.delete::<Role>(namespace, name).await,
+                "no longer granted",
+            ),
             RoleBinding::KIND => (
                 api.delete::<RoleBinding>(namespace, name).await,
                 "no longer granted",
@@ -1021,9 +1061,28 @@ fn carries(labels: &BTreeMap<String, String>, wanted: &BTreeMap<String, String>)
         .all(|(key, value)| labels.get(key) == Some(value))
 }
 
-/// Whether an object is the operator's, made for the resource of UID `uid` that labels
-/// what it makes with one of `families`: it carries one, or that resource owns it.
-fn ours(metadata: &ObjectMeta, families: &[&BTreeMap<String, String>], uid: &str) -> bool {
+/// Where a controller reference is possible it must match. Only cluster and
+/// cross-namespace objects have to rely on the operator's labels alone.
+fn ours(
+    metadata: &ObjectMeta,
+    wanted: &ObjectMeta,
+    families: &[&BTreeMap<String, String>],
+    uid: &str,
+) -> bool {
+    if let Some(controller) = wanted
+        .owner_references
+        .iter()
+        .flatten()
+        .find(|r| r.controller == Some(true))
+    {
+        return metadata.owner_references.iter().flatten().any(|r| {
+            r.controller == Some(true)
+                && r.uid == controller.uid
+                && r.name == controller.name
+                && r.kind == controller.kind
+                && r.api_version == controller.api_version
+        });
+    }
     metadata
         .labels
         .as_ref()
@@ -1056,6 +1115,7 @@ async fn apply_all(
     for &object in objects {
         let applied = match object {
             Object::ServiceAccount(_) => apply::<ServiceAccount>(api, object, labels, uid).await,
+            Object::Role(_) => apply::<Role>(api, object, labels, uid).await,
             Object::RoleBinding(_) => apply::<RoleBinding>(api, object, labels, uid).await,
             Object::ClusterRoleBinding(_) => {
                 apply::<ClusterRoleBinding>(api, object, labels, uid).await
@@ -1080,7 +1140,13 @@ async fn apply_all(
         };
         match applied {
             Ok(true) => {}
-            Ok(false) => not_ours.push(described(object)),
+            Ok(false) => {
+                not_ours.push(described(object));
+                // Never bind a Role we could not reconcile.
+                if matches!(object, Object::Role(_)) {
+                    return Made::NotOurs(not_ours);
+                }
+            }
             Err(error) => return Made::Refused(format!("{}: {error}", described(object))),
         }
     }
@@ -1104,7 +1170,7 @@ async fn apply<K: Kind>(
     let namespace = metadata.namespace.as_deref().unwrap_or_default();
     let name = metadata.name.as_deref().unwrap_or_default();
     if let Some(there) = api.object::<K>(namespace, name).await?
-        && !ours(there.metadata(), labels, uid)
+        && !ours(there.metadata(), metadata, labels, uid)
     {
         return Ok(false);
     }
@@ -1138,7 +1204,7 @@ async fn apply_deployment(
     let namespace = deployment.metadata.namespace.as_deref().unwrap_or_default();
     let name = deployment.metadata.name.as_deref().unwrap_or_default();
     if let Some(there) = api.object::<Deployment>(namespace, name).await? {
-        if !ours(&there.metadata, labels, uid) {
+        if !ours(&there.metadata, &deployment.metadata, labels, uid) {
             return Ok(false);
         }
         let leaves_out = deployment.spec.replicas.is_none();

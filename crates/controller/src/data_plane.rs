@@ -537,6 +537,13 @@ pub fn plane(data_plane: &DataPlane, own: &Own) -> Result<Plane, Unusable> {
         why,
     };
     let spec = &data_plane.spec;
+    // The IngressClass name carries no namespace.
+    if spec.ingress.is_some() && namespace != own.namespace {
+        return Err(unusable(
+            "ingress".to_owned(),
+            "only a DataPlane in its ControlPlane's namespace can serve an IngressClass".to_owned(),
+        ));
+    }
     let ip_family = match spec.ip_family.as_str() {
         "IPv4" => IpFamily::Ipv4,
         "IPv6" => IpFamily::Ipv6,

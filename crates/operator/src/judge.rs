@@ -35,6 +35,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Why a resource is not accepted: its `Accepted` condition's reason and message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
+    /// A Gateway whose namespace has left its ControlPlane's watch scope.
+    BeyondScope,
     /// A ControlPlane whose name an older one, in another namespace, holds.
     NameTaken {
         /// That one, as `<namespace>/<name>`.
@@ -75,6 +77,7 @@ impl Refused {
             Self::NameTaken { .. } => "NameTaken",
             Self::ScopeNotAllowed(_) => "ScopeNotAllowed",
             // Gateway API's reason, as for any DataPlane its ControlPlane does not serve.
+            Self::BeyondScope => "BeyondScope",
             Self::NoControlPlane { .. } | Self::NotGenerated { .. } => "NoControlPlane",
             Self::NoRateLimitingService { .. } => "NoRateLimitingService",
             Self::RateLimitingServiceInUse { .. } => "RateLimitingServiceInUse",
@@ -105,6 +108,10 @@ impl Refused {
                     allowance::NAME,
                     allowed.join(", or ")
                 )
+            }
+            Self::BeyondScope => {
+                "The Gateway is outside its ControlPlane's watch scope. Its bindings are withdrawn."
+                    .to_owned()
             }
             Self::NoControlPlane { name } => {
                 format!("No ControlPlane {name} of this namespace holds that name.")
@@ -191,13 +198,19 @@ pub fn judge<'a>(
                 ),
             });
         }
-        holders
+        let holder = holders
             .get(reference.name.as_str())
             .copied()
             .filter(|holder| holder.metadata.namespace.as_ref() == namespace)
             .ok_or_else(|| Refused::NoControlPlane {
                 name: reference.name.clone(),
-            })
+            })?;
+        if data_plane.spec.gateway_ref.is_some()
+            && !gateway_first::watches(holder, &data_plane.metadata, namespaces)
+        {
+            return Err(Refused::BeyondScope);
+        }
+        Ok(holder)
     };
     let data_planes_of: Vec<(&'a DataPlane, Result<&'a ControlPlane, Refused>)> = data_planes
         .iter()

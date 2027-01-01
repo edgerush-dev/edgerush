@@ -747,3 +747,24 @@ fn a_service_is_labelled_with_its_control_planes_namespace_off_its_selector() {
         "edge"
     );
 }
+
+#[test]
+fn r33_only_the_named_service_and_secrets_are_authorized() {
+    use super::{identity_secret, key_secret_secret, proxy_name};
+    let dp = generated("shop");
+    let objects = for_data_plane(&dp, &control_plane(), &BTreeSet::new(), &install()).unwrap();
+    let role = objects.iter().find(|o| o.kind() == "Role").unwrap();
+    let written = serde_json::to_value(role).unwrap();
+    assert_eq!(
+        written["rules"][0]["resourceNames"],
+        serde_json::json!([proxy_name("web-payments")])
+    );
+    assert_eq!(
+        written["rules"][1]["resourceNames"],
+        serde_json::json!([
+            identity_secret("web-payments"),
+            key_secret_secret("web-payments")
+        ])
+    );
+    assert!(objects.iter().any(|o| matches!(o, Object::RoleBinding(b) if b.role_ref.kind == "Role" && Some(&b.role_ref.name) == role.metadata().name.as_ref() && b.subjects.as_ref().unwrap()[0].namespace.as_deref() == Some("edge"))));
+}

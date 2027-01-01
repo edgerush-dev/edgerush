@@ -885,6 +885,32 @@ for _ in $(seq 1 12); do
 done
 [ -n "$served" ] || fail "Gateway team-b/far's route is not served by its data plane: $(status far.example)"
 pass "a Gateway written in a team's namespace gets a data plane there that serves its routes"
+# Losing a safeguard must undo grants the operator has already made. Restoring
+# the binding must reapply them without a change to either plane.
+grant=edgerush-controller-wide-publish.far-wide
+until_true 'bound team-b wide "$grant" && k -n team-b get role "$grant"' 60 ||
+    fail "the controller lacks its grant for far-wide"
+k delete validatingadmissionpolicybinding edgerush-control-plane-beyond-its-namespace >/dev/null
+condition_is dataplane/far-wide team-b Programmed "False Pending" 60 ||
+    fail "a missing admission binding leaves far-wide programmed"
+until_true '! bound team-b wide "$grant" && ! bound team-b wide edgerush-controller-wide-generated.far-wide && ! bound "" wide edgerush-proxy-wide.team-b.far-wide' 60 ||
+    fail "a missing admission binding leaves grants in place"
+k apply -f "$install/admission.yaml" >/dev/null
+until_true 'bound team-b wide "$grant" && bound team-b wide edgerush-controller-wide-generated.far-wide && bound "" wide edgerush-proxy-wide.team-b.far-wide' 90 ||
+    fail "the admission binding restored did not restore the grants"
+pass "the operator withdraws grants without admission and restores them when it returns"
+
+# The generated DataPlane stays while out of scope. Neither its proxy nor its
+# controller keeps the rights they needed to serve this Gateway.
+k -n wide patch controlplane wide --type merge -p '{"spec":{"watch":{"namespaces":{"from":"Same"}}}}' >/dev/null
+condition_is dataplane/far-wide team-b Accepted "False BeyondScope" 60 ||
+    fail "a generated DataPlane was accepted beyond the scope"
+until_true '! bound team-b wide "$grant" && ! k -n team-b get role "$grant" && ! bound team-b wide edgerush-controller-wide-generated.far-wide && ! bound "" wide edgerush-proxy-wide.team-b.far-wide' 60 ||
+    fail "far-wide kept grants outside its scope"
+k -n wide patch controlplane wide --type merge -p '{"spec":{"watch":{"namespaces":{"from":"All"}}}}' >/dev/null
+until_true 'bound team-b wide "$grant" && bound team-b wide edgerush-controller-wide-generated.far-wide && bound "" wide edgerush-proxy-wide.team-b.far-wide' 90 ||
+    fail "the grants were not restored after team-b returned to scope"
+pass "a retained DataPlane gets its grants only while in scope"
 k -n team-b delete gateway far >/dev/null
 until_true '! k -n team-b get dataplane far-wide && ! bound "" wide edgerush-proxy-wide.team-b.far-wide && ! bound team-b wide edgerush-controller-wide-generated.far-wide' 120 ||
     fail "Gateway team-b/far deleted, its DataPlane or a binding of it is still there"

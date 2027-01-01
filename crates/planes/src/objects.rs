@@ -43,7 +43,9 @@ use k8s_openapi::api::core::v1::{
 };
 use k8s_openapi::api::networking::v1::{Ingress, IngressClass, IngressClassSpec};
 use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec};
-use k8s_openapi::api::rbac::v1::{ClusterRoleBinding, RoleBinding, RoleRef, Subject};
+use k8s_openapi::api::rbac::v1::{
+    ClusterRoleBinding, PolicyRule, Role, RoleBinding, RoleRef, Subject,
+};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
     LabelSelector, LabelSelectorRequirement, ObjectMeta, OwnerReference,
@@ -174,7 +176,9 @@ pub struct Install {
 pub enum Object {
     /// A plane's ServiceAccount.
     ServiceAccount(ServiceAccount),
-    /// A binding of one of the five roles in a namespace.
+    /// The names the admission policy lets a controller write outside its namespace.
+    Role(Role),
+    /// A binding in a namespace.
     RoleBinding(RoleBinding),
     /// A binding of one of the five roles over the cluster.
     ClusterRoleBinding(ClusterRoleBinding),
@@ -220,6 +224,7 @@ impl Object {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::ServiceAccount(_) => "ServiceAccount",
+            Self::Role(_) => "Role",
             Self::RoleBinding(_) => "RoleBinding",
             Self::ClusterRoleBinding(_) => "ClusterRoleBinding",
             Self::Deployment(_) => "Deployment",
@@ -239,6 +244,7 @@ impl Object {
     pub fn metadata(&self) -> &ObjectMeta {
         match self {
             Self::ServiceAccount(object) => &object.metadata,
+            Self::Role(object) => &object.metadata,
             Self::RoleBinding(object) => &object.metadata,
             Self::ClusterRoleBinding(object) => &object.metadata,
             Self::Deployment(object) => &object.metadata,
@@ -257,6 +263,7 @@ impl Object {
     fn metadata_mut(&mut self) -> &mut ObjectMeta {
         match self {
             Self::ServiceAccount(object) => &mut object.metadata,
+            Self::Role(object) => &mut object.metadata,
             Self::RoleBinding(object) => &mut object.metadata,
             Self::ClusterRoleBinding(object) => &mut object.metadata,
             Self::Deployment(object) => &mut object.metadata,
@@ -1076,11 +1083,43 @@ pub fn for_data_plane(
         &owner,
     ));
     // Generated in a namespace not its ControlPlane's (05 §3): what the control plane
-    // writes for it there, its Service and identity Secret, bound there for as long as it
-    // lasts, and gone with it. Its name holds a dot, as no binding of the ControlPlane's own
+    // writes there, its Service and both Secrets, bound only while in scope.
+    // Its name holds a dot, as no binding of the ControlPlane's own
     // does, and the DataPlane's name, unique in its namespace.
     if dp.namespace != cp.namespace {
         let controller = controller_name(cp.name);
+        // RBAC cannot restrict CREATE by name. Admission checks a separate verb
+        // on the exact name, with the Service type chosen by the platform.
+        let grant = format!("{controller}-publish.{}", dp.name);
+        let grant_meta = metadata(grant.clone(), Some(dp.namespace), &labels, Some(&owner));
+        let permission = |verb: &str, names| PolicyRule {
+            api_groups: Some(vec!["gateway.edgerush.dev".to_owned()]),
+            resources: Some(vec!["dataplanes".to_owned()]),
+            resource_names: Some(names),
+            verbs: vec![verb.to_owned()],
+            ..PolicyRule::default()
+        };
+        objects.push(Object::Role(Role {
+            metadata: grant_meta.clone(),
+            rules: Some(vec![
+                permission(
+                    &format!("publish-{}", spec.service.r#type.to_ascii_lowercase()),
+                    vec![name.clone()],
+                ),
+                permission(
+                    "issue",
+                    vec![identity_secret(dp.name), key_secret_secret(dp.name)],
+                ),
+            ]),
+        }));
+        objects.push(Object::RoleBinding(RoleBinding {
+            metadata: grant_meta,
+            role_ref: RoleRef {
+                kind: "Role".to_owned(),
+                ..role_ref(&grant)
+            },
+            subjects: Some(service_account_subject(&controller, cp.namespace)),
+        }));
         objects.push(Object::RoleBinding(RoleBinding {
             metadata: metadata(
                 format!("{controller}-generated.{}", dp.name),
@@ -1293,7 +1332,7 @@ pub fn for_data_plane(
         ..PodDisruptionBudget::default()
     }));
 
-    if spec.ingress.is_some() {
+    if dp.namespace == cp.namespace && spec.ingress.is_some() {
         objects.push(Object::IngressClass(IngressClass {
             metadata: metadata(ingress_class(cp.name, dp.name), None, &labels, None),
             spec: Some(IngressClassSpec {
@@ -1323,10 +1362,14 @@ pub fn for_data_plane(
             spec,
         })));
     }
-    // A generated DataPlane's labels and annotations, on everything made for it and its
-    // pods (05 §3); never on a selector, which a Deployment's cannot change.
+    // Gateway metadata belongs to its workload, never to RBAC or a cluster object.
     let (carried_labels, carried_annotations) = carried(data_plane);
     for object in &mut objects {
+        if matches!(object, Object::Role(_) | Object::RoleBinding(_))
+            || object.metadata().namespace.as_deref() != Some(dp.namespace)
+        {
+            continue;
+        }
         carry(object.metadata_mut(), &carried_labels, &carried_annotations);
         if let Object::Deployment(deployment) = object
             && let Some(template) = deployment.spec.template.metadata.as_mut()

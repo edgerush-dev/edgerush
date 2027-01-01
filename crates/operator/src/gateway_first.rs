@@ -333,10 +333,7 @@ pub fn holder(there: &DataPlane, gateway: &Gateway, gateways: &[Gateway]) -> Hol
         .owner_references
         .as_deref()
         .unwrap_or_default();
-    let own = owners
-        .iter()
-        .any(|owner| Some(owner.uid.as_str()) == gateway.metadata.uid.as_deref());
-    if own {
+    if owner(there, gateways).is_some_and(|held| held.metadata.uid == gateway.metadata.uid) {
         return Holder::Own;
     }
     let orphaned = !owners.is_empty()
@@ -421,10 +418,15 @@ fn owner<'a>(data_plane: &DataPlane, gateways: &'a [Gateway]) -> Option<&'a Gate
 fn made_from_a_data_plane(gateway: &Gateway) -> bool {
     gateway
         .metadata
-        .labels
-        .as_ref()
-        .and_then(|labels| labels.get(MANAGED_BY_LABEL))
-        .is_some_and(|by| by == MANAGED_BY)
+        .owner_references
+        .iter()
+        .flatten()
+        .any(|owner| {
+            owner.controller == Some(true)
+                && owner.kind == "DataPlane"
+                && owner.api_version.starts_with("gateway.edgerush.dev/")
+                && Some(&owner.name) == gateway.metadata.name.as_ref()
+        })
 }
 
 /// The accepted ControlPlane of `control_planes` whose class `gateway` is of: of the
@@ -459,7 +461,7 @@ fn class_of<'a>(
 /// Whether `control_plane` watches the namespace of the object of `metadata`, its scope as
 /// it is written, its selector's by `namespaces`' labels: a Gateway beyond it is one its
 /// control plane cannot read (05 §4).
-fn watches(
+pub(crate) fn watches(
     control_plane: &ControlPlane,
     metadata: &ObjectMeta,
     namespaces: &BTreeMap<String, Labels>,

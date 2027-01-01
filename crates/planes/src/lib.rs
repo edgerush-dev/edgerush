@@ -5,7 +5,7 @@
 //! §4](../../../docs/04-control-plane.md)), and what the install ships beside them.
 //!
 //! `install/` holds what is applied as the operator is installed: the eight CRDs; the five
-//! ClusterRoles, the only rights the operator ever grants, by `bind` (05 §2); the
+//! ClusterRoles the operator binds alongside per-DataPlane name grants (05 §2); the
 //! admission policies, that refuse `externalIPs` on a Service a control plane writes, any
 //! Service or Secret it writes beyond its own namespace that is not its own, a
 //! generated DataPlane written by anyone but the operator, a DataPlane whose key cap
@@ -27,6 +27,7 @@
 //! [`credentials`] is how a Secret an AuthPolicy names is labelled and laid out.
 
 // The CRDs' own prose continues list items without indenting them.
+pub mod admission;
 #[allow(clippy::doc_lazy_continuation)]
 pub mod auth_policy;
 #[allow(clippy::doc_lazy_continuation)]

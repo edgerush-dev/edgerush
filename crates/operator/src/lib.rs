@@ -28,17 +28,20 @@ use edgerush_gateway_api::gateway_class::GatewayClass;
 use edgerush_kubernetes::gateway_api::{GatewayKind, Served};
 use edgerush_kubernetes::lease::{self, elect, while_leading};
 use edgerush_kubernetes::{ApiServer, Kind, Listed, Retry, Scope, follow};
+use edgerush_planes::admission;
 use edgerush_planes::control_plane::ControlPlane;
 use edgerush_planes::data_plane::DataPlane;
 use edgerush_planes::objects::{Install, MANAGED_BY, MANAGED_BY_LABEL};
 use edgerush_planes::platform_defaults::PlatformDefaults;
-use k8s_openapi::api::admissionregistration::v1::ValidatingWebhookConfiguration;
+use k8s_openapi::api::admissionregistration::v1::{
+    ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding, ValidatingWebhookConfiguration,
+};
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Service, ServiceAccount};
 use k8s_openapi::api::networking::v1::IngressClass;
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
-use k8s_openapi::api::rbac::v1::{ClusterRoleBinding, RoleBinding};
+use k8s_openapi::api::rbac::v1::{ClusterRoleBinding, Role, RoleBinding};
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use std::collections::BTreeMap;
@@ -214,6 +217,7 @@ impl<K: Kind + 'static> WhileServed<K> {
 /// Every object of a kind the operator makes, followed.
 struct Children {
     service_accounts: Followed<ServiceAccount>,
+    roles: Followed<Role>,
     role_bindings: Followed<RoleBinding>,
     cluster_role_bindings: Followed<ClusterRoleBinding>,
     deployments: Followed<Deployment>,
@@ -236,6 +240,7 @@ impl Children {
         let listed = [
             deployments.listed,
             each(&self.service_accounts, &mut children),
+            each(&self.roles, &mut children),
             each(&self.role_bindings, &mut children),
             each(&self.cluster_role_bindings, &mut children),
             each(&self.services, &mut children),
@@ -319,6 +324,7 @@ async fn stepped(
         followed(&mut tasks, &api, Scope::Cluster, &changed, &say);
     let mut children = Children {
         service_accounts: followed(&mut tasks, &api, made.clone(), &changed, &say),
+        roles: followed(&mut tasks, &api, made.clone(), &changed, &say),
         role_bindings: followed(&mut tasks, &api, made.clone(), &changed, &say),
         cluster_role_bindings: followed(&mut tasks, &api, made.clone(), &changed, &say),
         deployments: followed(&mut tasks, &api, made.clone(), &changed, &say),
@@ -345,6 +351,24 @@ async fn stepped(
             }
         });
     }
+    let shipped = admission::policies();
+    let safeguards: Vec<_> = admission::REQUIRED
+        .into_iter()
+        .map(|name| {
+            let scope = Scope::Named(name.to_owned());
+            let policy = followed::<ValidatingAdmissionPolicy>(
+                &mut tasks,
+                &api,
+                scope.clone(),
+                &changed,
+                &say,
+            );
+            let binding = followed::<ValidatingAdmissionPolicyBinding>(
+                &mut tasks, &api, scope, &changed, &say,
+            );
+            (name, policy, binding)
+        })
+        .collect();
     let mut operator = Operator::new(settings.install.clone());
     let mut led = false;
     // How long to wait before stepping again what a step left undone; none while all is
@@ -407,7 +431,22 @@ async fn stepped(
         {
             continue;
         }
+        // Wait for the first lists together, as for the planes. A listed but
+        // absent policy or binding, or one changed from Deny, withdraws rights.
+        if safeguards
+            .iter()
+            .any(|(_, policy, binding)| !policy.borrow().listed || !binding.borrow().listed)
+        {
+            continue;
+        }
+        let admission_failure = safeguards.iter().find_map(|(name, policy, binding)| {
+            let valid = shipped.iter().find(|p| p.metadata.name.as_deref() == Some(*name))
+                .zip(policy.borrow().objects.first()).zip(binding.borrow().objects.first())
+                .is_some_and(|((expected, policy), binding)| admission::protects(expected, policy, binding));
+            (!valid).then(|| format!("Admission policy {name} or its Deny binding is missing or differs from the install. RBAC grants are withdrawn."))
+        });
         let seen = Seen {
+            admission_failure,
             control_planes: control_planes_now.objects.clone(),
             data_planes: data_planes_now.objects.clone(),
             platform_defaults: platform_now.objects.first().cloned(),

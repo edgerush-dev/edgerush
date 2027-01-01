@@ -210,7 +210,11 @@ each is expected to go and, given what its upstream answers, what its client get
 
 `kind/operator.sh 1.37` builds the binary into an image, `edgerush:dev`, makes a kind
 cluster, installs the operator from `crates/planes/install/` (the CRDs, roles, admission
-policies and the operator's Deployment) and checks what it makes. With the operator
+policies and the operator's Deployment) and checks what it makes. Install the matching
+`admission.yaml` and `roles.yaml` before `operator.yaml`. The operator withdraws RBAC grants
+if a required admission policy or its Deny binding is missing or changed. The prefixes
+`edgerush-controller-` and `edgerush-proxy-` on Roles and RoleBindings are reserved for it.
+With the operator
 installed, two resources make a gateway, serving the Ingresses of class `edge.web` and
 Gateway `web`'s routes. A ControlPlane follows its own namespace unless its `watch` says
 otherwise, so these are in `edge`:

@@ -1135,3 +1135,10 @@ fn a_data_plane_sharing_counts_waits_on_what_its_service_needs() {
         ["DataPlane edge/web: its Secrets are not read yet; the DataPlane last accepted is served"]
     );
 }
+
+#[test]
+fn r33_a_foreign_data_plane_cannot_serve_a_local_ingress_class() {
+    let mut other = generated(Some("edge"), &accepted("True", 1));
+    other.spec.ingress = web(1, BOTH, "").spec.ingress;
+    assert_eq!(plane(&other, &own()).unwrap_err().field, "ingress");
+}

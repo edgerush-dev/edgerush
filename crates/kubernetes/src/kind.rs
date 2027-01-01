@@ -27,7 +27,9 @@ use edgerush_planes::platform_defaults::PlatformDefaults;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use edgerush_planes::route_policy::RoutePolicy;
 use edgerush_planes::traffic_policy::TrafficPolicy;
-use k8s_openapi::api::admissionregistration::v1::ValidatingWebhookConfiguration;
+use k8s_openapi::api::admissionregistration::v1::{
+    ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding, ValidatingWebhookConfiguration,
+};
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::coordination::v1::Lease;
@@ -36,7 +38,7 @@ use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::events::v1::Event;
 use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
-use k8s_openapi::api::rbac::v1::{ClusterRoleBinding, RoleBinding};
+use k8s_openapi::api::rbac::v1::{ClusterRoleBinding, Role, RoleBinding};
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::{ListableResource, Metadata};
@@ -110,6 +112,10 @@ impl Kind for IngressClass {
 }
 
 impl Kind for Service {
+    const NAMESPACED: bool = true;
+}
+
+impl Kind for Role {
     const NAMESPACED: bool = true;
 }
 
@@ -280,6 +286,14 @@ impl Kind for PodDisruptionBudget {
 }
 
 impl Kind for ClusterRoleBinding {
+    const NAMESPACED: bool = false;
+}
+
+impl Kind for ValidatingAdmissionPolicy {
+    const NAMESPACED: bool = false;
+}
+
+impl Kind for ValidatingAdmissionPolicyBinding {
     const NAMESPACED: bool = false;
 }
 

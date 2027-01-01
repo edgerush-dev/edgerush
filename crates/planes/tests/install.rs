@@ -855,13 +855,11 @@ fn the_policy_beyond_its_namespace_reads_the_control_planes_labels_as_the_code_w
         .into_iter()
         .map(|validation| validation.expression)
         .collect();
-    assert_eq!(
-        validations,
-        [
-            "variables.newIsOurs && variables.oldIsOurs",
-            "variables.shapedAsItsOwn"
-        ]
-    );
+    assert_eq!(validations.len(), 3);
+    assert_eq!(validations[0], "variables.newIsOurs && variables.oldIsOurs");
+    assert!(validations[1].contains(".namespace(request.namespace).name(object.metadata.name)"));
+    assert!(validations[1].contains("'publish-' + object.spec.type.lowerAscii()"));
+    assert_eq!(validations[2], "variables.shapedAsItsOwn");
 }
 
 #[test]
@@ -923,7 +921,7 @@ enum OperatorInstall {
 }
 
 #[test]
-fn the_operator_binds_the_five_roles_alone_and_reads_no_secret() {
+fn the_operator_binds_five_cluster_roles_and_manages_named_grants_without_secret_access() {
     let shipped: Vec<OperatorInstall> =
         serde_saphyr::from_multiple(&read("operator.yaml")).unwrap();
     let rules: Vec<_> = shipped
@@ -955,20 +953,54 @@ fn the_operator_binds_the_five_roles_alone_and_reads_no_secret() {
         bind.resource_names.as_deref(),
         Some(&ROLES.map(str::to_owned)[..])
     );
-    // It grants rights by binding alone: it makes no role, and holds none of what the
-    // planes read but ConfigMaps, as it writes the rate-limiting service's file in one
-    // (05 §2).
+    // Only the per-DataPlane grant is a Role. No bind or escalate on Roles,
+    // no permission to change ClusterRoles or write admission policies.
+    let for_resource = |name: &str| {
+        rules
+            .iter()
+            .filter(|rule| {
+                rule.resources
+                    .iter()
+                    .flatten()
+                    .any(|resource| resource == name)
+            })
+            .collect::<Vec<_>>()
+    };
+    let roles = for_resource("roles");
+    assert_eq!(roles.len(), 1);
+    assert_eq!(
+        roles[0].verbs,
+        ["get", "list", "watch", "create", "patch", "delete"]
+    );
+    assert_eq!(
+        roles[0].api_groups.as_deref().unwrap(),
+        ["rbac.authorization.k8s.io"]
+    );
+    let grants = for_resource("dataplanes");
+    assert!(grants.iter().any(|rule| rule.verbs
+        == [
+            "issue",
+            "publish-clusterip",
+            "publish-nodeport",
+            "publish-loadbalancer"
+        ]));
+    for resource in [
+        "validatingadmissionpolicies",
+        "validatingadmissionpolicybindings",
+    ] {
+        let reads = for_resource(resource);
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].verbs, ["list", "watch"]);
+        assert_eq!(
+            reads[0].resource_names.as_deref().unwrap(),
+            edgerush_planes::admission::REQUIRED
+        );
+    }
     for rule in &rules {
         for resource in rule.resources.iter().flatten() {
             assert!(
-                ![
-                    "secrets",
-                    "roles",
-                    "clusterroles",
-                    "ingresses",
-                    "httproutes"
-                ]
-                .contains(&resource.as_str())
+                !["secrets", "clusterroles", "ingresses", "httproutes"]
+                    .contains(&resource.as_str())
                     || rule.verbs == ["bind"],
                 "the operator holds {:?} on {resource}",
                 rule.verbs
@@ -1150,5 +1182,19 @@ fn the_operator_runs_as_its_service_account_which_its_bindings_name() {
         assert_eq!(subject.kind, "ServiceAccount");
         assert_eq!(Some(subject.name), account_name);
         assert_eq!(subject.namespace, namespace);
+    }
+}
+
+#[test]
+fn r33_cross_namespace_writes_require_a_named_grant() {
+    let manifest = read("admission.yaml");
+    for required in [
+        "!has(object.spec.loadBalancerIP)",
+        "authorizer.group(",
+        ".name(object.metadata.name)",
+        "object.metadata.ownerReferences == oldObject.metadata.ownerReferences",
+        "edgerush-operator-rbac",
+    ] {
+        assert!(manifest.contains(required), "{required}");
     }
 }

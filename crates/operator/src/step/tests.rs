@@ -100,6 +100,7 @@ fn object_at(path: &str) -> String {
     let (api_version, kind, rest) = match plural {
         "serviceaccounts" => ("v1", "ServiceAccount", String::new()),
         "services" => ("v1", "Service", String::new()),
+        "roles" => ("rbac.authorization.k8s.io/v1", "Role", String::new()),
         "rolebindings" => (
             "rbac.authorization.k8s.io/v1",
             "RoleBinding",
@@ -226,6 +227,7 @@ fn path_of(object: &Object) -> String {
     };
     let plural = match object.kind() {
         "ServiceAccount" => "serviceaccounts",
+        "Role" => "roles",
         "RoleBinding" => "rolebindings",
         "ClusterRoleBinding" => "clusterrolebindings",
         "Deployment" => "deployments",
@@ -308,6 +310,7 @@ fn children_of(objects: &[Object], version: &str) -> Vec<Child> {
 async fn an_accepted_resource_is_finalized_then_made_then_reported() {
     let (fake, api) = cluster(|_, _| None).await;
     let seen = Seen {
+        admission_failure: None,
         platform_defaults: None,
         namespaces: BTreeMap::new(),
         control_planes: vec![control_plane("Same")],
@@ -432,6 +435,7 @@ fn after_first_of(
         conditions: Some(wanted("edgerush-proxy-web")),
     });
     Seen {
+        admission_failure: None,
         platform_defaults: None,
         namespaces: BTreeMap::new(),
         control_planes: vec![cp],
@@ -645,6 +649,7 @@ async fn an_object_of_its_name_not_the_operators_is_left_alone_and_said() {
     let said = Said::default();
     let mut operator = Operator::new(install());
     let seen = Seen {
+        admission_failure: None,
         platform_defaults: None,
         namespaces: BTreeMap::new(),
         control_planes: vec![control_plane("Same")],
@@ -738,6 +743,7 @@ async fn a_refused_control_plane_makes_nothing_and_its_data_plane_waits_on_it() 
     let said = Said::default();
     let mut operator = Operator::new(install());
     let seen = Seen {
+        admission_failure: None,
         platform_defaults: None,
         namespaces: BTreeMap::new(),
         control_planes: vec![control_plane("All")],
@@ -1090,6 +1096,7 @@ fn of_gateway_api(asked: &Asked) -> bool {
 async fn without_gateway_apis_crds_the_rest_is_made_and_a_gateway_waits_on_them() {
     let (fake, api) = cluster(|_, _| None).await;
     let seen = Seen {
+        admission_failure: None,
         platform_defaults: None,
         namespaces: BTreeMap::new(),
         control_planes: vec![control_plane("Same")],
@@ -1955,7 +1962,7 @@ fn deployment_held(managed: serde_json::Value) -> String {
                 "apiVersion": "gateway.edgerush.dev/v1alpha1",
                 "kind": "DataPlane",
                 "name": "web",
-                "uid": "dp-uid",
+                "uid": "dp-uid", "controller": true,
             }],
             "managedFields": managed,
         },
@@ -2110,6 +2117,7 @@ const SUITE_CLASS: &str =
 /// naming EdgeRush's controller; `edge`'s, made for it; and another controller's.
 fn three_classes() -> Seen {
     Seen {
+        admission_failure: None,
         platform_defaults: None,
         namespaces: BTreeMap::new(),
         control_planes: vec![control_plane("Same")],
@@ -2284,6 +2292,7 @@ fn gateway_alone(infrastructure: serde_json::Value) -> Gateway {
 /// beside `data_planes`.
 fn gateway_first_seen(gateways: Vec<Gateway>, data_planes: Vec<DataPlane>) -> Seen {
     Seen {
+        admission_failure: None,
         platform_defaults: Some(
             serde_json::from_value(serde_json::json!({
                 "metadata": { "name": "default" },
@@ -2452,6 +2461,7 @@ async fn a_data_plane_of_its_name_generated_for_another_gateway_is_named_to_it()
     let theirs = generated_for(&first);
     assert_eq!(theirs.metadata.name.as_deref(), Some("a-b-c"));
     let seen = Seen {
+        admission_failure: None,
         platform_defaults: Some(
             serde_json::from_value(serde_json::json!({
                 "metadata": { "name": "default" },
@@ -2897,21 +2907,26 @@ async fn a_control_plane_not_accepted_keeps_its_rate_limiting_service() {
 const SERVICE_CONFIG_MAP: &str = "/api/v1/namespaces/edge/configmaps/edgerush-ratelimit-edge";
 
 /// A ConfigMap of the service's name, as a read of it answers, labelled `labels`.
-fn config_map_there(labels: serde_json::Value) -> String {
+fn config_map_there(labels: serde_json::Value, owner: &str) -> String {
     serde_json::json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
-        "metadata": { "name": "edgerush-ratelimit-edge", "namespace": "edge", "labels": labels },
+        "metadata": { "name": "edgerush-ratelimit-edge", "namespace": "edge", "labels": labels,
+        "ownerReferences": [{"apiVersion": "gateway.edgerush.dev/v1alpha1", "kind": "ControlPlane", "name": "edge", "uid": owner, "controller": true}] },
     })
     .to_string()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_object_of_the_services_name_and_labels_is_the_operators_one_without_them_not() {
+async fn a_service_object_requires_its_owner_even_when_the_labels_match() {
     let rate_limiting =
         serde_json::to_value(objects::ratelimit::rate_limiting_labels("edge", "edge")).unwrap();
-    for (labels, ours) in [(rate_limiting, true), (serde_json::json!({}), false)] {
-        let there = config_map_there(labels.clone());
+    for (labels, owner, ours) in [
+        (rate_limiting.clone(), "cp-uid", true),
+        (rate_limiting, "another", false),
+        (serde_json::json!({}), "another", false),
+    ] {
+        let there = config_map_there(labels.clone(), owner);
         let (fake, api) = cluster(move |method, path| {
             (method == "GET" && path == SERVICE_CONFIG_MAP).then(|| answer(200, &there))
         })
@@ -3191,4 +3206,53 @@ async fn a_data_plane_sharing_counts_without_a_service_is_refused_and_keeps_what
             accepted_message(&asked, DATA_PLANE)
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r33_a_departed_gateway_keeps_no_bindings() {
+    let (fake, api) = cluster(|_, _| None).await;
+    let mut gateway = gateway_alone(serde_json::json!({}));
+    gateway.metadata.namespace = Some("shop".to_owned());
+    let dp = generated_for(&gateway);
+    let previous =
+        objects::for_data_plane(&dp, &control_plane("All"), &BTreeSet::new(), &install()).unwrap();
+    let mut seen = gateway_first_seen(vec![gateway], vec![dp]);
+    seen.children = children_of(&previous, "2");
+    let mut operator = Operator::new(install());
+    let said = Said::default();
+    operator.step(&api, &seen, &time(0), &said.say()).await;
+    let asked = fake.seen();
+    for path in binding_paths(&previous) {
+        assert!(
+            written(&asked, "DELETE").contains(&path),
+            "{path}: {:?}",
+            said.0
+        );
+    }
+    assert!(accepted_message(&asked, &GENERATED.replace("/edge/", "/shop/")).contains("scope"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r33_losing_admission_revokes_grants_until_restored() {
+    let (fake, api) = cluster(|_, _| None).await;
+    let mut operator = Operator::new(install());
+    let mut seen = after_first("1", 1);
+    let said = Said::default();
+    operator.step(&api, &seen, &time(0), &said.say()).await;
+    let before = fake.seen().len();
+    seen.admission_failure = Some("missing admission policy".to_owned());
+    operator.step(&api, &seen, &time(1), &said.say()).await;
+    let requests = fake.seen();
+    let denied = &requests[before..];
+    let (cp, dp) = made();
+    let bindings = binding_paths(&cp)
+        .into_iter()
+        .chain(binding_paths(&dp))
+        .collect::<BTreeSet<_>>();
+    assert!(bindings.is_subset(&written(denied, "DELETE")));
+    assert!(bindings.is_disjoint(&written(denied, "PATCH")));
+    assert!(said.any("missing admission policy"));
+    seen.admission_failure = None;
+    operator.step(&api, &seen, &time(2), &said.say()).await;
+    assert!(bindings.is_subset(&written(&fake.seen()[requests.len()..], "PATCH")));
 }

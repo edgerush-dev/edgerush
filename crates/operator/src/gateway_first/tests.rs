@@ -180,6 +180,22 @@ fn a_gateway_the_operator_made_from_a_data_plane_gets_none_of_its_own() {
         MANAGED_BY_LABEL.to_owned(),
         MANAGED_BY.to_owned(),
     )]));
+    // A label supplied by the Gateway writer says nothing about ownership.
+    let labelled = [made_one.clone()];
+    assert_eq!(
+        generation_of(&labelled, &[], "All", true, &["edge"])
+            .data_planes
+            .len(),
+        1
+    );
+    made_one.metadata.owner_references = Some(vec![
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.edgerush.dev/v1alpha1", "kind": "DataPlane",
+            "name": "web", "uid": "dp-uid", "controller": true
+        }))
+        .unwrap(),
+    ]);
+    made_one.metadata.labels = None;
     let gateways = [made_one];
     assert!(names(&generation_of(&gateways, &[], "All", true, &["edge"])).is_empty());
 }
@@ -734,6 +750,9 @@ fn the_data_plane_of_a_gateways_name_is_its_own_another_s_or_on_its_way_out() {
     let own = stored(&made.data_planes[0].1);
     let web = &gateways[0];
     assert_eq!(holder(&own, web, &gateways), Holder::Own);
+    let mut unrelated = own.clone();
+    unrelated.metadata.owner_references.as_mut().unwrap()[0].controller = Some(false);
+    assert_ne!(holder(&unrelated, web, &gateways), Holder::Own);
 
     let mut own_going = own.clone();
     own_going.metadata.deletion_timestamp = Some(time(1));

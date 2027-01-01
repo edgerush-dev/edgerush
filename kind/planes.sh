@@ -117,6 +117,8 @@
 #   - a naming of the rate-limiting service's pods in a ControlPlane's status is read back
 #     as it was written, a member id of 64 bits among it, and is refused of no generation,
 #     of a member id that is no number or begins with a zero, or of no table;
+#   - a control plane may not write loadBalancerIP or ExternalName, invent names or
+#     request a Service type the platform did not grant. A controller binding is reserved;
 #   - a Service holding externalIPs is refused written as a control plane's ServiceAccount,
 #     and admitted written by another; one without them is admitted from either;
 #   - beyond its own namespace, under the role bound there for a generated DataPlane, a
@@ -129,8 +131,8 @@
 #     in its own namespace, and for anyone else, the policy leaves them alone;
 #   - a DataPlane naming a Gateway, or a ControlPlane of another namespace, is refused
 #     written by anyone but the operator's ServiceAccount, one of its name in another
-#     namespace among them, and admitted from the operator's; its spec changed by another
-#     is refused, its labels changed admitted;
+#     namespace among them, and admitted from the operator's. Only the operator may
+#     change its spec or labels;
 #   - a control plane's ServiceAccount adds Served to the status of a DataPlane of its own,
 #     in its namespace or generated for it, and is refused Served on another control
 #     plane's, and any change to the other conditions: Accepted changed or of another
@@ -1167,7 +1169,7 @@ k delete controlplane -n edge payments >/dev/null
 # The admission policy. The control plane's ServiceAccount, as the operator names it, holds
 # the Service writes of its own namespace, as the operator binds them.
 k create serviceaccount -n edge edgerush-controller-payments >/dev/null
-k create rolebinding -n edge edgerush-controller-payments-own \
+k create rolebinding -n edge planes-test-payments-own \
     --clusterrole edgerush-control-plane-own \
     --serviceaccount edge:edgerush-controller-payments >/dev/null
 service() {
@@ -1190,6 +1192,16 @@ pass "a Service with externalIPs is refused from the control plane's ServiceAcco
 out=$(k "${as_control_plane[@]}" create --dry-run=server -f - <<<"$(service)" 2>&1) \
     || fail "a Service without externalIPs is refused from the control plane's ServiceAccount: $out"
 pass "a Service without externalIPs is admitted from the control plane's ServiceAccount"
+for field in '  type: LoadBalancer
+  loadBalancerIP: 192.0.2.10' '  type: ExternalName
+  externalName: example.com'; do
+    out=$(k "${as_control_plane[@]}" create --dry-run=server -f - <<<"$(service "$field")" 2>&1) &&
+        fail "admitted a restricted Service: $field"
+    [[ $out == *"neither request a loadBalancerIP"* ]] || fail "unexpected Service refusal: $out"
+done
+out=$(k create rolebinding -n edge edgerush-controller-payments --clusterrole=view --serviceaccount edge:other --dry-run=server 2>&1) &&
+    fail "another writer occupied a controller binding"
+[[ $out == *"reserves its controller"* ]] || fail "unexpected binding refusal: $out"
 out=$(k create --dry-run=server -f - <<<"$(service '  externalIPs: [192.0.2.10]')" 2>&1) \
     || fail "a Service with externalIPs is refused from the cluster's admin: $out"
 pass "a Service with externalIPs is admitted from another"
@@ -1246,9 +1258,26 @@ k delete controlplane -n edge payments >/dev/null
 # for one of its Gateways, and the role the operator binds there for it, to the same
 # ServiceAccount.
 k create namespace team-gateway >/dev/null
-k create rolebinding -n team-gateway edgerush-controller-payments-generated.web-payments \
+k create rolebinding -n team-gateway planes-test-payments-generated \
     --clusterrole edgerush-control-plane-generated \
     --serviceaccount edge:edgerush-controller-payments >/dev/null
+# Mirror the operator's separate per-DataPlane grant. The namespace-wide
+# ClusterRole by itself does not let the controller invent proxy names.
+k create -f - >/dev/null <<'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: planes-test-publish, namespace: team-gateway }
+rules:
+  - apiGroups: [gateway.edgerush.dev]
+    resources: [dataplanes]
+    verbs: [publish-clusterip]
+    resourceNames: [edgerush-proxy-web-payments]
+  - apiGroups: [gateway.edgerush.dev]
+    resources: [dataplanes]
+    verbs: [issue]
+    resourceNames: [edgerush-proxy-web-payments-identity, edgerush-proxy-web-payments-key-secret]
+EOF
+k create rolebinding -n team-gateway planes-test-publish --role planes-test-publish --serviceaccount edge:edgerush-controller-payments >/dev/null
 # A Secret or Service of `namespace`, labelled `labels`, its data or spec `rest`.
 labelled() {
     printf 'apiVersion: v1\nkind: %s\nmetadata:\n  name: %s\n  namespace: %s\n  labels: { %s }\n%s\n' \
@@ -1280,6 +1309,9 @@ beyond() {
         || fail "$what is refused beyond its namespace, but not by the policy: $out"
     pass "$what is refused from the control plane's ServiceAccount beyond its namespace"
 }
+beyond "a different class's identity" "$(labelled Secret edgerush-proxy-web-blog-identity team-gateway "$ours" "$identity")"
+beyond "an invented Service" "$(labelled Service edgerush-proxy-extra team-gateway "$ours" "$(selecting extra)")"
+beyond "an ungranted load balancer" "$(labelled Service edgerush-proxy-web-payments team-gateway "$ours" "$(selecting web-payments '  type: LoadBalancer')")"
 beyond "a Secret not labelled as its own" "$(labelled Secret "$identity_secret" team-gateway 'a: b' "$identity")"
 beyond "a Secret labelled as another ControlPlane's" "$(labelled Secret "$identity_secret" team-gateway "$theirs" "$identity")"
 beyond "a Secret labelled with its name of another namespace" \
@@ -1397,12 +1429,17 @@ out=$(k patch dataplane -n edge web-payments --type merge -p '{"spec":{"replicas
 [[ $out == *"is the operator's to write"* ]] \
     || fail "a generated DataPlane's spec changed by hand is refused, but not by the policy: $out"
 pass "a generated DataPlane's spec changed by hand is refused"
+out=$(k patch dataplane -n edge web-payments --type merge -p '{"spec":{"controlPlaneRef":{"name":"blog"}}}' 2>&1) \
+    && fail "a generated DataPlane's controlPlaneRef changed by hand is admitted"
+[[ $out == *"is the operator's to write"* ]] || fail "unexpected controlPlaneRef refusal: $out"
+pass "a generated DataPlane's controlPlaneRef changed by hand is refused"
 out=$(k patch dataplane -n edge web-payments --type merge -p '{"spec":{"gatewayRef":null,"ingress":{"httpPort":80,"httpsPort":443}}}' 2>&1) \
     && fail "a generated DataPlane is turned into another by hand"
 pass "a generated DataPlane turned into another by hand is refused"
 out=$(k label dataplane -n edge web-payments team=payments 2>&1) \
-    || fail "a generated DataPlane's labels changed by hand are refused: $out"
-pass "a generated DataPlane's labels changed by hand are admitted"
+    && fail "a generated DataPlane's labels changed by hand are admitted"
+[[ $out == *"is the operator's to write"* ]] || fail "unexpected metadata refusal: $out"
+pass "a generated DataPlane's labels changed by hand are refused"
 k "${as_operator[@]}" delete dataplane -n edge web-payments >/dev/null
 
 # The policy on a control plane's DataPlane status writes. Its roles patch the status, to
@@ -1411,7 +1448,7 @@ k "${as_operator[@]}" delete dataplane -n edge web-payments >/dev/null
 # team-status, a namespace of its watch scope, where its role is bound; their status the
 # operator's.
 k create namespace team-status >/dev/null
-k create rolebinding -n team-status edgerush-controller-payments-watched \
+k create rolebinding -n team-status planes-test-payments-watched \
     --clusterrole edgerush-control-plane \
     --serviceaccount edge:edgerush-controller-payments >/dev/null
 # kubectl patch reads what it patches, which the control plane, applying without reading,
@@ -1484,7 +1521,7 @@ k delete namespace team-status --wait=false >/dev/null
 # API server takes; in its own namespace too, for policies on its Gateways; and nowhere
 # else.
 k create namespace team-events >/dev/null
-k create rolebinding -n team-events edgerush-controller-payments-watched     --clusterrole edgerush-control-plane     --serviceaccount edge:edgerush-controller-payments >/dev/null
+k create rolebinding -n team-events planes-test-payments-watched     --clusterrole edgerush-control-plane     --serviceaccount edge:edgerush-controller-payments >/dev/null
 k create namespace team-elsewhere >/dev/null
 told='apiVersion: events.k8s.io/v1
 kind: Event
