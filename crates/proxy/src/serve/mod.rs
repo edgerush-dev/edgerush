@@ -464,10 +464,6 @@ pub struct Proxy {
     /// How many workers it runs on: what shares out what the data plane as a whole may
     /// hold.
     workers: NonZeroUsize,
-    /// The process's rate-limiting thread for the running config, and what it calls if it
-    /// fails ([`Proxy::start_rate_limits`]). Locked when a config is taken in and when a
-    /// worker makes its limiter, so that a worker never pairs a config with another's thread.
-    rate_limits: std::sync::Mutex<RateLimits>,
     /// Outside it for a different reason: a key must not come round again when a config
     /// does, so what hands them out lives as long as the process.
     keys: Keys,
@@ -540,12 +536,11 @@ impl KeyCap {
     }
 }
 
-/// The data plane's rate limits: whether they were started, and the thread the running
-/// config's limits are decided with.
-#[derive(Debug, Default)]
+/// Process handles published with the rules they serve.
+#[derive(Clone, Debug)]
 struct RateLimits {
-    /// What every thread calls if it fails: given when they are started, and none before.
-    failed: Option<crate::ratelimit::Failed>,
+    /// Called if any of the process threads fails.
+    failed: crate::ratelimit::Failed,
     /// The thread, for a running config with a rate-limiting service, once started.
     hub: Option<Arc<crate::ratelimit::Hub>>,
     /// The keys, for a running config in local mode, once started.
@@ -590,11 +585,7 @@ pub struct Worker {
     balancing: RefCell<Balancing>,
     /// Its rules' rate limits, made when a rule first limits, with the
     /// generation of the config it was last checked against.
-    limiter: RefCell<Option<(u64, Rc<crate::ratelimit::Limiter>)>>,
-    /// Its limiter in local mode, as `limiter` is in the asynchronous one.
-    local_limiter: RefCell<Option<(u64, Rc<crate::ratelimit::local::LocalLimiter>)>>,
-    /// Its limiter in the synchronous mode, with its streams to the service's pods.
-    sync_limiter: RefCell<Option<(u64, Rc<crate::ratelimit::synchronous::SyncLimiter>)>>,
+    limiter: RefCell<Option<(u64, Rc<respond::Limiting>)>>,
     /// Connections accepted since everything else last had a turn.
     accepted: Cell<usize>,
     /// Its limits again, for the bodies of answers to share rather than copy.
@@ -951,6 +942,8 @@ type Left = (Arc<Compiled>, usize);
 struct Snapshot {
     /// Shared with the snapshots made of it for endpoints discovered.
     config: Arc<Compiled>,
+    /// Filled at startup, then published together with each new config.
+    rate_limits: std::sync::OnceLock<RateLimits>,
     /// Which config this is, counting from the first: what tells a worker its balancing
     /// state is for an earlier one.
     generation: u64,

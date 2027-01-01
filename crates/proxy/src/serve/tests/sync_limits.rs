@@ -3010,8 +3010,13 @@ async fn asks_forwarded_to_an_owner_gone_are_forgotten_after_their_refusals() {
             store.stop(owner).await;
             marked(&proxy, &store.pods[owner].address, true).await;
             let waiting = || {
-                let limiter = worker.sync_limiter.borrow();
-                limiter.as_ref().unwrap().1.asks_waiting()
+                let held = worker.limiter.borrow();
+                let crate::serve::respond::Limiting::Synchronous(limiter) =
+                    held.as_ref().unwrap().1.as_ref()
+                else {
+                    panic!("expected a synchronous limiter");
+                };
+                limiter.asks_waiting()
             };
             let mut sends = connected(&[front]).await;
             let asked = Instant::now();

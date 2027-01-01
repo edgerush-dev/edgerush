@@ -171,8 +171,6 @@ impl Worker {
             ),
             balancing: RefCell::default(),
             limiter: RefCell::new(None),
-            local_limiter: RefCell::new(None),
-            sync_limiter: RefCell::new(None),
             accepted: Cell::new(0),
             body_limits,
             me: Weak::clone(me),
@@ -534,19 +532,21 @@ impl Worker {
             sockets,
             self.unacked.waits(),
         );
-        self.let_go_of_old_limits();
-        if let Some((_, limiter)) = &*self.sync_limiter.borrow() {
-            limiter.forget_given_up();
-        }
-        // And its rate limiter's keys, none when it has none (06 §8).
-        let usage = match (&*self.limiter.borrow(), &*self.local_limiter.borrow()) {
-            (Some((_, limiter)), _) => limiter.usage(),
-            (None, Some((_, local))) => local.usage(),
-            // The synchronous mode's own buckets, said by the first worker alone.
-            (None, None) => match &*self.sync_limiter.borrow() {
-                Some((_, limiter)) if self.position == 0 => limiter.usage(),
-                _ => Usage::default(),
-            },
+        // Retire stale limiters before counting keys, even on an idle worker.
+        use super::respond::Limiting;
+        let usage = match self.cached_limiter(&self.proxy.current.load()).as_deref() {
+            Some(Limiting::Asynchronous(limiter)) => limiter.usage(),
+            Some(Limiting::Local(limiter)) => limiter.usage(),
+            Some(Limiting::Synchronous(limiter)) => {
+                limiter.forget_given_up();
+                // The process's own buckets are counted by the first worker alone.
+                if self.position == 0 {
+                    limiter.usage()
+                } else {
+                    Usage::default()
+                }
+            }
+            None => Usage::default(),
         };
         metrics.limiter().holding(&self.limiter_said, usage);
         // What its listeners logged since the last sweep goes to be written, so that a

@@ -2,7 +2,7 @@
 //! what it tells a scrape and the health checker.
 
 use super::{
-    ACCEPT_PAUSE, KeyCap, ListenerSlots, Proxy, ProxyError, Snapshot, authority,
+    ACCEPT_PAUSE, KeyCap, ListenerSlots, Proxy, ProxyError, RateLimits, Snapshot, authority,
     is_about_one_connection,
 };
 use crate::access_log::{Logs, Sink};
@@ -566,6 +566,11 @@ impl Snapshot {
             },
         );
         let snapshot = Self {
+            // Discovering endpoints keeps the same config and its processes.
+            rate_limits: previous
+                .filter(|old| Arc::ptr_eq(&old.config, &config))
+                .map(|old| old.rate_limits.clone())
+                .unwrap_or_default(),
             config,
             generation: previous.map_or(0, |previous| previous.generation + 1),
             slots,
@@ -805,7 +810,6 @@ impl Proxy {
             current: ArcSwap::from_pointee(snapshot),
             metrics,
             workers,
-            rate_limits: std::sync::Mutex::default(),
             keys,
             key_cap,
             draining: AtomicBool::new(false),
@@ -952,7 +956,7 @@ impl Proxy {
             .unwrap_or_else(PoisonError::into_inner);
         let named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
         let (denied, told) = self.denied();
-        let (snapshot, retiring) = Snapshot::new(
+        let (mut snapshot, retiring) = Snapshot::new(
             config,
             Found {
                 discovered: &discovered,
@@ -968,26 +972,12 @@ impl Proxy {
         let refusals = newly_refused(&previous, &snapshot);
         drop(named);
         drop(discovered);
+        if let Some(running) = previous.rate_limits.get() {
+            snapshot.rate_limits = self
+                .limits_for(&snapshot, Some(running), running.failed.clone())?
+                .into();
+        }
         drop(previous);
-        // Held until the config is in, so that no worker pairs either config with the
-        // other's thread.
-        let mut rate_limits = self
-            .rate_limits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Not started yet, starting them starts it for whichever config runs then.
-        let hub = match &rate_limits.failed {
-            Some(failed) => self.hub_for(&snapshot, rate_limits.hub.as_ref(), failed)?,
-            None => None,
-        };
-        let local = match &rate_limits.failed {
-            Some(failed) => self.local_for(&snapshot.config, rate_limits.local.as_ref(), failed)?,
-            None => None,
-        };
-        let synchronous = match &rate_limits.failed {
-            Some(failed) => self.sync_for(&snapshot, rate_limits.synchronous.as_ref(), failed)?,
-            None => None,
-        };
         // Only now that all of it is accepted: a config refused for one listener must not
         // have changed the certificates of another, nor opened a file it logs to, nor let
         // go of the running config's connections.
@@ -998,11 +988,15 @@ impl Proxy {
         // A thread kept keeps the keys it holds, now within this config's bound (06 §8), and
         // dials the pods with this config's certificate from now on; so does a synchronous
         // mode's process kept.
-        if let (Some(hub), Some(service)) = (&hub, snapshot.config.rate_limit_service()) {
+        let limits = snapshot.rate_limits.get();
+        if let (Some(hub), Some(service)) = (
+            limits.and_then(|limits| limits.hub.as_ref()),
+            snapshot.config.rate_limit_service(),
+        ) {
             hub.set_capacity(self.key_cap.of(service.max_key_bytes));
             hub.set_tls(snapshot.service_tls.clone());
         }
-        if let Some(synchronous) = &synchronous {
+        if let Some(synchronous) = limits.and_then(|limits| limits.synchronous.as_ref()) {
             synchronous.set_tls(snapshot.service_tls.clone());
         }
         // Before any request of it can make a record, or be counted.
@@ -1024,10 +1018,6 @@ impl Proxy {
             *resolving = names;
             changed
         });
-        rate_limits.hub = hub;
-        rate_limits.local = local;
-        rate_limits.synchronous = synchronous;
-        drop(rate_limits);
         tell(told.as_ref(), refusals);
         Ok(slotted)
     }
@@ -1091,14 +1081,8 @@ impl Proxy {
         let refusals = newly_refused(&previous, &snapshot);
         drop(named);
         drop(previous);
-        // As a reload holds it, so that no worker makes its limiter between the two.
-        let rate_limits = self
-            .rate_limits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         retiring.retire();
         self.install(snapshot);
-        drop(rate_limits);
         tell(told.as_ref(), refusals);
         Ok(true)
     }
@@ -1165,14 +1149,8 @@ impl Proxy {
         drop(named);
         drop(discovered);
         drop(previous);
-        // As a reload holds it, so that no worker makes its limiter between the two.
-        let rate_limits = self
-            .rate_limits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         retiring.retire();
         self.install(snapshot);
-        drop(rate_limits);
         tell(told.as_ref(), refusals);
         Ok(true)
     }
@@ -1236,14 +1214,8 @@ impl Proxy {
                 previous.logs.clone(),
             )?;
             let refusals = newly_refused(&previous, &snapshot);
-            // As a reload holds it, so that no worker makes its limiter between the two.
-            let rate_limits = self
-                .rate_limits
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
             retiring.retire();
             self.install(snapshot);
-            drop(rate_limits);
             tell(told.as_ref(), refusals);
         }
         self.denied
@@ -1427,13 +1399,13 @@ impl Proxy {
         {
             scrape.push_str(&self.metrics.render_limits(&limits, max_key_bytes));
             // The process thread's own measures.
-            let (_, hub) = self.hub();
-            if let Some(hub) = hub {
-                scrape.push_str(&hub.render_stats());
-            }
-            let (_, synchronous) = self.sync_limits();
-            if let Some(synchronous) = synchronous {
-                scrape.push_str(&synchronous.render_stats());
+            if let Some(limits) = snapshot.rate_limits.get() {
+                if let Some(hub) = &limits.hub {
+                    scrape.push_str(&hub.render_stats());
+                }
+                if let Some(synchronous) = &limits.synchronous {
+                    scrape.push_str(&synchronous.render_stats());
+                }
             }
         }
         if let Some(Beside(shown)) = self.beside.get() {
@@ -1547,43 +1519,64 @@ impl Proxy {
         .map_err(|error| ProxyError::RateLimitThread(format!("no thread: {error}")))
     }
 
-    /// The running config and the keys its limits are decided with in local mode, taken in
-    /// together, as [`hub`](Self::hub) takes the thread.
+    #[cfg(test)]
     pub(super) fn local_limits(
         &self,
     ) -> (Arc<Snapshot>, Option<Arc<crate::ratelimit::local::Process>>) {
-        let rate_limits = self
+        let snapshot = self.current.load_full();
+        let process = snapshot
             .rate_limits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (self.current.load_full(), rate_limits.local.clone())
+            .get()
+            .and_then(|limits| limits.local.clone());
+        (snapshot, process)
     }
 
-    /// The running config and the synchronous mode's side of the process, taken in
-    /// together, as [`hub`](Self::hub) takes the thread.
+    #[cfg(test)]
     pub(super) fn sync_limits(
         &self,
     ) -> (
         Arc<Snapshot>,
         Option<Arc<crate::ratelimit::synchronous::Process>>,
     ) {
-        let rate_limits = self
+        let snapshot = self.current.load_full();
+        let process = snapshot
             .rate_limits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (self.current.load_full(), rate_limits.synchronous.clone())
+            .get()
+            .and_then(|limits| limits.synchronous.clone());
+        (snapshot, process)
     }
 
-    /// The running config and the rate-limiting thread its limits are decided with, which
-    /// are always taken in together; no thread for a config with limits if they were not
-    /// started ([`Proxy::start_rate_limits`]). For a worker making its limiter: it takes a
-    /// lock.
+    #[cfg(test)]
     pub(super) fn hub(&self) -> (Arc<Snapshot>, Option<Arc<crate::ratelimit::Hub>>) {
-        let rate_limits = self
+        let snapshot = self.current.load_full();
+        let process = snapshot
             .rate_limits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (self.current.load_full(), rate_limits.hub.clone())
+            .get()
+            .and_then(|limits| limits.hub.clone());
+        (snapshot, process)
+    }
+
+    /// Start only what the next snapshot cannot share with the last one.
+    fn limits_for(
+        &self,
+        snapshot: &Snapshot,
+        running: Option<&RateLimits>,
+        failed: crate::ratelimit::Failed,
+    ) -> Result<RateLimits, ProxyError> {
+        Ok(RateLimits {
+            hub: self.hub_for(snapshot, running.and_then(|r| r.hub.as_ref()), &failed)?,
+            local: self.local_for(
+                &snapshot.config,
+                running.and_then(|r| r.local.as_ref()),
+                &failed,
+            )?,
+            synchronous: self.sync_for(
+                snapshot,
+                running.and_then(|r| r.synchronous.as_ref()),
+                &failed,
+            )?,
+            failed,
+        })
     }
 
     /// Starts the data plane's rate limits: the process's rate-limiting thread for the
@@ -1609,19 +1602,14 @@ impl Proxy {
         &self,
         failed: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), ProxyError> {
-        let mut rate_limits = self
-            .rate_limits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if rate_limits.failed.is_some() {
-            return Ok(());
-        }
-        let failed = crate::ratelimit::Failed(Arc::new(failed));
+        // Serialize startup with every publication, including endpoint changes.
+        let _making = self.making.lock().unwrap_or_else(PoisonError::into_inner);
         let current = self.current.load();
-        rate_limits.hub = self.hub_for(&current, None, &failed)?;
-        rate_limits.local = self.local_for(&current.config, None, &failed)?;
-        rate_limits.synchronous = self.sync_for(&current, None, &failed)?;
-        rate_limits.failed = Some(failed);
+        if current.rate_limits.get().is_none() {
+            let failed = crate::ratelimit::Failed(Arc::new(failed));
+            let limits = self.limits_for(&current, None, failed)?;
+            let _ = current.rate_limits.set(limits);
+        }
         Ok(())
     }
 

@@ -889,3 +889,42 @@ async fn an_http2_body_is_held_to_the_most_and_to_its_deadline() {
         })
         .await;
 }
+
+/// Reload after routing, while the external authorization service decides.
+/// The request still has the original rule and must use that rule's store.
+#[tokio::test]
+async fn a_limit_keeps_its_routing_generation_across_an_external_check() {
+    tokio::task::LocalSet::new().run_until(async {
+        let (upstream, _heads) = recording_upstream("200 OK");
+        let reload = Rc::new(RefCell::new(None::<(Rc<Worker>, Config)>));
+        let when_asked = Rc::clone(&reload);
+        let (service, _asked) = auth_service(Rc::new(move |_| {
+            if let Some((worker, config)) = when_asked.borrow_mut().take() {
+                worker.proxy.reload(compile(&config).unwrap()).unwrap();
+                worker.look_over();
+            }
+            (Duration::ZERO, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec())
+        }));
+        let mut config = asking(upstream, service, "http: {}", "rate_limiting: { mode: local }");
+        config.routes[0].rules[0].rate_limits = vec!["per-client".to_owned()];
+        config.limits = Some(serde_saphyr::from_str(
+            "limits:\n  - { name: per-client, key: client, model: { bucket: { rate: 1/h, burst: 1 } } }\n"
+        ).unwrap());
+        let proxy = Arc::new(Proxy::new(compile(&config).unwrap(), NonZeroUsize::MIN).unwrap());
+        proxy.start_rate_limits(|| {}).unwrap();
+        let worker = Worker::with_deadlines(proxy, H1Limits::default(), SHORT);
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front = socket.local_addr().unwrap();
+        let _serving = serving(&worker, socket);
+        let request = get("/", "");
+        assert!(h1_answer(front, &request).await.starts_with("HTTP/1.1 200 "));
+        config.rate_limiting = None;
+        config.routes[0].rules[0].rate_limits.clear();
+        config.limits = None;
+        *reload.borrow_mut() = Some((Rc::clone(&worker), config));
+        let held = h1_answer(front, &request).await;
+        assert!(held.starts_with("HTTP/1.1 429 "), "{held}");
+        assert!(reload.borrow().is_none());
+        assert!(h1_answer(front, &request).await.starts_with("HTTP/1.1 200 "));
+    }).await;
+}

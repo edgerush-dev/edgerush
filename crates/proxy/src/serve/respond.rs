@@ -38,9 +38,7 @@ use crate::upstream::h1::codec::Sending;
 use crate::way_back;
 use crate::websocket::{self, Key};
 use arc_swap::Guard;
-use edgerush_config::{
-    Caller, CompiledMethod, CompiledRateLimiting, CompiledRule, RequestId, UpstreamProtocol,
-};
+use edgerush_config::{Caller, CompiledMethod, CompiledRule, RequestId, UpstreamProtocol};
 use edgerush_filters::request_id;
 use edgerush_filters::trace_context::{TRACEPARENT, TraceParent};
 use edgerush_jwt::Verified;
@@ -59,6 +57,7 @@ use tokio::time::Instant;
 /// rule's `n`th, and the config's limits' slots, by position.
 #[derive(Clone, Copy)]
 struct Under<'a> {
+    limiter: Option<&'a Rc<Limiting>>,
     rule: &'a CompiledRule,
     marked: u64,
     slots: &'a [usize],
@@ -75,13 +74,24 @@ fn dry_runs(rule: &CompiledRule) -> u64 {
 }
 
 /// A worker's limiter, in the mode its config enforces limits in.
-enum Limiting {
+#[derive(Debug)]
+pub(super) enum Limiting {
     /// Shared through the rate-limiting service.
     Asynchronous(Rc<Limiter>),
     /// The process's own.
     Local(Rc<LocalLimiter>),
     /// Each request asked of its keys' owners.
     Synchronous(Rc<SyncLimiter>),
+}
+
+impl Drop for Limiting {
+    fn drop(&mut self) {
+        // Its task holds its own Rc. Stop it only when both the worker and
+        // the last outstanding decision have let go of this limiter.
+        if let Self::Asynchronous(limiter) = self {
+            limiter.stop();
+        }
+    }
 }
 
 impl Worker {
@@ -197,8 +207,13 @@ impl Worker {
     /// How a request from `client` fares against the rate limits of `rule` it is under,
     /// `limited` marking them: undecided, never admitted unlimited, with no thread to
     /// decide them with.
-    fn rate_limits(&self, rule: &CompiledRule, limited: u64, client: KeyedBy<'_>) -> Limited {
-        match self.limiting() {
+    fn rate_limits(
+        limiter: Option<&Limiting>,
+        rule: &CompiledRule,
+        limited: u64,
+        client: KeyedBy<'_>,
+    ) -> Limited {
+        match limiter {
             Some(Limiting::Asynchronous(limiter)) => {
                 limiter.decide_all(&rule.limits, limited, client)
             }
@@ -238,7 +253,6 @@ impl Worker {
     /// about, in places dry runs have of their own, and counted when the answer comes; one
     /// not decided — no place, no time, no thread to decide it — counts `dry_run_uncounted`.
     fn dry_run(&self, under: Under<'_>, client: KeyedBy<'_>) {
-        let limiting = self.limiting();
         let mut marked = under.marked;
         while marked != 0 {
             let at = marked.trailing_zeros() as usize;
@@ -264,7 +278,7 @@ impl Worker {
                 missing: Some(&missing),
                 ..client
             };
-            let limited = match &limiting {
+            let limited = match under.limiter.map(Rc::as_ref) {
                 Some(Limiting::Asynchronous(limiter)) => {
                     limiter.decide_dry_run(&under.rule.limits, one, client)
                 }
@@ -291,8 +305,11 @@ impl Worker {
                 Limited::Refuse(_) => count(&self.proxy, Some(false)),
                 Limited::Later(decided) => {
                     let proxy = Arc::clone(&self.proxy);
+                    // A dry run can outlive the request that started it.
+                    let held = under.limiter.cloned();
                     let _counted = tokio::task::spawn_local(async move {
                         let decided = decided.decided().await;
+                        drop(held);
                         count(&proxy, decided.ok().map(|decided| decided.admitted));
                     });
                 }
@@ -337,7 +354,7 @@ impl Worker {
         said: Option<Refused>,
         told: &[(usize, u64)],
     ) -> Response<Body> {
-        let refusal = match (said, self.limiting()) {
+        let refusal = match (said, under.limiter.map(Rc::as_ref)) {
             (Some(said), _) => said.of(&under.rule.limits),
             (None, Some(Limiting::Asynchronous(limiter))) => {
                 limiter.refusal(&under.rule.limits, under.marked, client, told)
@@ -393,119 +410,54 @@ impl Worker {
         response
     }
 
-    /// The worker's limiter for its config's mode, if the mode enforces limits and they were
-    /// started.
-    fn limiting(&self) -> Option<Limiting> {
-        match self.proxy.current.load().config.rate_limiting() {
-            CompiledRateLimiting::Asynchronous(_) => self.limiter().map(Limiting::Asynchronous),
-            CompiledRateLimiting::Local { .. } => self.local_limiter().map(Limiting::Local),
-            CompiledRateLimiting::Synchronous(_) => self.sync_limiter().map(Limiting::Synchronous),
-            CompiledRateLimiting::Off => None,
-        }
-    }
-
-    /// Lets go of a limiter in the synchronous mode that the running config no longer asks
-    /// with — the mode left, or its section changed — and with it its streams to every pod
-    /// and its hold on the old process, whose probe thread then ends. Only a request in the
-    /// synchronous mode looks at the limiter otherwise, so the worker's sweep does it.
-    pub(super) fn let_go_of_old_limits(&self) {
-        let old = match &*self.sync_limiter.borrow() {
-            Some((_, limiter)) => match self.proxy.sync_limits().1 {
-                Some(process) => !limiter.is_on(&process),
-                None => true,
-            },
-            None => false,
-        };
-        if old {
-            drop(self.sync_limiter.borrow_mut().take());
-        }
-    }
-
-    /// The worker's limiter in the synchronous mode, made when first needed and again when
-    /// the process's side of it is replaced; `None` before rate limits are started.
-    fn sync_limiter(&self) -> Option<Rc<SyncLimiter>> {
-        let generation = self.proxy.current.load().generation;
-        let mut held = self.sync_limiter.borrow_mut();
-        if let Some((made_for, limiter)) = held.as_ref()
-            && *made_for == generation
-        {
-            return Some(Rc::clone(limiter));
-        }
-        let (snapshot, process) = self.proxy.sync_limits();
-        let Some(process) = process else {
-            *held = None;
-            return None;
-        };
-        // A reload that asks as before keeps the worker's streams.
-        if let Some((_, limiter)) = held.as_ref()
-            && limiter.is_on(&process)
-        {
-            let limiter = Rc::clone(limiter);
-            *held = Some((snapshot.generation, Rc::clone(&limiter)));
-            return Some(limiter);
-        }
-        let limiter = SyncLimiter::new(process, usize::from(self.position));
-        *held = Some((snapshot.generation, Rc::clone(&limiter)));
-        Some(limiter)
-    }
-
-    /// The worker's limiter in local mode, made when first needed and again when the
-    /// process's keys are replaced; `None` before rate limits are started.
-    fn local_limiter(&self) -> Option<Rc<LocalLimiter>> {
-        let generation = self.proxy.current.load().generation;
-        let mut held = self.local_limiter.borrow_mut();
-        if let Some((made_for, limiter)) = held.as_ref()
-            && *made_for == generation
-        {
-            return Some(Rc::clone(limiter));
-        }
-        let (snapshot, process) = self.proxy.local_limits();
-        let Some(process) = process else {
-            *held = None;
-            return None;
-        };
-        if let Some((_, limiter)) = held.as_ref()
-            && limiter.is_on(&process)
-        {
-            let limiter = Rc::clone(limiter);
-            *held = Some((snapshot.generation, Rc::clone(&limiter)));
-            return Some(limiter);
-        }
-        let limiter = LocalLimiter::new(process, usize::from(self.position));
-        *held = Some((snapshot.generation, Rc::clone(&limiter)));
-        Some(limiter)
-    }
-
-    /// The worker's limiter, made when first needed and again when the process's thread is
-    /// replaced; `None` with no thread to decide with: no service, which a config that
-    /// limits always names, or rate limits not started.
-    fn limiter(&self) -> Option<Rc<Limiter>> {
-        let generation = self.proxy.current.load().generation;
+    /// Keep a worker's keys and streams across reloads of the same process.
+    /// A sweep also does this check, even if no more limited requests arrive.
+    pub(super) fn cached_limiter(&self, snapshot: &Snapshot) -> Option<Rc<Limiting>> {
         let mut held = self.limiter.borrow_mut();
-        if let Some((made_for, limiter)) = held.as_ref()
-            && *made_for == generation
-        {
-            return Some(Rc::clone(limiter));
-        }
-        let (snapshot, hub) = self.proxy.hub();
-        let (Some(service), Some(hub)) = (snapshot.config.rate_limit_service(), hub) else {
-            if let Some((_, old)) = held.take() {
-                old.stop();
+        let (generation, limiter) = held.as_mut()?;
+        if *generation != snapshot.generation {
+            let same = snapshot
+                .rate_limits
+                .get()
+                .is_some_and(|limits| match limiter.as_ref() {
+                    Limiting::Asynchronous(l) => {
+                        limits.hub.as_ref().is_some_and(|hub| l.is_on(hub))
+                    }
+                    Limiting::Local(l) => limits
+                        .local
+                        .as_ref()
+                        .is_some_and(|process| l.is_on(process)),
+                    Limiting::Synchronous(l) => limits
+                        .synchronous
+                        .as_ref()
+                        .is_some_and(|process| l.is_on(process)),
+                });
+            if !same {
+                *held = None;
+                return None;
             }
-            return None;
-        };
-        if let Some((_, limiter)) = held.as_ref()
-            && limiter.is_on(&hub)
-        {
-            let limiter = Rc::clone(limiter);
-            *held = Some((snapshot.generation, Rc::clone(&limiter)));
+            *generation = snapshot.generation;
+        }
+        Some(Rc::clone(limiter))
+    }
+
+    /// Bind admission to the same snapshot that selected the rule.
+    fn limiting(&self, snapshot: &Snapshot) -> Option<Rc<Limiting>> {
+        if let Some(limiter) = self.cached_limiter(snapshot) {
             return Some(limiter);
         }
-        if let Some((_, old)) = held.take() {
-            old.stop();
-        }
-        let limiter = Limiter::new(service, hub, usize::from(self.position));
-        *held = Some((snapshot.generation, Rc::clone(&limiter)));
+        let limits = snapshot.rate_limits.get()?;
+        let index = usize::from(self.position);
+        let limiter = Rc::new(if let Some(hub) = &limits.hub {
+            let service = snapshot.config.rate_limit_service()?;
+            Limiting::Asynchronous(Limiter::new(service, Arc::clone(hub), index))
+        } else if let Some(process) = &limits.local {
+            Limiting::Local(LocalLimiter::new(Arc::clone(process), index))
+        } else {
+            let process = limits.synchronous.as_ref()?;
+            Limiting::Synchronous(SyncLimiter::new(Arc::clone(process), index))
+        });
+        *self.limiter.borrow_mut() = Some((snapshot.generation, Rc::clone(&limiter)));
         Some(limiter)
     }
 
@@ -584,12 +536,13 @@ impl Worker {
             // The client, for the limits: handed back by a check, so that its wait holds
             // none (`ask`).
             let from: &Client;
-            let directing = {
+            let (directing, limiter) = {
+                let snapshot = snapshot;
                 // In a block of its own, which waits for nothing, so that no request's
                 // future holds it.
                 let bridged = Cell::new(None);
                 let directing = self.proxy.direct(
-                    snapshot,
+                    &snapshot,
                     listener,
                     client,
                     &mut head,
@@ -622,7 +575,21 @@ impl Worker {
                             .into();
                     }
                 }
-                directing
+                // Take a share before any external check can span a reload.
+                let limited = match &directing {
+                    Ok(Directing::Upstream(directed)) => directed.limited != 0,
+                    Ok(Directing::Check(asking)) => asking
+                        .checking
+                        .rule(&snapshot.config)
+                        .is_some_and(|(rule, _)| !rule.limits.is_empty()),
+                    _ => false,
+                };
+                let limiter = if limited {
+                    self.limiting(&snapshot)
+                } else {
+                    None
+                };
+                (directing, limiter)
             };
             (directed, kept, from) = match directing {
                 Ok(Directing::Upstream(directed)) => (directed, None, &**client),
@@ -697,7 +664,8 @@ impl Worker {
                 if enforced != 0 {
                     // With the request's fields, for a limit keyed by a header (07 §2).
                     let missing = Cell::new(0);
-                    let limited = self.rate_limits(
+                    let limited = Self::rate_limits(
+                        limiter.as_deref(),
                         rule,
                         enforced,
                         KeyedBy {
@@ -725,6 +693,7 @@ impl Worker {
                         }
                     };
                     let under = Under {
+                        limiter: limiter.as_ref(),
                         rule,
                         marked: enforced,
                         slots,
@@ -747,6 +716,7 @@ impl Worker {
                 }
                 if dry != 0 {
                     let under = Under {
+                        limiter: limiter.as_ref(),
                         rule,
                         marked: dry,
                         slots,
@@ -1356,7 +1326,7 @@ impl Proxy {
     )]
     fn direct<H: Forwarded>(
         &self,
-        snapshot: Guard<Arc<Snapshot>>,
+        snapshot: &Arc<Snapshot>,
         listener: usize,
         client: &Client,
         head: &mut H,
@@ -1390,7 +1360,7 @@ impl Proxy {
             bridged,
         );
         if deciding.is_err() {
-            note_refused(&snapshot, routed.get(), logging.as_deref());
+            note_refused(snapshot, routed.get(), logging.as_deref());
         }
         let decided = match deciding {
             Err(Rejection::MaxForwards { options }) => {
@@ -1399,7 +1369,7 @@ impl Proxy {
             // Its rule's realm goes with the answer (RFC 7617), which the reason alone does
             // not say.
             Err(rejection @ Rejection::Basic(_)) => {
-                sharing.set(refused_sharing(&snapshot, routed.get(), &*head));
+                sharing.set(refused_sharing(snapshot, routed.get(), &*head));
                 let challenge = routed
                     .get()
                     .and_then(|rule| snapshot.config.rule(rule))
@@ -1411,7 +1381,7 @@ impl Proxy {
             }
             // Refused once it reached a rule, its refusal says of CORS what the rule says.
             Err(rejection) => {
-                sharing.set(refused_sharing(&snapshot, routed.get(), &*head));
+                sharing.set(refused_sharing(snapshot, routed.get(), &*head));
                 return Err(rejection.into());
             }
             Ok(decided) => decided,
@@ -1430,7 +1400,7 @@ impl Proxy {
                     }));
                 }
                 Ok(Directing::Check(Box::new(external::Asking {
-                    snapshot: Guard::into_inner(snapshot),
+                    snapshot: Arc::clone(snapshot),
                     listener: came_on,
                     checking: *checking,
                     logging,
@@ -1438,7 +1408,7 @@ impl Proxy {
                 })))
             }
             decided => self.directed(
-                &snapshot, came_on, client, head, decided, balancing, logging, unsampled,
+                snapshot, came_on, client, head, decided, balancing, logging, unsampled,
             ),
         }
     }

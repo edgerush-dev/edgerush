@@ -2349,3 +2349,119 @@ async fn a_refusal_is_put_down_to_the_limits_the_pod_named() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn a_sweep_releases_the_async_and_local_stores_without_another_request() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (upstream, _) = counting_upstream().await;
+            let mut config = limited(everything_config(upstream), &["127.0.0.1:9".to_owned()]);
+            let proxy = Arc::new(started(&config, NonZeroUsize::MIN));
+            let worker = Worker::with_deadlines(Arc::clone(&proxy), H1Limits::default(), SHORT);
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = socket.local_addr().unwrap();
+            let _serving = serving(&worker, socket);
+            let get = super::external_auth::get("/", "");
+            let ended = hub_of(&proxy).ended();
+            assert!(h1_answer(front, &get).await.starts_with("HTTP/1.1 200 "));
+            until(|| {
+                worker.look_over();
+                proxy.metrics().contains("edgerush_rate_limit_keys 1\n")
+            })
+            .await;
+
+            config.rate_limiting = Some(serde_saphyr::from_str("{ mode: local }").unwrap());
+            proxy.reload(compile(&config).unwrap()).unwrap();
+            worker.look_over();
+            assert!(proxy.metrics().contains("edgerush_rate_limit_keys 0\n"));
+            until(ended).await;
+            let keys = Arc::downgrade(&proxy.local_limits().1.unwrap());
+            assert!(h1_answer(front, &get).await.starts_with("HTTP/1.1 200 "));
+            until(|| {
+                worker.look_over();
+                proxy.metrics().contains("edgerush_rate_limit_keys 1\n")
+            })
+            .await;
+
+            proxy.reload(compile(&unlimited(config)).unwrap()).unwrap();
+            worker.look_over();
+            assert!(keys.upgrade().is_none(), "worker kept the local process");
+        })
+        .await;
+}
+
+/// The old hub has accepted an ask. The next request makes a limiter on
+/// another hub before the first hub is allowed to answer.
+#[tokio::test]
+async fn replacing_the_hub_lets_an_outstanding_ask_finish() {
+    replace_while_waiting(false).await;
+}
+
+#[tokio::test]
+async fn replacing_the_hub_lets_an_outstanding_dry_run_finish() {
+    replace_while_waiting(true).await;
+}
+
+async fn replace_while_waiting(dry_run: bool) {
+    use crate::ratelimit::{Limiter, ToHub};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (upstream, _) = counting_upstream().await;
+            let mut config = limited(everything_config(upstream), &["127.0.0.1:9".to_owned()]);
+            config.limits.as_mut().unwrap().limits[0].dry_run = dry_run;
+            let proxy = Arc::new(started(&config, NonZeroUsize::MIN));
+            let worker = Worker::with_deadlines(Arc::clone(&proxy), H1Limits::default(), SHORT);
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = socket.local_addr().unwrap();
+            let _serving = serving(&worker, socket);
+            let (snapshot, hub) = proxy.hub();
+            let hub = hub.unwrap();
+            let ended = hub.ended();
+            let limiter = Limiter::new(
+                snapshot.config.rate_limit_service().unwrap(),
+                Arc::clone(&hub),
+                0,
+            );
+            limiter.set_most_made(0, 0);
+            limiter.set_wait(Duration::from_secs(3));
+            *worker.limiter.borrow_mut() = Some((
+                snapshot.generation,
+                Rc::new(crate::serve::respond::Limiting::Asynchronous(Rc::clone(
+                    &limiter,
+                ))),
+            ));
+            let (release, stalled) = std::sync::mpsc::channel();
+            hub.to.send(ToHub::Stall(stalled)).unwrap();
+            drop((hub, snapshot));
+            let first = tokio::task::spawn_local(async move {
+                h1_answer(front, &super::external_auth::get("/", "")).await
+            });
+            if dry_run {
+                // The response finishes while its decision is still pending.
+                until(|| first.is_finished()).await;
+            } else {
+                until(|| limiter.waiting_bytes() > 0).await;
+            }
+            drop(limiter);
+            service_of(&mut config).unwrap().cycle_ms = Some(20);
+            proxy.reload(compile(&config).unwrap()).unwrap();
+            let second = h1_answer(front, &super::external_auth::get("/", "")).await;
+            assert!(second.starts_with("HTTP/1.1 200 "), "{second}");
+            release.send(()).unwrap();
+            let first = within(first).await.unwrap();
+            assert!(first.starts_with("HTTP/1.1 200 "), "{first}");
+            until(ended).await;
+            if dry_run {
+                let scrape = proxy.metrics();
+                assert!(
+                    scrape.contains("limit=\"per-client\",outcome=\"admitted\"} 2\n"),
+                    "{scrape}"
+                );
+                assert!(
+                    scrape.contains("limit=\"per-client\",outcome=\"dry_run_uncounted\"} 0\n"),
+                    "{scrape}"
+                );
+            }
+        })
+        .await;
+}
