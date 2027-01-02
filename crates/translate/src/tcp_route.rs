@@ -6,10 +6,12 @@
 //! until one is, a route that closes every connection, so that the port is bound as every
 //! accepted listener's is (Q-c2).
 
+use crate::access_policy::AccessPolicies;
 use crate::backend_tls::Policies;
 use crate::cluster::Indexed;
 use crate::gateway::GatewayOutcome;
 use crate::http_route::{Reference, RouteOutcome, attachment_name, backends};
+use crate::rate_limits::Place;
 use crate::{Plane, RefProblem, namespace};
 use edgerush_config::{Backend, Protocol, TcpRoute, Upstream};
 use edgerush_gateway_api::tcp_route::TCPRoute;
@@ -36,6 +38,7 @@ pub(crate) fn translated(
     plane: &Plane,
     cluster: &Indexed<'_>,
     policies: &Policies<'_>,
+    access: &AccessPolicies,
 ) -> Translated {
     let mut translated = Translated::default();
     let rules = &route.spec.rules;
@@ -88,7 +91,11 @@ pub(crate) fn translated(
                 name,
                 listeners: served.clone(),
                 backends: written.clone(),
-                access: None,
+                access: access.of_rule(&Place {
+                    attachment,
+                    route: &outcome.route,
+                    rule: None,
+                }),
             });
         }
     }

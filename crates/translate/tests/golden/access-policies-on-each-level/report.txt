@@ -1,0 +1,1 @@
+Ingress shop/sent-to-https: secured.example.com is refused over HTTPS and redirected there over plain HTTP: Secret shop/not-there does not exist

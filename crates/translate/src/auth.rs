@@ -795,7 +795,10 @@ impl<'a> Reachable<'a> {
             (GATEWAY_GROUP, "Gateway") => self
                 .gateway
                 .filter(|gateway| gateway.namespace == namespace && gateway.name == name),
-            (GATEWAY_GROUP, "ListenerSet" | "HTTPRoute" | "GRPCRoute") => self
+            (
+                GATEWAY_GROUP,
+                "ListenerSet" | "HTTPRoute" | "GRPCRoute" | "TCPRoute" | "TLSRoute" | "UDPRoute",
+            ) => self
                 .gateway
                 .filter(|_| self.attached.contains(&(kind, namespace, name))),
             (INGRESS_GROUP, "Ingress") => self.claimed.get(&(namespace, name)).copied(),

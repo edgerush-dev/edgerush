@@ -1,0 +1,384 @@
+listeners:
+  port-5353-udp:
+    address: 0.0.0.0:5353
+    protocol: udp
+  port-5432:
+    address: 0.0.0.0:5432
+    protocol: tcp
+    proxy_protocol: "off"
+  port-80:
+    address: 0.0.0.0:80
+    protocol: http
+    forwarding:
+      trusted_proxies: []
+      trusted_only_headers:
+      - Forwarded
+      - X-Real-IP
+      - X-Forwarded-*
+    request_id: generate
+    proxy_protocol: "off"
+  port-8080:
+    address: 0.0.0.0:8080
+    protocol: http
+    forwarding:
+      trusted_proxies: []
+      trusted_only_headers:
+      - Forwarded
+      - X-Real-IP
+      - X-Forwarded-*
+    request_id: generate
+    proxy_protocol: "off"
+  port-8443:
+    address: 0.0.0.0:8443
+    protocol: tls
+    proxy_protocol: "off"
+  port-9000:
+    address: 0.0.0.0:9000
+    protocol: http
+    forwarding:
+      trusted_proxies: []
+      trusted_only_headers:
+      - Forwarded
+      - X-Real-IP
+      - X-Forwarded-*
+    request_id: generate
+    proxy_protocol: "off"
+routes:
+- name: ingress/shop/bare/bare.example.com
+  listeners:
+  - port-80
+  hostnames:
+  - name: bare.example.com
+    falls_through: false
+  rules:
+  - matches:
+    - path:
+        prefix: /
+      headers: []
+      query: []
+    filters: []
+    forward:
+      backends:
+      - upstream: shop/web/http
+        weight: 1
+    rate_limits: []
+    access:
+      allow: edge/on-gateway/allow
+      deny:
+      - edge/on-gateway/deny
+  rate_limits: []
+- name: grpcroute/shop/calls/http
+  listeners:
+  - port-80
+  hostnames:
+  - name: grpc.example.com
+    falls_through: false
+  rules:
+  - matches:
+    - path:
+        prefix: /
+      headers: []
+      query: []
+    filters: []
+    forward:
+      backends:
+      - upstream: shop/orders/grpc/h2c
+        weight: 1
+    rate_limits: []
+    access:
+      allow: edge/on-gateway/allow
+      deny:
+      - shop/on-calls/deny
+      - edge/on-gateway/deny
+  rate_limits: []
+- name: httproute/shop/plain/http
+  listeners:
+  - port-80
+  hostnames:
+  - name: plain.example.com
+    falls_through: false
+  rules:
+  - matches:
+    - path:
+        prefix: /
+      headers: []
+      query: []
+    filters: []
+    forward:
+      backends:
+      - upstream: shop/web/http
+        weight: 1
+    rate_limits: []
+    access:
+      allow: edge/on-gateway/allow
+      deny:
+      - edge/on-gateway/deny
+  rate_limits: []
+- name: httproute/shop/plain/admin
+  listeners:
+  - port-8080
+  hostnames:
+  - name: plain.example.com
+    falls_through: false
+  rules:
+  - matches:
+    - path:
+        prefix: /
+      headers: []
+      query: []
+    filters: []
+    forward:
+      backends:
+      - upstream: shop/web/http
+        weight: 1
+    rate_limits: []
+    access:
+      allow: edge/on-gateway/allow
+      deny:
+      - edge/on-listener/deny
+      - edge/on-gateway/deny
+  rate_limits: []
+- name: ingress/shop/sent-to-https/secured.example.com/https-redirect
+  listeners:
+  - port-80
+  hostnames:
+  - name: secured.example.com
+    falls_through: false
+  rules:
+  - matches:
+    - path:
+        prefix: /
+      headers: []
+      query: []
+    filters:
+    - type: response_header_modifier
+      set:
+      - name: cache-control
+        value: max-age=30
+      add: []
+      remove: []
+    redirect:
+      status: 308
+      scheme: https
+      query: keep
+    rate_limits: []
+    access:
+      allow: edge/on-gateway/allow
+      deny:
+      - edge/on-gateway/deny
+  rate_limits: []
+- name: httproute/shop/team/shop/team/api
+  listeners:
+  - port-9000
+  hostnames:
+  - name: api.example.com
+    falls_through: false
+  rules:
+  - matches:
+    - path:
+        prefix: /
+      headers: []
+      query: []
+    filters: []
+    forward:
+      backends:
+      - upstream: shop/web/http
+        weight: 1
+    rate_limits: []
+    access:
+      allow: shop/on-set/allow
+      deny:
+      - shop/on-set-listener/deny
+      - edge/on-gateway/deny
+  rate_limits: []
+- name: httproute/shop/web/http
+  listeners:
+  - port-80
+  hostnames:
+  - name: shop.example.com
+    falls_through: false
+  rules:
+  - matches:
+    - path:
+        prefix: /checkout
+      headers: []
+      query: []
+    filters: []
+    forward:
+      backends:
+      - upstream: shop/web/http
+        weight: 1
+    rate_limits: []
+    access:
+      allow: shop/on-rule/allow
+      deny:
+      - shop/on-rule/deny
+      - edge/on-gateway/deny
+  - matches:
+    - path:
+        prefix: /
+      headers: []
+      query: []
+    filters: []
+    forward:
+      backends:
+      - upstream: shop/web/http
+        weight: 1
+    rate_limits: []
+    access:
+      allow: shop/on-route/allow
+      deny:
+      - edge/on-gateway/deny
+  rate_limits: []
+- name: httproute/shop/web/admin
+  listeners:
+  - port-8080
+  hostnames:
+  - name: shop.example.com
+    falls_through: false
+  rules:
+  - matches:
+    - path:
+        prefix: /checkout
+      headers: []
+      query: []
+    filters: []
+    forward:
+      backends:
+      - upstream: shop/web/http
+        weight: 1
+    rate_limits: []
+    access:
+      allow: shop/on-rule/allow
+      deny:
+      - shop/on-rule/deny
+      - edge/on-listener/deny
+      - edge/on-gateway/deny
+  - matches:
+    - path:
+        prefix: /
+      headers: []
+      query: []
+    filters: []
+    forward:
+      backends:
+      - upstream: shop/web/http
+        weight: 1
+    rate_limits: []
+    access:
+      allow: shop/on-route/allow
+      deny:
+      - edge/on-listener/deny
+      - edge/on-gateway/deny
+  rate_limits: []
+- name: ingress/shop/web/ingress.example.com
+  listeners:
+  - port-80
+  hostnames:
+  - name: ingress.example.com
+    falls_through: false
+  rules:
+  - matches:
+    - path:
+        prefix: /
+      headers: []
+      query: []
+    filters: []
+    forward:
+      backends:
+      - upstream: shop/web/http
+        weight: 1
+    rate_limits: []
+    access:
+      allow: shop/on-ingress/allow
+      deny:
+      - edge/on-gateway/deny
+  rate_limits: []
+- name: listenerset/shop/team/api
+  listeners:
+  - port-9000
+  hostnames:
+  - name: api.example.com
+    falls_through: false
+  rules: []
+  rate_limits: []
+tcp_routes:
+- name: tcproute/shop/db/db
+  listeners:
+  - port-5432
+  backends:
+  - upstream: shop/web/http
+    weight: 1
+  access:
+    allow: shop/on-db/allow
+    deny:
+    - edge/on-gateway/deny
+tls_routes:
+- name: tlsroute/shop/sealed/sni
+  listeners:
+  - port-8443
+  hostnames:
+  - name: sealed.example.com
+    falls_through: false
+  backends:
+  - upstream: shop/web/http
+    weight: 1
+  access:
+    allow: edge/on-gateway/allow
+    deny:
+    - shop/on-sealed/deny
+    - edge/on-gateway/deny
+udp_routes:
+- name: udproute/shop/dns/dns
+  listeners:
+  - port-5353-udp
+  backends:
+  - upstream: shop/resolver/dns/udp
+    weight: 1
+  access:
+    allow: edge/on-gateway/allow
+    deny:
+    - edge/on-gateway/deny
+upstreams:
+  shop/orders/grpc/h2c:
+    endpoints:
+      kubernetes: orders.shop.svc.cluster.local:grpc
+    protocol: http2
+    load_balancer: p2c
+  shop/resolver/dns/udp:
+    endpoints:
+      kubernetes: resolver.shop.svc.cluster.local:dns
+    protocol: udp
+    load_balancer: p2c
+  shop/web/http:
+    endpoints:
+      kubernetes: web.shop.svc.cluster.local:http
+    protocol: http1
+    load_balancer: p2c
+address_lists:
+  edge/on-gateway/allow:
+  - 203.0.113.0/24
+  - 2001:db8:1::/48
+  edge/on-gateway/deny:
+  - 203.0.113.66/32
+  edge/on-listener/deny:
+  - 203.0.113.128/25
+  shop/on-calls/deny:
+  - 192.0.2.77/32
+  shop/on-db/allow:
+  - 10.0.0.0/8
+  shop/on-ingress/allow:
+  - 10.9.0.0/16
+  shop/on-route/allow:
+  - 192.0.2.0/24
+  shop/on-rule/allow:
+  - 0.0.0.0/0
+  - "::/0"
+  shop/on-rule/deny:
+  - 192.0.2.66/32
+  shop/on-sealed/deny:
+  - 192.0.2.88/32
+  shop/on-set-listener/deny:
+  - 198.51.100.9/32
+  shop/on-set/allow:
+  - 198.51.100.0/24

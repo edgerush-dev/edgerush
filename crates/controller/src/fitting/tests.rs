@@ -304,6 +304,41 @@ spec:
     assert!(much.config.cors.is_empty());
 }
 
+/// A list of addresses several routes are under is written once and counted so, as CORS is,
+/// and goes with the last of them; a route under none costs it nothing.
+#[test]
+fn a_list_of_addresses_goes_with_the_last_route_under_it() {
+    let mut cluster = cluster();
+    route(&mut cluster, ("big", "first"), 1, 1, ON_THE_GATEWAY);
+    route(&mut cluster, ("big", "second"), 2, 1, ON_THE_GATEWAY);
+    let ranges: Vec<String> = (0..1000)
+        .map(|n| format!("10.{}.{}.0/24", n / 256, n % 256))
+        .collect();
+    cluster.access_policies.push(
+        serde_saphyr::from_str(&format!(
+            "metadata: {{ name: office, namespace: big }}
+spec:
+  targetRefs: [{{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: first }}, {{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: second }}]
+  allow: [{}]",
+            ranges.join(", ")
+        ))
+        .unwrap(),
+    );
+    let whole = translate_from(&plane(), &cluster, &[]);
+    let names = |config: &Config| config.address_lists.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(names(&whole.config), ["big/office/allow"]);
+    let lists = written(&whole.config.address_lists);
+    assert!(lists > 10_000, "{lists}");
+    let bytes = written(&whole.config);
+    let little = fitted(&plane(), &cluster, &[], bytes - 1);
+    assert_eq!(served(&little.config), ["big/first/http"]);
+    assert_eq!(names(&little.config), ["big/office/allow"]);
+    // More than both routes are without it.
+    let much = fitted(&plane(), &cluster, &[], bytes - lists);
+    assert_eq!(served(&much.config), [] as [&str; 0]);
+    assert_eq!(names(&much.config), [] as [&str; 0]);
+}
+
 /// An Ingress is left out as a route is, and told of in an Event, as its status says none
 /// of it; it is no longer among those served, whose addresses are written.
 #[test]

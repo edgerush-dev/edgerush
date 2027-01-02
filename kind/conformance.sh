@@ -87,6 +87,7 @@ k apply --server-side -f "$install/gateway.edgerush.dev_controlplanes.yaml" \
     -f "$install/gateway.edgerush.dev_ratelimitpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_authpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_routepolicies.yaml" \
+    -f "$install/gateway.edgerush.dev_accesspolicies.yaml" \
     -f "$install/gateway.edgerush.dev_trafficpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_filters.yaml" \
     -f "$install/roles.yaml" -f "$install/admission.yaml" >/dev/null
@@ -94,6 +95,7 @@ k wait --for condition=Established --timeout=60s \
     crd/controlplanes.gateway.edgerush.dev crd/dataplanes.gateway.edgerush.dev \
     crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev \
     crd/routepolicies.gateway.edgerush.dev \
+    crd/accesspolicies.gateway.edgerush.dev \
     crd/trafficpolicies.gateway.edgerush.dev crd/filters.gateway.edgerush.dev \
     crd/gateways.gateway.networking.k8s.io >/dev/null
 k apply --server-side -f "$install/operator.yaml" >/dev/null

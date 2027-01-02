@@ -696,7 +696,8 @@ struct Stated {
 pub(crate) struct Place<'a> {
     /// The attachment: its listener, and the ListenerSet stating it, if one does.
     pub(crate) attachment: &'a Attachment,
-    /// The route: an HTTPRoute or a GRPCRoute.
+    /// The route: an HTTPRoute or a GRPCRoute; for an AccessPolicy, which is over them too,
+    /// a TCPRoute, a TLSRoute or a UDPRoute.
     pub(crate) route: &'a Object,
     /// The rule's name, which a policy's `sectionName` names it by.
     pub(crate) rule: Option<&'a str>,

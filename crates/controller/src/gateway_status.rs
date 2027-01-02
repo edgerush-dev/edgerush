@@ -39,6 +39,9 @@ use edgerush_gateway_api::udp_route::{
     UDPRouteStatus, UDPRouteStatusParents, UDPRouteStatusParentsParentRef,
 };
 use edgerush_kubernetes::gateway_api::{GatewayKind, Served, supported};
+use edgerush_planes::access_policy::{
+    AccessPolicyStatus, AccessPolicyStatusAncestors, AccessPolicyStatusAncestorsAncestorRef,
+};
 use edgerush_planes::auth_policy::{
     AuthPolicyStatus, AuthPolicyStatusAncestors, AuthPolicyStatusAncestorsAncestorRef,
 };
@@ -139,39 +142,43 @@ const _: () = assert!(SUPPORTED_FEATURES.len() <= MOST_FEATURES);
 const CLASS_TYPES: [&str; 2] = ["Accepted", "SupportedVersion"];
 /// On a Gateway: one not wanted is taken away, as `InsecureFrontendValidationMode` is once
 /// no port is served in the insecure fallback.
-const GATEWAY_TYPES: [&str; 7] = [
+const GATEWAY_TYPES: [&str; 8] = [
     "Accepted",
     "ResolvedRefs",
     "Programmed",
     translate::AFFECTED,
     translate::AUTH_AFFECTED,
     translate::ROUTE_AFFECTED,
+    translate::ACCESS_AFFECTED,
     "InsecureFrontendValidationMode",
 ];
 /// On a Gateway's listener.
-const LISTENER_TYPES: [&str; 6] = [
+const LISTENER_TYPES: [&str; 7] = [
     "Accepted",
     "Conflicted",
     "ResolvedRefs",
     "Programmed",
     translate::AFFECTED,
     translate::ROUTE_AFFECTED,
+    translate::ACCESS_AFFECTED,
 ];
 /// On a route's parent.
-const PARENT_TYPES: [&str; 6] = [
+const PARENT_TYPES: [&str; 7] = [
     "Accepted",
     "ResolvedRefs",
     "PartiallyInvalid",
     translate::AFFECTED,
     translate::AUTH_AFFECTED,
     translate::ROUTE_AFFECTED,
+    translate::ACCESS_AFFECTED,
 ];
 /// On a ListenerSet.
-const SET_TYPES: [&str; 4] = [
+const SET_TYPES: [&str; 5] = [
     "Accepted",
     "Programmed",
     translate::AFFECTED,
     translate::ROUTE_AFFECTED,
+    translate::ACCESS_AFFECTED,
 ];
 /// On a BackendTLSPolicy's ancestor.
 const ANCESTOR_TYPES: [&str; 2] = ["Accepted", "ResolvedRefs"];
@@ -182,6 +189,8 @@ pub(crate) const LIMIT_ANCESTOR_TYPES: [&str; 1] = ["Accepted"];
 pub(crate) const AUTH_ANCESTOR_TYPES: [&str; 3] = ["Accepted", "ResolvedRefs", "Overridden"];
 /// On a RoutePolicy's ancestor: `Overridden` as an AuthPolicy's.
 pub(crate) const ROUTE_ANCESTOR_TYPES: [&str; 2] = ["Accepted", "Overridden"];
+/// On an AccessPolicy's ancestor: `Overridden` as an AuthPolicy's.
+pub(crate) const ACCESS_ANCESTOR_TYPES: [&str; 2] = ["Accepted", "Overridden"];
 /// On a TrafficPolicy's ancestor.
 pub(crate) const TRAFFIC_ANCESTOR_TYPES: [&str; 1] = ["Accepted"];
 
@@ -1050,6 +1059,44 @@ pub(crate) fn route_as_tls(status: &RoutePolicyStatus) -> BackendTLSPolicyStatus
                     controller_name,
                 } = ancestor;
                 let RoutePolicyStatusAncestorsAncestorRef {
+                    group,
+                    kind,
+                    name,
+                    namespace,
+                    port,
+                    section_name,
+                } = ancestor_ref;
+                BackendTLSPolicyStatusAncestors {
+                    ancestor_ref: BackendTLSPolicyStatusAncestorsAncestorRef {
+                        group: group.clone(),
+                        kind: kind.clone(),
+                        name: name.clone(),
+                        namespace: namespace.clone(),
+                        port: *port,
+                        section_name: section_name.clone(),
+                    },
+                    conditions: conditions.clone(),
+                    controller_name: controller_name.clone(),
+                }
+            })
+            .collect(),
+    }
+}
+
+/// An AccessPolicy's status as a BackendTLSPolicy's, as [`limits_as_tls`] has a
+/// RateLimitPolicy's.
+pub(crate) fn access_as_tls(status: &AccessPolicyStatus) -> BackendTLSPolicyStatus {
+    let AccessPolicyStatus { ancestors } = status;
+    BackendTLSPolicyStatus {
+        ancestors: ancestors
+            .iter()
+            .map(|ancestor| {
+                let AccessPolicyStatusAncestors {
+                    ancestor_ref,
+                    conditions,
+                    controller_name,
+                } = ancestor;
+                let AccessPolicyStatusAncestorsAncestorRef {
                     group,
                     kind,
                     name,

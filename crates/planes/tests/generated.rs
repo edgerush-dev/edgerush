@@ -22,7 +22,7 @@ use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::{
 };
 
 /// Each kind's CRD in `install/` and the module written from it, at `v1alpha1`.
-const KINDS: [(&str, &str); 8] = [
+const KINDS: [(&str, &str); 9] = [
     ("gateway.edgerush.dev_authpolicies.yaml", "auth_policy.rs"),
     (
         "gateway.edgerush.dev_controlplanes.yaml",
@@ -37,6 +37,10 @@ const KINDS: [(&str, &str); 8] = [
     (
         "gateway.edgerush.dev_ratelimitpolicies.yaml",
         "rate_limit_policy.rs",
+    ),
+    (
+        "gateway.edgerush.dev_accesspolicies.yaml",
+        "access_policy.rs",
     ),
     ("gateway.edgerush.dev_routepolicies.yaml", "route_policy.rs"),
     (
@@ -59,6 +63,9 @@ const AUTH_POLICY: &str = "gateway.edgerush.dev_authpolicies.yaml";
 
 /// The RoutePolicy's CRD.
 const ROUTE_POLICY: &str = "gateway.edgerush.dev_routepolicies.yaml";
+
+/// The AccessPolicy's CRD.
+const ACCESS_POLICY: &str = "gateway.edgerush.dev_accesspolicies.yaml";
 
 /// The TrafficPolicy's CRD.
 const TRAFFIC_POLICY: &str = "gateway.edgerush.dev_trafficpolicies.yaml";
@@ -320,6 +327,7 @@ fn the_copies_are_what_they_copy_and_the_modules_what_the_crds_make() {
     let rate_limit_policy = path("install", RATE_LIMIT_POLICY);
     let auth_policy = path("install", AUTH_POLICY);
     let route_policy = path("install", ROUTE_POLICY);
+    let access_policy = path("install", ACCESS_POLICY);
     let traffic_policy = path("install", TRAFFIC_POLICY);
     let filter = path("install", FILTER);
     if write {
@@ -337,6 +345,8 @@ fn the_copies_are_what_they_copy_and_the_modules_what_the_crds_make() {
         std::fs::write(&auth_policy, policy).expect("the CRD is written");
         let policy = with_copy(&read(&route_policy), &POLICY_STATUS_COPY, &policy_status());
         std::fs::write(&route_policy, policy).expect("the CRD is written");
+        let policy = with_copy(&read(&access_policy), &POLICY_STATUS_COPY, &policy_status());
+        std::fs::write(&access_policy, policy).expect("the CRD is written");
         let policy = with_copy(
             &read(&traffic_policy),
             &POLICY_STATUS_COPY,
@@ -355,6 +365,8 @@ fn the_copies_are_what_they_copy_and_the_modules_what_the_crds_make() {
     let auth_status_is_gateway_apis = copied_policy_status(&read(&auth_policy)) == policy_status();
     let route_status_is_gateway_apis =
         copied_policy_status(&read(&route_policy)) == policy_status();
+    let access_status_is_gateway_apis =
+        copied_policy_status(&read(&access_policy)) == policy_status();
     let traffic_status_is_gateway_apis =
         copied_policy_status(&read(&traffic_policy)) == policy_status();
     let cors_is_the_http_routes = copied_cors(&read(&filter)) == cors();
@@ -401,6 +413,11 @@ fn the_copies_are_what_they_copy_and_the_modules_what_the_crds_make() {
     assert!(
         route_status_is_gateway_apis,
         "the RoutePolicy's status is not Gateway API's PolicyStatus; write it again with \
+         EDGERUSH_WRITE_TYPES=1 cargo test -p edgerush-planes --test generated"
+    );
+    assert!(
+        access_status_is_gateway_apis,
+        "the AccessPolicy's status is not Gateway API's PolicyStatus; write it again with \
          EDGERUSH_WRITE_TYPES=1 cargo test -p edgerush-planes --test generated"
     );
     assert!(

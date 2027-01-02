@@ -1,0 +1,1 @@
+Warning Ingress shop/sent-to-https TlsUnsecured: secured.example.com is refused over HTTPS and redirected there over plain HTTP: Secret shop/not-there does not exist

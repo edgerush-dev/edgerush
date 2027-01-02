@@ -399,11 +399,15 @@ fn wanted_gateway() -> translate::GatewayStatus {
     }
 }
 
-/// `RateLimitPolicyAffected` and `RoutePolicyAffected` are this controller's on a Gateway,
+/// `RateLimitPolicyAffected`, `RoutePolicyAffected` and `AccessPolicyAffected` are this controller's on a Gateway,
 /// its listeners and a ListenerSet: one no policy applies to any longer is taken away.
 #[test]
 fn a_policy_affected_no_longer_wanted_is_taken_away() {
-    for affecting in [translate::AFFECTED, translate::ROUTE_AFFECTED] {
+    for affecting in [
+        translate::AFFECTED,
+        translate::ROUTE_AFFECTED,
+        translate::ACCESS_AFFECTED,
+    ] {
         let affected = || condition(affecting, "True", "Accepted", 3, 10);
         let live = GatewayStatus {
             conditions: Some(vec![affected()]),
@@ -806,11 +810,15 @@ fn a_routes_parents_are_ours_of_our_gateway_in_place_beside_every_other_kept_who
     assert_eq!(gone.parents, [theirs, another_plane]);
 }
 
-/// `RateLimitPolicyAffected` and `RoutePolicyAffected` are this controller's on a route's
+/// `RateLimitPolicyAffected`, `RoutePolicyAffected` and `AccessPolicyAffected` are this controller's on a route's
 /// parent: written where a policy applies, taken away once none does, another controller's type kept.
 #[test]
 fn a_routes_policy_affected_is_written_and_taken_away() {
-    for affecting in [translate::AFFECTED, translate::ROUTE_AFFECTED] {
+    for affecting in [
+        translate::AFFECTED,
+        translate::ROUTE_AFFECTED,
+        translate::ACCESS_AFFECTED,
+    ] {
         let mut live = parent(GATEWAY_CONTROLLER, Some("edge"), "web");
         live.conditions
             .push(condition("example.com/Other", "True", "Other", 1, 10));
@@ -1550,6 +1558,27 @@ fn a_route_policys_status_is_merged_as_it_is_written() {
     .unwrap();
     assert_eq!(
         serde_json::to_value(route_as_tls(&status)).unwrap(),
+        serde_json::to_value(&status).unwrap()
+    );
+}
+
+/// An AccessPolicy's status, merged as a BackendTLSPolicy's, is written as the same JSON.
+#[test]
+fn an_access_policys_status_is_merged_as_it_is_written() {
+    let status: AccessPolicyStatus = serde_json::from_value(serde_json::json!({
+        "ancestors": [{
+            "ancestorRef": { "group": "gateway.networking.k8s.io", "kind": "Gateway",
+                             "name": "web", "namespace": "edge", "port": 80,
+                             "sectionName": "http" },
+            "conditions": [{ "type": "Overridden", "status": "True", "reason": "Overridden",
+                             "message": "replaced", "observedGeneration": 2,
+                             "lastTransitionTime": "2026-01-01T00:00:00Z" }],
+            "controllerName": GATEWAY_CONTROLLER
+        }]
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(access_as_tls(&status)).unwrap(),
         serde_json::to_value(&status).unwrap()
     );
 }

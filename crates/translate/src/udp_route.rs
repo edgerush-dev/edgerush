@@ -7,10 +7,12 @@
 //! route that drops every datagram, so that the port is bound as every accepted listener's
 //! is.
 
+use crate::access_policy::AccessPolicies;
 use crate::backend_tls::Policies;
 use crate::cluster::Indexed;
 use crate::gateway::GatewayOutcome;
 use crate::http_route::{Reference, RouteOutcome, attachment_name, backends};
+use crate::rate_limits::Place;
 use crate::{Plane, RefProblem, namespace};
 use edgerush_config::{Backend, UdpRoute, Upstream};
 use edgerush_gateway_api::udp_route::UDPRoute;
@@ -37,6 +39,7 @@ pub(crate) fn translated(
     plane: &Plane,
     cluster: &Indexed<'_>,
     policies: &Policies<'_>,
+    access: &AccessPolicies,
 ) -> Translated {
     let mut translated = Translated::default();
     let rules = &route.spec.rules;
@@ -89,7 +92,11 @@ pub(crate) fn translated(
                 name,
                 listeners: served.clone(),
                 backends: written.clone(),
-                access: None,
+                access: access.of_rule(&Place {
+                    attachment,
+                    route: &outcome.route,
+                    rule: None,
+                }),
             });
         }
     }

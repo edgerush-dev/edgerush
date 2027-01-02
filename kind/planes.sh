@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # What the install ships, judged by a real API server in a kind cluster (docs/05 §1, §2;
 # docs/10): the ControlPlane, DataPlane, PlatformDefaults, RateLimitPolicy, AuthPolicy,
-# RoutePolicy, TrafficPolicy and Filter CRDs, the five ClusterRoles and the admission policies, on a control plane's Services, on what it writes beyond its own
+# RoutePolicy, AccessPolicy, TrafficPolicy and Filter CRDs, the five ClusterRoles and the admission policies, on a control plane's Services, on what it writes beyond its own
 # namespace, on generated DataPlanes, on a DataPlane's, a Gateway-first entry's and a rate-limiting
 # service's key cap and on requests above their limits, applied as a user would; beside Gateway API's CRDs, which the golden cases' Gateways need.
 #
@@ -94,6 +94,11 @@
 #     of a section on some alone or of an Ingress, or stating nothing is refused, and so is
 #     its compression disabled beside another field, of no type, of more than 64, of one
 #     that is no type in lower case, of gRPC's, of one twice, or of a length below 0;
+#   - an AccessPolicy on each level it takes and on a route of each kind, of allow, of deny, of
+#     1,024 ranges of each and of every address, is admitted; one of no target or of more than
+#     16, of a kind it does not take, of targets of two levels or named twice, of a section on
+#     some alone or of an object of no sections, of neither allow nor deny, of an empty list or
+#     of more than 1,024 ranges, or of what is no range or not written as one is, is refused;
 #   - a TrafficPolicy on one Service and on 16, its cookie of every default, of its own name
 #     and path, for the browser's session, and Permanent with how long it lasts, is admitted;
 #     one of no target or of more than 16, of a kind that is no Service, of a target named
@@ -171,6 +176,7 @@ k apply --server-side -f "$install/gateway.edgerush.dev_controlplanes.yaml" \
     -f "$install/gateway.edgerush.dev_ratelimitpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_authpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_routepolicies.yaml" \
+    -f "$install/gateway.edgerush.dev_accesspolicies.yaml" \
     -f "$install/gateway.edgerush.dev_trafficpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_filters.yaml" \
     -f "$install/roles.yaml" -f "$install/admission.yaml" >/dev/null
@@ -178,6 +184,7 @@ k wait --for condition=Established --timeout=60s \
     crd/controlplanes.gateway.edgerush.dev crd/dataplanes.gateway.edgerush.dev \
     crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev \
     crd/routepolicies.gateway.edgerush.dev \
+    crd/accesspolicies.gateway.edgerush.dev \
     crd/trafficpolicies.gateway.edgerush.dev crd/filters.gateway.edgerush.dev \
     crd/gateways.gateway.networking.k8s.io >/dev/null
 k create namespace edge >/dev/null
@@ -984,6 +991,71 @@ refused "a RoutePolicy's compression of a length below 0" "spec.compression.minL
   compression: { minLength: -1 }")"
 refused "a RoutePolicy's compression holding a field it does not know" "unknown field" "$(routed "  targetRefs: [$(target Gateway web)]
   compression: { level: 9 }")"
+
+# What an AccessPolicy's rules admit and refuse: `reaching <spec>`, a policy of `spec`'s
+# fields, and `ranges <n>`, n ranges, no two of one.
+reaching() {
+    printf 'apiVersion: gateway.edgerush.dev/v1alpha1\nkind: AccessPolicy\nmetadata: { name: office, namespace: edge }\nspec:\n%s\n' "$1"
+}
+ranges() {
+    seq 0 $(($1 - 1)) | awk '{ printf "%s2001:db8:%x:ffff:ffff:ffff:ffff:0/112", sep, $1; sep = "\", \"" }' | sed 's/^/"/; s/$/"/'
+}
+office='  allow: [203.0.113.0/24, "2001:db8::/32"]'
+admitted "an AccessPolicy on a Gateway" "$(reaching "  targetRefs: [$(target Gateway web)]
+$office")"
+admitted "an AccessPolicy on two listeners" "$(reaching "  targetRefs: [$(target Gateway web http), $(target Gateway web https)]
+$office")"
+admitted "an AccessPolicy on a ListenerSet's listener" "$(reaching "  targetRefs: [$(target ListenerSet team http)]
+$office")"
+admitted "an AccessPolicy on a route of each kind" "$(reaching "  targetRefs: [$(target HTTPRoute shop), $(target GRPCRoute orders), $(target TCPRoute db), $(target TLSRoute sealed), $(target UDPRoute dns)]
+$office")"
+admitted "an AccessPolicy on a rule of an HTTPRoute and one of a GRPCRoute" "$(reaching "  targetRefs: [$(target HTTPRoute shop checkout), $(target GRPCRoute orders place)]
+$office")"
+admitted "an AccessPolicy on an Ingress" "$(reaching "  targetRefs: [$(target Ingress shop)]
+$office")"
+admitted "an AccessPolicy of 16 targets" "$(reaching "  targetRefs: [$(routes 16)]
+$office")"
+admitted "an AccessPolicy of deny alone" "$(reaching "  targetRefs: [$(target Gateway web)]
+  deny: [192.0.2.1/32]")"
+admitted "an AccessPolicy allowing every address" "$(reaching "  targetRefs: [$(target HTTPRoute shop)]
+  allow: [0.0.0.0/0, '::/0']")"
+admitted "an AccessPolicy of 1,024 ranges in each list" "$(reaching "  targetRefs: [$(target Gateway web)]
+  allow: [$(ranges 1024)]
+  deny: [$(ranges 1024)]")"
+refused "an AccessPolicy of 1,025 ranges" "spec.allow" "$(reaching "  targetRefs: [$(target Gateway web)]
+  allow: [$(ranges 1025)]")"
+refused "an AccessPolicy of no target" "spec.targetRefs" "$(reaching "  targetRefs: []
+$office")"
+refused "an AccessPolicy of 17 targets" "spec.targetRefs" "$(reaching "  targetRefs: [$(routes 17)]
+$office")"
+refused "an AccessPolicy on a Service" "a target is a Gateway, ListenerSet" "$(reaching "  targetRefs: [{ group: '', kind: Service, name: shop }]
+$office")"
+refused "an AccessPolicy on an Ingress of Gateway API's group" "a target is a Gateway, ListenerSet" "$(reaching "  targetRefs: [{ group: gateway.networking.k8s.io, kind: Ingress, name: shop }]
+$office")"
+refused "an AccessPolicy on a Gateway and a route" "of one level" "$(reaching "  targetRefs: [$(target Gateway web), $(target HTTPRoute shop)]
+$office")"
+refused "an AccessPolicy on a TCPRoute and an Ingress" "of one level" "$(reaching "  targetRefs: [$(target TCPRoute db), $(target Ingress shop)]
+$office")"
+refused "an AccessPolicy on a rule and a route" "name a section, or none" "$(reaching "  targetRefs: [$(target HTTPRoute shop checkout), $(target HTTPRoute blog)]
+$office")"
+refused "an AccessPolicy naming a target twice" "named once" "$(reaching "  targetRefs: [$(target TCPRoute db), $(target TCPRoute db)]
+$office")"
+for kind in Ingress TCPRoute TLSRoute UDPRoute; do
+    refused "an AccessPolicy naming a section of a $kind" "have no sections to name" "$(reaching "  targetRefs: [$(target "$kind" shop rule)]
+$office")"
+done
+refused "an AccessPolicy of neither allow nor deny" "allow, deny or both" "$(reaching "  targetRefs: [$(target Gateway web)]")"
+refused "an AccessPolicy of an empty allow" "spec.allow" "$(reaching "  targetRefs: [$(target Gateway web)]
+  allow: []")"
+for range in 10.1.2.3/8 10.0.0.1 10.0.0.0/33 ::ffff:10.0.0.0/104 office.example; do
+    refused "an AccessPolicy allowing $range" "a range is written as an address" "$(reaching "  targetRefs: [$(target Gateway web)]
+  allow: ['$range']")"
+    refused "an AccessPolicy denying $range" "a range is written as an address" "$(reaching "  targetRefs: [$(target Gateway web)]
+  deny: ['$range']")"
+done
+refused "an AccessPolicy holding a field it does not know" "unknown field" "$(reaching "  targetRefs: [$(target Gateway web)]
+$office
+  log: true")"
 
 # What a TrafficPolicy's rules admit and refuse: `sent <spec>`, a policy of `spec`'s fields,
 # each line indented as spec's; `kept <persistence>`, one on Service shop of that

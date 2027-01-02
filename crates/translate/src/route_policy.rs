@@ -20,8 +20,8 @@ use crate::http_route::RouteOutcome;
 use crate::rate_limits::{
     GATEWAY_GROUP, INGRESS_GROUP, Place, RateLimits, Target, not_there, sections_of,
 };
-use crate::status::{Condition, GatewayStatus, RoutePolicyStatus, RouteStatus};
-use crate::{Finding, Object, Problem, namespace};
+use crate::status::{Condition, GatewayStatus, Holding, RoutePolicyStatus, RouteStatus};
+use crate::{Finding, Object, Problem, namespace, status};
 use edgerush_config::Compression;
 use edgerush_planes::route_policy::{RoutePolicy, RoutePolicyCompression, RoutePolicySpec};
 use std::cell::RefCell;
@@ -329,8 +329,7 @@ impl RoutePolicies {
         gateway: Option<&mut GatewayStatus>,
         routes: &mut [RouteStatus],
     ) {
-        // The policies that hold each object, and the section each names.
-        let mut holders = BTreeMap::<(&str, &str, &str), Vec<_>>::new();
+        let mut holding = Holding::default();
         for (at, judged) in self.judged.iter().enumerate() {
             if judged.invalid.is_some() || judged.unimplementable.is_some() {
                 continue;
@@ -341,64 +340,17 @@ impl RoutePolicies {
                     && target.group == GATEWAY_GROUP
                     && !nothing.contains(&written.as_str())
                 {
-                    let namespace = judged.object.namespace.as_str();
-                    let of = (target.kind.as_str(), namespace, target.name.as_str());
-                    let holding = holders.entry(of).or_default();
-                    holding.push((at, target.section.as_deref()));
+                    holding.add(
+                        at,
+                        (&target.kind, &judged.object.namespace, &target.name),
+                        target.section.as_deref(),
+                    );
                 }
             }
         }
-        // Those that hold `object`, of the sections `section` says.
-        let holding = |object: &Object, section: &dyn Fn(Option<&str>) -> bool| {
-            let of = (object.kind, object.namespace.as_str(), object.name.as_str());
-            let held = holders.get(&of).into_iter().flatten();
-            let by: BTreeSet<usize> = held
-                .filter(|(_, named)| section(*named))
-                .map(|(at, _)| *at)
-                .collect();
-            let names: Vec<String> = by
-                .iter()
-                .map(|&at| self.judged[at].object.to_string())
-                .collect();
-            (!names.is_empty()).then(|| {
-                Condition::new(
-                    ROUTE_AFFECTED,
-                    true,
-                    "Accepted",
-                    format!("affected by {}", names.join(", ")),
-                )
-            })
-        };
-        let whole = |object: &Object| holding(object, &|section| section.is_none());
-        let listener =
-            |object: &Object, name: &str| holding(object, &|section| section == Some(name));
-        if let (Some(status), Some(object)) = (gateway, &self.gateway) {
-            status.conditions.extend(whole(object));
-            for on in &mut status.listeners {
-                on.conditions.extend(listener(object, &on.name));
-            }
-            for set in &mut status.listener_sets {
-                set.conditions.extend(whole(&set.set));
-                for on in &mut set.listeners {
-                    on.conditions.extend(listener(&set.set, &on.name));
-                }
-            }
-        }
-        for route in routes {
-            // A rule has no status of its own: a policy on one says so on its route.
-            let Some(affected) = holding(&route.route, &|_| true) else {
-                continue;
-            };
-            for parent in &mut route.parents {
-                let accepted = parent
-                    .conditions
-                    .iter()
-                    .any(|c| c.kind == "Accepted" && c.status);
-                if accepted {
-                    parent.conditions.push(affected.clone());
-                }
-            }
-        }
+        let said = |at: usize| self.judged[at].object.to_string();
+        let gateway = self.gateway.as_ref().zip(gateway);
+        status::mark_affected(ROUTE_AFFECTED, &holding, &said, gateway, routes);
     }
 
     /// What each policy's status is to say of the ancestors of this data plane it reaches,

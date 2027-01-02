@@ -1,0 +1,183 @@
+# AccessPolicies that fail closed, and ones that apply nothing. Of two stating `allow` on one
+# route, the older's holds and the `deny` of both does. One of a range the data plane would
+# refuse, as one its CRD's rules never saw, lets nobody through: under its `deny`, and where
+# its `allow` would decide; not where a nearer `allow` does. Nor does one whose status has no
+# room for this controller's entry, over a TCPRoute, whose connections are closed, or one that
+# states nothing, over an Ingress. One whose target's rule is not there applies nothing, as its
+# status says; one none of whose targets is there has no status, and an Event says so.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: edgerush }
+spec:
+  controllerName: edgerush.dev/gateway-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: web, namespace: edge }
+spec:
+  gatewayClassName: edgerush
+  listeners:
+    - { name: http, port: 80, protocol: HTTP, allowedRoutes: { namespaces: { from: All } } }
+    - { name: db, port: 5432, protocol: TCP, allowedRoutes: { namespaces: { from: All } } }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: shared, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: http }]
+  hostnames: [shared.example.com]
+  rules: [{ backendRefs: [{ name: web, port: 80 }] }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: broken, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: http }]
+  hostnames: [broken.example.com]
+  rules: [{ backendRefs: [{ name: web, port: 80 }] }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: beneath, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: http }]
+  hostnames: [beneath.example.com]
+  rules: [{ name: only, backendRefs: [{ name: web, port: 80 }] }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TCPRoute
+metadata: { name: db, namespace: shop }
+spec:
+  parentRefs: [{ name: web, namespace: edge, sectionName: db }]
+  rules: [{ backendRefs: [{ name: web, port: 80 }] }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: web, namespace: shop }
+spec:
+  ingressClassName: edge
+  rules:
+    - host: ingress.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: web, namespace: shop }
+spec:
+  ports: [{ name: http, port: 80 }]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: older, namespace: shop, generation: 1, creationTimestamp: "2026-01-01T00:00:00Z" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: shared }]
+  allow: [203.0.113.0/24]
+  deny: [203.0.113.66/32]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: younger, namespace: shop, generation: 1, creationTimestamp: "2026-01-02T00:00:00Z" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: shared }]
+  allow: [0.0.0.0/0]
+  deny: [203.0.113.77/32]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: host-bits, namespace: shop, generation: 1 }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: broken }]
+  deny: [10.1.2.3/8]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: host-bits-allow, namespace: shop, generation: 1 }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: beneath }]
+  allow: [10.1.2.3/8]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: on-its-rule, namespace: shop, generation: 1 }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: beneath, sectionName: only }]
+  allow: [192.0.2.0/24]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: no-room, namespace: shop, generation: 1 }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: TCPRoute, name: db }]
+  allow: [10.0.0.0/8]
+status:
+  ancestors:
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-0 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-1 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-2 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-3 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-4 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-5 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-6 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-7 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-8 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-9 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-10 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-11 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-12 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-13 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-14 }
+      controllerName: example.com/another
+      conditions: []
+    - ancestorRef: { group: gateway.networking.k8s.io, kind: Gateway, namespace: other, name: gateway-15 }
+      controllerName: example.com/another
+      conditions: []
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: says-nothing, namespace: shop, generation: 1 }
+spec:
+  targetRefs: [{ group: networking.k8s.io, kind: Ingress, name: web }]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: on-a-rule-not-there, namespace: shop, generation: 1 }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: shared, sectionName: gone }]
+  allow: [192.0.2.0/24]
+---
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: on-a-route-not-there, namespace: shop, generation: 1 }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: UDPRoute, name: gone }]
+  allow: [192.0.2.0/24]

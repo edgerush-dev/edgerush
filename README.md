@@ -45,6 +45,7 @@ change takes over without dropping a request.
 - **Authentication**, a rule at a time: JSON Web Tokens, API keys, users by basic
   authentication, the name in a verified client certificate, and an external authorization
   service, asked over HTTP or by Envoy's `ext_authz` over gRPC.
+- **Clients allowed or denied by address**, a rule or a TCP, TLS or UDP route at a time.
 - **Upstreams:** pooled connections; power-of-two-choices or round-robin, with slow start,
   or consistent hashing; a client kept on one endpoint by a cookie; HTTP, gRPC and TCP
   health checks; endpoints that cannot be connected to set aside; timeouts for the request
@@ -105,6 +106,8 @@ change takes over without dropping a request.
     Ingress;
   - `AuthPolicy`: the authentication above, on a Gateway, a route, a rule or an Ingress;
   - `RoutePolicy`: compression;
+  - `AccessPolicy`: the clients allowed and denied by address, on a Gateway, a listener, a
+    route of any kind, a rule or an Ingress;
   - `TrafficPolicy`: a Service's session persistence, consistent hashing, slow start of new
     pods, health checks of each pod, or cap on its requests in flight, with a queue where one
     is asked for; and a PROXY protocol header to its pods behind TCP and TLS routes.

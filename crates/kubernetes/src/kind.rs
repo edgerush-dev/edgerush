@@ -18,6 +18,7 @@ use edgerush_gateway_api::reference_grant::ReferenceGrant;
 use edgerush_gateway_api::tcp_route::TCPRoute;
 use edgerush_gateway_api::tls_route::TLSRoute;
 use edgerush_gateway_api::udp_route::UDPRoute;
+use edgerush_planes::access_policy::AccessPolicy;
 use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::control_plane::ControlPlane;
 use edgerush_planes::credentials;
@@ -249,6 +250,10 @@ impl Kind for AuthPolicy {
 }
 
 impl Kind for RoutePolicy {
+    const NAMESPACED: bool = true;
+}
+
+impl Kind for AccessPolicy {
     const NAMESPACED: bool = true;
 }
 

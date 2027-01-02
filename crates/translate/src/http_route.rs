@@ -7,6 +7,7 @@
 //! matches, one whose matches cannot be built left out; and every host a claim of one API
 //! takes from a claim of the other.
 
+use crate::access_policy::AccessPolicies;
 use crate::auth::Auth;
 use crate::backend_tls::Policies;
 use crate::cluster::Indexed;
@@ -740,6 +741,7 @@ pub(crate) fn translated(
     rate_limits: &RateLimits,
     auth: &Auth,
     route_policies: &RoutePolicies,
+    access: &AccessPolicies,
     refused: impl Fn(&Rule, &Named) -> Option<String>,
 ) -> Translated {
     let mut translated = Translated::default();
@@ -907,6 +909,7 @@ pub(crate) fn translated(
             rate_limits,
             auth,
             route_policies,
+            access,
         );
     }
     translated
@@ -933,6 +936,10 @@ pub(crate) fn attachment_name(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a route's rules and each kind of policy they are under"
+)]
 pub(crate) fn config_routes(
     kind: &str,
     outcome: &RouteOutcome,
@@ -941,6 +948,7 @@ pub(crate) fn config_routes(
     rate_limits: &RateLimits,
     auth: &Auth,
     route_policies: &RoutePolicies,
+    access: &AccessPolicies,
 ) -> Vec<Route> {
     let mut routes: Vec<Route> = Vec::new();
     for parent in &outcome.parents {
@@ -991,6 +999,7 @@ pub(crate) fn config_routes(
                             } else {
                                 std::slice::from_ref(&listener.port)
                             };
+                        rule.access = access.of_rule(&place);
                         rule.auth = auth.of_rule(&place, unvalidated);
                         if rule.forward.is_some() {
                             rate_limits.forwards(&outcome.route);

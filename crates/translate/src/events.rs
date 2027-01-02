@@ -1,6 +1,6 @@
 //! What a translation says of the objects with no status to say it in, which the control
 //! plane writes as Events on them ([04 §6](../../../docs/04-control-plane.md)): everything
-//! it says of an Ingress, whose status holds addresses alone; and a RateLimitPolicy, an AuthPolicy or a RoutePolicy none of
+//! it says of an Ingress, whose status holds addresses alone; and a RateLimitPolicy, an AuthPolicy, a RoutePolicy or an AccessPolicy none of
 //! whose targets is there, which has no ancestor to be written under. An object with conditions of the
 //! control plane's has them say it, and is told nothing here.
 
@@ -70,7 +70,8 @@ impl Translation {
 }
 
 /// Whether `finding` is told: of an Ingress or a Service, or a RateLimitPolicy's, an
-/// AuthPolicy's, a RoutePolicy's or a TrafficPolicy's of none of its targets there.
+/// AuthPolicy's, a RoutePolicy's, an AccessPolicy's or a TrafficPolicy's of none of its targets
+/// there.
 fn told_of(finding: &Finding) -> bool {
     matches!(finding.object.kind, "Ingress" | "Service")
         || matches!(
@@ -78,6 +79,7 @@ fn told_of(finding: &Finding) -> bool {
             Problem::LimitTargetsNoneThere
                 | Problem::AuthTargetsNoneThere
                 | Problem::RouteTargetsNoneThere
+                | Problem::AccessTargetsNoneThere
                 | Problem::TrafficTargetsNoneThere
         )
 }
@@ -173,6 +175,10 @@ impl Problem {
             Self::RouteConflicted { .. } => "RouteConflicted",
             Self::RouteNotForwarding(_) => "RouteNotForwarding",
             Self::RoutePolicyUnserved(_) => "RoutePolicyUnserved",
+            Self::AccessTargetNotFound { .. } => "AccessTargetNotFound",
+            Self::AccessTargetsNoneThere => "AccessTargetsNoneThere",
+            Self::AccessConflicted { .. } => "AccessConflicted",
+            Self::AccessPolicyFailing(_) => "AccessPolicyFailing",
             Self::TrafficTargetNotFound { .. } => "TrafficTargetNotFound",
             Self::TrafficTargetsNoneThere => "TrafficTargetsNoneThere",
             Self::TrafficConflicted { .. } => "TrafficConflicted",

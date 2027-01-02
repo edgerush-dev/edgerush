@@ -21,6 +21,7 @@ use edgerush_gateway_api::tcp_route::TCPRoute;
 use edgerush_gateway_api::tls_route::TLSRoute;
 use edgerush_gateway_api::udp_route::UDPRoute;
 use edgerush_kubernetes::{ApiError, ApiServer, Kind, Retry, lease};
+use edgerush_planes::access_policy::AccessPolicy;
 use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::data_plane::DataPlane;
 use edgerush_planes::objects::SERVICE_MANAGED_BY;
@@ -209,6 +210,7 @@ impl Wanted {
                 "RateLimitPolicy" => self.replace_as::<RateLimitPolicy>(api, status).await,
                 "AuthPolicy" => self.replace_as::<AuthPolicy>(api, status).await,
                 "RoutePolicy" => self.replace_as::<RoutePolicy>(api, status).await,
+                "AccessPolicy" => self.replace_as::<AccessPolicy>(api, status).await,
                 "TrafficPolicy" => self.replace_as::<TrafficPolicy>(api, status).await,
                 _ => self.replace_as::<BackendTLSPolicy>(api, status).await,
             },

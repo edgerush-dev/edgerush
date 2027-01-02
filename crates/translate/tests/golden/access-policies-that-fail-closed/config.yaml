@@ -1,0 +1,130 @@
+listeners:
+  port-5432:
+    address: 0.0.0.0:5432
+    protocol: tcp
+    proxy_protocol: "off"
+  port-80:
+    address: 0.0.0.0:80
+    protocol: http
+    forwarding:
+      trusted_proxies: []
+      trusted_only_headers:
+      - Forwarded
+      - X-Real-IP
+      - X-Forwarded-*
+    request_id: generate
+    proxy_protocol: "off"
+routes:
+- name: httproute/shop/beneath/http
+  listeners:
+  - port-80
+  hostnames:
+  - name: beneath.example.com
+    falls_through: false
+  rules:
+  - matches:
+    - path:
+        prefix: /
+      headers: []
+      query: []
+    filters: []
+    forward:
+      backends:
+      - upstream: shop/web/http
+        weight: 1
+    rate_limits: []
+    access:
+      allow: shop/on-its-rule/allow
+  rate_limits: []
+- name: httproute/shop/broken/http
+  listeners:
+  - port-80
+  hostnames:
+  - name: broken.example.com
+    falls_through: false
+  rules:
+  - matches:
+    - path:
+        prefix: /
+      headers: []
+      query: []
+    filters: []
+    forward:
+      backends:
+      - upstream: shop/web/http
+        weight: 1
+    rate_limits: []
+    access:
+      invalid: "AccessPolicy shop/host-bits: deny: `10.1.2.3/8` has bits set past its prefix; the range is `10.0.0.0/8`"
+  rate_limits: []
+- name: httproute/shop/shared/http
+  listeners:
+  - port-80
+  hostnames:
+  - name: shared.example.com
+    falls_through: false
+  rules:
+  - matches:
+    - path:
+        prefix: /
+      headers: []
+      query: []
+    filters: []
+    forward:
+      backends:
+      - upstream: shop/web/http
+        weight: 1
+    rate_limits: []
+    access:
+      allow: shop/older/allow
+      deny:
+      - shop/older/deny
+      - shop/younger/deny
+  rate_limits: []
+- name: ingress/shop/web/ingress.example.com
+  listeners:
+  - port-80
+  hostnames:
+  - name: ingress.example.com
+    falls_through: false
+  rules:
+  - matches:
+    - path:
+        prefix: /
+      headers: []
+      query: []
+    filters: []
+    forward:
+      backends:
+      - upstream: shop/web/http
+        weight: 1
+    rate_limits: []
+    access:
+      invalid: "AccessPolicy shop/says-nothing: it states neither allow nor deny"
+  rate_limits: []
+tcp_routes:
+- name: tcproute/shop/db/db
+  listeners:
+  - port-5432
+  backends:
+  - upstream: shop/web/http
+    weight: 1
+  access:
+    invalid: "AccessPolicy shop/no-room: its status holds 16 ancestors already, none of them Gateway edge/web, so it cannot be implemented there"
+tls_routes: []
+udp_routes: []
+upstreams:
+  shop/web/http:
+    endpoints:
+      kubernetes: web.shop.svc.cluster.local:http
+    protocol: http1
+    load_balancer: p2c
+address_lists:
+  shop/older/allow:
+  - 203.0.113.0/24
+  shop/older/deny:
+  - 203.0.113.66/32
+  shop/on-its-rule/allow:
+  - 192.0.2.0/24
+  shop/younger/deny:
+  - 203.0.113.77/32

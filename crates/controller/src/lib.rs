@@ -37,6 +37,7 @@ use edgerush_gateway_api::udp_route::UDPRoute;
 use edgerush_kubernetes::{
     ApiError, ApiServer, Failure, Kind, Listed, Retry, Scope, follow, lease,
 };
+use edgerush_planes::access_policy::AccessPolicy;
 use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::data_plane::DataPlane;
 use edgerush_planes::filter::Filter;
@@ -46,9 +47,9 @@ use edgerush_planes::rate_limit_policy::RateLimitPolicy;
 use edgerush_planes::route_policy::RoutePolicy;
 use edgerush_planes::traffic_policy::TrafficPolicy;
 use edgerush_translate::{
-    AcceptedPolicy, AuthPolicyStatus, Cluster, GATEWAY_CONTROLLER, GatewayStatus,
-    LimitPolicyStatus, Object, OnNoRoute, Plane, PolicyStatus, Problem, RoutePolicyStatus,
-    RouteStatus, Told, TrafficPolicyStatus, Translation, translate_from,
+    AcceptedPolicy, AccessPolicyStatus, AuthPolicyStatus, Cluster, GATEWAY_CONTROLLER,
+    GatewayStatus, LimitPolicyStatus, Object, OnNoRoute, Plane, PolicyStatus, Problem,
+    RoutePolicyStatus, RouteStatus, Told, TrafficPolicyStatus, Translation, translate_from,
 };
 use gateway_status::Programmed;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service};
@@ -568,6 +569,9 @@ struct Serving {
     /// What the config handed on says each RoutePolicy's status is to say of the ancestors
     /// it reaches here.
     handed_route_policies: Option<Vec<RoutePolicyStatus>>,
+    /// What the config handed on says each AccessPolicy's status is to say of the ancestors
+    /// it reaches here.
+    handed_access_policies: Option<Vec<AccessPolicyStatus>>,
     /// What the config handed on says each TrafficPolicy's status is to say of the ancestors
     /// that send its targets requests.
     handed_traffic_policies: Option<Vec<TrafficPolicyStatus>>,
@@ -644,6 +648,7 @@ impl Serving {
             handed_limits: None,
             handed_auth: None,
             handed_route_policies: None,
+            handed_access_policies: None,
             handed_traffic_policies: None,
             handed_on_no_route: Vec::new(),
             handed_untraced: None,
@@ -879,6 +884,7 @@ async fn serve(
         rate_limit_policies: start.follows(&with_gateway_namespaces(&parts, &shape.gateways)),
         auth_policies: start.follows(&with_gateway_namespaces(&parts, &shape.gateways)),
         route_policies: start.follows(&with_gateway_namespaces(&parts, &shape.gateways)),
+        access_policies: start.follows(&with_gateway_namespaces(&parts, &shape.gateways)),
         traffic_policies: start.follows(&parts),
         filters: start.follows(&parts),
         own_services: start.follows(&shape.services),
@@ -1134,6 +1140,8 @@ async fn serve(
                     served.handed_limits = Some(translation.limit_policy_statuses.clone());
                     served.handed_auth = Some(translation.auth_policy_statuses.clone());
                     served.handed_route_policies = Some(translation.route_policy_statuses.clone());
+                    served.handed_access_policies =
+                        Some(translation.access_policy_statuses.clone());
                     served.handed_traffic_policies =
                         Some(translation.traffic_policy_statuses.clone());
                     served
@@ -1234,8 +1242,9 @@ async fn serve(
                     .gateway_api
                     .want_shared(&handed, own.as_ref(), &mut to_write);
             }
-            // Each RateLimitPolicy's, AuthPolicy's, RoutePolicy's and TrafficPolicy's, once
-            // for every data plane, whether or not the Gateway API is followed: an Ingress
+            // Each RateLimitPolicy's, AuthPolicy's, RoutePolicy's, AccessPolicy's and
+            // TrafficPolicy's, once for every data plane, whether or not the Gateway API is
+            // followed: an Ingress
             // is an ancestor too, and an IngressClass (04 §6).
             want_policies(
                 &followed,
@@ -1259,6 +1268,14 @@ async fn serve(
                 "RoutePolicy",
                 &objects(&followed.route_policies),
                 &gateway_status::ROUTE_ANCESTOR_TYPES,
+                &mut to_write,
+            );
+            want_policies(
+                &followed,
+                &serving,
+                "AccessPolicy",
+                &objects(&followed.access_policies),
+                &gateway_status::ACCESS_ANCESTOR_TYPES,
                 &mut to_write,
             );
             want_policies(
@@ -1592,6 +1609,27 @@ impl AncestorPolicy for RoutePolicy {
 
     fn handed(served: &Serving) -> Option<Vec<Reaching<'_>>> {
         let handed = served.handed_route_policies.as_ref()?;
+        Some(
+            handed
+                .iter()
+                .map(|status| Reaching {
+                    policy: &status.policy,
+                    generation: status.generation,
+                    ancestors: &status.ancestors,
+                    conditions: &status.conditions,
+                })
+                .collect(),
+        )
+    }
+}
+
+impl AncestorPolicy for AccessPolicy {
+    fn live(&self) -> Option<BackendTLSPolicyStatus> {
+        self.status.as_ref().map(gateway_status::access_as_tls)
+    }
+
+    fn handed(served: &Serving) -> Option<Vec<Reaching<'_>>> {
+        let handed = served.handed_access_policies.as_ref()?;
         Some(
             handed
                 .iter()
@@ -2492,6 +2530,8 @@ struct Followed {
     auth_policies: Vec<Follow<AuthPolicy>>,
     /// RoutePolicies, likewise.
     route_policies: Vec<Follow<RoutePolicy>>,
+    /// AccessPolicies, likewise.
+    access_policies: Vec<Follow<AccessPolicy>>,
     /// TrafficPolicies, where Services are, which are all they target.
     traffic_policies: Vec<Follow<TrafficPolicy>>,
     /// Filters, where routes are, which name those of their own namespace alone.
@@ -2537,6 +2577,7 @@ impl Followed {
                 .chain(unlisted(&self.rate_limit_policies))
                 .chain(unlisted(&self.auth_policies))
                 .chain(unlisted(&self.route_policies))
+                .chain(unlisted(&self.access_policies))
                 .chain(unlisted(&self.traffic_policies))
                 .chain(unlisted(&self.filters))
                 .chain(unlisted(&self.platform_defaults))
@@ -2558,6 +2599,7 @@ impl Followed {
         rescope(&mut self.rate_limit_policies, &secrets, start);
         rescope(&mut self.auth_policies, &secrets, start);
         rescope(&mut self.route_policies, &secrets, start);
+        rescope(&mut self.access_policies, &secrets, start);
         rescope(&mut self.own_services, &next.services, start);
         rescope(&mut self.ready, &next.own_services, start);
         self.gateway_api.reshape(&next.gateways, &self.parts, start);
@@ -2645,7 +2687,8 @@ impl Followed {
     }
 
     /// The uid of `object`, an Ingress, a Service, a RateLimitPolicy, an AuthPolicy, a
-    /// RoutePolicy or a TrafficPolicy followed; none for one not followed, or of another kind.
+    /// RoutePolicy, an AccessPolicy or a TrafficPolicy followed; none for one not followed, or
+    /// of another kind.
     fn uid(&self, object: &Object) -> Option<String> {
         match object.kind {
             "Ingress" => uid_in(&self.ingresses, object),
@@ -2653,6 +2696,7 @@ impl Followed {
             "RateLimitPolicy" => uid_in(&self.rate_limit_policies, object),
             "AuthPolicy" => uid_in(&self.auth_policies, object),
             "RoutePolicy" => uid_in(&self.route_policies, object),
+            "AccessPolicy" => uid_in(&self.access_policies, object),
             "TrafficPolicy" => uid_in(&self.traffic_policies, object),
             _ => None,
         }
@@ -2685,6 +2729,7 @@ impl Followed {
             rate_limit_policies: objects(&self.rate_limit_policies),
             auth_policies: objects(&self.auth_policies),
             route_policies: objects(&self.route_policies),
+            access_policies: objects(&self.access_policies),
             traffic_policies: objects(&self.traffic_policies),
             filters: objects(&self.filters),
             fetched: BTreeMap::new(),
@@ -2754,6 +2799,7 @@ impl Followed {
         rescope(&mut self.rate_limit_policies, &secrets, start);
         rescope(&mut self.auth_policies, &secrets, start);
         rescope(&mut self.route_policies, &secrets, start);
+        rescope(&mut self.access_policies, &secrets, start);
         self.gateway_api.rescope(&parts, start);
         self.parts = parts;
         self.scoped = true;
@@ -2813,6 +2859,7 @@ impl Followed {
         parts_of(&mut self.rate_limit_policies, &mut parts);
         parts_of(&mut self.auth_policies, &mut parts);
         parts_of(&mut self.route_policies, &mut parts);
+        parts_of(&mut self.access_policies, &mut parts);
         parts_of(&mut self.traffic_policies, &mut parts);
         parts_of(&mut self.filters, &mut parts);
         self.gateway_api.parts(&mut parts);

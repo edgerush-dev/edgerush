@@ -1,0 +1,8 @@
+AccessPolicy shop/host-bits: what it applies to lets no client through: deny: `10.1.2.3/8` has bits set past its prefix; the range is `10.0.0.0/8`
+AccessPolicy shop/host-bits-allow: what it applies to lets no client through: allow: `10.1.2.3/8` has bits set past its prefix; the range is `10.0.0.0/8`
+AccessPolicy shop/no-room: what it applies to lets no client through: its status holds 16 ancestors already, none of them Gateway edge/web, so it cannot be implemented there
+AccessPolicy shop/on-a-route-not-there: applies nothing to UDPRoute shop/gone: it is not there
+AccessPolicy shop/on-a-route-not-there: none of its targets is there, so it applies nothing and has no status
+AccessPolicy shop/on-a-rule-not-there: applies nothing to HTTPRoute shop/shared section gone: it has no rule `gone`
+AccessPolicy shop/says-nothing: what it applies to lets no client through: it states neither allow nor deny
+AccessPolicy shop/younger: its allow applies nothing to HTTPRoute shop/shared: AccessPolicy shop/older states it there, and is older

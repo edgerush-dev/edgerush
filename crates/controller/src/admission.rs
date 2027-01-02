@@ -8,14 +8,15 @@
 //! DataPlane, and refused only where its limits do not compile; an AuthPolicy alike, but
 //! for what the platform's PlatformDefaults allows of the key sets fetched, and refused
 //! only where an issuer of it cannot be served or may not be fetched from where it says; and
-//! a RoutePolicy, a TrafficPolicy or a Filter, where the data plane would refuse a setting of
-//! it. So
-//! nothing is said of what hangs on other objects, and nothing answered names one: anyone who
-//! can reach the webhook can send it a review, not only the API server. For the same reason
-//! what is read is untrusted. A review that is not one is an error, which the listener answers
-//! as a bad request; the API server, for its part, then admits the object as it would through
-//! an outage. An error never repeats what it was sent.
+//! a RoutePolicy, an AccessPolicy, a TrafficPolicy or a Filter, where the data plane would
+//! refuse a setting of it. So nothing is said of what hangs on other objects, and nothing
+//! answered names one: anyone who can reach the webhook can send it a review, not only the
+//! API server. For the same reason what is read is untrusted. A review that is not one is
+//! an error, which the listener answers as a bad request; the API server, for its part,
+//! then admits the object as it would through an outage. An error never repeats what it
+//! was sent.
 
+use edgerush_planes::access_policy::AccessPolicy;
 use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::filter::Filter;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
@@ -23,8 +24,8 @@ use edgerush_planes::route_policy::RoutePolicy;
 use edgerush_planes::traffic_policy::TrafficPolicy;
 use edgerush_translate::key_fetch::KeyFetch;
 use edgerush_translate::{
-    Cluster, Plane, auth_policy_refused_alone, filter_refused_alone, policy_refused_alone,
-    route_policy_refused_alone, traffic_policy_refused_alone, translate,
+    Cluster, Plane, access_policy_refused_alone, auth_policy_refused_alone, filter_refused_alone,
+    policy_refused_alone, route_policy_refused_alone, traffic_policy_refused_alone, translate,
 };
 use k8s_openapi::Resource;
 use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
@@ -56,6 +57,8 @@ pub enum Asked {
     AuthPolicy(Box<AuthPolicy>),
     /// A RoutePolicy, as it is to be made or changed to.
     RoutePolicy(Box<RoutePolicy>),
+    /// An AccessPolicy, as it is to be made or changed to.
+    AccessPolicy(Box<AccessPolicy>),
     /// A TrafficPolicy, as it is to be made or changed to.
     TrafficPolicy(Box<TrafficPolicy>),
     /// A Filter, as it is to be made or changed to.
@@ -126,7 +129,8 @@ impl GroupVersionKind {
 /// # Errors
 ///
 /// If it is not an `admission.k8s.io/v1` review with a request, or the Ingress,
-/// RateLimitPolicy, AuthPolicy, RoutePolicy, TrafficPolicy or Filter it asks about is not one.
+/// RateLimitPolicy, AuthPolicy, RoutePolicy, AccessPolicy, TrafficPolicy or Filter it asks
+/// about is not one.
 pub fn read(body: &[u8]) -> Result<Review, ReviewError> {
     let received: Received = serde_json::from_slice(body)?;
     if received.api_version != API_VERSION || received.kind != KIND {
@@ -145,6 +149,9 @@ pub fn read(body: &[u8]) -> Result<Review, ReviewError> {
         }
         Some(object) if request.kind.is::<RoutePolicy>() => {
             Asked::RoutePolicy(Box::new(serde_json::from_value(object)?))
+        }
+        Some(object) if request.kind.is::<AccessPolicy>() => {
+            Asked::AccessPolicy(Box::new(serde_json::from_value(object)?))
         }
         Some(object) if request.kind.is::<TrafficPolicy>() => {
             Asked::TrafficPolicy(Box::new(serde_json::from_value(object)?))
@@ -209,6 +216,13 @@ pub fn judge_auth_policy(policy: &AuthPolicy, platform: &KeyFetch) -> Option<Str
 #[must_use]
 pub fn judge_route_policy(policy: &RoutePolicy) -> Option<String> {
     route_policy_refused_alone(&policy.spec)
+}
+
+/// Why `policy` is refused, if it is: alone, a setting of it is one the data plane would
+/// refuse. Its targets, and which policy holds each, are for its status to say.
+#[must_use]
+pub fn judge_access_policy(policy: &AccessPolicy) -> Option<String> {
+    access_policy_refused_alone(&policy.spec)
 }
 
 /// Why `policy` is refused, if it is: alone, a setting of it is one the data plane would
@@ -465,6 +479,36 @@ mod tests {
         assert_eq!(
             of(json!({ "contentTypes": ["text/html", "text/html"] })).as_deref(),
             Some("compression content type `text/html` is listed twice")
+        );
+    }
+
+    /// An AccessPolicy is read, and admitted whatever of its targets is there; and refused,
+    /// with why, where the data plane would refuse a list of it.
+    #[test]
+    fn an_access_policy_is_refused_only_for_what_the_data_plane_would_refuse() {
+        let kind = json!({ "group": "gateway.edgerush.dev", "version": "v1alpha1", "kind": "AccessPolicy" });
+        let of = |allow: Value| {
+            let policy = json!({
+                "apiVersion": "gateway.edgerush.dev/v1alpha1",
+                "kind": "AccessPolicy",
+                "metadata": { "name": "office", "namespace": "shop" },
+                "spec": {
+                    "targetRefs": [{
+                        "group": "gateway.networking.k8s.io", "kind": "TCPRoute", "name": "db"
+                    }],
+                    "allow": allow
+                }
+            });
+            let review = read(&bytes(&review_of(kind.clone(), policy))).unwrap();
+            let Asked::AccessPolicy(policy) = review.asked else {
+                panic!("not read as an AccessPolicy: {:?}", review.asked);
+            };
+            judge_access_policy(&policy)
+        };
+        assert_eq!(of(json!(["203.0.113.0/24", "2001:db8::/32"])), None);
+        assert_eq!(
+            of(json!(["10.1.2.3/8"])).as_deref(),
+            Some("allow: `10.1.2.3/8` has bits set past its prefix; the range is `10.0.0.0/8`")
         );
     }
 

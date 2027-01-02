@@ -135,7 +135,12 @@ fn only_the_control_plane_cluster_role_reads_cluster_scoped_kinds() {
 /// inherit, which is how tools find them.
 #[test]
 fn every_policy_s_crd_says_it_is_inherited() {
-    for kind in ["ratelimitpolicies", "authpolicies", "routepolicies"] {
+    for kind in [
+        "ratelimitpolicies",
+        "authpolicies",
+        "routepolicies",
+        "accesspolicies",
+    ] {
         let crd: CustomResourceDefinition =
             serde_saphyr::from_str(&read(&format!("gateway.edgerush.dev_{kind}.yaml"))).unwrap();
         let labels = crd.metadata.labels.unwrap_or_default();
@@ -214,7 +219,12 @@ fn a_filter_is_read_where_routes_are_and_has_no_status() {
 
 #[test]
 fn the_control_plane_reads_policies_and_writes_their_status_alone() {
-    for kind in ["ratelimitpolicies", "authpolicies", "routepolicies"] {
+    for kind in [
+        "ratelimitpolicies",
+        "authpolicies",
+        "routepolicies",
+        "accesspolicies",
+    ] {
         // A policy is in its targets' namespace: the watch scope, and the control plane's own
         // namespace, where its Gateways and their ListenerSets are, which the scope need not
         // hold (04 §1). The leader writes its ancestors by read-modify-write, as a route's

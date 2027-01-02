@@ -45,7 +45,11 @@
 #     its time;
 #   - RoutePolicy `packed` compresses Ingress `packed`'s answers: 3,000 bytes of text are
 #     answered in gzip and in zstd to a client that takes each, the same bytes once
-#     decompressed, and as they are to one that takes neither, the policy accepted.
+#     decompressed, and as they are to one that takes neither, the policy accepted;
+#   - AccessPolicy `office` allows Ingress `packed` to addresses this client has none of: its
+#     requests are answered 403, the policy accepted; its allow
+#     widened to every address, they are served; and this client's address denied beside it,
+#     they are answered 403 again, and served once the policy is gone.
 #
 # Linux only (kind, docker); on Ubuntu 26.04 as the laptop is.
 set -euo pipefail
@@ -120,6 +124,7 @@ k apply --server-side -f "$install/gateway.edgerush.dev_controlplanes.yaml" \
     -f "$install/gateway.edgerush.dev_ratelimitpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_authpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_routepolicies.yaml" \
+    -f "$install/gateway.edgerush.dev_accesspolicies.yaml" \
     -f "$install/gateway.edgerush.dev_trafficpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_filters.yaml" \
     -f "$install/roles.yaml" -f "$install/admission.yaml" >/dev/null
@@ -127,6 +132,7 @@ k wait --for condition=Established --timeout=60s \
     crd/controlplanes.gateway.edgerush.dev crd/dataplanes.gateway.edgerush.dev \
     crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev \
     crd/routepolicies.gateway.edgerush.dev \
+    crd/accesspolicies.gateway.edgerush.dev \
     crd/trafficpolicies.gateway.edgerush.dev crd/filters.gateway.edgerush.dev >/dev/null
 k apply --server-side -f "$install/operator.yaml" >/dev/null
 k -n edgerush-system rollout status deploy/edgerush-operator --timeout=120s >/dev/null ||
@@ -622,3 +628,35 @@ until_true '[ "$(k -n edge get routepolicy packed -o jsonpath="{.status.ancestor
     fail "RoutePolicy packed's status does not accept it: $(k -n edge get routepolicy packed -o jsonpath='{.status}')"
 pass "answers of Ingress packed are compressed in gzip and zstd as RoutePolicy packed says, and its status accepts it"
 rm -f "$answer"
+
+echo "== clients let through by address under an AccessPolicy"
+# `office <lists>`: AccessPolicy `office` on Ingress `packed`, of these lists.
+office() {
+    k apply -f - >/dev/null <<EOF
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: office, namespace: edge }
+spec:
+  targetRefs: [{ group: networking.k8s.io, kind: Ingress, name: packed }]
+$1
+EOF
+}
+# `reached <host>`: the status this client is answered with.
+reached() { curl -s -o /dev/null -w '%{http_code}' -H "host: $1" "http://127.0.0.1:$port/hostname"; }
+[ "$(reached packed.example)" = 200 ] || fail "Ingress packed is not served before its AccessPolicy"
+office '  allow: [192.0.2.0/24]'
+until_true '[ "$(reached packed.example)" = 403 ]' 60 ||
+    fail "a client outside AccessPolicy office's allow is answered $(reached packed.example): $(k -n edge get accesspolicy office -o jsonpath='{.status}')"
+until_true '[ "$(k -n edge get accesspolicy office -o jsonpath="{.status.ancestors[0].conditions[?(@.type==\"Accepted\")].status}")" = True ]' 60 ||
+    fail "AccessPolicy office's status does not accept it: $(k -n edge get accesspolicy office -o jsonpath='{.status}')"
+office "  allow: [0.0.0.0/0, '::/0']"
+until_true '[ "$(reached packed.example)" = 200 ]' 60 ||
+    fail "a client AccessPolicy office allows is answered $(reached packed.example)"
+office "  allow: [0.0.0.0/0, '::/0']
+  deny: [0.0.0.0/0, '::/0']"
+until_true '[ "$(reached packed.example)" = 403 ]' 60 ||
+    fail "a client AccessPolicy office denies is answered $(reached packed.example)"
+k -n edge delete accesspolicy office >/dev/null
+until_true '[ "$(reached packed.example)" = 200 ]' 60 ||
+    fail "Ingress packed is answered $(reached packed.example) with its AccessPolicy gone"
+pass "clients reach Ingress packed by address, as AccessPolicy office allows and denies them, and its status accepts it"

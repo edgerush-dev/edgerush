@@ -4,10 +4,12 @@
 //! own and its listener's met, its connections sent to the backends in proportion to their
 //! weights, an invalid backend's share closed, as the spec has it.
 
+use crate::access_policy::AccessPolicies;
 use crate::backend_tls::Policies;
 use crate::cluster::Indexed;
 use crate::gateway::GatewayOutcome;
 use crate::http_route::{Reference, RouteOutcome, attachment_name, backends, claim};
+use crate::rate_limits::Place;
 use crate::{Plane, RefProblem, namespace};
 use edgerush_config::{Backend, TlsRoute, Upstream};
 use edgerush_gateway_api::tls_route::TLSRoute;
@@ -35,6 +37,7 @@ pub(crate) fn translated(
     plane: &Plane,
     cluster: &Indexed<'_>,
     policies: &Policies<'_>,
+    access: &AccessPolicies,
 ) -> Translated {
     let mut translated = Translated::default();
     let rules = &route.spec.rules;
@@ -93,7 +96,11 @@ pub(crate) fn translated(
                 listeners: served.clone(),
                 hostnames: attachment.hostnames.iter().map(|h| claim(h)).collect(),
                 backends: written.clone(),
-                access: None,
+                access: access.of_rule(&Place {
+                    attachment,
+                    route: &outcome.route,
+                    rule: None,
+                }),
             });
         }
     }

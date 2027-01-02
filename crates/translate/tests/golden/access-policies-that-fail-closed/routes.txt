@@ -1,0 +1,4 @@
+HTTPRoute shop/beneath, section http: attached to http (beneath.example.com)
+HTTPRoute shop/broken, section http: attached to http (broken.example.com)
+HTTPRoute shop/shared, section http: attached to http (shared.example.com)
+TCPRoute shop/db, section db: attached to db (*)

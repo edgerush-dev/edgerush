@@ -8,7 +8,7 @@ use crate::gateway::{GatewayOutcome, ListenerOutcome, ListenerProblem};
 use crate::http_route::{NotAttached, ParentOutcome, RouteOutcome};
 use crate::{Finding, Object, Problem, RefProblem, RefReason};
 use edgerush_config::ClientValidationMode;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// A condition, as status says it.
@@ -316,6 +316,116 @@ impl fmt::Display for RoutePolicyStatus {
         }
         f.write_str(": ")?;
         conditions(f, &self.conditions)
+    }
+}
+
+/// What an AccessPolicy's status is to say of each of its ancestors this data plane serves:
+/// its Gateway, where a target of the policy is that Gateway or a listener of it, a
+/// ListenerSet of it or one of its listeners, or a route of any kind of it or a rule of one,
+/// and each Ingress of its class the policy targets
+/// ([04 §6](../../../docs/04-control-plane.md)). One set of conditions for them all, as the
+/// policy is judged once for the data plane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessPolicyStatus {
+    /// The policy.
+    pub policy: Object,
+    /// The generation it says of.
+    pub generation: i64,
+    /// Its ancestors: the Gateway, or Ingresses.
+    pub ancestors: Vec<Object>,
+    /// Its conditions: `Accepted`, naming the Ingresses a Gateway's policy covers, and
+    /// `Overridden` where a more specific policy's `allow` is in place of its own.
+    pub conditions: Vec<Condition>,
+}
+
+impl fmt::Display for AccessPolicyStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}, generation {}, of ", self.policy, self.generation)?;
+        for (n, ancestor) in self.ancestors.iter().enumerate() {
+            if n > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{ancestor}")?;
+        }
+        f.write_str(": ")?;
+        conditions(f, &self.conditions)
+    }
+}
+
+/// An object of the Gateway API: its kind, namespace and name.
+type OfKind<'a> = (&'a str, &'a str, &'a str);
+
+/// The policies of one kind that hold each object of the Gateway API, each by its place
+/// among them, oldest first, with the section of the object it names.
+#[derive(Debug, Default)]
+pub(crate) struct Holding<'a>(BTreeMap<OfKind<'a>, Vec<(usize, Option<&'a str>)>>);
+
+impl<'a> Holding<'a> {
+    /// The policy at `at` holds `object`, or its section `section`.
+    pub(crate) fn add(&mut self, at: usize, object: OfKind<'a>, section: Option<&'a str>) {
+        let holding = self.0.entry(object).or_default();
+        holding.push((at, section));
+    }
+}
+
+/// Says on each object of the Gateway API a policy applies to that it does, as GEP-713 has
+/// it, by the condition `affected`: on the data plane's Gateway, its listeners, its
+/// ListenerSets and theirs, and on each parent of the data plane's that accepted it of each
+/// route of `routes` a policy holds, or a rule of. The policies that are `holding` each,
+/// named as `said` names them.
+pub(crate) fn mark_affected(
+    affected: &'static str,
+    holding: &Holding<'_>,
+    said: &dyn Fn(usize) -> String,
+    gateway: Option<(&Object, &mut GatewayStatus)>,
+    routes: &mut [RouteStatus],
+) {
+    // Those that hold `object`, of the sections `section` says.
+    let by = |object: &Object, section: &dyn Fn(Option<&str>) -> bool| {
+        let of = (object.kind, object.namespace.as_str(), object.name.as_str());
+        let held = holding.0.get(&of).into_iter().flatten();
+        let by: BTreeSet<usize> = held
+            .filter(|(_, named)| section(*named))
+            .map(|(at, _)| *at)
+            .collect();
+        let names: Vec<String> = by.iter().map(|&at| said(at)).collect();
+        (!names.is_empty()).then(|| {
+            Condition::new(
+                affected,
+                true,
+                "Accepted",
+                format!("affected by {}", names.join(", ")),
+            )
+        })
+    };
+    let whole = |object: &Object| by(object, &|section| section.is_none());
+    let listener = |object: &Object, name: &str| by(object, &|section| section == Some(name));
+    if let Some((object, status)) = gateway {
+        status.conditions.extend(whole(object));
+        for on in &mut status.listeners {
+            on.conditions.extend(listener(object, &on.name));
+        }
+        for set in &mut status.listener_sets {
+            set.conditions.extend(whole(&set.set));
+            for on in &mut set.listeners {
+                on.conditions.extend(listener(&set.set, &on.name));
+            }
+        }
+    }
+    for route in routes {
+        // A rule has no status of its own: a policy on one says so on its route.
+        let Some(affected) = by(&route.route, &|_| true) else {
+            continue;
+        };
+        for parent in &mut route.parents {
+            let accepted = parent
+                .conditions
+                .iter()
+                .any(|c| c.kind == "Accepted" && c.status);
+            if accepted {
+                parent.conditions.push(affected.clone());
+            }
+        }
     }
 }
 

@@ -1,0 +1,26 @@
+Gateway, generation 0: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AccessPolicyAffected=True/Accepted (affected by AccessPolicy edge/on-gateway)
+listener http: HTTPRoute, GRPCRoute, attached 3: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener admin: HTTPRoute, GRPCRoute, attached 2: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AccessPolicyAffected=True/Accepted (affected by AccessPolicy edge/on-listener)
+listener db: TCPRoute, attached 1: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener sni: TLSRoute, attached 1: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener dns: UDPRoute, attached 1: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+attached ListenerSets: 1
+ListenerSet shop/team, generation 0: Accepted=True/Accepted; gateway.edgerush.dev/AccessPolicyAffected=True/Accepted (affected by AccessPolicy shop/on-set)
+listener api: HTTPRoute, GRPCRoute, attached 1: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AccessPolicyAffected=True/Accepted (affected by AccessPolicy shop/on-set-listener)
+HTTPRoute shop/plain, generation 0, parent web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/team, generation 0, parent ListenerSet team: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/web, generation 0, parent web: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AccessPolicyAffected=True/Accepted (affected by AccessPolicy shop/on-route, AccessPolicy shop/on-rule)
+GRPCRoute shop/calls, generation 0, parent web section http: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AccessPolicyAffected=True/Accepted (affected by AccessPolicy shop/on-calls)
+TLSRoute shop/sealed, generation 0, parent web section sni: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AccessPolicyAffected=True/Accepted (affected by AccessPolicy shop/on-sealed)
+TCPRoute shop/db, generation 0, parent web section db: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AccessPolicyAffected=True/Accepted (affected by AccessPolicy shop/on-db)
+UDPRoute shop/dns, generation 0, parent web section dns: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+AccessPolicy edge/on-gateway, generation 1, of Gateway edge/web: Accepted=True/Accepted (covers Ingress shop/bare, Ingress shop/sent-to-https, Ingress shop/web too); Overridden=True/Overridden (its allow replaced by AccessPolicy shop/on-db, AccessPolicy shop/on-ingress, AccessPolicy shop/on-route, AccessPolicy shop/on-rule, AccessPolicy shop/on-set)
+AccessPolicy edge/on-listener, generation 1, of Gateway edge/web: Accepted=True/Accepted
+AccessPolicy shop/on-calls, generation 1, of Gateway edge/web: Accepted=True/Accepted
+AccessPolicy shop/on-db, generation 1, of Gateway edge/web: Accepted=True/Accepted
+AccessPolicy shop/on-ingress, generation 1, of Ingress shop/web: Accepted=True/Accepted
+AccessPolicy shop/on-route, generation 1, of Gateway edge/web: Accepted=True/Accepted; Overridden=True/Overridden (its allow replaced by AccessPolicy shop/on-rule)
+AccessPolicy shop/on-rule, generation 1, of Gateway edge/web: Accepted=True/Accepted
+AccessPolicy shop/on-sealed, generation 1, of Gateway edge/web: Accepted=True/Accepted
+AccessPolicy shop/on-set, generation 1, of Gateway edge/web: Accepted=True/Accepted
+AccessPolicy shop/on-set-listener, generation 1, of Gateway edge/web: Accepted=True/Accepted

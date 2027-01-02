@@ -5,6 +5,7 @@
 //! take answering `UNAVAILABLE` for every call it matches, one whose matches cannot be built
 //! left out.
 
+use crate::access_policy::AccessPolicies;
 use crate::auth::Auth;
 use crate::backend_tls::Policies;
 use crate::cluster::Indexed;
@@ -42,6 +43,7 @@ pub(crate) fn translated(
     rate_limits: &RateLimits,
     auth: &Auth,
     route_policies: &RoutePolicies,
+    access: &AccessPolicies,
     refused: impl Fn(&Rule, &Named) -> Option<String>,
 ) -> Translated {
     let mut translated = Translated::default();
@@ -184,6 +186,7 @@ pub(crate) fn translated(
             rate_limits,
             auth,
             route_policies,
+            access,
         );
     }
     translated

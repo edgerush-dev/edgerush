@@ -1,0 +1,14 @@
+Gateway, generation 0: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener http: HTTPRoute, GRPCRoute, attached 3: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+listener db: TCPRoute, attached 1: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs
+HTTPRoute shop/beneath, generation 0, parent web section http: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AccessPolicyAffected=True/Accepted (affected by AccessPolicy shop/host-bits-allow, AccessPolicy shop/on-its-rule)
+HTTPRoute shop/broken, generation 0, parent web section http: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AccessPolicyAffected=True/Accepted (affected by AccessPolicy shop/host-bits)
+HTTPRoute shop/shared, generation 0, parent web section http: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AccessPolicyAffected=True/Accepted (affected by AccessPolicy shop/older, AccessPolicy shop/younger)
+TCPRoute shop/db, generation 0, parent web section db: Accepted=True/Accepted; ResolvedRefs=True/ResolvedRefs; gateway.edgerush.dev/AccessPolicyAffected=True/Accepted (affected by AccessPolicy shop/no-room)
+AccessPolicy shop/host-bits, generation 1, of Gateway edge/web: Accepted=False/Invalid (what it applies to lets no client through: deny: `10.1.2.3/8` has bits set past its prefix; the range is `10.0.0.0/8`)
+AccessPolicy shop/host-bits-allow, generation 1, of Gateway edge/web: Accepted=False/Invalid (what it applies to lets no client through: allow: `10.1.2.3/8` has bits set past its prefix; the range is `10.0.0.0/8`); Overridden=True/Overridden (its allow replaced by AccessPolicy shop/on-its-rule)
+AccessPolicy shop/on-a-rule-not-there, generation 1, of Gateway edge/web: Accepted=False/TargetNotFound (applies nothing to HTTPRoute shop/shared section gone: it has no rule `gone`)
+AccessPolicy shop/on-its-rule, generation 1, of Gateway edge/web: Accepted=True/Accepted
+AccessPolicy shop/says-nothing, generation 1, of Ingress shop/web: Accepted=False/Invalid (what it applies to lets no client through: it states neither allow nor deny)
+AccessPolicy shop/older, generation 1, of Gateway edge/web: Accepted=True/Accepted
+AccessPolicy shop/younger, generation 1, of Gateway edge/web: Accepted=False/Conflicted (its allow applies nothing to HTTPRoute shop/shared: AccessPolicy shop/older states it there, and is older)

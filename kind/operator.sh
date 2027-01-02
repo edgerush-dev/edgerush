@@ -81,8 +81,8 @@
 #     a webhook of its own, one whose limits do admitted; an AuthPolicy of an issuer that
 #     cannot be served refused with why by a webhook of its own, one whose can admitted,
 #     and one whose key set is fetched from a host PlatformDefaults `default` leaves off
-#     its list refused with why, one on it admitted; a RoutePolicy and a TrafficPolicy
-#     admitted, each judged by a webhook of its own; a Filter of an origin whose port is
+#     its list refused with why, one on it admitted; a RoutePolicy, an
+#     AccessPolicy and a TrafficPolicy admitted, each judged by a webhook of its own; a Filter of an origin whose port is
 #     none, though the CRD's schema lets it by, refused with why by a webhook of its own,
 #     one of an origin admitted; the webhook turned
 #     off, the registration and the listener gone, that Ingress and that policy admitted,
@@ -185,6 +185,7 @@ k apply --server-side -f "$install/gateway.edgerush.dev_controlplanes.yaml" \
     -f "$install/gateway.edgerush.dev_ratelimitpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_authpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_routepolicies.yaml" \
+    -f "$install/gateway.edgerush.dev_accesspolicies.yaml" \
     -f "$install/gateway.edgerush.dev_trafficpolicies.yaml" \
     -f "$install/gateway.edgerush.dev_filters.yaml" \
     -f "$install/roles.yaml" -f "$install/admission.yaml" >/dev/null
@@ -192,6 +193,7 @@ k wait --for condition=Established --timeout=60s \
     crd/controlplanes.gateway.edgerush.dev crd/dataplanes.gateway.edgerush.dev \
     crd/platformdefaults.gateway.edgerush.dev crd/ratelimitpolicies.gateway.edgerush.dev crd/authpolicies.gateway.edgerush.dev \
     crd/routepolicies.gateway.edgerush.dev \
+    crd/accesspolicies.gateway.edgerush.dev \
     crd/trafficpolicies.gateway.edgerush.dev crd/filters.gateway.edgerush.dev >/dev/null
 k apply --server-side -f "$install/operator.yaml" >/dev/null
 k -n edgerush-system rollout status deploy/edgerush-operator --timeout=120s >/dev/null ||
@@ -1264,6 +1266,20 @@ spec:
 EOF
 ) || fail "a RoutePolicy was refused: $admitted"
 pass "a RoutePolicy is admitted, a webhook of its own registered"
+
+# An AccessPolicy likewise: its CRD refuses all that its webhook would.
+[ "$(k get validatingwebhookconfiguration -o jsonpath='{.items[*].webhooks[?(@.name=="hooked.accesspolicies.gateway.edgerush.dev")].rules[0].resources[0]}')" = accesspolicies ] ||
+    fail "no webhook is registered for AccessPolicies"
+admitted=$(k -n hooked apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: gateway.edgerush.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: office }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: shop }]
+  allow: [203.0.113.0/24]
+EOF
+) || fail "an AccessPolicy was refused: $admitted"
+pass "an AccessPolicy is admitted, a webhook of its own registered"
 
 # A TrafficPolicy likewise, as its CRD refuses all that its webhook would.
 [ "$(k get validatingwebhookconfiguration -o jsonpath='{.items[*].webhooks[?(@.name=="hooked.trafficpolicies.gateway.edgerush.dev")].rules[0].resources[0]}')" = trafficpolicies ] ||

@@ -19,7 +19,8 @@
 //! `status.txt`, what the
 //! status of that Gateway, each of its listeners, each route's parent of it and each
 //! BackendTLSPolicy of it as an ancestor is to say, then each RateLimitPolicy's of the
-//! ancestors it reaches, then each AuthPolicy's, each RoutePolicy's and each TrafficPolicy's,
+//! ancestors it reaches, then each AuthPolicy's, each RoutePolicy's, each
+//! AccessPolicy's and each TrafficPolicy's,
 //! a line each; and, where the case says, `accepted.txt`, the version of each RateLimitPolicy
 //! that applies, a line each. The report's last lines are the hosts a claim of one API takes
 //! from the other's, then why the data plane traces nothing though it is asked to. And `events.txt`, what the control plane tells in Events of the objects
@@ -44,6 +45,7 @@ use edgerush_gateway_api::reference_grant::ReferenceGrant;
 use edgerush_gateway_api::tcp_route::TCPRoute;
 use edgerush_gateway_api::tls_route::TLSRoute;
 use edgerush_gateway_api::udp_route::UDPRoute;
+use edgerush_planes::access_policy::AccessPolicy;
 use edgerush_planes::auth_policy::AuthPolicy;
 use edgerush_planes::filter::Filter;
 use edgerush_planes::rate_limit_policy::RateLimitPolicy;
@@ -77,6 +79,7 @@ enum Manifest {
     RateLimitPolicy(Box<RateLimitPolicy>),
     AuthPolicy(Box<AuthPolicy>),
     RoutePolicy(Box<RoutePolicy>),
+    AccessPolicy(Box<AccessPolicy>),
     TrafficPolicy(Box<TrafficPolicy>),
     Filter(Box<Filter>),
     ConfigMap(Box<ConfigMap>),
@@ -111,6 +114,7 @@ fn every_case_translates_to_its_config_and_report() {
                 Manifest::RateLimitPolicy(policy) => cluster.rate_limit_policies.push(*policy),
                 Manifest::AuthPolicy(policy) => cluster.auth_policies.push(*policy),
                 Manifest::RoutePolicy(policy) => cluster.route_policies.push(*policy),
+                Manifest::AccessPolicy(policy) => cluster.access_policies.push(*policy),
                 Manifest::TrafficPolicy(policy) => cluster.traffic_policies.push(*policy),
                 Manifest::Filter(filter) => cluster.filters.push(*filter),
                 Manifest::ConfigMap(map) => cluster.config_maps.push(*map),
@@ -320,6 +324,12 @@ fn every_case_translates_to_its_config_and_report() {
                 .chain(
                     translation
                         .route_policy_statuses
+                        .iter()
+                        .map(ToString::to_string),
+                )
+                .chain(
+                    translation
+                        .access_policy_statuses
                         .iter()
                         .map(ToString::to_string),
                 )
