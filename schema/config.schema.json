@@ -2445,7 +2445,7 @@
       ]
     },
     "RuleAccess": {
-      "description": "Which clients a rule's requests may come from, by address: the client's as the gateway\nworks it out (`forwarding`, `proxy_protocol`), which the access log says too. A client in\nany list of `deny` is refused, whatever `allow` says; with `allow`, so is one not in it.\nAsked before anything else the rule does, a redirect, CORS and `auth` among them. It says\nat least one of the two, or `invalid` alone.",
+      "description": "Which clients a rule's requests, or a TCP, TLS or UDP route's connections or datagrams,\nmay come from, by address: the client's as the gateway works it out (`forwarding`,\n`proxy_protocol`), which the access log says too. A client in any list of `deny` is\nrefused, whatever `allow` says; with `allow`, so is one not in it. Asked before anything\nelse the rule does, a redirect, CORS and `auth` among them. It says at least one of the\ntwo, or `invalid` alone.",
       "type": "object",
       "properties": {
         "allow": {
@@ -2464,7 +2464,7 @@
           "uniqueItems": true
         },
         "invalid": {
-          "description": "Nothing can pass: a policy that would say who may cannot be served, and every request\nis answered 500 (a gRPC call `UNAVAILABLE`). Why, for `explain` and `test` to show.",
+          "description": "Nothing can pass: a policy that would say who may cannot be served, and every request\nis answered 500 (a gRPC call `UNAVAILABLE`), every connection closed. Why, for `explain` and `test` to show.",
           "type": [
             "string",
             "null"
@@ -2702,6 +2702,17 @@
       "description": "A route for a `tcp` listener: every connection it takes goes to these backends, as\nGateway API's TCPRoute has it.",
       "type": "object",
       "properties": {
+        "access": {
+          "description": "Which clients its connections may come from, by address (03 §7); left out, any. One\nrefused is closed, no backend dialled.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuleAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "backends": {
           "description": "Where connections go, in proportion to the weights.",
           "type": "array",
@@ -2822,6 +2833,17 @@
       "description": "A route for a `tls` listener: the connections whose ClientHello asks for a name its\nhostnames cover, as Gateway API's TLSRoute has it in passthrough mode.",
       "type": "object",
       "properties": {
+        "access": {
+          "description": "Which clients its connections may come from, by address (03 §7); left out, any. One\nrefused is closed, no backend dialled.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuleAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "backends": {
           "description": "Where connections go, in proportion to the weights.",
           "type": "array",
@@ -2893,6 +2915,17 @@
       "description": "A route for a `udp` listener: every session it takes goes to one of these backends, as\nGateway API's UDPRoute has it.",
       "type": "object",
       "properties": {
+        "access": {
+          "description": "Which clients its datagrams may come from, by address (03 §7); left out, any. One\nrefused has each datagram dropped. An address is as the datagram says it: unlike a\nconnection's, one made up is not found out.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuleAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "backends": {
           "description": "Where sessions go, in proportion to the weights: each session's datagrams all to\none.",
           "type": "array",

@@ -2,7 +2,7 @@
 //! names are resolved to positions, and every problem is reported with its place, not only
 //! the first.
 
-use crate::access::{compile_address_lists, rule_access};
+use crate::access::{CompiledAddressLists, compile_address_lists, rule_access};
 use crate::auth::{
     Clash, CompiledAuth, CompiledMethod, ExternalProtocol, MOST_ISSUERS, compile_api_keys,
     compile_issuers, compile_users, rule_auth,
@@ -462,6 +462,21 @@ pub struct CompiledListener {
 }
 
 impl CompiledListener {
+    /// Whether a connection carried, or a datagram, is judged by its client's address on any
+    /// of its TCP, TLS and UDP routes: where none is, who the client is decides nothing.
+    #[must_use]
+    pub fn judges_clients(&self) -> bool {
+        let carried: &[L4Route] = match &self.l4 {
+            Some(L4::Tcp(route)) => std::slice::from_ref(route),
+            Some(L4::Tls(routes)) => routes.routes(),
+            None => &[],
+        };
+        carried
+            .iter()
+            .chain(&self.udp)
+            .any(|route| route.access.is_some())
+    }
+
     /// Whether its connections are told apart by their ClientHello before anything else is
     /// done with them: an `https` listener's that passes some through (17 §2 in the docs).
     /// A `tls` listener's are read for their route alone.
@@ -534,6 +549,8 @@ pub struct L4Route {
     pub name: String,
     /// Where its connections go.
     pub backends: WeightedBackends,
+    /// Which clients they may come from, if it says ([03 §7](../../../docs/03-data-plane.md)).
+    pub access: Option<crate::CompiledAccess>,
 }
 
 /// A `tls` listener's routes, by the hostnames they claim.
@@ -2303,8 +2320,20 @@ fn compiled(
     }
 
     let unplaced = unplaced_limits(config, &engine, &placed);
-    let (mut l4, sni) = l4_routes(config, &upstream_ids, &mut names, &mut errors);
-    let mut udp = udp_routes(config, &upstream_ids, &mut names, &mut errors);
+    let (mut l4, sni) = l4_routes(
+        config,
+        &upstream_ids,
+        &address_lists,
+        &mut names,
+        &mut errors,
+    );
+    let mut udp = udp_routes(
+        config,
+        &upstream_ids,
+        &address_lists,
+        &mut names,
+        &mut errors,
+    );
     http_route_upstreams(config, &mut errors);
     tls_route_probes(config, &mut errors);
     if regexes.is_full() {
@@ -2640,6 +2669,7 @@ type SniMatches<'a> = BTreeMap<&'a str, Vec<RouteMatch<usize>>>;
 fn l4_routes<'a>(
     config: &'a Config,
     upstream_ids: &BTreeMap<&str, UpstreamId>,
+    address_lists: &CompiledAddressLists<'_>,
     names: &mut HashSet<&'a str>,
     errors: &mut Vec<ConfigError>,
 ) -> (BTreeMap<&'a str, L4>, SniMatches<'a>) {
@@ -2660,6 +2690,7 @@ fn l4_routes<'a>(
                 &place,
                 errors,
             ),
+            access: rule_access(route.access.as_ref(), address_lists, &place, errors),
         };
         for listener in listeners {
             tcp.entry(listener).or_default().push(compiled.clone());
@@ -2696,6 +2727,7 @@ fn l4_routes<'a>(
                 &place,
                 errors,
             ),
+            access: rule_access(route.access.as_ref(), address_lists, &place, errors),
         };
         for listener in listeners {
             let (routes, hosts) = tls.entry(listener).or_default();
@@ -2751,6 +2783,7 @@ fn l4_routes<'a>(
 fn udp_routes<'a>(
     config: &'a Config,
     upstream_ids: &BTreeMap<&str, UpstreamId>,
+    address_lists: &CompiledAddressLists<'_>,
     names: &mut HashSet<&'a str>,
     errors: &mut Vec<ConfigError>,
 ) -> BTreeMap<&'a str, L4Route> {
@@ -2771,6 +2804,7 @@ fn udp_routes<'a>(
                 &place,
                 errors,
             ),
+            access: rule_access(route.access.as_ref(), address_lists, &place, errors),
         };
         for listener in listeners {
             udp.entry(listener).or_default().push(compiled.clone());

@@ -43,6 +43,10 @@ pub struct TcpRoute {
     /// Where connections go, in proportion to the weights.
     #[cfg_attr(feature = "schema", schemars(length(min = 1, max = crate::compile::MOST_BACKENDS)))]
     pub backends: Vec<Backend>,
+    /// Which clients its connections may come from, by address (03 §7); left out, any. One
+    /// refused is closed, no backend dialled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<crate::RuleAccess>,
 }
 
 /// A route for a `udp` listener: every session it takes goes to one of these backends, as
@@ -60,6 +64,11 @@ pub struct UdpRoute {
     /// one.
     #[cfg_attr(feature = "schema", schemars(length(min = 1, max = crate::compile::MOST_BACKENDS)))]
     pub backends: Vec<Backend>,
+    /// Which clients its datagrams may come from, by address (03 §7); left out, any. One
+    /// refused has each datagram dropped. An address is as the datagram says it: unlike a
+    /// connection's, one made up is not found out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<crate::RuleAccess>,
 }
 
 /// A route for a `tls` listener: the connections whose ClientHello asks for a name its
@@ -81,6 +90,10 @@ pub struct TlsRoute {
     /// Where connections go, in proportion to the weights.
     #[cfg_attr(feature = "schema", schemars(length(min = 1, max = crate::compile::MOST_BACKENDS)))]
     pub backends: Vec<Backend>,
+    /// Which clients its connections may come from, by address (03 §7); left out, any. One
+    /// refused is closed, no backend dialled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<crate::RuleAccess>,
 }
 
 /// A claim on hosts.

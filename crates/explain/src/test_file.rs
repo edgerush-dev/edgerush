@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_saphyr::Spanned;
 use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter};
+use std::net::IpAddr;
 
 /// A file of tests, as read.
 #[derive(Debug, Deserialize)]
@@ -54,7 +55,8 @@ pub struct UpstreamAnswer {
 pub struct Request {
     /// The listener it comes to, by name.
     pub listener: String,
-    /// The address it came from.
+    /// The address it came from: a request's always; a connection's or datagrams' where the
+    /// listener has a route that says which clients may reach it, and nowhere else.
     #[serde(default)]
     pub client: Option<String>,
     /// The HTTP version it came by: `"1.0"`, `"1.1"`, `"2"` or `"3"`.
@@ -366,10 +368,22 @@ const ANSWERS: [&str; 44] = [
 ];
 
 /// The reasons a `tcp` or `tls` connection is refused for, as the metrics name them.
-const REFUSALS: [&str; 2] = ["no_route", "no_backend"];
+const REFUSALS: [&str; 5] = [
+    "no_route",
+    "no_backend",
+    "access_denied",
+    "access_not_allowed",
+    "access_invalid",
+];
 
 /// The reasons a `udp` listener drops every datagram for, as the metrics name them.
-const DROPS: [&str; 2] = ["no_route", "invalid_backend"];
+const DROPS: [&str; 5] = [
+    "no_route",
+    "invalid_backend",
+    "access_denied",
+    "access_not_allowed",
+    "access_invalid",
+];
 
 /// What is wrong with a file of tests, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -504,10 +518,12 @@ pub enum Asking {
     Request(Box<Asked>),
     /// A connection, to a `tcp` or `tls` listener or one an `https` listener passes
     /// through, with the name its ClientHello asks for:
-    /// always `None` for `tcp`.
-    Connection(Option<String>),
-    /// Datagrams, to a `udp` listener, whose route alone decides where they go.
-    Datagrams,
+    /// always `None` for `tcp`. And its client, where the listener has a route that says
+    /// which may reach it.
+    Connection(Option<String>, Option<IpAddr>),
+    /// Datagrams, to a `udp` listener, whose route alone decides where they go; and their
+    /// client, where the route says which may reach it.
+    Datagrams(Option<IpAddr>),
 }
 
 impl TestFile {
@@ -797,7 +813,6 @@ fn asked(request: &Request, snapshot: &Snapshot) -> Result<Asking, Problem> {
         .ok_or_else(|| Problem::NoListener(request.listener.clone()))?;
     let kind = kind(listener.protocol);
     let http = [
-        ("client", request.client.is_some()),
         ("protocol", request.protocol.is_some()),
         ("method", request.method.is_some()),
         ("url", request.url.is_some()),
@@ -813,23 +828,40 @@ fn asked(request: &Request, snapshot: &Snapshot) -> Result<Asking, Problem> {
             .find(|(_, given)| *given)
             .map_or(Ok(()), |(field, _)| Err(Problem::Unwanted(field, kind)))
     };
+    // A connection's client, or a datagram's, which decides something only where a route of
+    // the listener's says which clients may reach it, and is refused where none does.
+    let client = |kind| match &request.client {
+        Some(_) if !listener.judges_clients() => Err(Problem::Unwanted("client", kind)),
+        Some(client) => {
+            let client = client.parse();
+            Ok(Some(client.map_err(|_| {
+                Invalid::Client(request.client.clone().unwrap_or_default())
+            })?))
+        }
+        None => Ok(None),
+    };
     match listener.protocol {
         Protocol::Udp => {
+            let client = client(kind)?;
             unwanted(&http)?;
             unwanted(&[("sni", request.sni.is_some())])?;
-            return Ok(Asking::Datagrams);
+            return Ok(Asking::Datagrams(client));
         }
         Protocol::Tcp => {
+            let client = client(kind)?;
             unwanted(&http)?;
             unwanted(&[("sni", request.sni.is_some())])?;
-            return Ok(Asking::Connection(None));
+            return Ok(Asking::Connection(None, client));
         }
         Protocol::Tls => {
+            let client = client(kind)?;
             unwanted(&http)?;
             return match &request.sni {
                 None => Err(Problem::Missing("sni (none for no name)", kind)),
-                Some(Sni::Word(NoName::None)) => Ok(Asking::Connection(None)),
-                Some(Sni::Name(SniName { name })) => Ok(Asking::Connection(Some(name.clone()))),
+                Some(Sni::Word(NoName::None)) => Ok(Asking::Connection(None, client)),
+                Some(Sni::Name(SniName { name })) => {
+                    Ok(Asking::Connection(Some(name.clone()), client))
+                }
             };
         }
         Protocol::Http => unwanted(&[("sni", request.sni.is_some())])?,
@@ -837,9 +869,10 @@ fn asked(request: &Request, snapshot: &Snapshot) -> Result<Asking, Problem> {
         // its port is shared, and so wants one, is otherwise the request's to check.
         Protocol::Https => {
             if let Some(sni) = passed(request, listener) {
+                let client = client(PASSED)?;
                 return match http.iter().find(|(_, given)| *given) {
                     Some((field, _)) => Err(Problem::Unwanted(field, PASSED)),
-                    None => Ok(Asking::Connection(sni)),
+                    None => Ok(Asking::Connection(sni, client)),
                 };
             }
         }
@@ -1279,11 +1312,70 @@ tls_routes:
         let asked: Vec<Option<String>> = prepared
             .iter()
             .map(|test| match &test.asked {
-                Asking::Connection(sni) => sni.clone(),
-                Asking::Request(_) | Asking::Datagrams => panic!("a connection"),
+                Asking::Connection(sni, _) => sni.clone(),
+                Asking::Request(_) | Asking::Datagrams(_) => panic!("a connection"),
             })
             .collect();
         assert_eq!(asked, [None, Some("api.example.com".to_owned()), None]);
+    }
+
+    /// A connection's client, or a datagram's, is said where a route of the listener's says
+    /// which clients may reach it, and refused where none does, as it decides nothing there;
+    /// a test run there without one is told so.
+    #[test]
+    fn a_connection_s_client_is_said_where_a_route_judges_it() {
+        let judging = CONFIG
+            .replacen(
+                "- { name: postgres, listeners: [db],",
+                "- { name: postgres, listeners: [db], access: { allow: office },",
+                1,
+            )
+            .replacen(
+                "- { name: resolvers, listeners: [dns],",
+                "- { name: resolvers, listeners: [dns], access: { deny: [office] },",
+                1,
+            )
+            + "address_lists: { office: [203.0.113.0/24] }\n";
+        let judging = Snapshot::new(serde_saphyr::from_str(&judging).unwrap()).unwrap();
+        let run = |listener: &str, client: &str, expect: &str| {
+            let request = format!("{{ listener: {listener}{client} }}");
+            let yaml = format!("tests:\n{}", test("a", &request, expect));
+            let prepared = read(yaml.as_bytes()).unwrap().prepare(&judging).unwrap();
+            crate::runner::run(&judging, &prepared[0]).map(|ran| ran.differences)
+        };
+        let taken = "{ route: postgres, forward: { backends: [{ upstream: cart, weight: 1 }] } }";
+        let passes = run("db", ", client: 203.0.113.7", taken);
+        assert_eq!(passes, Ok(Vec::new()));
+        let refused = "{ route: postgres, refused: access_not_allowed }";
+        let outside = run("db", ", client: 198.51.100.9", refused);
+        assert_eq!(outside, Ok(Vec::new()));
+        let dropped = "{ route: resolvers, dropped: access_denied }";
+        let denied = run("dns", ", client: 203.0.113.7", dropped);
+        assert_eq!(denied, Ok(Vec::new()));
+        assert_eq!(
+            run("db", "", refused),
+            Err(crate::Unexplained::NoClient("postgres".to_owned()))
+        );
+        let yaml = format!(
+            "tests:\n{}{}",
+            test("a", "{ listener: db, client: somewhere }", refused),
+            test(
+                "b",
+                "{ listener: sni, sni: none, client: 203.0.113.7 }",
+                "{ refused: no_route }"
+            )
+        );
+        let mistakes = read(yaml.as_bytes())
+            .unwrap()
+            .prepare(&judging)
+            .unwrap_err();
+        let said: Vec<String> = mistakes
+            .iter()
+            .map(|mistake| mistake.problem.to_string())
+            .collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("somewhere"), "{said:?}");
+        assert_eq!(said[1], "client does not apply to a tls listener");
     }
 
     /// A request to an `https` listener whose port listeners share says its connection's
@@ -1317,7 +1409,7 @@ tls_routes:
             .iter()
             .map(|test| match &test.asked {
                 Asking::Request(asked) => asked.sni.clone(),
-                Asking::Connection(_) | Asking::Datagrams => panic!("a request"),
+                Asking::Connection(..) | Asking::Datagrams(_) => panic!("a request"),
             })
             .collect();
         assert_eq!(said, [Some(Some("b.example.com".to_owned())), Some(None)]);
@@ -1361,7 +1453,7 @@ tls_routes:
         let prepared = read(yaml.as_bytes()).unwrap().prepare(&snapshot).unwrap();
         assert!(matches!(
             &prepared[0].asked,
-            Asking::Connection(Some(name)) if name == "api.example.net"
+            Asking::Connection(Some(name), None) if name == "api.example.net"
         ));
         assert!(matches!(&prepared[1].asked, Asking::Request(_)));
 
@@ -1431,7 +1523,10 @@ tls_routes:
             (
                 "{ listener: sni, sni: none }",
                 "{ refused: no_way }",
-                vec!["'no_way' is not a refusal the gateway gives: one of no_route, no_backend"],
+                vec![
+                    "'no_way' is not a refusal the gateway gives: one of no_route, no_backend, \
+                     access_denied, access_not_allowed, access_invalid",
+                ],
             ),
         ];
         for (request, expect, said) in cases {
@@ -1485,7 +1580,8 @@ tls_routes:
                 "{ listener: dns }",
                 "{ dropped: no_backend }",
                 vec![
-                    "'no_backend' is not a reason the gateway drops every datagram for: one of no_route, invalid_backend",
+                    "'no_backend' is not a reason the gateway drops every datagram for: one of \
+                     no_route, invalid_backend, access_denied, access_not_allowed, access_invalid",
                 ],
             ),
             (
@@ -1526,7 +1622,7 @@ tls_routes:
             )
         );
         let prepared = read(yaml.as_bytes()).unwrap().prepare(&snapshot()).unwrap();
-        assert!(matches!(prepared[0].asked, Asking::Datagrams));
+        assert!(matches!(prepared[0].asked, Asking::Datagrams(None)));
         // A request is refused nothing: its listener answers.
         assert_eq!(
             mistakes(&[test("a", REQUEST, refused)]),

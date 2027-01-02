@@ -93,6 +93,7 @@ pub(crate) fn translated(
                 listeners: served.clone(),
                 hostnames: attachment.hostnames.iter().map(|h| claim(h)).collect(),
                 backends: written.clone(),
+                access: None,
             });
         }
     }
@@ -135,6 +136,7 @@ pub(crate) fn claims(gateway: &GatewayOutcome) -> Vec<TlsRoute> {
                     weight: 1,
                     filters: Vec::new(),
                 }],
+                access: None,
             })
         })
         .collect()

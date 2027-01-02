@@ -19,7 +19,9 @@
 
 use claims::Places;
 use covering::Covering;
-use edgerush_config::{Backend, Config, Filter, PatternSizes, Route, RuleMethod, TlsRoute};
+use edgerush_config::{
+    Backend, Config, Filter, PatternSizes, Route, RuleAccess, RuleMethod, TlsRoute,
+};
 use edgerush_control_stream::json_len;
 use edgerush_translate::{
     AcceptedPolicy, Cluster, LeftOut, Object, Plane, Translation, translate_without,
@@ -313,13 +315,7 @@ fn writes(config: &Config) -> BTreeMap<Object, Writes<'_>> {
             entry
                 .shared
                 .extend(rule.cors.iter().map(|name| Shared::Cors(name)));
-            let lists = rule
-                .access
-                .iter()
-                .flat_map(|access| access.allow.iter().chain(&access.deny));
-            entry
-                .shared
-                .extend(lists.map(|name| Shared::AddressList(name)));
+            entry.shared.extend(lists(rule.access.as_ref()));
             let Some(auth) = &rule.auth else {
                 continue;
             };
@@ -344,8 +340,17 @@ fn writes(config: &Config) -> BTreeMap<Object, Writes<'_>> {
         entry
             .shared
             .extend(route.backends.iter().filter_map(upstream));
+        entry.shared.extend(lists(route.access.as_ref()));
     }
     writes
+}
+
+/// The lists of addresses `access` names.
+fn lists(access: Option<&RuleAccess>) -> impl Iterator<Item = Shared<'_>> {
+    access
+        .into_iter()
+        .flat_map(|access| access.allow.iter().chain(&access.deny))
+        .map(|name| Shared::AddressList(name))
 }
 
 /// The upstream `backend` names, if it is not invalid.

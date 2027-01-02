@@ -1714,6 +1714,8 @@ pub fn closing_in_place(route: &TlsRoute) -> TlsRoute {
             weight: 1,
             filters: Vec::new(),
         }],
+        // Every connection is closed, whoever its client.
+        access: None,
     }
 }
 

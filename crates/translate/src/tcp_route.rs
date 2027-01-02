@@ -88,6 +88,7 @@ pub(crate) fn translated(
                 name,
                 listeners: served.clone(),
                 backends: written.clone(),
+                access: None,
             });
         }
     }
@@ -131,6 +132,7 @@ pub(crate) fn claims(gateway: &GatewayOutcome, served: &[String]) -> Vec<TcpRout
                     weight: 1,
                     filters: Vec::new(),
                 }],
+                access: None,
             })
         })
         .collect()

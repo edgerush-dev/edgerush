@@ -266,6 +266,13 @@ impl SessionEnd {
 pub(crate) enum Dropped {
     /// No UDP route serves the listener.
     NoRoute,
+    /// Its client's address is in a list its route denies
+    /// ([03 §7](../../docs/03-data-plane.md)).
+    AccessDenied,
+    /// Its client's address is not in the list its route allows.
+    AccessNotAllowed,
+    /// Its route's access cannot be served, whoever its client.
+    AccessInvalid,
     /// An invalid backend's share, an upstream with no endpoint, or a route with no
     /// backend that has a share.
     InvalidBackend,
@@ -289,6 +296,9 @@ impl Dropped {
     fn name(self) -> &'static str {
         match self {
             Self::NoRoute => "no_route",
+            Self::AccessDenied => AccessRefusal::Denied.reason(),
+            Self::AccessNotAllowed => AccessRefusal::NotAllowed.reason(),
+            Self::AccessInvalid => AccessRefusal::Invalid.reason(),
             Self::InvalidBackend => "invalid_backend",
             Self::NoRoom => "no_room",
             Self::Exhausted => "exhausted",
@@ -300,8 +310,11 @@ impl Dropped {
     }
 
     /// Every one of them, for a scrape that shows a series whether it has happened or not.
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 11] = [
         Self::NoRoute,
+        Self::AccessDenied,
+        Self::AccessNotAllowed,
+        Self::AccessInvalid,
         Self::InvalidBackend,
         Self::NoRoom,
         Self::Exhausted,
@@ -310,6 +323,16 @@ impl Dropped {
         Self::SendFull,
         Self::Draining,
     ];
+}
+
+impl From<AccessRefusal> for Dropped {
+    fn from(refusal: AccessRefusal) -> Self {
+        match refusal {
+            AccessRefusal::Denied => Self::AccessDenied,
+            AccessRefusal::NotAllowed => Self::AccessNotAllowed,
+            AccessRefusal::Invalid => Self::AccessInvalid,
+        }
+    }
 }
 
 /// Why a listener stopped accepting, its next connections left in the kernel's backlog
@@ -348,6 +371,13 @@ pub(crate) enum Tunnel {
     Failed,
     /// Not routed: its ClientHello was refused, asked for no name, or for one no route has.
     Refused,
+    /// Its client's address is in a list its route denies
+    /// ([03 §7](../../docs/03-data-plane.md)).
+    AccessDenied,
+    /// Its client's address is not in the list its route allows.
+    AccessNotAllowed,
+    /// Its route's access cannot be served, whoever its client.
+    AccessInvalid,
     /// Its ClientHello did not come within the first-request deadline.
     TooSlow,
     /// Its route had no backend with an endpoint.
@@ -368,6 +398,9 @@ impl Tunnel {
             Self::Drained => "drained",
             Self::Failed => "failed",
             Self::Refused => "refused",
+            Self::AccessDenied => AccessRefusal::Denied.reason(),
+            Self::AccessNotAllowed => AccessRefusal::NotAllowed.reason(),
+            Self::AccessInvalid => AccessRefusal::Invalid.reason(),
             Self::TooSlow => "too_slow",
             Self::NoBackend => "no_backend",
             Self::ConnectFailed => "connect_failed",
@@ -376,17 +409,30 @@ impl Tunnel {
     }
 
     /// Every one of them, for a scrape that shows a series whether it has happened or not.
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 12] = [
         Self::Closed,
         Self::Idle,
         Self::Drained,
         Self::Failed,
         Self::Refused,
+        Self::AccessDenied,
+        Self::AccessNotAllowed,
+        Self::AccessInvalid,
         Self::TooSlow,
         Self::NoBackend,
         Self::ConnectFailed,
         Self::Exhausted,
     ];
+}
+
+impl From<AccessRefusal> for Tunnel {
+    fn from(refusal: AccessRefusal) -> Self {
+        match refusal {
+            AccessRefusal::Denied => Self::AccessDenied,
+            AccessRefusal::NotAllowed => Self::AccessNotAllowed,
+            AccessRefusal::Invalid => Self::AccessInvalid,
+        }
+    }
 }
 
 /// What came of the PROXY protocol header a listener with senders reads at the start of
@@ -861,9 +907,9 @@ impl Answer {
             Self::RateLimitFull => "rate_limit_full",
             Self::RateLimitTimeout => "rate_limit_timeout",
             Self::RateLimitUnavailable => "rate_limit_unavailable",
-            Self::AccessDenied => "access_denied",
-            Self::AccessNotAllowed => "access_not_allowed",
-            Self::AccessInvalid => "access_invalid",
+            Self::AccessDenied => AccessRefusal::Denied.reason(),
+            Self::AccessNotAllowed => AccessRefusal::NotAllowed.reason(),
+            Self::AccessInvalid => AccessRefusal::Invalid.reason(),
             Self::AuthMissing => "auth_missing",
             Self::AuthRepeated => "auth_repeated",
             Self::AuthMalformed => "auth_malformed",

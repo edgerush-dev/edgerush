@@ -56,6 +56,10 @@ pub enum Unexplained {
     /// A request or connection to a `udp` listener, which takes datagrams.
     #[error("listener {0} is a udp listener: it takes datagrams, not requests or connections")]
     Udp(String),
+    /// A connection or datagrams that reach a route that says which clients may reach it,
+    /// without the client.
+    #[error("route {0} says which clients may reach it: say the client's address")]
+    NoClient(String),
     /// Datagrams to a listener that is not `udp`.
     #[error("listener {0} is not a udp listener: it takes no datagrams of its own")]
     NotUdp(String),
@@ -778,7 +782,7 @@ fn passed(rule: &CompiledRule, verified: &edgerush_jwt::Verified) -> Vec<String>
 
 /// What each list a rule's access names makes of `client`, a line each, those it denies
 /// first, as the data plane looks at them; or why it cannot be served.
-fn access_said(config: &Config, access: &RuleAccess, client: IpAddr) -> Vec<String> {
+pub(crate) fn access_said(config: &Config, access: &RuleAccess, client: IpAddr) -> Vec<String> {
     if let Some(why) = &access.invalid {
         return vec![format!("cannot be served: {why}")];
     }

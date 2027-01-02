@@ -335,6 +335,16 @@ impl Listening {
                     continue;
                 }
             };
+            // Every datagram, not a session's first alone, so that a reload that refuses a
+            // client refuses it at once, however long it has kept its session from its bound
+            // (03 §7); and before a session is looked for, so that one refused takes no
+            // place of another's.
+            if let Some(access) = route.and_then(|route| route.access.as_ref())
+                && let Err(refusal) = access.check(client.peer.ip())
+            {
+                self.dropped(worker, refusal.into());
+                continue;
+            }
             let datagram = buffer.get(..len).unwrap_or_default();
             let mut sessions = self.sessions.borrow_mut();
             let opened = match route {

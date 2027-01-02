@@ -19,6 +19,7 @@ use crate::upstream::dial::{self, Receive};
 use crate::upstream::h1::blocks::Block;
 use crate::upstream::h1::exchange::ExchangeError;
 use edgerush_config::Destination;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -191,7 +192,15 @@ impl Worker {
         if let (Some(logging), Some(name)) = (&mut logging, &name) {
             logging.named(name);
         }
-        let routed = self.pass_route(connection.listener, name.as_deref(), logging.as_deref_mut());
+        let routed = self.pass_route(
+            connection.listener,
+            name.as_deref(),
+            || match &ends {
+                Some(ends) => Some(ends.client),
+                None => client.peer_addr().ok(),
+            },
+            logging.as_deref_mut(),
+        );
         // Held until the tunnel closes: it is load on its backend for as long as it is open.
         let (endpoint, idle, _counted, route) = match routed {
             Ok(routed) => routed,
@@ -338,11 +347,13 @@ impl Worker {
 
     /// The route of a connection of a `tcp` or `tls` listener, from the config in force now,
     /// and a backend's endpoint, and the listener's idle bound; the route's name and the
-    /// upstream's noted in `logging`.
+    /// upstream's noted in `logging`. `client` is asked only of a route that says which
+    /// clients may reach it, so that one of any other pays nothing for it.
     fn pass_route(
         &self,
         listener: usize,
         name: Option<&str>,
+        client: impl FnOnce() -> Option<SocketAddr>,
         logging: Option<&mut Passing>,
     ) -> Result<(Arc<ReuseIdentity>, Duration, InFlight, Rc<Drain>), Tunnel> {
         let snapshot = self.proxy.current.load();
@@ -357,6 +368,17 @@ impl Worker {
         let Some((through, route)) = route else {
             return Err(Tunnel::Refused);
         };
+        // Before a backend is picked, so that nothing of one refused reaches any (03 §7).
+        if let Some(access) = &route.access {
+            // Its socket names no peer: the connection is gone already.
+            let client = client().ok_or(Tunnel::Failed)?;
+            if let Err(refusal) = access.check(client.ip()) {
+                if let Some(logging) = logging {
+                    logging.routed(&route.name, None);
+                }
+                return Err(refusal.into());
+            }
+        }
         // An invalid backend, and one with no endpoint, refuses its share of connections,
         // as TLSRoute has it for a backend that cannot be used.
         let picked = match route.backends.pick(random()) {

@@ -60,7 +60,7 @@ upstreams: {{}}
 }
 
 /// A directory of the test's own, named for it.
-fn scratch(test: &str) -> PathBuf {
+pub(super) fn scratch(test: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()

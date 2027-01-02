@@ -4,8 +4,10 @@
 //! ([24 §3](../../../docs/24-udp-proxying.md)); or, where nothing can be carried, why every
 //! datagram is dropped, by the name the metrics give it.
 
-use crate::explained::{Snapshot, Unexplained, field};
-use edgerush_config::{Backend, CompiledListener, L4Route, Protocol};
+use crate::connected::refusal;
+use crate::explained::{Snapshot, Unexplained, access_said, field};
+use edgerush_config::{AccessRefusal, Backend, CompiledListener, L4Route, Protocol, UdpRoute};
+use std::net::IpAddr;
 
 /// What becomes of the datagrams a `udp` listener is sent.
 #[derive(Debug)]
@@ -13,26 +15,36 @@ pub struct Datagrams<'s> {
     snapshot: &'s Snapshot,
     listener: &'s CompiledListener,
     route: Option<&'s L4Route>,
+    /// The client, where the request says it.
+    client: Option<IpAddr>,
+    /// Why its route refuses the client, if it does.
+    access: Option<AccessRefusal>,
 }
 
 impl Snapshot {
-    /// Decides what becomes of the datagrams sent to `listener`, a `udp` one: its route
-    /// alone decides, whoever the client.
+    /// Decides what becomes of the datagrams sent to `listener`, a `udp` one, from
+    /// `client`: its route alone decides, whoever the client but where the route says which
+    /// may reach it.
     ///
     /// # Errors
     ///
-    /// For a listener that is not `udp`.
+    /// For a listener that is not `udp`, or a route that needs a client not said.
     pub fn explain_datagrams<'s>(
         &'s self,
         listener: &'s CompiledListener,
+        client: Option<IpAddr>,
     ) -> Result<Datagrams<'s>, Unexplained> {
         if listener.protocol != Protocol::Udp {
             return Err(Unexplained::NotUdp(listener.name.clone()));
         }
+        let route = listener.udp.as_ref();
+        let access = refusal(route, client)?;
         Ok(Datagrams {
             snapshot: self,
             listener,
-            route: listener.udp.as_ref(),
+            route,
+            client,
+            access,
         })
     }
 }
@@ -47,23 +59,26 @@ impl<'s> Datagrams<'s> {
     /// The route's backends as the config states them; none without a route.
     #[must_use]
     pub fn backends(&self) -> &'s [Backend] {
-        let Some(name) = self.route() else {
-            return &[];
-        };
-        self.snapshot
-            .config
-            .udp_routes
-            .iter()
-            .find(|route| route.name == name)
-            .map_or(&[], |route| route.backends.as_slice())
+        self.stated().map_or(&[], |route| route.backends.as_slice())
     }
 
-    /// Why every datagram is dropped, by the name the metrics give it: `no_route` for a
+    /// The route as the config states it.
+    fn stated(&self) -> Option<&'s UdpRoute> {
+        let name = self.route()?;
+        let routes = &self.snapshot.config.udp_routes;
+        routes.iter().find(|route| route.name == name)
+    }
+
+    /// Why every datagram is dropped, by the name the metrics give it: `access_denied`,
+    /// `access_not_allowed` or `access_invalid` for a client the route refuses, `no_route` for a
     /// listener no route serves, `invalid_backend` for a route with no valid backend that
     /// has a share; `None` where sessions are made, if only for the share an invalid
     /// backend drops.
     #[must_use]
     pub fn dropped(&self) -> Option<&'static str> {
+        if let Some(refusal) = self.access {
+            return Some(refusal.reason());
+        }
         match self.route {
             None => Some("no_route"),
             Some(route) if route.backends.upstreams().next().is_none() => Some("invalid_backend"),
@@ -74,7 +89,11 @@ impl<'s> Datagrams<'s> {
     /// The explanation, as text.
     #[must_use]
     pub fn text(&self) -> String {
-        let mut lines = vec![format!("{} (udp)", self.listener.name), String::new()];
+        let from = self
+            .client
+            .map(|client| format!("  from {client}"))
+            .unwrap_or_default();
+        let mut lines = vec![format!("{} (udp){from}", self.listener.name), String::new()];
         match self.route() {
             Some(route) => lines.push(format!("→ {route}  the listener's one route")),
             None => lines.push("  no route serves this listener".to_owned()),
@@ -82,6 +101,11 @@ impl<'s> Datagrams<'s> {
         lines.push(String::new());
         if let Some(route) = self.route() {
             field(&mut lines, "route", vec![route.to_owned()]);
+        }
+        let access = self.stated().and_then(|route| route.access.as_ref());
+        if let (Some(access), Some(client)) = (access, self.client) {
+            let said = access_said(&self.snapshot.config, access, client);
+            field(&mut lines, "access", said);
         }
         match self.dropped() {
             Some(reason) => field(&mut lines, "dropped", vec![reason.to_owned()]),
@@ -132,7 +156,7 @@ upstreams:
     fn explained(listener: &str) -> String {
         let snapshot = snapshot();
         let listener = snapshot.listener(listener).unwrap();
-        snapshot.explain_datagrams(listener).unwrap().text()
+        snapshot.explain_datagrams(listener, None).unwrap().text()
     }
 
     #[test]
@@ -192,7 +216,7 @@ dropped   invalid_backend
     fn what_a_test_reads_of_datagrams_is_their_route_backends_and_drop() {
         let snapshot = snapshot();
         let dns = snapshot.listener("dns").unwrap();
-        let sessions = snapshot.explain_datagrams(dns).unwrap();
+        let sessions = snapshot.explain_datagrams(dns, None).unwrap();
         assert_eq!(sessions.route(), Some("resolvers"));
         let backends: Vec<(&str, u32)> = sessions
             .backends()
@@ -207,7 +231,7 @@ dropped   invalid_backend
         assert_eq!(backends, [("dns-a", 3), ("dns-b", 1), ("dns-old", 0)]);
         assert_eq!(sessions.dropped(), None);
         let bare = snapshot.listener("bare").unwrap();
-        let none = snapshot.explain_datagrams(bare).unwrap();
+        let none = snapshot.explain_datagrams(bare, None).unwrap();
         assert_eq!((none.route(), none.dropped()), (None, Some("no_route")));
         assert!(none.backends().is_empty());
     }
@@ -217,13 +241,47 @@ dropped   invalid_backend
         let snapshot = snapshot();
         let db = snapshot.listener("db").unwrap();
         assert_eq!(
-            snapshot.explain_datagrams(db).err(),
+            snapshot.explain_datagrams(db, None).err(),
             Some(Unexplained::NotUdp("db".to_owned()))
         );
         let dns = snapshot.listener("dns").unwrap();
         assert_eq!(
-            snapshot.explain_connection(dns, None).err(),
+            snapshot.explain_connection(dns, None, None).err(),
             Some(Unexplained::Udp("dns".to_owned()))
+        );
+    }
+
+    /// A route that says which clients may reach it drops every datagram of one it does not
+    /// take, and is not explained without one.
+    #[test]
+    fn datagrams_are_dropped_by_their_clients_address() {
+        let config = CONFIG.replacen(
+            "- { name: resolvers, listeners: [dns],",
+            "- { name: resolvers, listeners: [dns], access: { allow: office },",
+            1,
+        ) + "address_lists: { office: [203.0.113.0/24] }\n";
+        let snapshot = Snapshot::new(serde_saphyr::from_str(&config).unwrap()).unwrap();
+        let dns = snapshot.listener("dns").unwrap();
+        let from = |client: &str| {
+            let client = Some(client.parse().unwrap());
+            snapshot.explain_datagrams(dns, client).unwrap()
+        };
+        assert_eq!(from("203.0.113.7").dropped(), None);
+        assert_eq!(
+            from("198.51.100.9").text(),
+            "\
+dns (udp)  from 198.51.100.9
+
+→ resolvers  the listener's one route
+
+route     resolvers
+access    allows office: 198.51.100.9 is not in it
+dropped   access_not_allowed
+"
+        );
+        assert_eq!(
+            snapshot.explain_datagrams(dns, None).err(),
+            Some(Unexplained::NoClient("resolvers".to_owned()))
         );
     }
 }

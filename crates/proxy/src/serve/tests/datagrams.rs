@@ -321,6 +321,47 @@ async fn a_listener_with_no_route_drops_every_datagram() {
         .await;
 }
 
+/// A client its route refuses by its address has every datagram dropped and is given no
+/// session, and one a reload refuses has its next dropped, though it has a session
+/// (03 §7).
+#[tokio::test]
+async fn a_client_refused_by_its_address_has_every_datagram_dropped() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let backend = echo_backend().await;
+            let config = |access: &str| {
+                let yaml = format!(
+                    "listeners: {{ dns: {{ address: \"127.0.0.1:0\", protocol: udp }} }}\n\
+                     routes: []\n\
+                     udp_routes: [{{ name: dns, listeners: [dns], access: {access}, backends: [{{ upstream: up, weight: 1 }}] }}]\n\
+                     upstreams: {{ {} }}\n\
+                     address_lists: {{ here: [127.0.0.0/8], office: [203.0.113.0/24] }}\n",
+                    udp_upstream("up", &[backend])
+                );
+                let config: Config = serde_saphyr::from_str(&yaml).unwrap();
+                compile(&config).unwrap()
+            };
+            let (front, worker) = serving_udp(config("{ allow: office }")).await;
+            let client = client_of(front).await;
+            client.send(b"one").await.unwrap();
+            client.send(b"two").await.unwrap();
+            counted(&worker, &dropped("access_not_allowed", 2)).await;
+            assert!(unanswered(&client).await);
+            counted(&worker, &accepted(0)).await;
+
+            worker.proxy().reload(config("{ allow: here }")).unwrap();
+            assert_eq!(exchange(&client, b"three").await, b"three");
+            counted(&worker, &accepted(1)).await;
+
+            worker.proxy().reload(config("{ deny: [here] }")).unwrap();
+            client.send(b"four").await.unwrap();
+            counted(&worker, &dropped("access_denied", 1)).await;
+            assert!(unanswered(&client).await);
+        })
+        .await;
+}
+
 /// An invalid backend's sessions drop their datagrams, its share of them, and count as
 /// connections as any session does (24 §4).
 #[tokio::test]

@@ -12,6 +12,7 @@ use edgerush_proxy::way_back::{self, Sharing, Way};
 use edgerush_proxy::{Decision, Rejection};
 use http::header::HeaderMap;
 use http::{StatusCode, Version};
+use std::net::IpAddr;
 
 /// What a request its rule's external service denied is answered for.
 const DENIED: &str = "auth_external_denied";
@@ -51,8 +52,10 @@ pub fn run(snapshot: &Snapshot, test: &Prepared) -> Result<Ran, Unexplained> {
             test.upstream_answer.as_ref(),
             &test.expect,
         ),
-        Asking::Connection(sni) => connection(snapshot, listener, sni.as_deref(), &test.expect),
-        Asking::Datagrams => datagrams(snapshot, listener, &test.expect),
+        Asking::Connection(sni, client) => {
+            connection(snapshot, listener, sni.as_deref(), *client, &test.expect)
+        }
+        Asking::Datagrams(client) => datagrams(snapshot, listener, *client, &test.expect),
     }
 }
 
@@ -334,9 +337,10 @@ fn connection(
     snapshot: &Snapshot,
     listener: &CompiledListener,
     sni: Option<&str>,
+    client: Option<IpAddr>,
     expect: &Expect,
 ) -> Result<Ran, Unexplained> {
-    let connected = snapshot.explain_connection(listener, sni)?;
+    let connected = snapshot.explain_connection(listener, sni, client)?;
     let mut differences = Differences::default();
     differences.differ(
         "route",
@@ -375,9 +379,10 @@ fn connection(
 fn datagrams(
     snapshot: &Snapshot,
     listener: &CompiledListener,
+    client: Option<IpAddr>,
     expect: &Expect,
 ) -> Result<Ran, Unexplained> {
-    let datagrams = snapshot.explain_datagrams(listener)?;
+    let datagrams = snapshot.explain_datagrams(listener, client)?;
     let mut differences = Differences::default();
     differences.differ(
         "route",

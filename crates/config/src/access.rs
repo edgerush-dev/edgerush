@@ -1,6 +1,6 @@
-//! Which clients a rule's requests may come from, by address
+//! Which clients a rule's requests, or a route's connections, may come from, by address
 //! ([03 §5](../../../docs/03-data-plane.md)): the lists a config states, by name, and what a
-//! rule says of them.
+//! rule or a route says of them.
 
 use crate::ConfigError;
 use crate::compile::{Object, Place, Problem};
@@ -35,11 +35,12 @@ impl AddressRanges {
     }
 }
 
-/// Which clients a rule's requests may come from, by address: the client's as the gateway
-/// works it out (`forwarding`, `proxy_protocol`), which the access log says too. A client in
-/// any list of `deny` is refused, whatever `allow` says; with `allow`, so is one not in it.
-/// Asked before anything else the rule does, a redirect, CORS and `auth` among them. It says
-/// at least one of the two, or `invalid` alone.
+/// Which clients a rule's requests, or a TCP, TLS or UDP route's connections or datagrams,
+/// may come from, by address: the client's as the gateway works it out (`forwarding`,
+/// `proxy_protocol`), which the access log says too. A client in any list of `deny` is
+/// refused, whatever `allow` says; with `allow`, so is one not in it. Asked before anything
+/// else the rule does, a redirect, CORS and `auth` among them. It says at least one of the
+/// two, or `invalid` alone.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -53,13 +54,13 @@ pub struct RuleAccess {
     #[cfg_attr(feature = "schema", schemars(extend("uniqueItems" = true)))]
     pub deny: Vec<String>,
     /// Nothing can pass: a policy that would say who may cannot be served, and every request
-    /// is answered 500 (a gRPC call `UNAVAILABLE`). Why, for `explain` and `test` to show.
+    /// is answered 500 (a gRPC call `UNAVAILABLE`), every connection closed. Why, for `explain` and `test` to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalid: Option<String>,
 }
 
 /// A rule's access, compiled: its lists shared with every other rule that names them.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum CompiledAccess {
     /// Judged by lists.
     Lists {
@@ -84,6 +85,19 @@ pub enum AccessRefusal {
     /// The rule's access cannot be served, whoever the client is.
     #[error("access cannot be served")]
     Invalid,
+}
+
+impl AccessRefusal {
+    /// What the metrics and the access log call it, whatever was refused: a request, a
+    /// connection or a datagram.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Denied => "access_denied",
+            Self::NotAllowed => "access_not_allowed",
+            Self::Invalid => "access_invalid",
+        }
+    }
 }
 
 impl CompiledAccess {
@@ -300,6 +314,59 @@ mod tests {
                 "route `a`, rules[5]: `access` names the address list `office` twice",
                 "route `a`, rules[6]: `access.invalid` stands alone, never beside `allow` or \
                  `deny`",
+            ]
+        );
+    }
+
+    /// A TCP, TLS or UDP route says which clients may reach it as a rule does, and is held
+    /// to the same; a listener judges clients where any route of its own says.
+    #[test]
+    fn a_tcp_tls_or_udp_route_says_which_clients_may_reach_it() {
+        let config = |tcp: &str, tls: &str, udp: &str| -> Config {
+            let route = |kind: &str, name: &str, listener: &str, access: &str, more: &str| {
+                let access = if access.is_empty() {
+                    String::new()
+                } else {
+                    format!("access: {access}, ")
+                };
+                format!(
+                    "{kind}: [{{ name: {name}, listeners: [{listener}], {more}{access}backends: \
+                     [{{ upstream: {name}, weight: 1 }}] }}]\n"
+                )
+            };
+            let hostnames = "hostnames: [{ name: a.example, falls_through: true }], ";
+            let yaml = format!(
+                "listeners:\n  db: {{ address: \"[::]:1\", protocol: tcp, proxy_protocol: off \
+                 }}\n  sni: {{ address: \"[::]:2\", protocol: tls, proxy_protocol: off }}\n  dns: \
+                 {{ address: \"[::]:3\", protocol: udp }}\nroutes: []\n{}{}{}upstreams:\n  tcp: \
+                 {{ load_balancer: p2c, endpoints: {{ listed: [] }} }}\n  tls: {{ load_balancer: \
+                 p2c, endpoints: {{ listed: [] }} }}\n  udp: {{ protocol: udp, load_balancer: \
+                 p2c, endpoints: {{ listed: [] }} }}\naddress_lists: {{ office: \
+                 [203.0.113.0/24] }}\n",
+                route("tcp_routes", "tcp", "db", tcp, ""),
+                route("tls_routes", "tls", "sni", tls, hostnames),
+                route("udp_routes", "udp", "dns", udp, ""),
+            );
+            serde_saphyr::from_str(&yaml).unwrap()
+        };
+        let judging = |config: &Config| -> Vec<String> {
+            let compiled = compile(config).unwrap();
+            let judging = compiled.listeners().iter().filter(|l| l.judges_clients());
+            judging.map(|listener| listener.name.clone()).collect()
+        };
+        assert_eq!(judging(&config("", "", "")), [] as [&str; 0]);
+        let office = "{ allow: office }";
+        assert_eq!(judging(&config(office, "", "")), ["db"]);
+        assert_eq!(judging(&config("", office, "")), ["sni"]);
+        assert_eq!(judging(&config("", "", office)), ["dns"]);
+        let problems = compile(&config("{}", "{ allow: gone }", "{ deny: [gone] }")).unwrap_err();
+        let said: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            said,
+            [
+                "route `tcp`: `access` says neither `allow` nor `deny`",
+                "route `tls`: there is no address list `gone`",
+                "route `udp`: there is no address list `gone`",
             ]
         );
     }

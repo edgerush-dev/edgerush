@@ -6,6 +6,7 @@ use crate::config_file::{self, Rejected};
 use edgerush_config::Protocol;
 use edgerush_explain::{Asked, Invalid, Unexplained, asked};
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 pub(crate) const USAGE: &str = "\
@@ -34,10 +35,13 @@ Request, every part of it required for an http or https listener:
                                  needed where a rule asks one
 
 Connection to a tls listener, or to an https one whose port listeners share, one of the
-two (a tcp listener's takes nothing, nor do a udp listener's datagrams; one whose name an
-https listener passes through, carried as a tls listener's, takes nothing else):
+two (a tcp listener's takes neither, nor do a udp listener's datagrams; one whose name an
+https listener passes through is carried as a tls listener's):
       --sni <NAME>               The name its ClientHello asks for
       --no-sni                   A ClientHello that asks for no name
+      --client <ADDRESS>         The IP address it came from: needed where its route says
+                                 which clients may reach it, and taken by a listener with
+                                 such a route alone, a tcp or udp one's too
 
 Options:
       --config <FILE>            The config, in YAML
@@ -195,7 +199,6 @@ fn run(options: &Options) -> Result<String, Failed> {
     };
     // What the listener's kind takes, and nothing else.
     let http = [
-        ("--client", options.client.is_some()),
         ("--protocol", options.protocol.is_some()),
         ("--method", options.method.is_some()),
         ("--url", options.url.is_some()),
@@ -221,6 +224,16 @@ fn run(options: &Options) -> Result<String, Failed> {
         (Some(_), true) => Err(Failed::SniTwice),
         (None, false) => Ok(None),
     };
+    // A connection's client, or a datagram's, which decides something only where a route of
+    // the listener's says which clients may reach it.
+    let from = |kind| match &options.client {
+        Some(_) if !listener.judges_clients() => Err(Failed::Unwanted("--client", kind)),
+        Some(client) => match client.parse::<IpAddr>() {
+            Ok(client) => Ok(Some(client)),
+            Err(_) => Err(Failed::Invalid(Invalid::Client(client.clone()))),
+        },
+        None => Ok(None),
+    };
     // Whether an https listener's port is shared, and so wants one, is the request's to
     // check.
     let mut said = None;
@@ -233,31 +246,35 @@ fn run(options: &Options) -> Result<String, Failed> {
                 && listener.carries(name.as_deref())
             {
                 let passed = "a name passed through by an https";
+                let client = from(passed)?;
                 if let Some((flag, _)) = http.iter().find(|(_, given)| *given) {
                     return Err(Failed::Unwanted(flag, passed));
                 }
                 return Ok(snapshot
-                    .explain_connection(listener, name.as_deref())?
+                    .explain_connection(listener, name.as_deref(), client)?
                     .text());
             }
         }
         Protocol::Tcp => {
+            let client = from(kind)?;
             unwanted(&http)?;
             unwanted(&sni)?;
-            return Ok(snapshot.explain_connection(listener, None)?.text());
+            return Ok(snapshot.explain_connection(listener, None, client)?.text());
         }
         Protocol::Udp => {
+            let client = from(kind)?;
             unwanted(&http)?;
             unwanted(&sni)?;
-            return Ok(snapshot.explain_datagrams(listener)?.text());
+            return Ok(snapshot.explain_datagrams(listener, client)?.text());
         }
         Protocol::Tls => {
+            let client = from(kind)?;
             unwanted(&http)?;
             let Some(name) = named()? else {
                 return Err(Failed::Required("--sni <NAME>' or '--no-sni", kind));
             };
             return Ok(snapshot
-                .explain_connection(listener, name.as_deref())?
+                .explain_connection(listener, name.as_deref(), client)?
                 .text());
         }
     }
@@ -452,6 +469,40 @@ redirect  301 to /open
 "
             ),
             "{text}"
+        );
+    }
+
+    /// A connection's client is taken where its listener's route says which clients may reach
+    /// it, and asked for there; anywhere else it is refused.
+    #[test]
+    fn a_connection_s_client_is_taken_where_its_route_judges_it() {
+        let route = "- { name: postgres, listeners: [db],";
+        assert!(CONFIG.contains(route), "{CONFIG}");
+        let judging = CONFIG.replacen(
+            route,
+            "- { name: postgres, listeners: [db], access: { allow: office },",
+            1,
+        ) + "address_lists: { office: [203.0.113.0/24] }\n";
+        let db = ["--listener", "db"];
+        let from = |config: &str, test: &str, client: &[&str]| {
+            explain_on(config, test, &[&db[..], client].concat())
+        };
+        let outside = ["--client", "198.51.100.9"];
+        let (status, text, stderr) = from(&judging, "judged", &outside);
+        assert_eq!((status, stderr.as_str()), (0, ""));
+        assert!(text.starts_with("db (tcp)  from 198.51.100.9\n"), "{text}");
+        assert!(text.ends_with("\nrefused   access_not_allowed\n"), "{text}");
+        let (status, _, stderr) = from(&judging, "judged-unsaid", &[]);
+        assert_eq!(status, 2);
+        assert!(
+            stderr.contains("route postgres says which clients may reach it"),
+            "{stderr}"
+        );
+        let (status, _, stderr) = from(CONFIG, "unjudged", &outside);
+        assert_eq!(status, 2);
+        assert!(
+            stderr.contains("'--client' does not apply to a tcp listener"),
+            "{stderr}"
         );
     }
 
