@@ -14,9 +14,11 @@
 //! before the rule's own changes to the headers. A cookie string that came in pieces, as
 //! HTTP/2 allows, is put together before anything looks at it ([`crate::cookies`]). What
 //! the upstream is told of the client — `X-Forwarded-*` and `Via` — is made before routing,
-//! so that a rule reads what the upstream will ([`crate::forwarding`]). A rule that asks who
-//! the request must be has its token checked once it is routed, before anything else the
-//! rule does ([03 §5](../../docs/03-data-plane.md)), and taken off unless the rule forwards it.
+//! so that a rule reads what the upstream will ([`crate::forwarding`]). A rule that says which
+//! clients may reach it has the client's address judged once the request is routed, before
+//! anything else the rule does ([03 §5](../../docs/03-data-plane.md)). One that asks who the
+//! request must be has its token checked after that, before the rule changes anything, and
+//! taken off unless the rule forwards it.
 
 use crate::api_key::{self, ApiKeyRefusal};
 use crate::basic::{self, BasicRefusal};
@@ -30,8 +32,9 @@ use crate::host::{HostError, bare_host};
 use crate::jwt::JwtKeys;
 use crate::persistence::Pins;
 use edgerush_config::{
-    BackendChanges, Caller, Compiled, CompiledExternal, CompiledListener, CompiledMethod,
-    CompiledRule, Destination, ExternalProtocol, Outcome, Protocol, RuleId, Step, UpstreamId,
+    AccessRefusal, BackendChanges, Caller, Compiled, CompiledExternal, CompiledListener,
+    CompiledMethod, CompiledRule, Destination, ExternalProtocol, Outcome, Protocol, RuleId, Step,
+    UpstreamId,
 };
 use edgerush_filters::compression::{self, Coding};
 use edgerush_filters::{PathModifier, Requested, Scheme, UrlRewrite};
@@ -299,6 +302,10 @@ pub enum Rejection {
     /// again on a connection of its own (RFC 9110 §15.5.20).
     #[error("misdirected: the host is another listener's than the connection's")]
     Misdirected,
+    /// Its client's address does not let it through its rule, or its rule's access cannot be
+    /// served ([03 §5](../../docs/03-data-plane.md)).
+    #[error("{0}")]
+    Access(AccessRefusal),
     /// Its token does not let it through its rule ([03 §5](../../docs/03-data-plane.md)).
     #[error("auth: {0}")]
     Auth(Refusal),
@@ -332,7 +339,8 @@ impl Rejection {
 
     /// The status to answer with: 400 for a request that cannot be read in one way only,
     /// 404 for one that no rule is for, and 500 for a rule with nowhere to send it, as
-    /// Gateway API asks. A token refused is 401, or 403 for a wrong audience alone, and 503
+    /// Gateway API asks. A client refused by its address is 403, and access that cannot be
+    /// served 500. A token refused is 401, or 403 for a wrong audience alone, and 503
     /// where its issuer's keys are not known; an API key or basic credentials refused is 401;
     /// a client certificate refused is 403; auth that cannot be served is 500.
     #[must_use]
@@ -345,6 +353,10 @@ impl Rejection {
             Self::NoBackend | Self::InvalidBackend | Self::Edits | Self::InvalidAuth => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
+            Self::Access(AccessRefusal::Denied | AccessRefusal::NotAllowed) => {
+                StatusCode::FORBIDDEN
+            }
+            Self::Access(AccessRefusal::Invalid) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Auth(Refusal::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Auth(refusal) if refusal.is_forbidden() => StatusCode::FORBIDDEN,
             Self::Certificate(_) => StatusCode::FORBIDDEN,
@@ -692,9 +704,12 @@ fn decide_with<'a, H: Head>(
     if encoded_slash && !rule.keeps_encoded_slash {
         return Err(NormaliseError::EncodedSlash.into());
     }
-    // A rule with CORS answers a browser's preflight itself (03 §5), before who the request
-    // must be, which a preflight never says, and with nothing of it sent on or counted
-    // against a limit. A rule without costs this one branch.
+    // Which clients may reach the rule at all, before anything it does for one or answers it
+    // with, a redirect to `https` and a preflight's answer among them (03 §5). A rule that
+    // takes every client costs this one branch.
+    if let Some(access) = &rule.access {
+        access.check(address).map_err(Rejection::Access)?;
+    }
     // A rule with CORS answers a browser's preflight itself (03 §5), before who the request
     // must be, which a preflight never says, and with nothing of it sent on or counted
     // against a limit; and has every other answer to its requests say of CORS what it
@@ -5592,6 +5607,128 @@ issuers:
         assert_eq!(wrong_audience, Rejection::Auth(Refusal::Audience));
         assert_eq!(wrong_audience.status(), StatusCode::FORBIDDEN);
         assert_eq!(wrong_audience.reason(), "auth_audience");
+    }
+
+    /// Rules that say which clients may reach them: `/office` and its like of the office's
+    /// addresses, each doing something else for whoever comes; `/open`, of all but one
+    /// address; and `/broken`, whose access cannot be served.
+    const GUARDED: &str = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [10.0.0.0/8], trusted_only_headers: ["X-Forwarded-*"] }, request_id: generate }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: api.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /office } }]
+        access: { allow: office, deny: [bad] }
+        forward: { backends: [{ upstream: up, weight: 1 }] }
+      - matches: [{ path: { prefix: /secure } }]
+        access: { allow: office }
+        redirect: { scheme: https, status: 301, query: keep }
+      - matches: [{ path: { prefix: /pages } }]
+        access: { allow: office }
+        cors: any
+        forward: { backends: [{ upstream: up, weight: 1 }] }
+      - matches: [{ path: { prefix: /signed } }]
+        access: { allow: office }
+        auth: { invalid: never asked }
+        forward: { backends: [{ upstream: up, weight: 1 }] }
+      - matches: [{ path: { prefix: /open } }]
+        access: { deny: [bad] }
+        forward: { backends: [{ upstream: up, weight: 1 }] }
+      - matches: [{ path: { prefix: /broken } }]
+        access: { invalid: "AccessPolicy api/office: no room in its status" }
+        forward: { backends: [{ upstream: up, weight: 1 }] }
+address_lists:
+  office: [203.0.113.0/24, "2001:db8:1::/48"]
+  bad: [203.0.113.66/32]
+cors: { any: { allow_origins: ["*"], allow_credentials: false, max_age_s: 5 } }
+upstreams: { up: { load_balancer: p2c, endpoints: { listed: [] } } }
+"#;
+
+    /// What becomes of a request to `path` from `peer`, with `fields` besides its host.
+    fn guarded(
+        peer: &str,
+        method: Method,
+        path: &str,
+        fields: &[(&str, &str)],
+    ) -> Result<(), Rejection> {
+        let compiled = compile(&shop_config(GUARDED)).unwrap();
+        let mut request = head(path, &[("host", "api.example.com")]);
+        request.method = method;
+        for (name, value) in fields {
+            let name = HeaderName::from_bytes(name.as_bytes()).unwrap();
+            request.headers.append(name, value.parse().unwrap());
+        }
+        let client = Client::new(peer.parse().unwrap());
+        let listener = compiled
+            .listeners()
+            .iter()
+            .find(|l| l.name == "web")
+            .unwrap();
+        decide(&compiled, listener, &mut request, &client, &mut || 0, None).map(|_| ())
+    }
+
+    /// A client is let through by its address or answered 403, IPv4 over a dual-stack socket
+    /// as IPv4; a rule whose access cannot be served lets nobody through, 500.
+    #[test]
+    fn a_client_is_let_through_or_refused_by_its_address() {
+        let from = |peer: &str, path: &str| guarded(peer, Method::GET, path, &[]);
+        for peer in ["203.0.113.7", "::ffff:203.0.113.7", "2001:db8:1::7"] {
+            assert_eq!(from(peer, "/office"), Ok(()), "{peer}");
+            assert_eq!(from(peer, "/open"), Ok(()), "{peer}");
+        }
+        assert_eq!(from("198.51.100.9", "/open"), Ok(()));
+        let outside = from("198.51.100.9", "/office").unwrap_err();
+        assert_eq!(outside, Rejection::Access(AccessRefusal::NotAllowed));
+        assert_eq!(outside.status(), StatusCode::FORBIDDEN);
+        assert_eq!(outside.reason(), "access_not_allowed");
+        for path in ["/office", "/open"] {
+            let denied = from("203.0.113.66", path).unwrap_err();
+            assert_eq!(denied, Rejection::Access(AccessRefusal::Denied), "{path}");
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            assert_eq!(denied.reason(), "access_denied");
+        }
+        let broken = from("203.0.113.7", "/broken").unwrap_err();
+        assert_eq!(broken, Rejection::Access(AccessRefusal::Invalid));
+        assert_eq!(broken.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(broken.reason(), "access_invalid");
+    }
+
+    /// The client is the one a trusted proxy names, and never one a client names itself.
+    #[test]
+    fn a_client_is_judged_by_the_address_the_gateway_works_out() {
+        let told = |peer: &str, forwarded_for: &str| {
+            let fields = [("x-forwarded-for", forwarded_for)];
+            guarded(peer, Method::GET, "/office", &fields)
+        };
+        let refused = Err(Rejection::Access(AccessRefusal::NotAllowed));
+        assert_eq!(told("10.0.0.1", "203.0.113.7"), Ok(()));
+        assert_eq!(told("10.0.0.1", "198.51.100.9"), refused);
+        // The address before it is what the client itself said.
+        assert_eq!(told("10.0.0.1", "203.0.113.7, 198.51.100.9"), refused);
+        assert_eq!(told("198.51.100.9", "203.0.113.7"), refused);
+    }
+
+    /// A client refused is told nothing else of the rule: neither where it redirects, to
+    /// `https` among them, nor what its CORS allows, nor whether its auth would pass.
+    #[test]
+    fn a_client_is_refused_before_anything_else_its_rule_does() {
+        let preflight = [
+            ("origin", "https://app.example"),
+            ("access-control-request-method", "PUT"),
+        ];
+        let refused = Err(Rejection::Access(AccessRefusal::NotAllowed));
+        for (method, path, fields) in [
+            (Method::GET, "/secure", &[][..]),
+            (Method::OPTIONS, "/pages", &preflight[..]),
+            (Method::GET, "/signed", &[]),
+        ] {
+            let from = |peer| guarded(peer, method.clone(), path, fields);
+            assert_eq!(from("198.51.100.9"), refused, "{path}");
+            assert_ne!(from("203.0.113.7"), refused, "{path}");
+        }
     }
 
     /// An issuer whose keys are not known has a request with a token answered 503, and one

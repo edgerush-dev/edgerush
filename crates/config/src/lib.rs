@@ -16,6 +16,7 @@
 //! from its file ([`ServiceFile`]); and how a data plane's memory limit is shared out
 //! ([`memory`]).
 
+mod access;
 mod api_keys;
 mod auth;
 mod backends;
@@ -32,6 +33,7 @@ mod service_file;
 mod tracing;
 mod users;
 
+pub use access::{AccessRefusal, AddressRanges, CompiledAccess, RuleAccess};
 pub use api_keys::{ApiKeysError, Caller, CompiledApiKeys, MOST_API_KEYS};
 pub use auth::{
     ApiKeyAuth, BasicAuth, Clash, CompiledAuth, CompiledExternal, CompiledMethod, EXTERNAL_TIMEOUT,

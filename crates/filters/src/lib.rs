@@ -8,8 +8,10 @@
 //! redirects ([`Redirect`]), rewrites ([`UrlRewrite`]), what an upstream is told of the
 //! client ([`forwarding`]), a request's ID ([`request_id`]), its place in a trace
 //! ([`trace_context`]), CORS ([`cors`]), the grpc-web bridge's wire forms ([`grpc_web`]),
-//! and which answers are compressed ([`compression`]).
+//! which answers are compressed ([`compression`]), and lists of client addresses
+//! ([`address_list`]).
 
+pub mod address_list;
 pub mod compression;
 pub mod cors;
 pub mod forwarding;

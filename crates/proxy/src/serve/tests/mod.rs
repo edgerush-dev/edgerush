@@ -42,6 +42,7 @@ mod configs;
 mod upstreams;
 mod workers;
 
+mod access;
 mod access_logs;
 mod auth;
 mod compression;

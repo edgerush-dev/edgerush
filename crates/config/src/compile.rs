@@ -2,6 +2,7 @@
 //! names are resolved to positions, and every problem is reported with its place, not only
 //! the first.
 
+use crate::access::{compile_address_lists, rule_access};
 use crate::auth::{
     Clash, CompiledAuth, CompiledMethod, ExternalProtocol, MOST_ISSUERS, compile_api_keys,
     compile_issuers, compile_users, rule_auth,
@@ -592,6 +593,9 @@ pub struct CompiledRule {
     /// The limits its requests are under — the data plane's, its route's and its own —
     /// in the order a decision takes them, the smallest bucket first; empty for none.
     pub limits: Box<[Arc<CompiledLimit>]>,
+    /// Which clients its requests may come from, if it says
+    /// ([03 §5](../../../docs/03-data-plane.md)): none costs a request one branch.
+    pub access: Option<crate::CompiledAccess>,
     /// Who its requests must be, if it asks ([03 §5](../../../docs/03-data-plane.md)): none
     /// costs a request one branch.
     pub auth: Option<CompiledAuth>,
@@ -2167,6 +2171,7 @@ fn compiled(
     }
     let issuers = compile_issuers(&config.issuers, &mut errors);
     let cors = compile_cors(&config.cors, &mut errors);
+    let address_lists = compile_address_lists(&config.address_lists, &mut errors);
     let mut clashes = Vec::new();
     let api_keys = compile_api_keys(&config.api_keys, &mut errors, &mut clashes);
     let users = compile_users(&config.users, &mut errors, &mut clashes);
@@ -2287,6 +2292,7 @@ fn compiled(
                 mirrors,
                 keeps_encoded_slash: encoded_slash(rule) == edgerush_router::EncodedSlash::Keep,
                 limits,
+                access: rule_access(rule.access.as_ref(), &address_lists, &place, &mut errors),
                 auth,
                 cors: rule_cors(rule, &cors, &place, &mut errors),
                 compression: compression(rule, &place, &mut errors),
@@ -3743,6 +3749,8 @@ pub enum Object {
     Issuer(String),
     /// The CORS of this name.
     Cors(String),
+    /// The list of client addresses of this name.
+    AddressList(String),
     /// The set of API keys of this name.
     ApiKeys(String),
     /// The set of users of this name.
@@ -3810,6 +3818,7 @@ impl fmt::Display for Place {
             Object::Limits => write!(f, "the rate limits")?,
             Object::Issuer(name) => write!(f, "issuer `{name}`")?,
             Object::Cors(name) => write!(f, "cors `{name}`")?,
+            Object::AddressList(name) => write!(f, "address list `{name}`")?,
             Object::ApiKeys(name) => write!(f, "API keys `{name}`")?,
             Object::Users(name) => write!(f, "users `{name}`")?,
         }
@@ -4495,6 +4504,21 @@ pub enum Problem {
     /// against the first.
     #[error("`auth.jwt.issuers` names two issuers whose tokens say `{0}`")]
     AuthIssTwice(String),
+    /// A list of client addresses is not valid.
+    #[error("{0}")]
+    AddressList(edgerush_filters::address_list::AddressListError),
+    /// A rule's access that says nothing of who may pass.
+    #[error("`access` says neither `allow` nor `deny`")]
+    AccessEmpty,
+    /// A rule's access that cannot be served, and says who may pass all the same.
+    #[error("`access.invalid` stands alone, never beside `allow` or `deny`")]
+    AccessBesideInvalid,
+    /// A rule's access names a list twice.
+    #[error("`access` names the address list `{0}` twice")]
+    AddressListTwice(String),
+    /// A rule's access names a list the config does not have.
+    #[error("there is no address list `{0}`")]
+    UnknownAddressList(String),
     /// A rule names CORS the config does not have.
     #[error("there is no cors `{0}`")]
     UnknownCors(String),

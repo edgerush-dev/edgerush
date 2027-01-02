@@ -131,6 +131,7 @@ pub(crate) fn translated(
                 redirect: None,
                 paths: None,
                 rate_limits: Vec::new(),
+                access: None,
                 auth: None,
                 // A call's match names no method of HTTP's, so it takes its preflights too.
                 cors: cors.clone(),

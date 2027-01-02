@@ -318,7 +318,7 @@ pub struct HeaderExpected {
 /// The reasons the request core answers a request itself for, as the metrics name them;
 /// and a denial by a rule's external authorization service, as a test says the service
 /// answers.
-const ANSWERS: [&str; 41] = [
+const ANSWERS: [&str; 44] = [
     "bad_host",
     "bad_path",
     "bad_connection",
@@ -332,6 +332,9 @@ const ANSWERS: [&str; 41] = [
     "cors_preflight_refused",
     "unknown_protocol",
     "misdirected",
+    "access_denied",
+    "access_not_allowed",
+    "access_invalid",
     "auth_missing",
     "auth_repeated",
     "auth_malformed",
@@ -883,6 +886,7 @@ fn asked(request: &Request, snapshot: &Snapshot) -> Result<Asking, Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use edgerush_config::AccessRefusal;
     use edgerush_jwt::Refusal;
     use edgerush_proxy::cors::{Allowance, Preflight};
     use edgerush_proxy::{
@@ -1025,6 +1029,14 @@ tls_routes:
         ];
         every.extend(
             [
+                AccessRefusal::Denied,
+                AccessRefusal::NotAllowed,
+                AccessRefusal::Invalid,
+            ]
+            .map(Rejection::Access),
+        );
+        every.extend(
+            [
                 Refusal::Missing,
                 Refusal::Repeated,
                 Refusal::Malformed,
@@ -1083,6 +1095,7 @@ tls_routes:
                 | Rejection::MaxForwards { .. }
                 | Rejection::Protocol
                 | Rejection::Misdirected
+                | Rejection::Access(_)
                 | Rejection::Auth(_)
                 | Rejection::ApiKey(_)
                 | Rejection::Basic(_)

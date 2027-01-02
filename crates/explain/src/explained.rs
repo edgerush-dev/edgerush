@@ -12,8 +12,8 @@ use edgerush_config::{
     BackendFilter, CertificateName, Compiled, CompiledApiKeys, CompiledLimit, CompiledListener,
     CompiledMethod, CompiledModel, CompiledRule, CompiledUsers, Compression, Config, ConfigError,
     EXTERNAL_TIMEOUT, EncodedSlash, ExternalAuth, ExternalProtocol, Filter, HeaderChanges, MatchId,
-    Matches, PathChange, Protocol, RequestId, Rule, RuleAuth, RuleMethod, Scheme, UrlRewrite,
-    compile_with_matches,
+    Matches, PathChange, Protocol, RequestId, Rule, RuleAccess, RuleAuth, RuleMethod, Scheme,
+    UrlRewrite, compile_with_matches,
 };
 use edgerush_filters::compression::{self, MIN_LENGTH};
 use edgerush_proxy::Asked as Handshake;
@@ -25,6 +25,7 @@ use edgerush_proxy::{
 use edgerush_router::{Explanation, Failure, Key, Seen, Verdict, Wanted, explain};
 use http::header::{HeaderMap, HeaderValue};
 use http::{Method, Version};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 /// A config as `explain` and `test` read it: compiled, with every listener's matches kept,
@@ -287,6 +288,19 @@ impl<'s> Explained<'s> {
         self.decided.as_ref().map_err(|rejection| *rejection)
     }
 
+    /// The client's address, as the gateway works it out (03 §11): what the upstream is told
+    /// of it, before the rule changes anything.
+    fn client(&self) -> IpAddr {
+        if let Ok(Decision::Forward(forward)) = &self.decided {
+            return forward.client;
+        }
+        self.after
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok()?.parse().ok())
+            .unwrap_or(self.asked.client)
+    }
+
     /// The status its rule's external service denied it with, as the request said it would,
     /// where it reached one that did.
     #[must_use]
@@ -448,6 +462,13 @@ fn text(
                 EncodedSlash::Refuse => "encoded slash refused",
             };
             field(&mut lines, "paths", vec![said.to_owned()]);
+        }
+        if let Some(access) = &rule.access {
+            field(
+                &mut lines,
+                "access",
+                access_said(config, access, outcome.client()),
+            );
         }
         if let Some(auth) = &rule.auth {
             let mut said = auth_said(snapshot, listener, rule, auth, asked);
@@ -753,6 +774,28 @@ fn passed(rule: &CompiledRule, verified: &edgerush_jwt::Verified) -> Vec<String>
         }
     }
     said
+}
+
+/// What each list a rule's access names makes of `client`, a line each, those it denies
+/// first, as the data plane looks at them; or why it cannot be served.
+fn access_said(config: &Config, access: &RuleAccess, client: IpAddr) -> Vec<String> {
+    if let Some(why) = &access.invalid {
+        return vec![format!("cannot be served: {why}")];
+    }
+    let denied = access.deny.iter().map(|name| ("denies", name));
+    let allowed = access.allow.iter().map(|name| ("allows", name));
+    denied
+        .chain(allowed)
+        .map(|(what, name)| {
+            let inside = config
+                .address_lists
+                .get(name)
+                .and_then(|ranges| ranges.list().ok())
+                .is_some_and(|list| list.contains(client));
+            let is = if inside { "is" } else { "is not" };
+            format!("{what} {name}: {client} {is} in it")
+        })
+        .collect()
 }
 
 /// What a rule's auth asks of a request on `listener`, a line each: the client certificate
@@ -2633,6 +2676,88 @@ upstreams:
             strict.explain(secure, &said),
             Err(Unexplained::Invalid(Invalid::ClientCertificateName(_)))
         ));
+    }
+
+    /// Rules that say which clients may reach them, behind a trusted proxy or not.
+    const GUARDED: &str = r#"
+listeners:
+  web: { address: "[::]:8080", protocol: http, proxy_protocol: off, forwarding: { trusted_proxies: [10.0.0.0/8], trusted_only_headers: [] }, request_id: generate }
+routes:
+  - name: api
+    listeners: [web]
+    hostnames: [{ name: api.example.com, falls_through: false }]
+    rules:
+      - matches: [{ path: { prefix: /items } }]
+        access: { allow: office, deny: [bad] }
+        filters: [{ type: request_header_modifier, set: [{ name: x-forwarded-for, value: 192.0.2.9 }] }]
+        forward: { backends: [{ upstream: items, weight: 1 }] }
+      - matches: [{ path: { prefix: /broken } }]
+        access: { invalid: "AccessPolicy shop/office: no room in its status" }
+        forward: { backends: [{ upstream: items, weight: 1 }] }
+address_lists:
+  office: [203.0.113.0/24]
+  bad: [203.0.113.66/32]
+upstreams:
+  items: { load_balancer: p2c, endpoints: { listed: ["127.0.0.1:9000"] } }
+"#;
+
+    /// A rule's access says what each of its lists makes of the client, as the gateway works
+    /// the client out, and why one that cannot be served is not.
+    #[test]
+    fn a_rule_s_access_says_what_its_lists_make_of_the_client() {
+        let snapshot = Snapshot::new(serde_saphyr::from_str(GUARDED).unwrap()).unwrap();
+        let web = snapshot.listener("web").unwrap();
+        let guarded = |client: &str, path: &str, headers: &[&str]| {
+            let url = format!("http://api.example.com{path}");
+            let asked = Asked {
+                client: client.parse().unwrap(),
+                ..asked("1.1", "GET", &url, headers)
+            };
+            snapshot.explain(web, &asked).unwrap().text()
+        };
+        let inside = guarded("203.0.113.7", "/items", &[]);
+        assert!(
+            inside.contains(
+                "
+access    denies bad: 203.0.113.7 is not in it
+          allows office: 203.0.113.7 is in it
+upstream  GET /items
+"
+            ),
+            "{inside}"
+        );
+        let denied = guarded("203.0.113.66", "/items", &[]);
+        assert!(
+            denied.ends_with(
+                "
+access    denies bad: 203.0.113.66 is in it
+          allows office: 203.0.113.66 is in it
+answer    403 access_denied
+"
+            ),
+            "{denied}"
+        );
+        // The client a trusted proxy names, not the proxy.
+        let outside = guarded("10.0.0.1", "/items", &["X-Forwarded-For: 198.51.100.9"]);
+        assert!(
+            outside.ends_with(
+                "
+          allows office: 198.51.100.9 is not in it
+answer    403 access_not_allowed
+"
+            ),
+            "{outside}"
+        );
+        let broken = guarded("203.0.113.7", "/broken", &[]);
+        assert!(
+            broken.ends_with(
+                "
+access    cannot be served: AccessPolicy shop/office: no room in its status
+answer    500 access_invalid
+"
+            ),
+            "{broken}"
+        );
     }
 
     /// Two rules with CORS: `/items`, of the origins it lists, and `/orders`, the same under

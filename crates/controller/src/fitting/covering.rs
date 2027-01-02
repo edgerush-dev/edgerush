@@ -200,6 +200,7 @@ mod tests {
                 redirect: None,
                 paths: None,
                 rate_limits: Vec::new(),
+                access: None,
                 auth: None,
                 cors: None,
                 compression: None,

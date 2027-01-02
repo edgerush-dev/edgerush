@@ -60,6 +60,10 @@ pub struct Config {
     /// (CORS; [03 §5](../../../docs/03-data-plane.md)): written once, however many rules do.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cors: BTreeMap<String, crate::Cors>,
+    /// Lists of client addresses that rules allow or deny, by name
+    /// ([03 §5](../../../docs/03-data-plane.md)): written once, however many rules name each.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub address_lists: BTreeMap<String, crate::AddressRanges>,
     /// The certificates listeners and upstreams name, by name: a resource of their own
     /// ([07 §1](../../../docs/07-config-and-dsl.md)), which reaches a data plane apart from
     /// the rest of its config and is never read with it, so that no file a config is read
@@ -684,6 +688,7 @@ impl fmt::Debug for Config {
             system_authorities,
             issuers,
             cors,
+            address_lists,
             certificates,
             api_keys,
             users,
@@ -705,6 +710,7 @@ impl fmt::Debug for Config {
             .field("system_authorities", system_authorities)
             .field("issuers", issuers)
             .field("cors", cors)
+            .field("address_lists", address_lists)
             .field("certificates", certificates)
             .field("api_keys", &names(api_keys))
             .field("users", &names(users))

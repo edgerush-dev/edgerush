@@ -140,6 +140,10 @@ pub struct Rule {
     /// or none, and charged to all or none. Only with `forward`.
     #[serde(default)]
     pub rate_limits: Vec<String>,
+    /// Which clients its requests may come from, by address (03 §5); left out, any. Asked
+    /// before anything else the rule does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<crate::RuleAccess>,
     /// Who its requests must be before they go on, or are redirected (03 §5); left out,
     /// anyone. A plain-HTTP request the rule redirects to `https` is not asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]

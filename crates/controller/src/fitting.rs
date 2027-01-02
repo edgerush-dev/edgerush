@@ -107,7 +107,7 @@ struct Writes<'a> {
     routes: Vec<&'a Route>,
     tls_routes: Vec<&'a TlsRoute>,
     own: usize,
-    /// What they name of what routes share, an upstream, an issuer or CORS, each written
+    /// What they name of what routes share, an upstream, an issuer, CORS or a list of addresses, each written
     /// once however many name it.
     shared: BTreeSet<Shared<'a>>,
 }
@@ -118,6 +118,7 @@ enum Shared<'a> {
     Upstream(&'a str),
     Issuer(&'a str),
     Cors(&'a str),
+    AddressList(&'a str),
 }
 
 /// What a namespace's routes write.
@@ -154,6 +155,7 @@ fn to_leave_out(
         Shared::Upstream(name) => config.upstreams.get(*name).map_or(0, written),
         Shared::Issuer(name) => config.issuers.get(*name).map_or(0, written),
         Shared::Cors(name) => config.cors.get(*name).map_or(0, written),
+        Shared::AddressList(name) => config.address_lists.get(*name).map_or(0, written),
     };
     // Every shared part's size and how many objects name it.
     let mut parts: BTreeMap<Shared<'_>, (usize, usize)> = BTreeMap::new();
@@ -311,6 +313,13 @@ fn writes(config: &Config) -> BTreeMap<Object, Writes<'_>> {
             entry
                 .shared
                 .extend(rule.cors.iter().map(|name| Shared::Cors(name)));
+            let lists = rule
+                .access
+                .iter()
+                .flat_map(|access| access.allow.iter().chain(&access.deny));
+            entry
+                .shared
+                .extend(lists.map(|name| Shared::AddressList(name)));
             let Some(auth) = &rule.auth else {
                 continue;
             };

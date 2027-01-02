@@ -27,6 +27,10 @@ mimalloc.workspace = true
 proptest.workspace = true
 
 [[bench]]
+name = "address_list"
+harness = false
+
+[[bench]]
 name = "header_modifier"
 harness = false
 

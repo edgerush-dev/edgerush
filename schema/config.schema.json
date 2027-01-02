@@ -4,6 +4,14 @@
   "description": "A data plane's config file, as the development harness (`edgerush proxy --config`) reads\nit: the config's sections, and the files of the certificates they name. The file and\nthose certificate files are read again every second; a change takes over without\ndropping a request, and a file that is not valid leaves the config before it running.\nListeners are bound at the start: one that is new or has moved, or HTTP/3 turned on or\noff, takes a restart.",
   "type": "object",
   "properties": {
+    "address_lists": {
+      "description": "Lists of client addresses that rules allow or deny, by name.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/AddressRanges"
+      },
+      "default": {}
+    },
     "api_keys": {
       "description": "The sets of API keys that rules take, by name, each naming its file: read again\nwith the config file.",
       "type": "object",
@@ -157,6 +165,15 @@
           ]
         }
       ]
+    },
+    "AddressRanges": {
+      "description": "Addresses, as ranges of them, in any order; they may overlap. A range is written in one\nway only, as `trusted_proxies`' are: `10.0.0.0/8`, never `10.1.2.3/8`, `192.0.2.1/32` for\none address, IPv4 as IPv4. Every address is `0.0.0.0/0` and `::/0`.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 1024,
+      "minItems": 1
     },
     "ApiKeyAuth": {
       "description": "A rule's API key: from which header, of which set, and whether the backend is sent it.",
@@ -2321,6 +2338,17 @@
       "description": "A rule: the requests it is for, what is done to them on the way, and what becomes of\nthem.",
       "type": "object",
       "properties": {
+        "access": {
+          "description": "Which clients its requests may come from, by address (03 §5); left out, any. Asked\nbefore anything else the rule does.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuleAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "auth": {
           "description": "Who its requests must be before they go on, or are redirected (03 §5); left out,\nanyone. A plain-HTTP request the rule redirects to `https` is not asked.",
           "anyOf": [
@@ -2415,6 +2443,35 @@
       "required": [
         "matches"
       ]
+    },
+    "RuleAccess": {
+      "description": "Which clients a rule's requests may come from, by address: the client's as the gateway\nworks it out (`forwarding`, `proxy_protocol`), which the access log says too. A client in\nany list of `deny` is refused, whatever `allow` says; with `allow`, so is one not in it.\nAsked before anything else the rule does, a redirect, CORS and `auth` among them. It says\nat least one of the two, or `invalid` alone.",
+      "type": "object",
+      "properties": {
+        "allow": {
+          "description": "The one list its clients must be in, by its name in the config's `address_lists`;\nleft out, any client may reach it but those of `deny`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deny": {
+          "description": "The lists its clients must not be in, by name, each once.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "invalid": {
+          "description": "Nothing can pass: a policy that would say who may cannot be served, and every request\nis answered 500 (a gRPC call `UNAVAILABLE`). Why, for `explain` and `test` to show.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "RuleAuth": {
       "description": "What a rule asks of its requests before they go on: a client certificate, a method of\nauthentication, an external service's leave, or any of them together, the certificate\nchecked first and the service asked last; or that it cannot be served. Written as one\nmapping (`auth: { client_certificate: {...}, jwt: {...}, external: {...} }`).",

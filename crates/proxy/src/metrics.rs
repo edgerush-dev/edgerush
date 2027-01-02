@@ -19,6 +19,7 @@ use crate::grpc::status::{Code, NAMES};
 use crate::hashing::Hashed;
 use crate::ratelimit::Usage;
 use crate::request::Rejection;
+use edgerush_config::AccessRefusal;
 use edgerush_filters::compression::Coding;
 use edgerush_jwt::Refusal;
 use edgerush_telemetry::{Counter, Exposition, Gauge, Histogram, Kind, Sharded};
@@ -559,6 +560,13 @@ pub(crate) enum Answer {
     RateLimitTimeout,
     /// No rate-limiting thread to decide it: never started, or gone.
     RateLimitUnavailable,
+    /// Its client's address is in a list its rule denies: 403
+    /// ([03 §5](../../docs/03-data-plane.md)).
+    AccessDenied,
+    /// Its client's address is not in the list its rule allows: 403.
+    AccessNotAllowed,
+    /// The rule's access cannot be served: 500.
+    AccessInvalid,
     /// Under a rule with auth, it carried no bearer token
     /// ([03 §5](../../docs/03-data-plane.md)). This and those after it to `AuthNotYetValid`
     /// are a token refused, 401.
@@ -640,7 +648,7 @@ pub(crate) enum Answer {
 }
 
 impl Answer {
-    const ALL: [Self; 69] = [
+    const ALL: [Self; 72] = [
         Self::BadHost,
         Self::BadPath,
         Self::BadConnection,
@@ -678,6 +686,9 @@ impl Answer {
         Self::RateLimitFull,
         Self::RateLimitTimeout,
         Self::RateLimitUnavailable,
+        Self::AccessDenied,
+        Self::AccessNotAllowed,
+        Self::AccessInvalid,
         Self::AuthMissing,
         Self::AuthRepeated,
         Self::AuthMalformed,
@@ -776,12 +787,14 @@ impl Answer {
             | Self::AuthBasicUnknownUser
             | Self::AuthBasicWrongPassword => StatusCode::UNAUTHORIZED,
             // A denial's own status, whatever the service said, takes its place.
-            Self::AuthAudience
+            Self::AccessDenied
+            | Self::AccessNotAllowed
+            | Self::AuthAudience
             | Self::AuthCertificateMissing
             | Self::AuthCertificateUnverified
             | Self::AuthCertificateNotTaken
             | Self::AuthExternalDenied => StatusCode::FORBIDDEN,
-            Self::AuthInvalid => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::AccessInvalid | Self::AuthInvalid => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -848,6 +861,9 @@ impl Answer {
             Self::RateLimitFull => "rate_limit_full",
             Self::RateLimitTimeout => "rate_limit_timeout",
             Self::RateLimitUnavailable => "rate_limit_unavailable",
+            Self::AccessDenied => "access_denied",
+            Self::AccessNotAllowed => "access_not_allowed",
+            Self::AccessInvalid => "access_invalid",
             Self::AuthMissing => "auth_missing",
             Self::AuthRepeated => "auth_repeated",
             Self::AuthMalformed => "auth_malformed",
@@ -963,6 +979,12 @@ impl Answer {
                 Code::Unavailable,
                 "the rate limits are not running to decide the call",
             ),
+            // Told apart in the gateway's own records alone.
+            Self::AccessDenied | Self::AccessNotAllowed => (
+                Code::PermissionDenied,
+                "the call's client may not reach the route",
+            ),
+            Self::AccessInvalid => (Code::Unavailable, "the route's access cannot be served"),
             Self::AuthMissing => (Code::Unauthenticated, "the call carries no bearer token"),
             Self::AuthRepeated
             | Self::AuthMalformed
@@ -1058,6 +1080,11 @@ impl From<Rejection> for Answer {
             Rejection::Protocol => Self::UnknownProtocol,
             Rejection::MaxForwards { .. } => Self::MaxForwards,
             Rejection::Misdirected => Self::Misdirected,
+            Rejection::Access(refusal) => match refusal {
+                AccessRefusal::Denied => Self::AccessDenied,
+                AccessRefusal::NotAllowed => Self::AccessNotAllowed,
+                AccessRefusal::Invalid => Self::AccessInvalid,
+            },
             Rejection::InvalidAuth => Self::AuthInvalid,
             Rejection::Auth(refusal) => match refusal {
                 Refusal::Missing => Self::AuthMissing,

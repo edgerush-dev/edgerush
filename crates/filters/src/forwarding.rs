@@ -85,6 +85,20 @@ impl AddressRange {
         }
     }
 
+    /// The first and the last address of the range.
+    pub(crate) fn span(&self) -> Span {
+        match self.network {
+            IpAddr::V4(v4) => {
+                let first = u32::from(v4);
+                Span::V4(first, first | !mask32(u32::MAX, self.prefix))
+            }
+            IpAddr::V6(v6) => {
+                let first = u128::from(v6);
+                Span::V6(first, first | !mask128(u128::MAX, self.prefix))
+            }
+        }
+    }
+
     /// The network with every bit past the prefix cleared.
     fn masked(&self) -> IpAddr {
         match self.network {
@@ -92,6 +106,12 @@ impl AddressRange {
             IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(mask128(u128::from(v6), self.prefix))),
         }
     }
+}
+
+/// A range as the numbers of its first and last address.
+pub(crate) enum Span {
+    V4(u32, u32),
+    V6(u128, u128),
 }
 
 fn mask32(bits: u32, prefix: u8) -> u32 {

@@ -303,6 +303,32 @@ fn certified() -> Compiled {
     compile(&config).expect("valid config")
 }
 
+/// The shop with a rule `/office` allowing the most addresses a list may have, [`peer`]'s
+/// among them, and denying as many others.
+fn guarded() -> Compiled {
+    let list = |first: u8| -> String {
+        (0..1023)
+            .map(|n| format!("{first}.{}.{}.0/25, ", n / 256, n % 256))
+            .collect()
+    };
+    let rule = "    rules:
+      - matches:
+          - path: { prefix: /office }
+        access: { allow: office, deny: [bad] }
+        forward:
+          backends:
+            - { upstream: pages, weight: 1 }
+";
+    let lists = format!(
+        "\naddress_lists:\n  office: [{}203.0.113.0/24]\n  bad: [{}198.51.100.0/24]\n",
+        list(10),
+        list(172)
+    );
+    let yaml = SHOP.replacen("    rules:\n", rule, 1) + &lists;
+    let config: Config = serde_saphyr::from_str(&yaml).expect("valid YAML");
+    compile(&config).expect("valid config")
+}
+
 /// The shop with a rule `/orders` that asks the service `authz`, its path after `/check`,
 /// copying `x-account` from its allow.
 fn asking() -> Compiled {
@@ -537,6 +563,16 @@ fn clock() -> u64 {
     certified(),
     verified("spiffe://partners.example/other/billing"),
     mapped(head("/partner/invoices", Some("shop.example.com")))
+)]
+#[bench::guarded_shop_without_access(
+    guarded(),
+    peer(),
+    mapped(head("/pages/about?lang=en", Some("shop.example.com")))
+)]
+#[bench::client_allowed_and_not_denied_of_1024(
+    guarded(),
+    peer(),
+    mapped(head("/office/about?lang=en", Some("shop.example.com")))
 )]
 #[bench::cors_shop_without_cors(
     corsed(true),

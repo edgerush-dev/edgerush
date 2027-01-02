@@ -210,3 +210,26 @@ tests:
       response:
         status: 401
         headers: [{ name: WWW-Authenticate, value: Bearer }]
+  - name: a client of the office's addresses reaches the payroll
+    request: { listener: internal, client: 203.0.113.7, protocol: "1.1", method: GET, url: "http://localhost:8081/payroll", headers: [] }
+    expect:
+      route: internal_status
+      rule: 4
+      forward:
+        backends: [{ upstream: web_backend, weight: 1 }]
+  - name: one of any other address is answered 403
+    request: { listener: internal, client: 198.51.100.9, protocol: "1.1", method: GET, url: "http://localhost:8081/payroll", headers: [] }
+    expect:
+      route: internal_status
+      rule: 4
+      answer: access_not_allowed
+      response:
+        status: 403
+  - name: and so is one blocked in the office's range
+    request: { listener: internal, client: 203.0.113.66, protocol: "1.1", method: GET, url: "http://localhost:8081/payroll", headers: [] }
+    expect:
+      route: internal_status
+      rule: 4
+      answer: access_denied
+      response:
+        status: 403

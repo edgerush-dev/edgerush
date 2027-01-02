@@ -248,6 +248,17 @@ routes:
             grpc: { allowed_headers: [authorization, x-tenant] }
         forward:
           backends: [{ upstream: web_backend, weight: 1 }]
+      # Only for clients whose address is in `office` and not in `blocked`; any other is
+      # answered 403 before anything else the rule does.
+      - matches: [{ path: { prefix: /payroll } }]
+        access: { allow: office, deny: [blocked] }
+        forward:
+          backends: [{ upstream: web_backend, weight: 1 }]
+
+# Lists of client addresses, each named by as many rules as need it.
+address_lists:
+  office: [203.0.113.0/24, "2001:db8:1::/48"]
+  blocked: [203.0.113.66/32]
 
 tcp_routes:
   - name: raw_forward
